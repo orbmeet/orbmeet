@@ -340,31 +340,32 @@ describe("CameraConstraints: the document and the camera", () => {
     );
   });
 
-  it("shows a follower the whole page: a tall page fitted to the board's height", () => {
-    // A PDF page on a laptop: across its width it would scroll.
+  it("shows a follower the whole page: any page taller than the band is fitted to the board's height", () => {
+    // A PDF or 4:3 page on a short laptop: across its width it scrolls, while a
+    // follower's whole-page view fits the full height in view.
     const editor = createEditorMock(1300, 640);
     const constraints = new CameraConstraints(editor, DIMENSIONS);
     const band = constraints.getVisibleBandSize(1);
 
-    const whole = constraints.getWholePageZoom({ height: 1697 });
-    expect(whole).toBeLessThan(constraints.getPageFitZoom({ height: 1697 }));
-    expect(1697 * whole).toBeCloseTo(band.h, 4);
-    // A wide page is already whole at its fit.
-    expect(constraints.getWholePageZoom({ height: 675 })).toBeCloseTo(constraints.getPageFitZoom({ height: 675 }), 6);
+    const wholePdf = constraints.getWholePageZoom({ height: 1697 });
+    expect(wholePdf).toBeLessThan(constraints.getPageFitZoom({ height: 1697 }));
+    expect(1697 * wholePdf).toBeCloseTo(band.h, 4);
+
+    const wholeStandard = constraints.getWholePageZoom({ height: 900 });
+    expect(wholeStandard).toBeLessThan(constraints.getPageFitZoom({ height: 900 }));
+    expect(900 * wholeStandard).toBeCloseTo(band.h, 4);
   });
 
-  it("reads a wide page whole and a tall page across its width", () => {
-    // A laptop's board: a 16:9 page at the width's fit would run past the bottom band.
+  it("fits every page across the board's usable width regardless of aspect ratio", () => {
+    // Notebook-style scrolling: a 4:3 or 16:9 page fills the width between side
+    // bands on laptops instead of shrinking to leave dead side gutters.
     const editor = createEditorMock(1300, 640);
     const constraints = new CameraConstraints(editor, DIMENSIONS);
     const fit = constraints.getFitZoom();
-    const band = constraints.getVisibleBandSize(1);
 
-    const wide = constraints.getPageFitZoom({ height: 675 });
-    expect(wide).toBeLessThan(fit);
-    expect(675 * wide).toBeCloseTo(band.h, 4);
+    expect(constraints.getPageFitZoom({ height: 900 })).toBeCloseTo(fit, 6);
+    expect(constraints.getPageFitZoom({ height: 675 })).toBeCloseTo(fit, 6);
     expect(constraints.getPageFitZoom({ height: 1697 })).toBeCloseTo(fit, 6);
-    // Never wider than the fit, however short the page.
     expect(constraints.getPageFitZoom({ height: 100 })).toBeCloseTo(fit, 6);
   });
 });

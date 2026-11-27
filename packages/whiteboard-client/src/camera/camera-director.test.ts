@@ -417,21 +417,21 @@ describe("CameraDirector", () => {
   });
 
   it("says Fit until the reader zooms, whatever shape of page they scroll onto", async () => {
-    // A laptop's board short enough that a 16:9 page is fitted whole, under a tall PDF page.
+    // A tall PDF page above a standard page both fit across the full width.
     const { editor, navigator, pages } = boardWithPages(1, { width: 1300, height: 640 });
     const { director, cameraConstraints } = navigator;
     editor.updateShapes([{ id: pages[0].id, type: "whiteboard-page", props: { h: 1697 } }]);
     navigator.onPagesChanged();
     navigator.addPage();
-    const [tall, wide] = navigator.pages.get();
-    expect(cameraConstraints.getPageFitZoom(wide)).toBeLessThan(cameraConstraints.getPageFitZoom(tall));
+    const [tall, standard] = navigator.pages.get();
+    expect(cameraConstraints.getPageFitZoom(standard)).toBeCloseTo(cameraConstraints.getPageFitZoom(tall), 6);
 
     director.go({ kind: "page", pageId: tall.id }, { animate: false });
     expect(navigator.zoomPercent.get()).toBeNull();
     const zoom = editor.getCamera().z;
 
-    // Scrolling down onto the wide page changes neither the zoom nor what the control says.
-    editor.setCamera(cameraConstraints.constrain(cameraConstraints.cameraCentring({ x: 600, y: wide.y + 300 }, zoom)));
+    // Scrolling down onto the standard page changes neither the zoom nor what the control says.
+    editor.setCamera(cameraConstraints.constrain(cameraConstraints.cameraCentring({ x: 600, y: standard.y + 300 }, zoom)));
     await settle();
     expect(editor.getCamera().z).toBeCloseTo(zoom, 6);
     expect(navigator.zoomPercent.get()).toBeNull();

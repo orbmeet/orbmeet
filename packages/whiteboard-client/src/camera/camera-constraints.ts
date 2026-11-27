@@ -199,16 +199,13 @@ export class CameraConstraints {
   }
 
   /**
-   * How this device reads `page` before anyone zooms: a wide page (a slide,
-   * the default 16:9 page) whole, a tall one (a PDF page) across its width,
-   * read by scrolling. A PDF viewer's "automatic" zoom, and the zoom every
-   * reader's own zoom is relative to. Never wider than the fit.
+   * How this device reads `page` before anyone zooms: every page fits across
+   * the full usable width between the side bands (never wider than
+   * `MAX_FIT_PAGE_SCREEN_WIDTH_PX`), scrolling vertically like a notebook on
+   * shorter desktop/laptop screens and showing whole on taller vertical tablets.
    */
-  getPageFitZoom(page: Pick<WhiteboardPage, "height"> | null | undefined): number {
-    const fit = this.getFitZoom();
-    if (!page || !(page.height > 0) || page.height > this.dimensions.pageWidth) return fit;
-    const whole = this.getVisibleBandSize(1).h / page.height;
-    return Math.max(fit * ZOOM_STEPS[0], Math.min(fit, whole));
+  getPageFitZoom(_page?: Pick<WhiteboardPage, "height"> | null): number {
+    return this.getFitZoom();
   }
 
   /**
