@@ -12,6 +12,12 @@ export type SummaryState =
   | { status: "failed" }
   | { status: "skipped"; reason: SummarySkipReason };
 
+/**
+ * Grace window after a meeting ends for final transcript lines to arrive before
+ * treating a zero-segment meeting as having no speech to summarize.
+ */
+export const NO_SPEECH_GRACE_MS = 60_000;
+
 export function summaryStateOf(input: {
   /** A Summary written for the transcript as it stands now. */
   hasCurrentSummary: boolean;
@@ -19,11 +25,23 @@ export function summaryStateOf(input: {
   summarySkipReason: SummarySkipReason | null;
   /** Whether summaries are configured at all. */
   configured: boolean;
+  /** Optional silence check: avoids polling forever when a meeting ended with no speech. */
+  hasTranscript?: boolean;
+  endedAt?: Date | null;
+  now?: number;
 }): SummaryState {
   if (input.hasCurrentSummary) return { status: "ready" };
   switch (input.summaryStatus) {
-    case "pending":
+    case "pending": {
+      if (
+        input.hasTranscript === false &&
+        input.endedAt != null &&
+        (input.now ?? Date.now()) - input.endedAt.getTime() >= NO_SPEECH_GRACE_MS
+      ) {
+        return { status: "skipped", reason: "no_transcript" };
+      }
       return { status: "pending" };
+    }
     case "failed":
       return { status: "failed" };
     case "settled":

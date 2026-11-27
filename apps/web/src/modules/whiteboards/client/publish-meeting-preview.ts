@@ -19,7 +19,7 @@ export async function publishMeetingPreview(editor: Editor, meetingId: string, p
   const url = meetingPreviewUrl(meetingId);
   // `no-store`: the short-lived "none yet" answer must not hide the real one.
   const existing = await fetch(url, { cache: "no-store" });
-  if (existing.status !== 404) return;
+  if (existing.status !== 204 && existing.status !== 404) return;
 
   const bounds = editor.getShapePageBounds(pageId);
   if (!bounds || bounds.w <= 0) return;

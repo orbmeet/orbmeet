@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { summaryStateOf } from "./summary-state";
+import { NO_SPEECH_GRACE_MS, summaryStateOf } from "./summary-state";
 
 const base = { hasCurrentSummary: false, summarySkipReason: null, configured: true } as const;
 
@@ -12,6 +12,29 @@ describe("summaryStateOf", () => {
   it("follows the summary job while it owes or gave up on a Summary", () => {
     expect(summaryStateOf({ ...base, summaryStatus: "pending" })).toEqual({ status: "pending" });
     expect(summaryStateOf({ ...base, summaryStatus: "failed" })).toEqual({ status: "failed" });
+  });
+
+  it("short-circuits pending to skipped once the no-speech grace period passes without a transcript", () => {
+    const endedAt = new Date(1_000_000);
+    expect(
+      summaryStateOf({
+        ...base,
+        summaryStatus: "pending",
+        hasTranscript: false,
+        endedAt,
+        now: endedAt.getTime() + NO_SPEECH_GRACE_MS - 1,
+      }),
+    ).toEqual({ status: "pending" });
+
+    expect(
+      summaryStateOf({
+        ...base,
+        summaryStatus: "pending",
+        hasTranscript: false,
+        endedAt,
+        now: endedAt.getTime() + NO_SPEECH_GRACE_MS,
+      }),
+    ).toEqual({ status: "skipped", reason: "no_transcript" });
   });
 
   it("reports why a settled Summary has no text", () => {

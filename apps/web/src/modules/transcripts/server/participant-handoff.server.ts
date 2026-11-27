@@ -19,7 +19,7 @@ import { readStoredSnapshot } from "@/modules/whiteboards/server/sync-commands.s
 import type { WhiteboardSnapshotExport } from "@/modules/whiteboards/server/export.server";
 import type { ParticipantHandoffInput } from "./participant-handoff.functions";
 import type { ParticipantHandoffWhiteboardInput } from "./participant-handoff.functions";
-import { summaryStateOf, type SummarySkipReason, type SummaryState } from "./summary-state";
+import { NO_SPEECH_GRACE_MS, summaryStateOf, type SummarySkipReason, type SummaryState } from "./summary-state";
 
 async function listParticipantHandoffWhiteboards(db: Database, meetingId: string) {
   const rows = await db
@@ -84,9 +84,6 @@ export async function assertParticipantHandoffAccess(
 
   if (!(await guestCanAccessMeetingHistory(db, meetingId, admissionId, guestSecret))) throw Errors.FORBIDDEN();
 }
-
-/** How long after a meeting ends its last transcript lines may still be arriving. */
-const NO_SPEECH_GRACE_MS = 60_000;
 
 /** Why a guest gets no Summary, so the page can say so instead of "try again". */
 export type HandoffUnavailableReason = "no_speech" | SummarySkipReason | "failed";

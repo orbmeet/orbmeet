@@ -262,6 +262,59 @@ describe("Orb's side of the conversation", () => {
     expect(container.textContent).toContain("replying to Sam");
     expect(container.textContent).toContain("Stop");
   });
+
+  it("renders Orb Markdown formatting cleanly instead of raw asterisks", async () => {
+    await mount({
+      orb: orb({
+        entries: [
+          {
+            id: "answer",
+            at: 1_100,
+            kind: "reply",
+            text: "Summary:\n- **Page 1**: ran `fibonacci(8)`\n- **Page 2**: *Verified*",
+            done: true,
+          },
+        ],
+      }),
+    });
+    const article = container.querySelector('article[aria-label="Orb said"]');
+    expect(article?.querySelectorAll("strong").length).toBe(2);
+    expect(article?.querySelector("code")?.textContent).toBe("fibonacci(8)");
+    expect(article?.querySelectorAll("li").length).toBe(2);
+    expect(article?.textContent).not.toContain("**");
+  });
+
+  it("marks a shared private answer as Shared and prevents duplicate sends", async () => {
+    const props = await mount({
+      orb: orb({
+        entries: [
+          {
+            id: "mine",
+            at: 1_100,
+            kind: "reply",
+            text: "- **Page 1**: All clear.",
+            done: true,
+            audience: { kind: "private", members: ["me"] },
+          },
+        ],
+      }),
+      threads: { ...privateWithFayaz(), active: { kind: "orb" }, orb: { unread: 0 } },
+    });
+    const shareButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.includes("Share with room"),
+    );
+    expect(shareButton).toBeDefined();
+    expect(shareButton?.disabled).toBe(false);
+
+    await act(async () => shareButton?.click());
+    expect(props.onSendMessage).toHaveBeenCalledTimes(1);
+    expect(props.onSendMessage).toHaveBeenCalledWith("Orb said: “• Page 1: All clear.”", undefined);
+    expect(shareButton?.disabled).toBe(true);
+    expect(shareButton?.textContent).toContain("Shared with room");
+
+    await act(async () => shareButton?.click());
+    expect(props.onSendMessage).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("your own thread with Orb", () => {

@@ -81,7 +81,7 @@ describe("prepareCheckout", () => {
       customerId: "cus_ada",
       productId: env.POLAR_PRODUCT_ID_PRO,
       seats: undefined,
-      successUrl: "https://app.example/settings?tab=plan-%26-billing&checkout={CHECKOUT_ID}",
+      successUrl: "https://app.example/settings?tab=billing&checkout={CHECKOUT_ID}",
     }));
   });
 
@@ -129,7 +129,7 @@ describe("prepareCheckout", () => {
       customerId: "cus_org",
       productId: env.POLAR_PRODUCT_ID_ORGANIZATION,
       seats: 2,
-      successUrl: "https://app.example/settings?tab=plan-%26-billing&checkoutOrganization=org_1&checkout={CHECKOUT_ID}",
+      successUrl: "https://app.example/settings?tab=billing&checkoutOrganization=org_1&checkout={CHECKOUT_ID}",
       customerIpAddress: "203.0.113.9",
     }));
   });
@@ -164,7 +164,7 @@ describe("openBillingPortal", () => {
     expect(polar.createPortalSession).toHaveBeenCalledWith(expect.anything(), {
       customerExternalId: "org:org_1",
       memberExternalId: "user:ada",
-      returnUrl: "https://app.example/settings?tab=plan-%26-billing",
+      returnUrl: "https://app.example/settings?tab=billing",
     });
   });
 

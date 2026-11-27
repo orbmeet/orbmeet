@@ -153,7 +153,7 @@ export function SettingsPage() {
   useEffect(() => {
     // A page's first section is already in view: scrolling to it only hides
     // the page's own title and its way back.
-    if (!tab || tab === "security" || tab === "plan-&-billing") return;
+    if (!tab || tab === "security" || tab === "billing" || tab === "plan-&-billing") return;
     document.getElementById(`settings-${tab}`)?.scrollIntoView({ block: "start" });
   }, [tab]);
 
@@ -192,7 +192,7 @@ export function SettingsPage() {
     return (
       <div {...stylex.props(styles.page)}>
         <Header back title="Plan & billing" lead="Your plan, its billing, and the organization that pays for it." />
-        <Panel id="plan-&-billing">
+        <Panel id="billing">
           <PlanSection
             plan={user.plan}
             subscriptionStatus={user.subscriptionStatus}
@@ -220,7 +220,7 @@ export function SettingsPage() {
         <Link to="/settings" search={{ tab: "security" }} {...stylex.props(styles.tocLink, motion.tint, focus.ring)}>
           Account &amp; security
         </Link>
-        <Link to="/settings" search={{ tab: "plan-&-billing" }} {...stylex.props(styles.tocLink, motion.tint, focus.ring)}>
+        <Link to="/settings" search={{ tab: "billing" }} {...stylex.props(styles.tocLink, motion.tint, focus.ring)}>
           Plan &amp; billing
         </Link>
       </nav>
@@ -247,7 +247,7 @@ export function SettingsPage() {
           </span>
           <ChevronRight size={18} aria-hidden="true" {...stylex.props(styles.chevron)} />
         </Link>
-        <Link to="/settings" search={{ tab: "plan-&-billing" }} {...stylex.props(styles.moreLink, motion.tint, focus.ring)}>
+        <Link to="/settings" search={{ tab: "billing" }} {...stylex.props(styles.moreLink, motion.tint, focus.ring)}>
           <span {...stylex.props(styles.moreText)}>
             <span {...stylex.props(styles.moreTitle)}>Plan &amp; billing</span>
             <span {...stylex.props(styles.moreNote)}>Your plan, billing and organization.</span>

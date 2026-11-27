@@ -1,7 +1,6 @@
 import { Box, type Editor, type TLCamera } from "tldraw";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import type { WhiteboardPage } from "../pages/page-manager";
-import { AUTO_ADD_PAGE_PULL_DISTANCE_PX, isNearFitWidthZoom } from "../pages/pull-to-add";
 import {
   cameraFocusingBounds,
   findPageIndexAtY,
@@ -34,10 +33,11 @@ const { PAGE_WIDTH, PAGE_HEIGHT, PAGE_SPACING, CAMERA_PADDING, ZOOM_STEPS } =
 export const MAX_FIT_PAGE_SCREEN_WIDTH_PX = 1600;
 
 /**
- * Past the last page, how far a reader who may add pages can pull before the
- * board stops: the pull-to-add distance plus a little room for the indicator.
+ * Compact trailing room past the last page for someone who may add pages: just
+ * enough space for the explicit "+ Add page" footer button with a hard stop
+ * and zero spring-back.
  */
-const PULL_TO_ADD_ROOM_PX = AUTO_ADD_PAGE_PULL_DISTANCE_PX + 48;
+export const ADD_PAGE_FOOTER_ROOM_PX = 76;
 
 /**
  * The least zoom tldraw allows, against the page filling the board's width:
@@ -235,10 +235,6 @@ export class CameraConstraints {
     return getFitRelativeZoom(this.editor.getCamera().z, this.getFitZoom());
   }
 
-  isNearFitXZoom(): boolean {
-    return isNearFitWidthZoom(this.editor.getCamera().z, this.getFitZoom());
-  }
-
   private getViewportInsets(): ViewportInsets {
     return getWhiteboardViewportInsets(
       {
@@ -292,11 +288,8 @@ export class CameraConstraints {
   /**
    * Where the camera may be: the camera asked for, held inside the board's
    * edges (see the class comment). Pure; `install` applies it to every move.
-   *
-   * `pullRoom: false` leaves out the room past the last page that someone who
-   * may add pages can pull into: where the camera belongs at rest.
    */
-  constrain<T extends CameraPoint>(camera: T, { pullRoom = true }: { pullRoom?: boolean } = {}): CameraPoint {
+  constrain<T extends CameraPoint>(camera: T): CameraPoint {
     const { pages } = this;
     if (!isUsableCamera(camera) || pages.length === 0) return camera;
     const z = camera.z;
@@ -316,16 +309,11 @@ export class CameraConstraints {
     const bandHeight = Math.max(1, viewport.height - insets.top - insets.bottom) / z;
     // Page 1's top no lower than the top band.
     const highestY = insets.top / z - first.y;
-    // The last page's bottom no higher than the bottom band, except that its
-    // top may always reach the top band, where going to it puts it: a page
-    // shorter than the band would otherwise be pushed down to the bottom, with
-    // the page before it showing above. Someone who may add pages can pull
-    // further, far enough past it to pull for one; pull-to-add arms only past
-    // that top.
-    const resting = Math.max(0, bandHeight - last.height);
-    const trailing = this._canAutoCreate && pullRoom
-      ? Math.max(PULL_TO_ADD_ROOM_PX / z, bandHeight - last.height + 48 / z)
-      : resting;
+    // The last page's bottom stops cleanly at the bottom band (plus compact
+    // room for the "+ Add page" footer button when allowed), while a page
+    // shorter than the band may still rest with its top at the top band.
+    const footerRoom = this._canAutoCreate ? ADD_PAGE_FOOTER_ROOM_PX / z : 0;
+    const trailing = Math.max(footerRoom, bandHeight - last.height);
     const lowestY = Math.min(
       highestY,
       (viewport.height - insets.bottom) / z - (last.y + last.height + trailing),
@@ -334,21 +322,11 @@ export class CameraConstraints {
     return { x, y, z };
   }
 
-  /**
-   * Whether `camera` is in the pull room past the last page: where someone
-   * who may add pages can pull to, but not where a view should rest.
-   */
-  isInPullRoom(camera: CameraPoint): boolean {
-    if (!this._canAutoCreate || !isUsableCamera(camera)) return false;
-    const rest = this.constrain(camera, { pullRoom: false });
-    return Math.abs(rest.y - camera.y) * camera.z >= 0.5;
-  }
-
   /** The camera that shows `page` from its top, at `zoom`, held inside the board. */
   cameraAtPageTop(page: WhiteboardPage, zoom: number): CameraPoint {
     const insets = this.getViewportInsets();
     const x = this.getRestCameraX(zoom) ?? insets.left / zoom;
-    return this.constrain({ x, y: insets.top / zoom - page.y, z: zoom }, { pullRoom: false });
+    return this.constrain({ x, y: insets.top / zoom - page.y, z: zoom });
   }
 
   /** The band `camera` shows, anchored to the page under its middle. */
@@ -421,13 +399,10 @@ export class CameraConstraints {
     const viewport = this.editor.getViewportScreenBounds();
     const insets = this.getViewportInsets();
     const bandWidth = Math.max(1, viewport.width - insets.left - insets.right);
-    return this.constrain(
-      {
-        x: (insets.left + bandWidth / 2) / zoom - (bounds.x + bounds.w / 2),
-        y: insets.top / zoom - bounds.y,
-        z: zoom,
-      },
-      { pullRoom: false },
-    );
+    return this.constrain({
+      x: (insets.left + bandWidth / 2) / zoom - (bounds.x + bounds.w / 2),
+      y: insets.top / zoom - bounds.y,
+      z: zoom,
+    });
   }
 }

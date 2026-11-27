@@ -20,7 +20,7 @@ type CheckoutEnv = PolarCatalogConfig & Pick<Env, "POLAR_ACCESS_TOKEN" | "POLAR_
 
 /** Where Polar sends the customer back to, on success or by its back button. */
 function billingSettingsUrl(appUrl: string): string {
-  return `${appUrl}/settings?tab=${encodeURIComponent("plan-&-billing")}`;
+  return `${appUrl}/settings?tab=billing`;
 }
 
 /**

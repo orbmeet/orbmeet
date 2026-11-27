@@ -21,6 +21,7 @@ export function HandoffBoard({
       snapshot={storeSnapshot}
       assets={assets}
       shapeUtils={whiteboardShapeUtils}
+      hideUi
       onMount={(editor) => {
         // The whole board in view, as the host's recap shows it: opened at
         // the camera's origin, a phone showed one box of a flowchart.

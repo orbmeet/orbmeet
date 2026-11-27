@@ -45,7 +45,9 @@ export async function handleMeetingPreview(request: Request, env: Env, pathname:
       ? await env.R2_BUCKET.get(key)
       : await env.R2_BUCKET.get(key, { onlyIf: { etagDoesNotMatch: etag } });
     // Briefly cached: most boards have one soon after their recap is opened.
-    if (!object) return new Response(null, { status: 404, headers: { "Cache-Control": "private, max-age=30" } });
+    // 204 (rather than 404) signals "not published yet" without flooding
+    // browser DevTools consoles with failed image-load errors on meeting lists.
+    if (!object) return new Response(null, { status: 204, headers: { "Cache-Control": "private, max-age=30" } });
     const headers = {
       // Kept no longer than access is checked: past the hour the browser
       // asks again, and the check above runs, so someone removed from the

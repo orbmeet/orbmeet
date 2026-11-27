@@ -25,7 +25,7 @@ import { MeetingOutputActions } from "@/modules/meetings/client/components/meeti
 import { isShortCall, MeetingRow, type MeetingRowData } from "@/modules/meetings/client/components/meeting-row";
 import { JustEnded, Upcoming } from "@/pages/home/home-highlights";
 import { enter } from "@orbmeet/ui/styles/animations";
-import { focus, layout, motion, pressable, touch } from "@orbmeet/ui/styles/atoms";
+import { focus, motion, pressable, touch } from "@orbmeet/ui/styles/atoms";
 import { accent, border, danger, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { bp, env } from "@orbmeet/ui/tokens/media.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
@@ -169,7 +169,19 @@ const styles = stylex.create({
   },
   latestBody: { display: "flex", flexDirection: "column", justifyContent: "center", gap: space.s2, flexGrow: 1, flexBasis: 340, minWidth: 0, padding: space.s6 },
   latestKicker: { margin: 0, fontSize: "0.8125rem", fontWeight: weight.semibold, color: accent.a700 },
-  latestTitle: { margin: 0, fontFamily: fonts.heading, fontSize: "1.625rem", fontWeight: weight.semibold, lineHeight: 1.15, letterSpacing: "-0.03em", color: ink.strong },
+  latestTitle: {
+    margin: 0,
+    fontFamily: fonts.heading,
+    fontSize: "1.625rem",
+    fontWeight: weight.semibold,
+    lineHeight: 1.18,
+    letterSpacing: "-0.03em",
+    color: ink.strong,
+    display: "-webkit-box",
+    WebkitLineClamp: 2,
+    WebkitBoxOrient: "vertical",
+    overflow: "hidden",
+  },
   latestMeta: { margin: 0, fontSize: text.sm, color: ink.muted },
   latestActions: { position: "relative", zIndex: 1, alignSelf: "flex-start", paddingTop: space.s3 },
 
@@ -237,6 +249,7 @@ function Launch() {
         <form onSubmit={handleJoin} {...stylex.props(styles.join)}>
           <input
             id="meeting-code"
+            name="code"
             aria-label="Meeting code or link"
             value={code}
             onChange={(event) => {
@@ -357,7 +370,7 @@ function Latest({ meeting, viewerName }: { meeting: MeetingRowData; viewerName: 
       </span>
       <div {...stylex.props(styles.latestBody)}>
         <p {...stylex.props(styles.latestKicker)}>Latest meeting</p>
-        <h2 id="home-latest" {...stylex.props(styles.latestTitle, layout.truncate)}>{title}</h2>
+        <h2 id="home-latest" {...stylex.props(styles.latestTitle)}>{title}</h2>
         <p {...stylex.props(styles.latestMeta)}>{details.join(" · ")}</p>
         <div {...stylex.props(styles.latestActions)}>
           <MeetingOutputActions meeting={meeting} title={title} />

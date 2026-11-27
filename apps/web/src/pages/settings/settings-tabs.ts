@@ -1,6 +1,7 @@
 const SETTINGS_TAB_IDS = [
   "profile",
   "privacy",
+  "billing",
   "plan-&-billing",
   "organization",
   "security",
@@ -35,6 +36,7 @@ const PAGE_OF: Record<SettingsTabId, SettingsPageId> = {
   "active-sessions": "account",
   "developer-api": "account",
   "danger-zone": "account",
+  billing: "billing",
   "plan-&-billing": "billing",
   organization: "billing",
 };

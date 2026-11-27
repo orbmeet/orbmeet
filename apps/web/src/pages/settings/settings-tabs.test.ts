@@ -7,6 +7,8 @@ describe("settingsPageOf", () => {
     expect(settingsPageOf("privacy")).toBe("settings");
     expect(settingsPageOf("active-sessions")).toBe("account");
     expect(settingsPageOf("danger-zone")).toBe("account");
+    expect(settingsPageOf("billing")).toBe("billing");
+    expect(settingsPageOf("plan-&-billing")).toBe("billing");
     expect(settingsPageOf("organization")).toBe("billing");
   });
 });

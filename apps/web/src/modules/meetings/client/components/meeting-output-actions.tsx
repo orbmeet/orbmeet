@@ -22,15 +22,14 @@ export interface MeetingOutputs {
 }
 
 const styles = stylex.create({
-  // Fixed columns, so PDF, Recording and Transcript line up down a list even
-  // when a meeting has only some of them.
-  group: { display: "grid", gridTemplateColumns: "56px 92px 92px", columnGap: space.s1_5, flexShrink: 0 },
+  group: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: space.s1_5, flexShrink: 0 },
   action: {
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
     boxSizing: "border-box",
     height: { default: 36, [env.touch]: 44 },
+    paddingInline: space.s3,
     borderRadius: 10,
     cursor: "pointer",
     fontFamily: "inherit",
@@ -39,7 +38,7 @@ const styles = stylex.create({
     textDecorationLine: "none",
   },
   pdf: {
-    gridColumnStart: 1,
+    minWidth: 56,
     borderWidth: 0,
     fontWeight: weight.semibold,
     color: accent.a700,
@@ -54,8 +53,6 @@ const styles = stylex.create({
     color: ink.strong,
     backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n100 } },
   },
-  recording: { gridColumnStart: 2 },
-  transcript: { gridColumnStart: 3 },
 });
 
 /**
@@ -103,12 +100,12 @@ export function MeetingOutputActions({ meeting, title, fromSpace }: { meeting: M
         </Link>
       ) : null}
       {meeting.hasRecording ? (
-        <Link {...openPage("recording")} aria-label={`Recording of ${title}`} {...stylex.props(styles.action, styles.outline, styles.recording, motion.tint, focus.ring)}>
+        <Link {...openPage("recording")} aria-label={`Recording of ${title}`} {...stylex.props(styles.action, styles.outline, motion.tint, focus.ring)}>
           Recording
         </Link>
       ) : null}
       {meeting.hasSummary ? (
-        <Link {...openPage("transcript")} aria-label={`Transcript of ${title}`} {...stylex.props(styles.action, styles.outline, styles.transcript, motion.tint, focus.ring)}>
+        <Link {...openPage("transcript")} aria-label={`Transcript of ${title}`} {...stylex.props(styles.action, styles.outline, motion.tint, focus.ring)}>
           Transcript
         </Link>
       ) : null}

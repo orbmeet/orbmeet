@@ -2,7 +2,7 @@ import { Component, useCallback, useEffect, useMemo, useRef, useState, type Erro
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Button, buttonStyles, openExternalUrl } from "@orbmeet/ui/react";
-import { AlertTriangle, Copy, Download, FileDown, Loader2, RefreshCw, SquarePen } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, Copy, Download, FileDown, Loader2, RefreshCw, SquarePen } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
 import type { Editor, TLAssetId, TLAssetStore, TLShapeId } from "tldraw";
 import {
@@ -164,9 +164,48 @@ const styles = stylex.create({
   },
   /** Tall enough to read a page, never taller than most viewports. */
   canvas: {
+    position: "relative",
     height: "min(70vh, 640px)",
     minHeight: 420,
     backgroundColor: neutral.n50,
+  },
+  pager: {
+    position: "absolute",
+    top: space.s3,
+    left: space.s3,
+    zIndex: 10,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: space.s1,
+    height: 34,
+    paddingInline: space.s1_5,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: border.base,
+    backgroundColor: surface.raised,
+    boxShadow: shadows.lift1,
+  },
+  pagerBtn: {
+    display: "inline-grid",
+    placeItems: "center",
+    width: 26,
+    height: 26,
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radii.pill,
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover:not(:disabled)": neutral.n100 } },
+    color: ink.strong,
+    cursor: { default: "pointer", ":disabled": "default" },
+    opacity: { default: 1, ":disabled": 0.35 },
+  },
+  pagerLabel: {
+    paddingInline: space.s1_5,
+    fontSize: text.xs,
+    fontWeight: weight.medium,
+    fontVariantNumeric: "tabular-nums",
+    color: ink.strong,
+    whiteSpace: "nowrap",
   },
   statusRow: {
     display: "flex",
@@ -643,6 +682,24 @@ export function MeetingWhiteboardPanel({
     meeting.meetingId,
   ]);
 
+  const viewerEditorRef = useRef<Editor | null>(null);
+  const [viewerPages, setViewerPages] = useState<{ documentId: string; pageIds: TLShapeId[]; index: number }>({
+    documentId: "",
+    pageIds: [],
+    index: 0,
+  });
+
+  const jumpToViewerPage = useCallback((nextIndex: number) => {
+    const editor = viewerEditorRef.current;
+    if (!editor) return;
+    setViewerPages((current) => {
+      if (nextIndex < 0 || nextIndex >= current.pageIds.length) return current;
+      const bounds = editor.getShapePageBounds(current.pageIds[nextIndex]);
+      if (bounds) editor.zoomToBounds(bounds, { inset: 16, animation: { duration: 220 } });
+      return { ...current, index: nextIndex };
+    });
+  }, []);
+
   const viewerAssets = useMemo<TLAssetStore>(() => ({
     async upload() {
       return { src: "" };
@@ -848,29 +905,67 @@ export function MeetingWhiteboardPanel({
             {viewerStatus.error}
           </div>
         ) : (
-          <WhiteboardTldraw
-            key={selectedDocumentId}
-            snapshot={viewerStatus.snapshot}
-            assets={viewerAssets}
-            shapeUtils={whiteboardShapeUtils}
-            onMount={(editor) => {
-              limitViewerToHandoutPages(editor, viewerStatus.pageIds);
-              // After the trim, so the fit measures the handout rather than the
-              // pages that were just removed from it.
-              fitViewerToHandout(editor, viewerStatus.pageIds);
-              editor.updateInstanceState({ isReadonly: true });
-              // The meeting's first board stands for it in lists. A moment's
-              // wait lets the page's images arrive before it is drawn.
-              const [firstPage] = getPdfPageIds(editor, viewerStatus.pageIds);
-              if (!meeting.canManageMeeting || !firstPage || selectedDocumentId !== whiteboards[0]?.whiteboardId) return;
-              const timer = window.setTimeout(() => {
-                publishMeetingPreview(editor, meeting.meetingId, firstPage).catch(() => {});
-              }, PREVIEW_DELAY_MS);
-              return () => window.clearTimeout(timer);
-            }}
-            options={WHITEBOARD_TLDRAW_OPTIONS}
-            licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
-          />
+          <>
+            {viewerPages.documentId === selectedDocumentId && viewerPages.pageIds.length > 1 ? (
+              <div role="group" aria-label="Whiteboard pages" {...stylex.props(styles.pager)}>
+                <button
+                  type="button"
+                  aria-label="Previous page"
+                  disabled={viewerPages.index <= 0}
+                  onClick={() => jumpToViewerPage(viewerPages.index - 1)}
+                  {...stylex.props(pressable.base, motion.tint, focus.ring, styles.pagerBtn)}
+                >
+                  <ChevronLeft size={16} aria-hidden="true" />
+                </button>
+                <span {...stylex.props(styles.pagerLabel)}>
+                  Page {viewerPages.index + 1} of {viewerPages.pageIds.length}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Next page"
+                  disabled={viewerPages.index >= viewerPages.pageIds.length - 1}
+                  onClick={() => jumpToViewerPage(viewerPages.index + 1)}
+                  {...stylex.props(pressable.base, motion.tint, focus.ring, styles.pagerBtn)}
+                >
+                  <ChevronRight size={16} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+            <WhiteboardTldraw
+              key={selectedDocumentId}
+              snapshot={viewerStatus.snapshot}
+              assets={viewerAssets}
+              shapeUtils={whiteboardShapeUtils}
+              hideUi
+              onMount={(editor) => {
+                viewerEditorRef.current = editor;
+                limitViewerToHandoutPages(editor, viewerStatus.pageIds);
+                // After the trim, so the fit measures the handout rather than the
+                // pages that were just removed from it.
+                fitViewerToHandout(editor, viewerStatus.pageIds);
+                editor.updateInstanceState({ isReadonly: true });
+                const orderedPages = getPdfPageIds(editor, viewerStatus.pageIds);
+                setViewerPages({ documentId: selectedDocumentId, pageIds: orderedPages, index: 0 });
+                // The meeting's first board stands for it in lists. A moment's
+                // wait lets the page's images arrive before it is drawn.
+                const [firstPage] = orderedPages;
+                if (!meeting.canManageMeeting || !firstPage || selectedDocumentId !== whiteboards[0]?.whiteboardId) {
+                  return () => {
+                    if (viewerEditorRef.current === editor) viewerEditorRef.current = null;
+                  };
+                }
+                const timer = window.setTimeout(() => {
+                  publishMeetingPreview(editor, meeting.meetingId, firstPage).catch(() => {});
+                }, PREVIEW_DELAY_MS);
+                return () => {
+                  window.clearTimeout(timer);
+                  if (viewerEditorRef.current === editor) viewerEditorRef.current = null;
+                };
+              }}
+              options={WHITEBOARD_TLDRAW_OPTIONS}
+              licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
+            />
+          </>
         )}
       </div>
     </div>

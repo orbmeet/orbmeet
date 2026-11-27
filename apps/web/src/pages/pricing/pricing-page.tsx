@@ -511,7 +511,7 @@ function PricingCard({
       return (
         <Link
           to="/settings"
-          search={{ tab: "plan-&-billing" }}
+          search={{ tab: "billing" }}
           {...stylex.props(...buttonStyles({ variant: "secondary", size: "lg", sx: cardStyles.ctaFull }))}
         >
           Set up an Organization

@@ -76,14 +76,6 @@ const SAME_ZOOM = 0.01;
 const RESTING_ZOOM_TOLERANCE = 0.1;
 
 /**
- * How long a view may sit in the pull room past the last page, counted from
- * the last time it moved or was scrolled, before it springs back: past
- * `usePullToAddPage`'s wheel idle delay (320ms), so a pull that means to add
- * a page does so first.
- */
-const PULL_ROOM_RETURN_MS = 500;
-
-/**
  * Where a view goes this frame, given where it is and where it is heading, or
  * null once it is there.
  *
@@ -208,7 +200,6 @@ export class CameraDirector {
   private appliedGeometry: string | null = null;
   /** The board changed size under a hand; re-place the view once it lifts. */
   private stale = false;
-  private pullTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly ownMoveListeners = new Set<() => void>();
 
   constructor(
@@ -228,11 +219,6 @@ export class CameraDirector {
     const onTick = (elapsed: number) => this.step(elapsed);
     const onEvent = (event: TLEventInfo) => {
       if (event.type === "pinch" || event.type === "wheel" || event.type === "keyboard") this.zoomInputAt = Date.now();
-      // A wheel held against the end of the pull room moves nothing, so no
-      // camera change re-arms the return, and it would fire mid-scroll: while
-      // a trackpad's momentum is still arriving, ahead of the page the pull
-      // was for. The return counts from the last wheel event instead.
-      if (event.type === "wheel" && this.pullTimer) this.schedulePullReturn();
       if (this.stale && isWhiteboardCameraInteractionEndEvent(editor, event)) this.syncGeometry();
     };
     // Synchronous, unlike a store listener (batched to the next frame), so
@@ -290,7 +276,6 @@ export class CameraDirector {
       win.visualViewport?.removeEventListener("scroll", syncGeometry);
       doc.removeEventListener("transitionend", syncAncestorGeometry, { capture: true });
       doc.removeEventListener("animationend", syncAncestorGeometry, { capture: true });
-      this.clearPullTimer();
       this.moving.set(false);
     };
   }
@@ -335,7 +320,6 @@ export class CameraDirector {
    * already count from it.
    */
   go(view: BoardView, { animate = true, pageNumber }: { animate?: boolean; pageNumber?: number } = {}): void {
-    this.clearPullTimer();
     this.view.set(view);
     this.awaiting = !this.options.getPages().some((page) => page.id === view.pageId);
     if (this.awaiting && pageNumber !== undefined) this.currentPage.set(pageNumber);
@@ -432,7 +416,7 @@ export class CameraDirector {
 
   /** Take the reader to a camera of their own: they asked for it (a fit, a zoom step, Orb's shapes). */
   goOwnAt(camera: CameraPoint, { animate = true }: { animate?: boolean } = {}): void {
-    const own = this.ownViewFor(this.constraints.constrain(camera, { pullRoom: false }));
+    const own = this.ownViewFor(this.constraints.constrain(camera));
     if (!own) return;
     if (this.following) this.followSuspended = true;
     this.go(own, { animate });
@@ -632,7 +616,6 @@ export class CameraDirector {
     if (this.following) this.followSuspended = true;
     this.view.set(own);
     this.updateCurrentPage();
-    this.schedulePullReturn();
     for (const listener of this.ownMoveListeners) listener();
   }
 
@@ -650,28 +633,5 @@ export class CameraDirector {
     const number = pages.find((page) => page.id === view.pageId)?.number
       ?? Math.min(Math.max(1, this.currentPage.get()), pages.length);
     if (number !== this.currentPage.get()) this.currentPage.set(number);
-  }
-
-  /**
-   * A view left in the pull room past the last page springs back onto it once
-   * the hand is off the board: the room is for pulling, not for resting.
-   */
-  private schedulePullReturn(): void {
-    this.clearPullTimer();
-    if (!this.constraints.isInPullRoom(this.editor.getCamera())) return;
-    this.pullTimer = setTimeout(() => {
-      this.pullTimer = null;
-      if (isWhiteboardCameraInteractionActive(this.editor)) {
-        this.schedulePullReturn();
-        return;
-      }
-      const camera = this.editor.getCamera();
-      if (this.constraints.isInPullRoom(camera)) this.goOwnAt(camera);
-    }, PULL_ROOM_RETURN_MS);
-  }
-
-  private clearPullTimer(): void {
-    if (this.pullTimer) clearTimeout(this.pullTimer);
-    this.pullTimer = null;
   }
 }

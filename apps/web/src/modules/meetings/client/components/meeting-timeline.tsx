@@ -714,8 +714,11 @@ export function MeetingTimeline({
   sx,
 }: MeetingTimelineProps) {
   const [inputValue, setInputValue] = React.useState("");
+  const composerId = React.useId();
   const mentionId = React.useId();
   const hintId = React.useId();
+  const [sharedIds, setSharedIds] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [sharingIds, setSharingIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [sendError, setSendError] = React.useState<string | null>(null);
   // A question is waiting on the board: the offer to open it, then the wait.
   const [boardAsk, setBoardAsk] = React.useState<"offered" | "opening" | null>(null);
@@ -904,10 +907,24 @@ export function MeetingTimeline({
     return () => clearTimeout(timer);
   }, [boardAsk, orbReady]);
 
-  // An answer seen in private can be put to the room, as yours.
-  const shareWithRoom = async (text: string) => {
-    const sent = await onSendMessage(sharedOrbAnswer(text, MAX_MESSAGE_LENGTH), undefined);
-    setSendError(sent ? null : "Not shared. Wait a moment and try again.");
+  // An answer seen in private can be put to the room, as yours — once, with
+  // inline confirmation so double-clicking does not spam duplicates.
+  const shareWithRoom = async (itemId: string, text: string) => {
+    if (sharedIds.has(itemId) || sharingIds.has(itemId)) return;
+    setSharingIds((current) => new Set(current).add(itemId));
+    try {
+      const sent = await onSendMessage(sharedOrbAnswer(text, MAX_MESSAGE_LENGTH), undefined);
+      setSendError(sent ? null : "Not shared. Wait a moment and try again.");
+      if (sent) {
+        setSharedIds((current) => new Set(current).add(itemId));
+      }
+    } finally {
+      setSharingIds((current) => {
+        const next = new Set(current);
+        next.delete(itemId);
+        return next;
+      });
+    }
   };
 
   // Short enough to fit a phone or a 300px panel whole: who it goes to, no more.
@@ -968,7 +985,9 @@ export function MeetingTimeline({
         item={item}
         working={item.id === workingOrbItemId}
         label={item.kind === "orb-reply" ? orbLabel(item) : undefined}
-        onShare={item.kind === "orb-reply" && item.done && !inRoom ? () => void shareWithRoom(item.text) : undefined}
+        shared={item.kind === "orb-reply" && sharedIds.has(item.id)}
+        sharing={item.kind === "orb-reply" && sharingIds.has(item.id)}
+        onShare={item.kind === "orb-reply" && item.done && !inRoom ? () => void shareWithRoom(item.id, item.text) : undefined}
         {...(item.kind === "orb-steps" ? stepActions(item) : {})}
       />
     ) : (
@@ -1200,6 +1219,8 @@ export function MeetingTimeline({
           <div {...stylex.props(styles.composerRow)}>
             <textarea
               ref={inputRef}
+              id={composerId}
+              name="message"
               rows={1}
               value={inputValue}
               disabled={partnerAway}
@@ -1207,6 +1228,14 @@ export function MeetingTimeline({
                 setInputValue(event.target.value);
                 if (sendError) setSendError(null);
                 setBoardAsk(null);
+              }}
+              onInput={(event) => {
+                const next = event.currentTarget.value;
+                if (next !== inputValue) {
+                  setInputValue(next);
+                  if (sendError) setSendError(null);
+                  setBoardAsk(null);
+                }
               }}
               onKeyDown={(event) => {
                 // Enter sends, as it did in the one-line field; Shift+Enter

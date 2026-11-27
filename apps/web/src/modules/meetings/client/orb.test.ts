@@ -98,4 +98,16 @@ describe("sharedOrbAnswer", () => {
     expect(long.length).toBeLessThanOrEqual(500);
     expect(long.endsWith("…”")).toBe(true);
   });
+
+  it("strips Markdown and truncates on a word boundary instead of mid-word", () => {
+    const raw = "- **Page 1**: Shows `fibonacci(8)`\n- **Page 2**: Sign up, verify email, then a decision branch.";
+    expect(sharedOrbAnswer(raw, 500)).toBe(
+      "Orb said: “• Page 1: Shows fibonacci(8) • Page 2: Sign up, verify email, then a decision branch.”",
+    );
+    // Should not slice "decision" into "decisi…".
+    const truncated = sharedOrbAnswer("Sign up, verify email, then a decision branch for resending.", 50);
+    expect(truncated.length).toBeLessThanOrEqual(50);
+    expect(truncated).not.toContain("decisi…");
+    expect(truncated.endsWith("…”")).toBe(true);
+  });
 });

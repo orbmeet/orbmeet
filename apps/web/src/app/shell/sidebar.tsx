@@ -7,7 +7,7 @@ import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { fonts, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useMatchRoute } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { Plus, Search } from "lucide-react";
 
@@ -161,10 +161,16 @@ const styles = stylex.create({
     display: "flex",
     alignItems: "center",
     gap: space.s2_5,
-    paddingInlineStart: space.s1,
+    minHeight: 48,
+    paddingInline: space.s2,
+    paddingBlock: space.s1,
+    borderRadius: 10,
+  },
+  youIdle: {
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n150 } },
   },
   youLink: { flexGrow: 1, minWidth: 0 },
-  youRow: { minHeight: 44, flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: 0, lineHeight: 1.25 },
+  youRow: { display: "flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: 0, lineHeight: 1.25 },
   youName: { maxWidth: "100%", fontSize: text.sm, fontWeight: weight.medium, color: ink.strong },
   youHint: { fontSize: text.xs, fontWeight: weight.normal, color: ink.muted },
 });
@@ -204,6 +210,8 @@ export function Sidebar({ user, onLogout, offer, besideCanvas = false }: Sidebar
   const { data } = useQuery(mySpacesQueryOptions());
   const spaces = data?.spaces ?? [];
   const listed = spaces.slice(0, RAIL_SPACE_LIMIT);
+  const matchRoute = useMatchRoute();
+  const settingsActive = Boolean(matchRoute({ to: "/settings", fuzzy: true }));
   const shortcut = useSearchShortcutLabel();
 
   return (
@@ -290,16 +298,14 @@ export function Sidebar({ user, onLogout, offer, besideCanvas = false }: Sidebar
 
       <div {...stylex.props(styles.bottom)}>
         {offer}
-        <div {...stylex.props(styles.you)}>
+        <div {...stylex.props(styles.you, motion.tint, settingsActive ? styles.active : styles.youIdle)}>
           <UserMenu compact user={user} onLogout={onLogout} />
           {/* Settings is said, not only drawn: the row under your name is the way in. */}
           <Link to="/settings" {...stylex.props(styles.anchor, styles.youLink, focus.ring)}>
-            {({ isActive }) => (
-              <RailItem active={isActive} sx={styles.youRow}>
-                <span {...stylex.props(styles.youName, layout.truncate)}>{user.name}</span>
-                <span {...stylex.props(styles.youHint)}>Settings</span>
-              </RailItem>
-            )}
+            <span {...stylex.props(styles.youRow)}>
+              <span {...stylex.props(styles.youName, layout.truncate)}>{user.name}</span>
+              <span {...stylex.props(styles.youHint)}>Settings</span>
+            </span>
           </Link>
         </div>
       </div>

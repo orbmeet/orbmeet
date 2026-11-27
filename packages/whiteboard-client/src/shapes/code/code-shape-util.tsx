@@ -625,6 +625,8 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
       <div {...stylex.props(styles.header)}>
         <div {...stylex.props(styles.headerGroup)}>
           <select
+            id={`code-lang-${shape.id}`}
+            name="codeLanguage"
             value={shape.props.language}
             onChange={handleLanguageChange}
             disabled={isReadonly}
@@ -660,11 +662,13 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
             )}
             onPointerDown={markPress}
             title={
-              !canRun
-                ? "You do not have permission to run code on this board"
-                : isRunning
-                  ? "Stop this run"
-                  : "Run code (Ctrl/Cmd + Enter)"
+              isReadonly
+                ? "Open the board to run code"
+                : !canRun
+                  ? "You do not have permission to run code on this board"
+                  : isRunning
+                    ? "Stop this run"
+                    : "Run code (Ctrl/Cmd + Enter)"
             }
           >
             {isRunning ? <Square size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
@@ -710,6 +714,8 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
         </div>
         <textarea
           ref={textareaRef}
+          id={`code-src-${shape.id}`}
+          name="codeSource"
           value={localCode}
           onFocus={() => {
             if (!isReadonly && editor.getEditingShapeId() !== shape.id) {

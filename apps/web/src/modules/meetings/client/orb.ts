@@ -133,10 +133,38 @@ export function recentConversation(
   return text.length > ORB_SAID_MAX_LENGTH ? text.slice(text.length - ORB_SAID_MAX_LENGTH) : text;
 }
 
+/** Strips common Markdown punctuation for plain-text contexts like room quotes. */
+function stripOrbMarkdown(text: string): string {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, "")
+    .replace(/^[ \t]*[-*+][ \t]+/gm, "• ")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/__([^_\n]+)__/g, "$1")
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/[ \t]*\n+[ \t]*/g, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+function truncateAtWordBoundary(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return "…";
+  const budget = maxChars - 1;
+  const slice = text.slice(0, budget);
+  const lastSpace = slice.lastIndexOf(" ");
+  // Cut at a word boundary when it keeps most of the text; fall back for a
+  // single unbroken token (such as a long URL or identifier).
+  const cut = lastSpace >= Math.floor(budget * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[\s,.;:!?-]+$/, "")}…`;
+}
+
 /** An answer of Orb's, put to the room by someone who saw it in private. */
 export function sharedOrbAnswer(text: string, maxLength: number): string {
   const prefix = `${ORB_NAME} said: “`;
-  const room = maxLength - prefix.length - 1;
-  const body = text.trim().length > room ? `${text.trim().slice(0, room - 1)}…` : text.trim();
+  const room = Math.max(1, maxLength - prefix.length - 1);
+  const cleaned = stripOrbMarkdown(text);
+  const body = truncateAtWordBoundary(cleaned, room);
   return `${prefix}${body}”`;
 }

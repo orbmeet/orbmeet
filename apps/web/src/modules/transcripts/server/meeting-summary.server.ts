@@ -212,6 +212,8 @@ export async function getEndedMeetingImpl({
       hasCurrentSummary: currentRow !== null,
       ...resolved.summary,
       configured: isSummaryGenerationConfigured(env),
+      hasTranscript: snapshot.segmentCount > 0,
+      endedAt: resolved.meeting.endedAt,
     }),
   };
 }

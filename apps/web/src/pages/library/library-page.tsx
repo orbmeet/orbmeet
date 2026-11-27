@@ -425,8 +425,14 @@ function MeetingResults({ search, viewerName }: { search: LibrarySearch; viewerN
         <span {...stylex.props(styles.sectionTools)}>
           {query.isFetching && !query.isFetchingNextPage ? <Spinner size="sm" /> : null}
           {!search.q && search.type !== "recordings" ? (
-            <label {...stylex.props(styles.shortToggle)}>
-              <input type="checkbox" checked={showShort} onChange={(event) => setShowShort(event.target.checked)} />
+            <label htmlFor="library-show-short-calls" {...stylex.props(styles.shortToggle)}>
+              <input
+                id="library-show-short-calls"
+                name="showShortCalls"
+                type="checkbox"
+                checked={showShort}
+                onChange={(event) => setShowShort(event.target.checked)}
+              />
               Show short calls
             </label>
           ) : null}
@@ -646,6 +652,8 @@ export function LibraryPage() {
           <Search size={20} strokeWidth={1.9} aria-hidden="true" />
           <input
             ref={inputRef}
+            id="library-search"
+            name="q"
             type="search"
             aria-label="Search meetings, boards and what was said"
             placeholder="Search meetings and transcripts"

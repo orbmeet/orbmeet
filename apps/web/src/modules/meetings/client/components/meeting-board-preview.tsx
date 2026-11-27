@@ -12,15 +12,15 @@ const styles = stylex.create({
  * who can manage the meeting opens its recap.
  */
 export function MeetingBoardPreview({ meetingId, fallback }: { meetingId: string; fallback: ReactNode }) {
-  const [missing, setMissing] = useState(false);
-  if (missing) return fallback;
+  const [missingFor, setMissingFor] = useState<string | null>(null);
+  if (missingFor === meetingId) return fallback;
   return (
     <img
       src={meetingPreviewUrl(meetingId)}
       alt=""
       loading="lazy"
       decoding="async"
-      onError={() => setMissing(true)}
+      onError={() => setMissingFor(meetingId)}
       {...stylex.props(styles.image)}
     />
   );

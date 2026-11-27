@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Editor } from "tldraw";
 import {
+  ADD_PAGE_FOOTER_ROOM_PX,
   CameraConstraints,
   MAX_FIT_PAGE_SCREEN_WIDTH_PX,
   WHITEBOARD_PHONE_PORTRAIT_INSETS,
 } from "./camera-constraints";
-import { AUTO_ADD_PAGE_PULL_DISTANCE_PX } from "../pages/pull-to-add";
 import {
   WHITEBOARD_CONTROLS_BAND_PX,
   WHITEBOARD_EDGE_INSET_PX,
@@ -231,7 +231,7 @@ describe("CameraConstraints: holding the edges", () => {
     expect(constraints.constrain({ x: 0, y: 400, z: fit }).y).toBeCloseTo(TOP / fit, 4);
   });
 
-  it("stops the last page's bottom at the bottom band, or past it for someone who can add pages", () => {
+  it("stops the last page's bottom at the bottom band, plus compact footer room for someone who can add pages", () => {
     const pages = makePages(3);
     const { constraints, fit } = boardWith(pages);
     const lastBottom = 2 * 715 + 675;
@@ -240,22 +240,8 @@ describe("CameraConstraints: holding the edges", () => {
     expect(toScreen(held, 0, lastBottom).y).toBeCloseTo(587 - BOTTOM, 2);
 
     constraints.setCanAutoCreate(true);
-    const pulled = constraints.constrain({ x: 0, y: -100_000, z: fit });
-    expect(toScreen(pulled, 0, lastBottom).y).toBeLessThan(587 - BOTTOM - AUTO_ADD_PAGE_PULL_DISTANCE_PX);
-  });
-
-  it("springs a view left in the pull room back to the last page, and nothing else", () => {
-    const pages = makePages(3);
-    const { constraints, fit } = boardWith(pages);
-    constraints.setCanAutoCreate(true);
-    const lastBottom = 2 * 715 + 675;
-
-    const pulled = constraints.constrain({ x: 0, y: -100_000, z: fit });
-    expect(constraints.isInPullRoom(pulled)).toBe(true);
-    const back = constraints.constrain(pulled, { pullRoom: false });
-    expect(toScreen(back, 0, lastBottom).y).toBeCloseTo(587 - BOTTOM, 2);
-
-    expect(constraints.isInPullRoom(constraints.cameraCentring({ x: 600, y: 715 + 300 }, fit))).toBe(false);
+    const withFooter = constraints.constrain({ x: 0, y: -100_000, z: fit });
+    expect(toScreen(withFooter, 0, lastBottom).y).toBeCloseTo(587 - BOTTOM - ADD_PAGE_FOOTER_ROOM_PX, 2);
   });
 
   it("lets the last page rest with its top at the top band when it is shorter than the band", () => {
@@ -267,11 +253,9 @@ describe("CameraConstraints: holding the edges", () => {
     const landed = lastCamera(editor);
     expect(toScreen(landed, 0, pages[2].y).y).toBeCloseTo(TOP, 2);
     expect(constraints.constrain(landed)).toEqual(landed);
-    expect(constraints.isInPullRoom(landed)).toBe(false);
-
-    const pulled = constraints.constrain({ x: 0, y: -100_000, z: fit });
-    expect(constraints.isInPullRoom(pulled)).toBe(true);
-    expect(toScreen(constraints.constrain(pulled, { pullRoom: false }), 0, pages[2].y).y).toBeCloseTo(TOP, 2);
+    // On tall screens (e.g. vertical iPad) where the page already leaves plenty
+    // of desk space below it, scrolling down stops cleanly at page top.
+    expect(toScreen(constraints.constrain({ x: 0, y: -100_000, z: fit }), 0, pages[2].y).y).toBeCloseTo(TOP, 2);
   });
 
   it("lets a reader who cannot add pages rest the last page at the top band too", () => {
