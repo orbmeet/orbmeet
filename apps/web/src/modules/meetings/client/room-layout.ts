@@ -14,18 +14,19 @@ export type MeetingSideColumnTab = "people" | "timeline";
  * Where the faces are.
  *
  * - `stage`   Talk: the faces are the stage.
- * - `column`  on a wide screen with content on the stage: the top of the
- *             column beside it, over the Conversation or People. The column
- *             stays while content is up, panel open or not, so the board is
- *             fitted once and never re-fitted when the Conversation opens.
- * - `row`     under the content, the full width, on a phone or an upright
- *             tablet: an upright board is short and leaves height spare.
+ * - `column`  on a wide screen with content on the stage and a side panel open:
+ *             the top of the column beside it, over the Conversation or People.
+ * - `strip`   on desktop or upright tablet with content on the stage when no
+ *             full-height face panel is open: a compact horizontal face strip
+ *             tucked into the empty top-right corner of the board's top header
+ *             band (0px side width lost, 0px extra vertical height, no PiP).
+ * - `row`     under the content, the full width, on an upright phone.
  * - `panel`   in the People panel under the content on an upright tablet,
  *             where each face has its actions.
  * - `none`    a phone on its side: the board needs every pixel of a short
  *             screen, and People is one press away in the rail.
  */
-type FacesPlacement = "stage" | "column" | "row" | "panel" | "none";
+type FacesPlacement = "stage" | "column" | "strip" | "row" | "panel" | "none";
 
 /**
  * Where the panel sits.
@@ -84,22 +85,23 @@ function selectFacesPlacement(
   active: MeetingSideColumnTab | null,
 ): FacesPlacement {
   if (!input.contentOnStage) return "stage";
-  if (side) return "column";
-  // Under an upright board, People is where the faces live, as live tiles.
+  if (side) return active !== null ? "column" : "strip";
+  // Under an upright board, People is where the faces live as full tiles;
+  // otherwise keep compact faces in the board's top-right band so the writing
+  // surface keeps the full vertical height on an iPad in portrait.
   if (active === "people") return "panel";
-  if (input.isPhone && input.isLandscape) return "none";
+  if (!input.isPhone) return "strip";
+  if (input.isLandscape) return "none";
   return "row";
 }
 
 /**
  * The panel to open when content takes the stage, or null to leave it closed.
  *
- * The Conversation beside a wide screen's board, under the faces, so what is
- * said and written stays in view with who is saying it. People under an
- * upright tablet's board, so the faces stay in view. A phone has no room for
- * a panel: its faces and the Conversation's latest line sit under the board.
+ * Leave side/bottom panels closed by default so opening the board gives full
+ * writing space immediately on desktop, landscape tablet, vertical iPad, and
+ * phone alike. Chat and People stay one tap away in the top bar.
  */
-export function selectContentPanel(input: { isPhone: boolean; usesBottomSheets: boolean }): MeetingSideColumnTab | null {
-  if (!input.usesBottomSheets) return "timeline";
-  return input.isPhone ? null : "people";
+export function selectContentPanel(_input: { isPhone: boolean; usesBottomSheets: boolean }): MeetingSideColumnTab | null {
+  return null;
 }

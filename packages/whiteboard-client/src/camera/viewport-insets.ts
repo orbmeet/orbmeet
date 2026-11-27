@@ -3,12 +3,12 @@
 /**
  * The band a regular board keeps clear down the left of the page while it
  * has a tool palette: the palette is 44px wide and 8px in, and the page
- * stands 16px clear of it.
+ * stands 6px clear of it so writing space reaches close to the rail.
  */
-export const WHITEBOARD_PALETTE_BAND_PX = 68;
+export const WHITEBOARD_PALETTE_BAND_PX = 58;
 
 /** The least a regular board keeps between the page and an edge with nothing on it. */
-export const WHITEBOARD_EDGE_INSET_PX = 16;
+export const WHITEBOARD_EDGE_INSET_PX = 10;
 
 /**
  * Height of the band at the top of the board. Published to CSS as

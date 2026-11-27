@@ -6,6 +6,7 @@ import {
   useImperativeHandle,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
   type Ref,
 } from "react";
@@ -28,6 +29,7 @@ import { isShowingSources, setShowingSources } from "./sources/show-sources-stat
 import { WhiteboardPageRail } from "./pages/whiteboard-page-rail";
 import { useWhiteboardPageThumbnails } from "./pages/use-page-thumbnails";
 import { WhiteboardViewportControls } from "./camera/whiteboard-viewport-controls";
+import { BackgroundPanelToggleControl } from "./toolbar/whiteboard-toolbar-background";
 import type { WhiteboardFollowState } from "./camera/whiteboard-follow";
 import { SelectionAsk } from "./assistant/selection-ask";
 import type { AssistantHost } from "./assistant/use-assistant";
@@ -640,6 +642,9 @@ export function SyncedWhiteboard({
   // same identity, so a stamp from here is never rewritten.
   const shapeAuthor = identity.userId ? shapeAuthorOf(identity.userId, identity.userName) : null;
   const showingSources = useValue("showing sources", () => (editor ? isShowingSources(editor) : false), [editor]);
+  const canUndo = useValue("can undo", () => (editor ? editor.getCanUndo() : false), [editor]);
+  const canRedo = useValue("can redo", () => (editor ? editor.getCanRedo() : false), [editor]);
+  const [backgroundPickerOpen, setBackgroundPickerOpen] = useState(false);
   useWhiteboardEditorSetup({
     editor,
     uploadFile,
@@ -1025,6 +1030,33 @@ export function SyncedWhiteboard({
           editor
             ? { showing: showingSources, onToggle: () => setShowingSources(editor, !showingSources) }
             : undefined
+        }
+        history={
+          editor && canMutateWhiteboard
+            ? {
+                canUndo,
+                canRedo,
+                onUndo: () => {
+                  editor.undo();
+                },
+                onRedo: () => {
+                  editor.redo();
+                },
+              }
+            : undefined
+        }
+        background={
+          editor && canManagePages && wb.pages.length > 0 ? (
+            <BackgroundPanelToggleControl
+              editor={editor}
+              pages={wb.pages}
+              currentPage={wb.currentPage}
+              capsule
+              isOpen={backgroundPickerOpen}
+              onToggle={() => setBackgroundPickerOpen((open) => !open)}
+              onClose={() => setBackgroundPickerOpen(false)}
+            />
+          ) : undefined
         }
         pageRailOpen={canvasChrome.pageRailVisible}
         onTogglePageRail={togglePageRail}

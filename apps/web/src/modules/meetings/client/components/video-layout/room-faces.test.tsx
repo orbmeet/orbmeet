@@ -30,14 +30,15 @@ function person(identity: string, name: string, isLocal = false) {
 function render(
   raisedHands: string[],
   onCallOn?: (userId: string) => void,
-  variant: "column" | "row" = "column",
+  variant: "column" | "row" | "strip" = "column",
+  roomy = false,
 ) {
   const hands = raisedHands.map((userId) => ({
     userId,
     userName: room.participants.find((p) => p.identity === userId)?.name ?? userId,
   }));
   return renderToStaticMarkup(
-    <RoomFaces variant={variant} raisedHands={hands} onShowEveryone={() => {}} onCallOn={onCallOn} />,
+    <RoomFaces variant={variant} roomy={roomy} raisedHands={hands} onShowEveryone={() => {}} onCallOn={onCallOn} />,
   );
 }
 
@@ -140,9 +141,37 @@ describe("RoomFaces", () => {
     expect(markup).not.toContain('aria-label="You"');
   });
 
-  it("shows nothing when you are alone", () => {
+  it("shows nothing when you are alone with camera off", () => {
     room.participants = [person("me", "Atiq Rahman", true)];
     room.speaking = [];
+    room.cameras = [];
     expect(render([])).toBe("");
+    expect(render([], undefined, "strip")).toBe("");
+  });
+
+  it("shows a self-view tile when you are alone with your camera on", () => {
+    room.participants = [person("me", "Atiq Rahman", true)];
+    room.speaking = [];
+    room.cameras = ["me"];
+    const markup = render([], undefined, "strip", true);
+    expect(markup).toContain('aria-label="You"');
+    room.cameras = [];
+  });
+
+  it("limits strip faces to 2 on vertical iPad and 3 on wide screens, with +N overflow", () => {
+    room.participants = [
+      person("me", "Atiq Rahman", true),
+      person("maya", "Maya Kim"),
+      person("sam", "Sam Ortiz"),
+      person("alex", "Alex Lin"),
+    ];
+    room.speaking = [];
+    const narrow = render([], undefined, "strip", false);
+    expect([...narrow.matchAll(/<div role="img"/g)]).toHaveLength(2);
+    expect(narrow).toContain(">+2<");
+
+    const wide = render([], undefined, "strip", true);
+    expect([...wide.matchAll(/<div role="img"/g)]).toHaveLength(3);
+    expect(wide).toContain(">+1<");
   });
 });

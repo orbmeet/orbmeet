@@ -257,10 +257,11 @@ export function SelfControls({
         <DockButton
           icon={isMicOn ? Mic : MicOff}
           label={isMicOn ? "Mute" : "Unmute"}
-          // Muted, it says so in words from a tablet up: a red crossed-out mic
-          // alone read as a status rather than as the button that ends it.
-          // On, it is labelled wherever the bar has room.
-          showLabel={isMicOn ? "wide" : true}
+          // Both microphone and camera stay icon-only in the top strip: matching
+          // width and treatment across on/off states prevents neighboring icons
+          // from jumping when toggling mute, while tooltips and off-tint carry
+          // the action and state.
+          showLabel={false}
           tooltip={micPending ? "Microphone is updating" : isMicOn ? "Mute your microphone" : "Unmute your microphone"}
           off={!isMicOn}
           sx={audio ? dockStyles.splitStart : undefined}
@@ -307,7 +308,7 @@ export function SelfControls({
         <DockButton
           icon={isCameraOn ? Video : VideoOff}
           label={isCameraOn ? "Stop video" : "Start video"}
-          showLabel="wide"
+          showLabel={false}
           tooltip={isCameraOn ? "Turn your camera off" : "Turn your camera on"}
           off={!isCameraOn}
           sx={hasCameraMenu ? dockStyles.splitStart : undefined}

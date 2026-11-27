@@ -10,6 +10,7 @@ import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
 import { accent, border, danger, ink, neutral, surface, warning } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
+import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import { scrim } from "@orbmeet/ui/tokens/wash.stylex";
@@ -29,8 +30,10 @@ import { useRecentSpeakerOrder } from "./use-recent-speaker-order";
  * - `columnRoomy` the column with no panel under it: two across, larger.
  * - `row`         under an upright phone's board: one row.
  * - `rowWide`     under an upright tablet's board, twice the phone's width.
+ * - `strip`       top-right corner of the board's header band on vertical iPad.
+ * - `stripWide`   top-right corner of the board's header band on desktop/landscape.
  */
-const MAX_FACES = { column: 6, columnRoomy: 6, row: 3, rowWide: 5 } as const;
+const MAX_FACES = { column: 6, columnRoomy: 6, row: 3, rowWide: 5, strip: 2, stripWide: 3 } as const;
 
 const styles = stylex.create({
   column: {
@@ -75,6 +78,18 @@ const styles = stylex.create({
     gridAutoFlow: "column",
     gap: space.s2,
   },
+  /** Compact horizontal capsule in the board's top-right header band (40px tall, inside 52px band). */
+  strip: {
+    display: "inline-flex",
+    height: 40,
+    boxSizing: "border-box",
+    alignItems: "center",
+    gap: space.s1,
+    borderRadius: radii.field,
+    backgroundColor: surface.raised,
+    padding: 2,
+    boxShadow: `inset 0 0 0 1px ${border.subtle}, ${shadows.hairline}`,
+  },
   face: { display: "flex", minWidth: 0, flexDirection: "column", gap: space.s1 },
   frame: {
     position: "relative",
@@ -97,6 +112,8 @@ const styles = stylex.create({
    * into a letterbox, so a phone's faces showed foreheads and ceiling fans.
    */
   frameRow: { aspectRatio: "4 / 3", maxHeight: 104 },
+  /** Compact 16:10 thumbnail inside the top-right header strip. */
+  frameStrip: { width: 58, height: 36, flexShrink: 0 },
   /** The ring over the picture, not under it: an inset shadow is painted beneath a child <video>. */
   ring: {
     position: "absolute",
@@ -124,6 +141,12 @@ const styles = stylex.create({
     backgroundColor: warning.w100,
     color: warning.w800,
   },
+  handStrip: {
+    top: 2,
+    left: 2,
+    width: 16,
+    height: 16,
+  },
   /** On the picture, where a line under it would cost the board its height. */
   chip: {
     position: "absolute",
@@ -142,6 +165,13 @@ const styles = stylex.create({
     fontWeight: weight.semibold,
     color: ink.strong,
   },
+  chipStrip: {
+    left: 2,
+    bottom: 2,
+    maxWidth: "calc(100% - 4px)",
+    paddingInline: 4,
+    lineHeight: "14px",
+  },
   muted: { flexShrink: 0, color: danger.d500 },
   more: {
     display: "grid",
@@ -157,6 +187,13 @@ const styles = stylex.create({
     fontVariantNumeric: "tabular-nums",
     color: neutral.n700,
     cursor: "pointer",
+  },
+  moreStrip: {
+    aspectRatio: "auto",
+    height: 36,
+    minWidth: 32,
+    paddingInline: space.s1_5,
+    fontSize: text.xs,
   },
   /** Raised hands, in turn: who is next, and the way to give them the floor. */
   hands: {
@@ -194,9 +231,10 @@ const styles = stylex.create({
 interface RoomFacesProps {
   /**
    * `column`: the top of the column beside a wide board. `row`: across the
-   * foot of an upright one.
+   * foot of an upright phone board. `strip`: compact horizontal capsule in
+   * the top-right corner of the board's header band.
    */
-  variant: "column" | "row";
+  variant: "column" | "row" | "strip";
   /** The column with no panel under it, or a tablet's row: room for more, or larger, faces. */
   roomy?: boolean;
   /** A recording: the faces, and none of the controls. */
@@ -233,12 +271,19 @@ export function RoomFaces({
   const folded = foldChoice ?? (!roomy && short);
   const participants = useParticipants({ updateOnlyOn: CONNECTION_EVENTS });
   const max =
-    variant === "row"
-      ? roomy ? MAX_FACES.rowWide : MAX_FACES.row
-      : roomy ? MAX_FACES.columnRoomy : MAX_FACES.column;
+    variant === "strip"
+      ? roomy ? MAX_FACES.stripWide : MAX_FACES.strip
+      : variant === "row"
+        ? roomy ? MAX_FACES.rowWide : MAX_FACES.row
+        : roomy ? MAX_FACES.columnRoomy : MAX_FACES.column;
   const { shown, cameraByIdentity, hidden } = useFacesInView(participants, raisedHands, max, !readOnly);
-  // Alone, there is nobody to show: your own face by itself is not a room.
-  if (!shown.some((participant) => !participant.isLocal)) return null;
+  // Alone with camera off, there is nothing worth showing. When your camera is
+  // on while alone, keep a self-view tile so you can verify framing and blur.
+  const hasRemote = shown.some((participant) => !participant.isLocal);
+  const localHasCamera =
+    !readOnly &&
+    shown.some((participant) => participant.isLocal && cameraByIdentity.has(participant.identity));
+  if (!hasRemote && !localHasCamera) return null;
 
   const everyone = `${participants.length} in the meeting`;
   const queued = new Set(raisedHands.map((hand) => hand.userId));
@@ -252,6 +297,24 @@ export function RoomFaces({
       roomy={roomy}
     />
   ));
+
+  if (variant === "strip") {
+    return (
+      <section aria-label="People in the meeting" {...stylex.props(styles.strip)}>
+        {faces}
+        {hidden > 0 && !readOnly && (
+          <button
+            type="button"
+            onClick={onShowEveryone}
+            aria-label={`Show everyone, ${everyone}`}
+            {...stylex.props(pressable.base, motion.tint, focus.ring, styles.more, styles.moreStrip)}
+          >
+            {`+${hidden}`}
+          </button>
+        )}
+      </section>
+    );
+  }
 
   if (variant === "row") {
     return (
@@ -404,7 +467,14 @@ function Face({
   const name = participant.name || "Participant";
   // Three across leaves room for a first name; the roomy column, a full one.
   const shownName = self ? "You" : variant === "column" && roomy ? name : firstName(name);
-  const frame = variant === "row" ? styles.frameRow : roomy ? styles.frameColumnRoomy : styles.frameColumn;
+  const isStrip = variant === "strip";
+  const frame = isStrip
+    ? styles.frameStrip
+    : variant === "row"
+      ? styles.frameRow
+      : roomy
+        ? styles.frameColumnRoomy
+        : styles.frameColumn;
   return (
     <div
       role="img"
@@ -418,17 +488,17 @@ function Face({
           <MeetingVideoTrack trackRef={track} {...stylex.props(videoTrack.fill, self && videoTrack.mirrored)} />
         ) : (
           <div {...stylex.props(styles.avatarBed)}>
-            <Avatar name={name} sizePx={variant === "row" ? 32 : 40} />
+            <Avatar name={name} sizePx={isStrip ? 22 : variant === "row" ? 32 : 40} />
           </div>
         )}
         <span aria-hidden="true" {...stylex.props(styles.ring, handUp && styles.ringWaiting, speaking && styles.ringSpeaking)} />
         {handUp && (
-          <span aria-hidden="true" {...stylex.props(styles.hand)}>
-            <Hand size={12} strokeWidth={2.4} />
+          <span aria-hidden="true" {...stylex.props(styles.hand, isStrip && styles.handStrip)}>
+            <Hand size={isStrip ? 10 : 12} strokeWidth={2.4} />
           </span>
         )}
-        <span aria-hidden="true" {...stylex.props(styles.chip)}>
-          {muted && <MicOff size={12} strokeWidth={2.2} aria-hidden="true" {...stylex.props(styles.muted)} />}
+        <span aria-hidden="true" {...stylex.props(styles.chip, isStrip && styles.chipStrip)}>
+          {muted && <MicOff size={isStrip ? 10 : 12} strokeWidth={2.2} aria-hidden="true" {...stylex.props(styles.muted)} />}
           <span {...stylex.props(layout.truncate)}>{shownName}</span>
         </span>
       </div>

@@ -1,4 +1,4 @@
-import { useEditor, useValue } from "tldraw";
+import { type Editor, useEditor, useValue } from "tldraw";
 import { X, LayoutGrid } from "lucide-react";
 import { accent, border, neutral } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
@@ -19,18 +19,28 @@ import {
   getPageFrameBackground,
   isPageFrameShape,
 } from "@orbmeet/whiteboard-core/page-frame-model";
+import type { WhiteboardPage } from "../pages/page-manager";
 import { useWhiteboardToolbarContext } from "./whiteboard-toolbar-context";
 import {
   TOOL_ICON_SIZE,
   TOOL_ICON_STROKE,
 } from "./whiteboard-toolbar-icons";
 import { Popover } from "@base-ui/react/popover";
-import { WhiteboardToolbarPopover } from "./whiteboard-toolbar-popover";
+import { WhiteboardToolbarPopover, WhiteboardToolbarPopoverSide } from "./whiteboard-toolbar-popover";
 
 interface ToolbarPopoverProps {
   isOpen: boolean;
   onToggle: () => void;
   onClose: () => void;
+}
+
+interface BackgroundPanelToggleControlProps extends ToolbarPopoverProps {
+  editor: Editor;
+  pages: WhiteboardPage[];
+  currentPage: number;
+  compact?: boolean;
+  /** Compact 30×30 button sized for the top-left page/zoom capsule. */
+  capsule?: boolean;
 }
 
 const styles = stylex.create({
@@ -100,14 +110,40 @@ const styles = stylex.create({
     fontWeight: weight.medium,
     color: neutral.n600,
   },
+  capsuleTrigger: {
+    height: 30,
+    width: 30,
+    borderRadius: radii.control,
+  },
 });
 
 export function BackgroundPanelToggle({ isOpen, onToggle, onClose }: ToolbarPopoverProps) {
   const editor = useEditor();
   const { pages, currentPage, isCompactChrome } =
     useWhiteboardToolbarContext();
-  const compact = !!isCompactChrome;
+  return (
+    <BackgroundPanelToggleControl
+      editor={editor}
+      pages={pages}
+      currentPage={currentPage}
+      compact={!!isCompactChrome}
+      isOpen={isOpen}
+      onToggle={onToggle}
+      onClose={onClose}
+    />
+  );
+}
 
+export function BackgroundPanelToggleControl({
+  editor,
+  pages,
+  currentPage,
+  compact = false,
+  capsule = false,
+  isOpen,
+  onToggle,
+  onClose,
+}: BackgroundPanelToggleControlProps) {
   const currentBg = useValue(
     "currentPageBg",
     () => {
@@ -134,7 +170,8 @@ export function BackgroundPanelToggle({ isOpen, onToggle, onClose }: ToolbarPopo
     });
   };
 
-  return (
+  const iconSize = capsule ? 16 : TOOL_ICON_SIZE;
+  const content = (
     <WhiteboardToolbarPopover
       label="Page background"
       isOpen={isOpen}
@@ -147,16 +184,16 @@ export function BackgroundPanelToggle({ isOpen, onToggle, onClose }: ToolbarPopo
           type="button"
           {...stylex.props(
             boardTrigger.base,
-            compact ? boardTrigger.compact : boardTrigger.regular,
+            capsule ? styles.capsuleTrigger : compact ? boardTrigger.compact : boardTrigger.regular,
             isOpen ? boardTrigger.open : boardTrigger.idle,
           )}
           title={isOpen ? "Close background picker" : "Page background"}
           aria-label={isOpen ? "Close background picker" : "Page background"}
         >
           {isOpen ? (
-            <X size={TOOL_ICON_SIZE} strokeWidth={TOOL_ICON_STROKE} />
+            <X size={iconSize} strokeWidth={TOOL_ICON_STROKE} />
           ) : (
-            <LayoutGrid size={TOOL_ICON_SIZE} strokeWidth={TOOL_ICON_STROKE} />
+            <LayoutGrid size={iconSize} strokeWidth={TOOL_ICON_STROKE} />
           )}
         </button>
       }
@@ -206,4 +243,13 @@ export function BackgroundPanelToggle({ isOpen, onToggle, onClose }: ToolbarPopo
       </div>
     </WhiteboardToolbarPopover>
   );
+
+  if (capsule) {
+    return (
+      <WhiteboardToolbarPopoverSide.Provider value="bottom">
+        {content}
+      </WhiteboardToolbarPopoverSide.Provider>
+    );
+  }
+  return content;
 }

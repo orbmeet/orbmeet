@@ -32,9 +32,9 @@ describe("selectRoomLayout", () => {
     });
   });
 
-  it("keeps the faces in a column beside the board while no panel is open", () => {
+  it("puts faces in the top-right board strip while no panel is open on a wide screen", () => {
     const board = { ...desktop, contentOnStage: true };
-    expect(selectRoomLayout(board)).toMatchObject({ active: null, placement: null, faces: "column" });
+    expect(selectRoomLayout(board)).toMatchObject({ active: null, placement: null, faces: "strip" });
   });
 
   it("puts the faces over whichever panel is open beside the board", () => {
@@ -52,7 +52,7 @@ describe("selectRoomLayout", () => {
     });
   });
 
-  it("docks an upright tablet's panel under the content, the same panel turned", () => {
+  it("keeps an upright tablet's faces in the top-right strip unless People is docked below", () => {
     const upright = { ...desktop, usesBottomSheets: true, isLandscape: false, contentOnStage: true };
     expect(selectRoomLayout({ ...upright, panel: "people" })).toEqual({
       tabs: ["people", "timeline"],
@@ -60,9 +60,10 @@ describe("selectRoomLayout", () => {
       placement: "below",
       faces: "panel",
     });
-    // The Conversation under the board: the faces are a row between them.
-    expect(selectRoomLayout({ ...upright, panel: "timeline" })).toMatchObject({ placement: "below", faces: "row" });
-    expect(selectRoomLayout(upright)).toMatchObject({ placement: null, faces: "row" });
+    // The Conversation under the board or no panel at all: faces stay in the
+    // board's top-right strip so no bottom face row steals vertical writing space.
+    expect(selectRoomLayout({ ...upright, panel: "timeline" })).toMatchObject({ placement: "below", faces: "strip" });
+    expect(selectRoomLayout(upright)).toMatchObject({ placement: null, faces: "strip" });
   });
 
   it("docks an upright tablet's Conversation under Talk's stage, and keeps People a sheet", () => {
@@ -93,15 +94,9 @@ describe("selectRoomLayout", () => {
 });
 
 describe("selectContentPanel", () => {
-  it("opens People under an upright tablet's board", () => {
-    expect(selectContentPanel({ isPhone: false, usesBottomSheets: true })).toBe("people");
-  });
-
-  it("opens the Conversation beside a wide screen's board, under the faces", () => {
-    expect(selectContentPanel({ isPhone: false, usesBottomSheets: false })).toBe("timeline");
-  });
-
-  it("opens nothing over a phone's board", () => {
+  it("leaves panels closed by default on every viewport so the board opens at full writing size", () => {
+    expect(selectContentPanel({ isPhone: false, usesBottomSheets: true })).toBeNull();
+    expect(selectContentPanel({ isPhone: false, usesBottomSheets: false })).toBeNull();
     expect(selectContentPanel({ isPhone: true, usesBottomSheets: true })).toBeNull();
   });
 });

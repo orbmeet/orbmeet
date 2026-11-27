@@ -3,11 +3,10 @@ import { progress } from "@orbmeet/ui/styles/animations";
 import { layout } from "@orbmeet/ui/styles/atoms";
 import { surfaces } from "@orbmeet/ui/styles/surfaces";
 import { inStage } from "@orbmeet/ui/styles/stage";
-import { accent, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, border, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
-import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
@@ -105,16 +104,25 @@ const styles = stylex.create({
     backgroundColor: surface.board,
   },
   /**
-   * Off a phone the content is a card on the room's ground, inset by the
-   * room's gutter (`space.s4`) like the side panel beside it, rather than a desk running
-   * to the window's edges. A phone keeps every pixel.
+   * Compact horizontal face strip tucked into the empty top-right corner of
+   * the board's existing 52px header band (0px side width lost, 0px extra height).
+   */
+  boardFacesStrip: {
+    position: "absolute",
+    top: 6,
+    right: 8,
+    zIndex: zIndex.meetingPanel,
+    pointerEvents: "auto",
+  },
+  /**
+   * Off a phone, the board runs edge-to-edge below the floating top bar with
+   * a crisp hairline rather than sacrificing 24px of outer card margins.
    */
   surfaceCard: {
-    marginTop: space.s3,
-    marginInline: space.s3,
-    marginBottom: space.s3,
-    borderRadius: radii.card,
-    boxShadow: shadows.card,
+    marginTop: space.s2,
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: border.subtle,
   },
   surfaceContent: {
     overflow: "hidden",
@@ -299,11 +307,17 @@ export function MeetingStageLayout({
     panel: openPanel,
   });
 
-  // Nobody else here, nobody to show: the board keeps the width.
-  const facesInColumn =
-    roomLayout.faces === "column" &&
-    connectedParticipants.some((person) => person.identity !== currentIdentity);
-  const sideColumnShown = roomLayout.placement === "side" || facesInColumn;
+  const hasRemoteParticipants = connectedParticipants.some(
+    (person) => person.identity !== currentIdentity,
+  );
+  // Headless recorder (`readOnly`) keeps the side column when remote people are
+  // present; interactive users only open the side column when Chat or People is
+  // open, keeping faces in the compact top-right strip otherwise so the board
+  // utilizes the full width.
+  const facesInColumn = readOnly
+    ? hasContent && hasRemoteParticipants
+    : roomLayout.faces === "column";
+  const sideColumnShown = roomLayout.placement === "side" || (readOnly && facesInColumn);
   const defaultPanelWidth = sideColumnShown ? `calc(${SIDE_PANEL_WIDTH} + ${space.s3})` : "0px";
 
   const facesColumn = facesInColumn && (
@@ -443,6 +457,19 @@ export function MeetingStageLayout({
                       stageSurface.content
                     ) : null}
                     {boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
+                    {!readOnly && roomLayout.faces === "strip" && (
+                      <div {...stylex.props(styles.boardFacesStrip)}>
+                        <React.Suspense fallback={null}>
+                          <LazyRoomFaces
+                            variant="strip"
+                            roomy={!isNarrow}
+                            readOnly={false}
+                            raisedHands={raisedHands}
+                            onShowEveryone={onShowEveryone}
+                          />
+                        </React.Suspense>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

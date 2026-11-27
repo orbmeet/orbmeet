@@ -1,21 +1,19 @@
 /**
  * Values that every Whiteboard participant must apply identically.
  *
- * CANONICAL PAGE SIZE: a fixed 16:9 page (1200×675) on every device, so content
+ * CANONICAL PAGE SIZE: a fixed 4:3 page (1200×900) on every device, so content
  * drawn on one looks identical on another. Each device fits the page width
  * inside its usable canvas band on entry; the page itself never changes size,
  * only the local camera adapts.
  *
- * 16:9, not the 4:3 this shipped with: every screen a meeting runs on is
- * widescreen, and a 4:3 page fitted into one is height-limited — it left a
- * couple of hundred pixels of dead canvas down each side and squeezed the
- * drawable area into the middle. Widescreen page, widescreen screen, no
- * gutters. Pages already drawn keep the height stored on their own frame
- * shape, so old boards still render exactly as they were authored.
+ * 4:3 gives generous vertical room for handwriting, math, and diagrams on
+ * laptops and vertical iPads alike without forcing constant page turns. Pages
+ * already drawn keep the height stored on their own frame shape, so old boards
+ * still render exactly as they were authored.
  */
 export const WHITEBOARD_CONFIG = {
   PAGE_WIDTH: 1200,
-  PAGE_HEIGHT: 675,
+  PAGE_HEIGHT: 900,
   PAGE_SPACING: 40,
   CAMERA_PADDING: 40,
   MAX_PAGES: 100,

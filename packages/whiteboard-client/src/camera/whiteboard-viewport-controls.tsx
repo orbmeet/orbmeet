@@ -8,9 +8,11 @@ import {
   Pencil,
   Plus,
   Radio,
+  Redo2,
   Sparkles,
   Tags,
   Trash2,
+  Undo2,
   X,
   ZoomIn,
   ZoomOut,
@@ -549,6 +551,10 @@ interface WhiteboardViewportControlsProps {
    * a reader with no palette needs it as much as an editor does.
    */
   sources?: { showing: boolean; onToggle: () => void };
+  /** Regular boards: Undo / Redo live in the top capsule so the left writing rail stays short and unclipped. */
+  history?: { canUndo: boolean; canRedo: boolean; onUndo: () => void; onRedo: () => void };
+  /** Regular boards: Page background picker trigger rendered inside the top page capsule. */
+  background?: ReactNode;
   /**
    * The controls' height as rendered — the upright dock with the status pills
    * stacked over it, or the top band, wrapped or not — or null when they stand
@@ -588,6 +594,8 @@ export function WhiteboardViewportControls({
   editAccess = null,
   presenting = null,
   sources,
+  history,
+  background,
   onControlsHeightChange,
 }: WhiteboardViewportControlsProps) {
   const [showHandoffMenu, setShowHandoffMenu] = useState(false);
@@ -889,6 +897,23 @@ export function WhiteboardViewportControls({
             )}
             {divider}
             {zoomControls}
+            {history && (
+              <>
+                {divider}
+                <ControlButton label="Undo" onClick={history.onUndo} disabled={!history.canUndo}>
+                  <Undo2 size={16} />
+                </ControlButton>
+                <ControlButton label="Redo" onClick={history.onRedo} disabled={!history.canRedo}>
+                  <Redo2 size={16} />
+                </ControlButton>
+              </>
+            )}
+            {background && (
+              <>
+                {divider}
+                {background}
+              </>
+            )}
             {sourcesButton && divider}
             {sourcesButton}
             {handoff && divider}

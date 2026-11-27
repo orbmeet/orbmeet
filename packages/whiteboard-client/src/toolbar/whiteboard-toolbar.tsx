@@ -143,13 +143,11 @@ const styles = stylex.create({
    */
   paletteLane: {
     position: "absolute",
-    // Clear of the page controls, which stand in the board's top-left
-    // corner over the palette (`WHITEBOARD_CONTROLS_BAND_PX`, 52), and of the
-    // status row under them — following, presenting — 6px below and 36px
-    // tall. Cleared whether or not a status shows, so the palette does not
-    // jump when one comes and goes; on a short board, an upright iPad's
-    // beside the Conversation, it used to slide under the status instead.
-    top: 94,
+    // Clear of the page controls in the top-left corner (`WHITEBOARD_CONTROLS_BAND_PX`, 52).
+    // With Undo/Redo and Page background moved into that top capsule and rare
+    // tools folded into Insert, the vertical rail is short enough to stay
+    // centred beside the page without running down past its bottom edge.
+    top: 56,
     bottom: space.s2,
     left: space.s2,
     zIndex: boardZIndex.chrome,
@@ -381,7 +379,6 @@ export const WhiteboardToolbar = track(function WhiteboardToolbar() {
     onToggleAi,
     isAiPanelOpen,
     getVisibleViewportCenter,
-    uploadFile,
   } = useWhiteboardToolbarContext();
 
   const variant = getWhiteboardToolbarVariant(
@@ -568,17 +565,6 @@ export const WhiteboardToolbar = track(function WhiteboardToolbar() {
               styles.paletteFade(paletteOverflow.start, paletteOverflow.end),
             )}
           >
-            {canEditWhiteboard && (
-              <>
-                <ToolbarActionButton onClick={() => { void actions["undo"]?.onSelect("toolbar"); }} disabled={!canUndo} label="Undo">
-                  <Undo2 size={TOOL_ICON_SIZE} strokeWidth={TOOL_ICON_STROKE} />
-                </ToolbarActionButton>
-                <ToolbarActionButton onClick={() => { void actions["redo"]?.onSelect("toolbar"); }} disabled={!canRedo} label="Redo">
-                  <Redo2 size={TOOL_ICON_SIZE} strokeWidth={TOOL_ICON_STROKE} />
-                </ToolbarActionButton>
-                <PaletteRule />
-              </>
-            )}
             <ToolButton id="select" current={currentToolId} onSelect={handleToolSelect} label="Select" />
             <ToolButton id="draw" current={currentToolId} onSelect={handleToolSelect} label="Draw" />
             <ToolButton id="highlight" current={currentToolId} onSelect={handleToolSelect} label="Highlighter" />
@@ -593,31 +579,19 @@ export const WhiteboardToolbar = track(function WhiteboardToolbar() {
               onGeoSelect={handleGeoToolSelect}
               onToolSelect={handleToolSelect}
             />
-            {/* Its own button, not a tile in Shapes: nobody looks for a code
-                runner among rectangles and arrows. */}
-            <ToolButton id="code" current={currentToolId} onSelect={handleToolSelect} label="Run code" />
-            <ToolButton id="laser" current={currentToolId} onSelect={handleToolSelect} label="Laser pointer" />
-            {uploadFile && (
-              <ToolButton id="screenshot" current={currentToolId} onSelect={handleToolSelect} label="Snip to image" />
-            )}
-            <PaletteRule />
-            <InsertMenuDropdown
-              isOpen={openPanel === "insert"}
-              onToggle={() => handlePanelToggle("insert")}
-              onClose={closePanels}
-            />
             <PropertiesPanelToggle
               isOpen={openPanel === "properties"}
               onToggle={() => handlePanelToggle("properties")}
               onClose={closePanels}
             />
-            {canManagePages && pages.length > 0 && (
-              <BackgroundPanelToggle
-                isOpen={openPanel === "background"}
-                onToggle={() => handlePanelToggle("background")}
-                onClose={closePanels}
-              />
-            )}
+            <PaletteRule />
+            <InsertMenuDropdown
+              isOpen={openPanel === "insert"}
+              onToggle={() => handlePanelToggle("insert")}
+              onClose={closePanels}
+              currentToolId={currentToolId}
+              onToolSelect={handleToolSelect}
+            />
             {shouldShowInlineWhiteboardAiButton(false, !!aiEnabled, !!onToggleAi) && onToggleAi && (
               <>
                 <PaletteRule />
@@ -1011,8 +985,17 @@ function InsertMediaItems({
   );
 }
 
-function InsertMenuDropdown({ isOpen, onToggle, onClose }: ToolbarPopoverProps) {
-  const { pageManager, isCompactChrome, canEditWhiteboard } =
+function InsertMenuDropdown({
+  isOpen,
+  onToggle,
+  onClose,
+  currentToolId,
+  onToolSelect,
+}: ToolbarPopoverProps & {
+  currentToolId: string;
+  onToolSelect: (toolId: string) => void;
+}) {
+  const { pageManager, isCompactChrome, canEditWhiteboard, uploadFile } =
     useWhiteboardToolbarContext();
   const compact = !!isCompactChrome;
   const actions = useActions();
@@ -1039,9 +1022,13 @@ function InsertMenuDropdown({ isOpen, onToggle, onClose }: ToolbarPopoverProps) 
           {...stylex.props(
             boardTrigger.base,
             compact ? boardTrigger.compact : boardTrigger.regular,
-            isOpen ? boardTrigger.open : boardTrigger.idle,
+            currentToolId === "laser" || currentToolId === "screenshot"
+              ? boardTrigger.active
+              : isOpen
+                ? boardTrigger.open
+                : boardTrigger.idle,
           )}
-          title="Add objects"
+          title="Insert & more tools"
           aria-label="Insert"
         >
           <Plus
@@ -1052,6 +1039,12 @@ function InsertMenuDropdown({ isOpen, onToggle, onClose }: ToolbarPopoverProps) 
         </button>
       }
     >
+      <DropdownItem icon={<ToolIcon toolId="code" />} label="Run code" onClick={() => run(() => onToolSelect("code"))} />
+      <DropdownItem icon={<ToolIcon toolId="laser" />} label="Laser pointer" onClick={() => run(() => onToolSelect("laser"))} />
+      {uploadFile && (
+        <DropdownItem icon={<ToolIcon toolId="screenshot" />} label="Snip to image" onClick={() => run(() => onToolSelect("screenshot"))} />
+      )}
+      {uploadFile && <div {...stylex.props(boardDivider.horizontal, styles.insertRule)} />}
       <InsertMediaItems canEditWhiteboard={canEditWhiteboard} onRun={run} />
       {/* Its result — an article or a picture — lands on the page, so it is
           looked up from here rather than from a search box of its own. */}
