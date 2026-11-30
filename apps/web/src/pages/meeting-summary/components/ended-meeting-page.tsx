@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { sessionQueryOptions } from "@/modules/identity/client/session.queries";
@@ -124,6 +124,9 @@ export function EndedMeetingPage({
   const viewerName = useQuery(sessionQueryOptions()).data?.user.name ?? undefined;
   const { meeting, meetingError, hasTranscript, retryMeetingLoad } = useEndedMeeting({ meetingId });
   const [picked, setPicked] = useState<MeetingView | undefined>(view);
+  useEffect(() => {
+    setPicked(view);
+  }, [meetingId, view]);
 
   // A newly generated PDF must invalidate the archive lists so their
   // PDF buttons download straight away.
@@ -351,7 +354,8 @@ function downloadTranscript(pages: readonly TranscriptPage[], filename: string) 
   link.href = url;
   link.download = `${filename} transcript.txt`;
   link.click();
-  URL.revokeObjectURL(url);
+  // Defer revocation so Safari finishes initiating the download before the blob URL disappears.
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
 function TranscriptList({ meetingId, filename }: { meetingId: string; filename: string }) {

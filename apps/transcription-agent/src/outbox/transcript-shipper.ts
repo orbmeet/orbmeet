@@ -81,11 +81,20 @@ export async function deliverTranscriptPayload(
       ? { kind: "refused", reason }
       : { kind: "unavailable", reason };
   }
+  // Only the ingest route's own answer says anything about the segments. A
+  // 2xx that is not one — a proxy's maintenance page, a misconfigured
+  // APP_URL serving the site — is the service being unreachable, and
+  // retried; read as "not attributable yet" it would set the speech aside and
+  // discard it days later.
   const result = await response.json().catch(() => null) as { submitted?: unknown } | null;
-  if (result?.submitted === payload.segments.length) return { kind: "committed" };
+  const submitted = result?.submitted;
+  if (typeof submitted !== "number" || !Number.isInteger(submitted) || submitted < 0 || submitted > payload.segments.length) {
+    return { kind: "unavailable", reason: `transcript ingest answered ${response.status} without an ingest result` };
+  }
+  if (submitted === payload.segments.length) return { kind: "committed" };
   return {
     kind: "unresolved",
-    reason: `transcript ingest acknowledged ${String(result?.submitted)} of ${payload.segments.length} segments`,
+    reason: `transcript ingest acknowledged ${submitted} of ${payload.segments.length} segments`,
   };
 }
 

@@ -114,6 +114,7 @@ export const sessions = sqliteTable(
     ),
     check("sessions_ip_address_length_check", optionalTextLength(table.ipAddress, 64)),
     check("sessions_user_agent_length_check", optionalTextLength(table.userAgent, 500)),
+    check("sessions_rotation_version_nonnegative_check", sql`${table.rotationVersion} >= 0`),
   ]
 );
 
@@ -180,11 +181,11 @@ export const accounts = sqliteTable(
       .$defaultFn(() => new Date()),
   },
   (table) => [
-    index("accounts_user_id_idx").on(table.userId),
     uniqueIndex("accounts_provider_account_idx").on(
       table.providerId,
       table.providerAccountId
     ),
+    // Also backs the user_id FK (left-most column).
     uniqueIndex("accounts_user_provider_idx").on(
       table.userId,
       table.providerId

@@ -16,6 +16,14 @@ import { enablesHsts, validateProductionConfig } from "./request-policy";
  *
  * Both graphs load on first use, so a request needs only its own.
  */
+function isWhiteboardApiPath(pathname: string): boolean {
+  return (
+    pathname.startsWith("/api/whiteboard/")
+    || pathname.startsWith("/api/wb-assets/")
+    || pathname === "/api/mathink/v1/recognize"
+  );
+}
+
 export async function handleApiRequest(
   request: Request,
   env: Env,
@@ -31,7 +39,7 @@ export async function handleApiRequest(
   const tagged = withRequestIdHeader(request, requestId);
   const { pathname } = new URL(tagged.url);
   try {
-    if (pathname.startsWith("/api/")) {
+    if (isWhiteboardApiPath(pathname)) {
       const { whiteboardFetchHandler } = await import("@/modules/whiteboards/server/http/handler");
       const response = await whiteboardFetchHandler(tagged, env, pathname);
       if (response) return finish(response);

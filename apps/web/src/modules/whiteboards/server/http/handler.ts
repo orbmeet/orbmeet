@@ -3,9 +3,8 @@ import {
   CODE_RUN_CANCEL_PATH,
   CODE_RUN_PATH,
 } from "@orbmeet/whiteboard-core/code-run-contract";
+import { WHITEBOARD_ASSET_API_PREFIX } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { AppError } from "@/lib/app-errors";
-import { handleRunCode, handleCancelCodeRun } from "@/modules/whiteboards/server/http/run-code";
-import { handleRoomAuthority } from "@/modules/whiteboards/server/http/room-authority";
 import {
   acceptsSyncProtocol,
   ROOM_AUTHORITY_PATH,
@@ -14,13 +13,7 @@ import {
   syncCommandFailure,
   syncProtocolOf,
 } from "@orbmeet/whiteboard-core/sync-commands";
-import { handlePdfUpload } from "@/modules/whiteboards/server/http/whiteboard-pdf-upload";
-import { handleMeetingPreview } from "@/modules/whiteboards/server/http/meeting-preview";
 import { MEETING_PREVIEW_PATH } from "@/modules/whiteboards/contract/meeting-preview";
-import { handlePdfImportGrant } from "@/modules/whiteboards/server/http/whiteboard-pdf-import-grant";
-import { handleRecorderAuth } from "@/modules/whiteboards/server/http/recorder-auth";
-import { handleWbAssets } from "@/modules/whiteboards/server/http/wb-assets";
-import { handleAuthenticatedMathInkRequest } from "@/modules/whiteboards/server/mathink/proxy";
 import { logError } from "@/lib/logger";
 import { validateCsrfOrigin } from "@/platform/http/origin-validation";
 
@@ -75,22 +68,53 @@ interface Route {
   handle: (request: Request, env: Env, pathname: string) => Promise<Response>;
 }
 
-const WB_ASSETS_PREFIX = "/api/wb-assets/";
-
 const ROUTES: readonly Route[] = [
-  { method: "POST", path: CODE_RUN_PATH, auth: "bearer", handle: handleRunCode },
-  { method: "POST", path: CODE_RUN_CANCEL_PATH, auth: "bearer", handle: handleCancelCodeRun },
-  { method: "POST", path: ROOM_AUTHORITY_PATH, auth: "signed", handle: handleRoomAuthority },
-  { method: "POST", path: "/api/whiteboard/pdf-upload", auth: "browser", handle: handlePdfUpload },
-  { method: "GET", path: MEETING_PREVIEW_PATH, prefix: true, auth: "browser", handle: handleMeetingPreview },
-  { method: "POST", path: MEETING_PREVIEW_PATH, prefix: true, auth: "browser", handle: handleMeetingPreview },
-  { method: "POST", path: "/api/whiteboard/pdf-import-grant", auth: "signed", handle: handlePdfImportGrant },
-  { method: "POST", path: "/api/whiteboard/recorder-auth", auth: "browser", handle: handleRecorderAuth },
   {
-    method: "GET", path: WB_ASSETS_PREFIX, prefix: true, auth: "browser",
-    handle: (request, env, pathname) => handleWbAssets(request, env, pathname.slice(WB_ASSETS_PREFIX.length)),
+    method: "POST", path: CODE_RUN_PATH, auth: "bearer",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/run-code")).handleRunCode(request, env),
   },
-  { method: null, path: MATHINK_RECOGNIZE_PATH, auth: "bearer", handle: handleAuthenticatedMathInkRequest },
+  {
+    method: "POST", path: CODE_RUN_CANCEL_PATH, auth: "bearer",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/run-code")).handleCancelCodeRun(request, env),
+  },
+  {
+    method: "POST", path: ROOM_AUTHORITY_PATH, auth: "signed",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/room-authority")).handleRoomAuthority(request, env),
+  },
+  {
+    method: "POST", path: "/api/whiteboard/pdf-upload", auth: "browser",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/whiteboard-pdf-upload")).handlePdfUpload(request, env),
+  },
+  {
+    method: "GET", path: MEETING_PREVIEW_PATH, prefix: true, auth: "browser",
+    handle: async (request, env, pathname) => (await import("@/modules/whiteboards/server/http/meeting-preview")).handleMeetingPreview(request, env, pathname),
+  },
+  {
+    method: "POST", path: MEETING_PREVIEW_PATH, prefix: true, auth: "browser",
+    handle: async (request, env, pathname) => (await import("@/modules/whiteboards/server/http/meeting-preview")).handleMeetingPreview(request, env, pathname),
+  },
+  {
+    method: "POST", path: "/api/whiteboard/pdf-import-grant", auth: "signed",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/whiteboard-pdf-import-grant")).handlePdfImportGrant(request, env),
+  },
+  {
+    method: "POST", path: "/api/whiteboard/recorder-auth", auth: "browser",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/recorder-auth")).handleRecorderAuth(request, env),
+  },
+  {
+    method: "GET", path: WHITEBOARD_ASSET_API_PREFIX, prefix: true, auth: "browser",
+    handle: async (request, env, pathname) =>
+      (await import("@/modules/whiteboards/server/http/wb-assets")).handleWbAssets(
+        request,
+        env,
+        pathname.slice(WHITEBOARD_ASSET_API_PREFIX.length),
+      ),
+  },
+  {
+    method: null, path: MATHINK_RECOGNIZE_PATH, auth: "bearer",
+    handle: async (request, env) =>
+      (await import("@/modules/whiteboards/server/mathink/proxy")).handleAuthenticatedMathInkRequest(request, env),
+  },
 ];
 
 async function dispatchWhiteboardRoute(

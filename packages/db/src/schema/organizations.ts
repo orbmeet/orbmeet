@@ -21,7 +21,6 @@ export const organizations = sqliteTable(
     ownerId: text("owner_id")
       .notNull()
       .references(() => users.id, { onDelete: "restrict" }),
-    archivedAt: integer("archived_at", { mode: "timestamp" }),
     createdAt: integer("created_at", { mode: "timestamp" })
       .notNull()
       .$defaultFn(() => new Date()),
@@ -34,10 +33,6 @@ export const organizations = sqliteTable(
     uniqueIndex("organizations_owner_id_idx").on(table.ownerId),
     check("organizations_name_length_check", requiredTrimmedTextLength(table.name, 200)),
     check("organizations_updated_after_created_check", sql`${table.updatedAt} >= ${table.createdAt}`),
-    check(
-      "organizations_archived_after_created_check",
-      sql`${table.archivedAt} IS NULL OR ${table.archivedAt} >= ${table.createdAt}`,
-    ),
   ],
 );
 

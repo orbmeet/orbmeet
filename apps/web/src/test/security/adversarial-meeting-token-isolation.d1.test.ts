@@ -169,7 +169,8 @@ describe("Adversarial Stress Testing: Meeting Admission, Token Scoping & Guest I
         canPublishSources: getMeetingRolePublishSources("attendee", false),
       });
 
-      expect(expiresIn).toBe(300); // 5 minutes TTL
+      expect(expiresIn).toBeGreaterThanOrEqual(299);
+      expect(expiresIn).toBeLessThanOrEqual(300); // 5 minutes TTL (1s floor tolerance)
 
       const decoded = decodeJwt<{
         sub: string;

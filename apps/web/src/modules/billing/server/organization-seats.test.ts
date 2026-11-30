@@ -17,6 +17,10 @@ describe("seatChangeFor", () => {
     expect(seatChangeFor(subscription(5), 3)).toEqual({ seats: 3, prorationBehavior: "next_period" });
   });
 
+  it("credits a seat back at once when the member it was bought for was not added", () => {
+    expect(seatChangeFor(subscription(4), 3, { creditNow: true })).toEqual({ seats: 3, prorationBehavior: "invoice" });
+  });
+
   it("leaves a decrease already scheduled to the right count alone", () => {
     expect(seatChangeFor(subscription(5, 3), 3)).toBeNull();
   });

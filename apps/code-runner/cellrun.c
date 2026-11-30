@@ -1102,7 +1102,9 @@ static int user_namespaces_work(void) {
   pid_t pid = fork();
   if (pid < 0) return 0;
   if (pid == 0) {
-    struct slot nobody = {.uid = CELLRUN_UID_BASE, .gid = CELLRUN_UID_BASE};
+    /* Use nobody (65534) rather than a worker slot UID so --probe never
+       collides with a concurrent run in slot 0 (CELLRUN_UID_BASE). */
+    struct slot nobody = {.uid = 65534, .gid = 65534};
     if (become(&nobody) != 0) _exit(1);
     _exit(unshare(CLONE_NEWUSER) == 0 ? 0 : 1);
   }

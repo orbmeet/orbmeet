@@ -1,9 +1,5 @@
 import type { IncomingMessage } from "node:http";
-import {
-  handlePdfImportCancel,
-  handlePdfImportStart,
-  handlePdfImportStatus,
-} from "../pdf/pdf-import.ts";
+import type { PdfImportService } from "../pdf/pdf-import.ts";
 import { parsePdfImportPath } from "../pdf/pdf-import-contract.ts";
 import { WHITEBOARD_SYNC_ROUTES } from "@orbmeet/whiteboard-core/protocol";
 import { AssistantRequestSchema, MAX_ASSISTANT_REQUEST_BYTES } from "@orbmeet/whiteboard-core/assistant";
@@ -38,6 +34,7 @@ export interface HttpRouterDeps {
   callbackKeyring: Keyring;
   jwtKeyring: Keyring;
   pdfImportR2Config: R2UploadConfig;
+  pdfImport: PdfImportService;
   originPolicy: OriginPolicy;
   trustedProxyIps: TrustedProxyMatcher[];
   roomManager: RoomManager;
@@ -88,13 +85,13 @@ async function handlePdfRoute(
     if (!room?.canUserAddPages(claims.sub)) {
       return Reply.json({ error: "Whiteboard edit access is required" }, 403);
     }
-    return handlePdfImportStart(req, url, grant, {
+    return deps.pdfImport.handleStart(req, url, grant, {
       r2Config: deps.pdfImportR2Config,
       findRoom: () => deps.roomManager.getRoomIfExists(claims.sid),
     });
   }
-  if (req.method === "GET") return handlePdfImportStatus(route.id, grant);
-  if (req.method === "DELETE") return handlePdfImportCancel(route.id, claims.sub, claims.sid);
+  if (req.method === "GET") return deps.pdfImport.handleStatus(route.id, grant);
+  if (req.method === "DELETE") return deps.pdfImport.handleCancel(route.id, claims.sub, claims.sid);
   return Reply.text("Method not allowed", 405);
 }
 

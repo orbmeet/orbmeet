@@ -6,6 +6,7 @@ import * as stylex from "@stylexjs/stylex";
 
 import { beginMeetingEntryFlow } from "@/modules/meetings/client/entry-metrics";
 import { useCopyToClipboard } from "@/lib/hooks/use-copy-to-clipboard";
+import { formatInstant } from "@/lib/time-zone";
 import { myUpcomingMeetingSchedulesQueryOptions } from "@/modules/scheduling/client/schedules.queries";
 import {
   CancelScheduledMeetingDialog,
@@ -92,15 +93,14 @@ const styles = stylex.create({
 });
 
 function formatMeetingTime(meeting: UpcomingMeetingSchedule): string {
-  return new Intl.DateTimeFormat(undefined, {
+  return formatInstant(new Date(meeting.startsAt), meeting.timeZone, {
     weekday: "short",
     month: "short",
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
-    timeZone: meeting.timeZone,
     timeZoneName: "short",
-  }).format(new Date(meeting.startsAt));
+  });
 }
 
 function UpcomingMeetingRow({
@@ -123,8 +123,8 @@ function UpcomingMeetingRow({
   return (
     <div {...stylex.props(styles.row)}>
       <span {...stylex.props(styles.tile)} aria-hidden="true">
-        <span {...stylex.props(styles.dateMonth)}>{new Intl.DateTimeFormat(undefined, { month: "short", timeZone: meeting.timeZone }).format(new Date(meeting.startsAt))}</span>
-        <span {...stylex.props(styles.dateDay)}>{new Intl.DateTimeFormat(undefined, { day: "numeric", timeZone: meeting.timeZone }).format(new Date(meeting.startsAt))}</span>
+        <span {...stylex.props(styles.dateMonth)}>{formatInstant(new Date(meeting.startsAt), meeting.timeZone, { month: "short" })}</span>
+        <span {...stylex.props(styles.dateDay)}>{formatInstant(new Date(meeting.startsAt), meeting.timeZone, { day: "numeric" })}</span>
       </span>
       <div {...stylex.props(styles.body)}>
         <p {...stylex.props(styles.title, layout.truncate)}>{title}</p>

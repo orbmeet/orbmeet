@@ -315,13 +315,13 @@ describe("whiteboard sync invariants: CRDT guards, concurrency, persistence", ()
       // A manager lost the two-manager race: undo it and keep the session.
       expect(guard.evaluate("sess-manager", deleteLastPage).accept).toBe(false);
       expect(discardPush).toHaveBeenCalledTimes(1);
-      expect(discardPush).toHaveBeenCalledWith("sess-manager", 7);
+      expect(discardPush).toHaveBeenCalledWith("sess-manager", 7, null);
       expect(closeSession).not.toHaveBeenCalled();
 
       // A non-manager's is undone the same way; that it may not touch page
       // frames at all is the authorizers' to refuse, record by record.
       expect(guard.evaluate("sess-editor", deleteLastPage).accept).toBe(false);
-      expect(discardPush).toHaveBeenLastCalledWith("sess-editor", 7);
+      expect(discardPush).toHaveBeenLastCalledWith("sess-editor", 7, null);
       expect(closeSession).not.toHaveBeenCalled();
     });
   });

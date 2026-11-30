@@ -33,6 +33,46 @@ function pageFrame(index: number, indexKey: IndexKey): TLRecord {
 }
 
 describe("insertImportedPagesInTransaction", () => {
+  it("puts a PDF imported onto an existing page right after that page, though pages were added above it", () => {
+    const records = new Map<string, TLRecord>();
+    records.set("page:page", { id: "page:page", typeName: "page", name: "Page 1", index: "a1", meta: {} } as TLRecord);
+    let indexKey: IndexKey | undefined;
+    // The client saw three pages and chose the third (insertIndex 3); one was
+    // added at the top meanwhile, so the reused page is now the fourth.
+    for (let index = 0; index < 4; index += 1) {
+      indexKey = getIndexAbove(indexKey);
+      const frame = pageFrame(index, indexKey);
+      records.set(frame.id, frame);
+    }
+    const transaction = {
+      values: () => records.values(),
+      set: (id: TLRecord["id"], record: TLRecord) => records.set(id, record),
+    };
+    const page = (pageIndex: number) => ({
+      pageIndex,
+      r2Key: `whiteboards/whiteboard_1/assets/imports/id/page-${pageIndex + 1}.png`,
+      size: 100,
+      sourceWidth: 1200,
+      sourceHeight: 900,
+      frameHeight: 900,
+      fileName: "import.pdf",
+    });
+
+    const placement = insertImportedPagesInTransaction(transaction, {
+      importId: "00000000-0000-4000-8000-000000000001",
+      insertIndex: 3,
+      reuse: { frameId: "shape:page-3", height: 900 },
+      pages: [page(0), page(1)],
+    });
+
+    const order = [...records.values()]
+      .filter((record) => record.typeName === "shape" && (record as { type?: string }).type === WHITEBOARD_PAGE_SHAPE_TYPE)
+      .sort((a, b) => (a as { y: number }).y - (b as { y: number }).y)
+      .map((record) => record.id);
+    const second = placement?.placed.find((frame) => frame.id !== "shape:page-3")?.id;
+    expect(order.slice(-2)).toEqual(["shape:page-3", second]);
+  });
+
   it("throws after a concurrent page-limit conflict so SQLite rolls back reuse mutations", () => {
     const records = new Map<string, TLRecord>();
     records.set("page:page", {

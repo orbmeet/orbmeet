@@ -2,15 +2,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   authenticate: vi.fn(),
-  tokenIdFromRaw: vi.fn(() => null),
   enforceAutomationPreAuthRateLimit: vi.fn(),
+  enforceAutomationAuthFailureRateLimit: vi.fn(),
   enforceRateLimit: vi.fn(),
   getOptionalEnv: vi.fn(),
 }));
 
 vi.mock("./bearer-auth", () => ({
   authenticateAutomationRequest: mocks.authenticate,
-  tokenIdFromRaw: mocks.tokenIdFromRaw,
 }));
 
 vi.mock("@/platform/runtime/server-runtime.server", () => ({
@@ -19,6 +18,7 @@ vi.mock("@/platform/runtime/server-runtime.server", () => ({
 
 vi.mock("@/platform/http/rate-limit.server", () => ({
   enforceAutomationPreAuthRateLimit: mocks.enforceAutomationPreAuthRateLimit,
+  enforceAutomationAuthFailureRateLimit: mocks.enforceAutomationAuthFailureRateLimit,
   enforceRateLimit: mocks.enforceRateLimit,
 }));
 
@@ -48,6 +48,9 @@ describe("readAutomationJsonObject", () => {
 describe("handleAutomationApi", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.enforceAutomationPreAuthRateLimit.mockResolvedValue(undefined);
+    mocks.enforceAutomationAuthFailureRateLimit.mockResolvedValue(undefined);
+    mocks.enforceRateLimit.mockResolvedValue(undefined);
     mocks.getOptionalEnv.mockResolvedValue({ ENVIRONMENT: "production" });
     mocks.authenticate.mockResolvedValue({
       tokenId: "pat_valid",
@@ -71,13 +74,31 @@ describe("handleAutomationApi", () => {
     expect(response.status).toBe(500);
     expect(mocks.enforceAutomationPreAuthRateLimit).toHaveBeenCalledWith(
       expect.objectContaining({ ENVIRONMENT: "production" }),
-      null,
     );
     expect(mocks.authenticate).not.toHaveBeenCalled();
+    expect(mocks.enforceAutomationAuthFailureRateLimit).not.toHaveBeenCalled();
     expect(mocks.enforceRateLimit).not.toHaveBeenCalled();
   });
 
-  it("keeps the authenticated token limiter after the pre-authentication limit", async () => {
+  it("charges the auth-failure limiter when bearer authentication fails with 401", async () => {
+    mocks.authenticate.mockRejectedValue(Errors.UNAUTHORIZED());
+
+    const response = await handleAutomationApi(
+      new Request("https://example.test/api/v1/me", {
+        headers: { Authorization: "Bearer orbmeet_pat_bogus." + "a".repeat(64) },
+      }),
+      null,
+      async () => Response.json({ ok: true }),
+    );
+
+    expect(response.status).toBe(401);
+    expect(mocks.enforceAutomationAuthFailureRateLimit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ENVIRONMENT: "production" }),
+    );
+    expect(mocks.enforceRateLimit).not.toHaveBeenCalled();
+  });
+
+  it("keeps the authenticated token limiter after the pre-authentication limit without charging auth-failure", async () => {
     const order: string[] = [];
     mocks.enforceAutomationPreAuthRateLimit.mockImplementation(async () => {
       order.push("ip-limit");
@@ -98,6 +119,7 @@ describe("handleAutomationApi", () => {
 
     expect(response.status).toBe(200);
     expect(order).toEqual(["ip-limit", "authenticate", "token-limit", "user-limit"]);
+    expect(mocks.enforceAutomationAuthFailureRateLimit).not.toHaveBeenCalled();
   });
 
   it("does not disclose infrastructure configuration errors", async () => {

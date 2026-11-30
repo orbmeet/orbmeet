@@ -214,7 +214,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
       .resolves.toEqual([{ id: "whiteboard_source" }]);
   });
 
-  it("refuses to publish references when a source asset was already deleted", async () => {
+  it("copies a board one of whose images is gone for good, referencing only what exists", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/missing.png";
     const snapshot = JSON.stringify({
@@ -235,12 +235,51 @@ describe("Meeting Whiteboard documents: duplicating", () => {
     const r2 = fakeR2();
     rooms(r2).set("whiteboard_source", snapshot);
 
+    // The copy shows the image broken, as the source does; it is not refused.
+    const copy = await duplicateWhiteboard(syncEnv(r2), {
+      whiteboardId: "whiteboard_source",
+      userId: "user_host",
+    });
+    await expect(db.query.whiteboards.findFirst({ where: { id: copy.whiteboardId } })).resolves.toBeDefined();
+    await expect(db.query.whiteboardAssetReferences.findFirst({ where: { r2Key: assetKey } }))
+      .resolves.toBeUndefined();
+  });
+
+  it("asks to try again while an image on the board is still uploading", async () => {
+    const { db, now } = await seedMeeting("ended");
+    const assetKey = "whiteboards/whiteboard_source/assets/uploading.png";
+    const snapshot = JSON.stringify({
+      documents: [{
+        state: { id: "asset:image", typeName: "asset", props: { src: `/api/wb-assets/${assetKey}` } },
+      }],
+    });
+    await seedMeetingWhiteboard(db, {
+      whiteboardId: "whiteboard_source",
+      meetingId: "meeting_1",
+      spaceId: "user_host_space",
+      now,
+    });
+    await db.insert(whiteboardAssets).values({
+      id: "whiteboard_asset_uploading",
+      whiteboardId: "whiteboard_source",
+      spaceId: "user_host_space",
+      r2Key: assetKey,
+      filename: "uploading.png",
+      mimeType: "image/png",
+      size: 10,
+      status: "pending",
+      expiresAt: new Date(now.getTime() + 600_000),
+      createdAt: now,
+    });
+    const r2 = fakeR2();
+    rooms(r2).set("whiteboard_source", snapshot);
+
     await expect(duplicateWhiteboard(syncEnv(r2), {
       whiteboardId: "whiteboard_source",
       userId: "user_host",
-    })).rejects.toThrow("assets changed");
-    await expect(db.query.whiteboardAssetReferences.findFirst({ where: { r2Key: assetKey } }))
-      .resolves.toBeUndefined();
+    })).rejects.toThrow("still uploading");
+    await expect(db.query.whiteboards.findMany({ where: { spaceId: "user_host_space" } }))
+      .resolves.toHaveLength(1);
   });
 
   it("refuses to reference an asset the cleanup queue is deleting", async () => {

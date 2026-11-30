@@ -1,6 +1,6 @@
 import type { Database } from "@orbmeet/db";
-import { whiteboardAssetReferences } from "@orbmeet/db/schema";
-import { eq } from "drizzle-orm";
+import { whiteboardAssetReferences, whiteboardAssets } from "@orbmeet/db/schema";
+import { and, eq, inArray } from "drizzle-orm";
 import type { NodeLatencies } from "@orbmeet/nodes";
 import { mapWithConcurrency } from "@orbmeet/primitives";
 import type { SyncCommandRequest } from "@orbmeet/whiteboard-core/sync-commands";
@@ -9,6 +9,8 @@ import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id"
 import { runSerially } from "@/app/serial/serial";
 import { Errors } from "@/lib/app-errors";
 import { generateId } from "@/lib/ids";
+import { boundedStatements } from "@/platform/database/db-batching";
+import { isLiveSpaceMember } from "@/modules/spaces/server/helpers";
 import { nodeForNewBoard, placeBoard } from "./board-placement.server";
 import type { WhiteboardNode } from "./config.server";
 import {
@@ -116,7 +118,22 @@ export async function copyWhiteboard(
     }
     throw error;
   }
-  const sourceAssetKeys = await filterAuthorizedWhiteboardAssetKeys(db, board.id, assetKeys);
+  const authorizedKeys = await filterAuthorizedWhiteboardAssetKeys(db, board.id, assetKeys);
+  // What the copy can show is what exists. An image the source names whose
+  // object is gone — an upload never finished, a file since deleted — shows
+  // broken on both boards, and holding a reference to it would keep nothing;
+  // requiring it made every copy of the board fail for good. One still
+  // uploading is different: it will exist in a moment, so the copy waits.
+  const presence = await mapWithConcurrency(authorizedKeys, 8, async (r2Key) => ({
+    r2Key,
+    exists: (await env.R2_BUCKET.head(r2Key)) !== null,
+  }));
+  const missingKeys = presence.filter((entry) => !entry.exists).map((entry) => entry.r2Key);
+  if (missingKeys.length > 0 && (await anyAssetStillUploading(db, missingKeys))) {
+    await cleanupFailedWhiteboardCopy(db, env, whiteboardId);
+    throw Errors.CONFLICT("An image on this Whiteboard is still uploading. Try again in a moment.");
+  }
+  const sourceAssetKeys = presence.filter((entry) => entry.exists).map((entry) => entry.r2Key);
   const referenceRows = sourceAssetKeys.flatMap((r2Key) => {
     const identity = extractWhiteboardDocumentAssetIdentity(r2Key);
     if (!identity || identity.whiteboardId === whiteboardId) return [];
@@ -134,9 +151,6 @@ export async function copyWhiteboard(
     (await mapWithConcurrency(sourceAssetKeys, 8, (r2Key) => env.R2_BUCKET.head(r2Key)))
       .every((object) => object !== null);
   try {
-    if (!(await sourceObjectsExist())) {
-      throw Errors.CONFLICT("Whiteboard assets changed while the copy was being prepared");
-    }
     // The copy displays the foreign assets these rows authorize, and a source
     // board's purge keeps exactly what they reference: the board and its
     // references commit together or not at all. A reference to an object the
@@ -169,6 +183,16 @@ export async function copyWhiteboard(
   return { whiteboardId, title };
 }
 
+/** Whether any of these keys belongs to an upload that has not finished yet. */
+async function anyAssetStillUploading(db: Database, r2Keys: readonly string[]): Promise<boolean> {
+  const lookups = boundedStatements(r2Keys, (keys) =>
+    db.select({ id: whiteboardAssets.id })
+      .from(whiteboardAssets)
+      .where(and(inArray(whiteboardAssets.r2Key, keys), eq(whiteboardAssets.status, "pending")))
+      .limit(1));
+  return (await Promise.all(lookups)).some((rows) => rows.length > 0);
+}
+
 /**
  * Presents a Whiteboard in an open Meeting. Space boundaries are ownership
  * boundaries: a source from another Space is copied into the Meeting's Space,
@@ -189,11 +213,9 @@ export async function presentWhiteboardInMeeting(
     columns: { id: true, spaceId: true, title: true },
   });
   if (!meeting || !source) throw Errors.NOT_FOUND("Whiteboard");
-  const canPresent = await db.query.spaceMembers.findFirst({
-    where: { spaceId: source.spaceId, userId: input.presentedByUserId },
-    columns: { id: true },
-  });
-  if (!canPresent) throw Errors.NOT_FOUND("Whiteboard");
+  if (!(await isLiveSpaceMember(db, source.spaceId, input.presentedByUserId))) {
+    throw Errors.NOT_FOUND("Whiteboard");
+  }
 
   let copiedWhiteboardId: string | null = null;
   try {

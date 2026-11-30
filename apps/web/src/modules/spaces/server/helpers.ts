@@ -298,6 +298,19 @@ export function retainsSpaceViewerSql(spaceId: string | AnyColumn, userId: strin
 }
 
 /**
+ * Whether `userId` is a direct member of `spaceId` and the Space is live: the
+ * read-time form of `retainsSpaceViewerSql`. A deleted Space keeps its member
+ * rows until its purge finishes, so a bare membership lookup still says yes
+ * for days after the Space was closed to everyone.
+ */
+export async function isLiveSpaceMember(db: Database, spaceId: string, userId: string): Promise<boolean> {
+  const row = await db.get<{ member: number }>(
+    sql`SELECT ${retainsSpaceViewerSql(spaceId, userId)} AS member`,
+  );
+  return row?.member === 1;
+}
+
+/**
  * The one SQL definition of "manages this Space": an admin of a live Space.
  * Its owner holds an admin membership, so this covers them too.
  *

@@ -106,6 +106,15 @@ function createFakeEditor(pages: WhiteboardPage[]) {
     },
     getCurrentPageShapes: () => [...shapes.values()],
     getCurrentPageShapesSorted: () => [...shapes.values()],
+    getShapeAndDescendantIds: (ids: Iterable<unknown>) => {
+      const found = new Set<string>();
+      const visit = (id: string) => {
+        found.add(id);
+        for (const child of shapes.values()) if (String(child.parentId) === id) visit(String(child.id));
+      };
+      for (const id of ids) visit(String(id));
+      return found;
+    },
     toImage,
   } as unknown as Editor;
 
@@ -287,6 +296,25 @@ describe("useWhiteboardPageThumbnails", () => {
     await settle();
 
     expect(renderedPages(toImage).slice(before)).toContain("shape:page-4");
+  });
+
+  it("re-renders the page a shape was deleted from inside a group", async () => {
+    const pages = makePages(4);
+    const { editor, emit, shapes, toImage } = createFakeEditor(pages);
+    const shapeOn = (id: string, type: string, parentId: string) => ({
+      id: id as TLShapeId, type, x: 0, y: pages[2].y, rotation: 0, index: "a1", parentId, props: {},
+    });
+    shapes.set("shape:group", shapeOn("shape:group", "group", "shape:page-3"));
+    shapes.set("shape:child", shapeOn("shape:child", "draw", "shape:group"));
+    render(<Probe editor={editor} pages={pages} currentPage={1} />);
+    await settle();
+    const before = toImage.mock.calls.length;
+
+    shapes.delete("shape:child");
+    emit({ removed: { "shape:child": { typeName: "shape", id: "shape:child", parentId: "shape:group" } } });
+    await settle();
+
+    expect(renderedPages(toImage).slice(before)).toContain("shape:page-3");
   });
 
   it("re-renders the page a shape was moved off as well as the page it went to", async () => {

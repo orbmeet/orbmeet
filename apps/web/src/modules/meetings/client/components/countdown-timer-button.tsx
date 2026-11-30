@@ -151,13 +151,13 @@ export function CountdownTimerPanel({
           Start
         </button>
       </div>
-      {countdown.active && (
+      {(countdown.active || countdown.done) && (
         <button
           type="button"
           onClick={stop}
           {...stylex.props(pressable.base, motion.tint, styles.stop)}
         >
-          Stop countdown
+          {countdown.done ? "Dismiss countdown" : "Stop countdown"}
         </button>
       )}</>}
     </div>

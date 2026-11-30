@@ -22,7 +22,7 @@ import { RoomLinkSettings } from "@/modules/meetings/client/components/links/roo
 import { MeetingBoardPreview } from "@/modules/meetings/client/components/meeting-board-preview";
 import { formatMeetingDate, formatMeetingLength, meetingDisplayTitle } from "@/modules/meetings/client/components/meeting-format";
 import { MeetingOutputActions } from "@/modules/meetings/client/components/meeting-output-actions";
-import { isShortCall, MeetingRow, type MeetingRowData } from "@/modules/meetings/client/components/meeting-row";
+import { MeetingRow, type MeetingRowData } from "@/modules/meetings/client/components/meeting-row";
 import { JustEnded, Upcoming } from "@/pages/home/home-highlights";
 import { enter } from "@orbmeet/ui/styles/animations";
 import { focus, motion, pressable, touch } from "@orbmeet/ui/styles/atoms";
@@ -384,8 +384,7 @@ function Recent({ viewerName }: { viewerName: string }) {
   // Must never hold up starting or joining, so it does not suspend.
   const query = useInfiniteQuery(homeRecentMeetingsQueryOptions());
   const meetings: MeetingRowData[] = (query.data?.pages[0]?.meetings ?? [])
-    .map((meeting) => ({ ...meeting, hasWhiteboard: meeting.hasWhiteboardState || meeting.hasWhiteboardPdf }))
-    .filter((meeting) => !isShortCall(meeting));
+    .map((meeting) => ({ ...meeting, hasWhiteboard: meeting.hasWhiteboardState || meeting.hasWhiteboardPdf }));
   const [latest, ...rest] = meetings;
   const earlier = rest.slice(0, EARLIER_LIMIT);
 

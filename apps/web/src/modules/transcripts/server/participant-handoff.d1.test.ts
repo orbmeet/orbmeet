@@ -214,7 +214,7 @@ describe("participant handoff summary", () => {
 
   const read = () => getParticipantHandoffSummaryImpl({
     data: { meetingId: "meeting_1", admissionId: "admission_unused" },
-    context: { env, db, user: { id: "host" }, clientIP: "127.0.0.1" },
+    context: { env, db, user: { id: "host" }, clientIP: "127.0.0.1", clientNetwork: "127.0.0.1" },
   } as never);
 
   it.each(["settled", "failed"] as const)(

@@ -7,6 +7,7 @@ import {
   idSchema,
   MAX_ID_LENGTH,
   meetingTitleSchema,
+  SORTABLE_ID_BODY_PATTERN,
   timeZoneHintSchema,
   timeZoneSchema,
 } from "./fields";
@@ -46,6 +47,24 @@ describe("idSchema", () => {
     expect(v.is(idSchema, "whiteboard_edit_grant_01jb2r7m4vq8x9k3n5p6t2w8zc")).toBe(true);
     expect(v.is(idSchema, "")).toBe(false);
     expect(v.is(idSchema, "x".repeat(MAX_ID_LENGTH + 1))).toBe(false);
+  });
+});
+
+describe("SORTABLE_ID_BODY_PATTERN", () => {
+  const body = new RegExp(`^${SORTABLE_ID_BODY_PATTERN}$`);
+
+  it("matches 26 lowercase Crockford Base32 characters", () => {
+    expect(body.test("0123456789abcdefghjkmnpqrs")).toBe(true);
+    expect(body.test("tvwxyz0123456789abcdefghjk")).toBe(true);
+  });
+
+  it("rejects the letters Crockford leaves out, uppercase, and other lengths", () => {
+    for (const letter of ["i", "l", "o", "u"]) {
+      expect(body.test(`${letter}123456789abcdefghjkmnpqrs`)).toBe(false);
+    }
+    expect(body.test("0123456789ABCDEFGHJKMNPQRS")).toBe(false);
+    expect(body.test("0123456789abcdefghjkmnpqr")).toBe(false);
+    expect(body.test("0123456789abcdefghjkmnpqrst")).toBe(false);
   });
 });
 

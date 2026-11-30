@@ -35,14 +35,23 @@ export const searchAutomationTargetsSchema = v.object({
   limit: pageLimitSchema(10, 20),
 });
 
+/**
+ * A time zone is what a calendar date is read in, and nothing else: it is
+ * required with a date and optional otherwise, so a title alone selects from
+ * any machine, whether or not its own zone has a name.
+ */
+const hasTimeZoneForDate = (selector: { date?: string; timeZone?: string }) => !selector.date || Boolean(selector.timeZone);
+const TIME_ZONE_WITH_DATE = "A time zone is required with a date";
+
 export const automationScheduleSelectorSchema = v.pipe(
   v.object({
     date: v.optional(calendarDateSchema),
-    timeZone: timeZoneSchema,
+    timeZone: v.optional(timeZoneSchema),
     title: v.optional(searchTextSchema),
     space: v.optional(searchTextSchema),
     participant: v.optional(searchTextSchema),
   }),
+  v.forward(v.partialCheck([["date"], ["timeZone"]], hasTimeZoneForDate, TIME_ZONE_WITH_DATE), ["timeZone"]),
   v.partialCheck(
     [["date"], ["title"], ["space"], ["participant"]],
     (selector) => Boolean(selector.date || selector.title || selector.space || selector.participant),
@@ -78,14 +87,7 @@ export const automationMeetingLookupSchema = v.pipe(
     })),
     transcriptLimit: pageLimitSchema(MAX_AUTOMATION_TRANSCRIPT_LIMIT, MAX_AUTOMATION_TRANSCRIPT_LIMIT),
   }),
-  v.forward(
-    v.partialCheck(
-      [["meetingId"], ["timeZone"]],
-      (lookup) => Boolean(lookup.meetingId || lookup.timeZone),
-      "A time zone is required for Meeting selectors",
-    ),
-    ["timeZone"],
-  ),
+  v.forward(v.partialCheck([["date"], ["timeZone"]], hasTimeZoneForDate, TIME_ZONE_WITH_DATE), ["timeZone"]),
   v.partialCheck(
     [["meetingId"], ["date"], ["title"], ["space"], ["participant"]],
     (lookup) => Boolean(lookup.meetingId || lookup.date || lookup.title || lookup.space || lookup.participant),

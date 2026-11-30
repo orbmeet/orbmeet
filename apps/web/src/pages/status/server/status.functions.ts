@@ -6,7 +6,7 @@ import {
   type ServiceUptime,
   type StatusMonitorConfig,
 } from "@/pages/status/server/uptimerobot";
-import { getClientIP } from "@/platform/http/client-ip.server";
+import { getClientNetwork } from "@/platform/http/client-ip.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { whiteboardNodes } from "@/modules/whiteboards/server/config.server";
 
@@ -80,7 +80,7 @@ export const getUptimeStatus = createServerFn({ method: "GET" }).handler(async (
 
   try {
     const env = await getEnv();
-    await enforceRateLimit(env, `status:uptime:${getClientIP()}`);
+    await enforceRateLimit(env, `status:uptime:${getClientNetwork()}`);
 
     const fresh = await fetchFresh();
     if (fresh === null) {

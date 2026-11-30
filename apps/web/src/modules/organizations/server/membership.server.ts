@@ -29,6 +29,7 @@ import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { loadOrganizationPlan, organizationHasOpenSeatSql } from "@/modules/billing/server/entitlements.server";
 import {
+  releaseReservedOrganizationSeat,
   reserveOrganizationSeat,
   SeatChangeRefusedError,
   syncOrganizationSeats,
@@ -232,13 +233,19 @@ export async function addOrganizationMember(
   });
   if (!target || target.deletionStartedAt) return { success: true as const };
 
+  let reservation;
   try {
-    await reserveOrganizationSeat(db, env, organizationId);
+    reservation = await reserveOrganizationSeat(db, env, organizationId);
   } catch (error) {
     if (error instanceof SeatChangeRefusedError) throw Errors.CONFLICT(seatRefusalMessage(error));
     throw error;
   }
 
+  // The seat is paid for before the member is written, since the insert is
+  // fenced on an open seat. An insert that fails outright (D1 unavailable)
+  // keeps it: the caller's retry finds it bought and buys no other. One the
+  // fence refuses — the actor lost authority, the account started its
+  // deletion — will not be retried into success, so its seat is given back.
   const added = await insertOrganizationMemberByEmail(db, {
     organizationId,
     normalizedEmail,
@@ -248,6 +255,10 @@ export async function addOrganizationMember(
     actorUserId,
   });
   if (!added) {
+    await releaseReservedOrganizationSeat(db, env, organizationId, reservation).catch((error: unknown) => {
+      // The daily seat reconciliation brings seats back to the members.
+      logError("[organizations] Could not give back an unused seat", { organizationId }, error);
+    });
     await assertOrganizationRole(
       db,
       organizationId,

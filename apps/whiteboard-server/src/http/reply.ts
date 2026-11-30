@@ -13,6 +13,13 @@ export interface Reply {
   /** Sent as `text/plain`. */
   text?: string;
   headers?: Record<string, string>;
+  /**
+   * Called when the client was gone before the reply reached it. A request
+   * that started work the client can only control through what this reply
+   * says (an id to poll or cancel by) undoes that work here: the client that
+   * gave up can never ask for it to stop.
+   */
+  onUndelivered?: () => void;
 }
 
 export const Reply = {
@@ -54,6 +61,17 @@ function serialize(reply: Reply): { body: string | undefined; headers: Record<st
 }
 
 export function sendReply(req: IncomingMessage, res: ServerResponse, reply: Reply): void {
+  // The client left while the request was handled: there is no one to answer.
+  if (res.destroyed) {
+    reply.onUndelivered?.();
+    return;
+  }
+  if (reply.onUndelivered) {
+    const undelivered = reply.onUndelivered;
+    res.once("close", () => {
+      if (!res.writableFinished) undelivered();
+    });
+  }
   const { body, headers } = serialize(reply);
   // A refusal sent before the body was read (too large, too slow) leaves the
   // rest of it on the wire. Closing is cheaper than reading it to reuse the

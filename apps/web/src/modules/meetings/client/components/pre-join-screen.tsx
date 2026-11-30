@@ -615,9 +615,8 @@ export function PreJoinScreen({
   // camera preview deliberately stays open after Join: this screen stays
   // mounted while the participant waits to be admitted, and unmounting it is
   // what hands the camera to the room.
+  const allowMedia = (typeof window === "undefined" || window.isSecureContext) && !!navigator.mediaDevices;
   function buildSubmission(): PreJoinSubmission | null {
-    const isSecureContext = typeof window === "undefined" || window.isSecureContext;
-    const allowMedia = isSecureContext && !!navigator.mediaDevices;
     const videoDecision = resolvePreJoinMediaEnabled({
       isLoadingDevices: devices.isLoadingDevices,
       desiredEnabled: allowMedia && devices.videoEnabled,
@@ -650,12 +649,52 @@ export function PreJoinScreen({
 
   // Admission publishes what the lobby shows when it happens, so every change
   // made while waiting replaces the settings captured by Join.
-  const waitingSubmission = waitingForHost ? buildSubmission() : null;
-  const waitingSubmissionKey = waitingSubmission ? JSON.stringify(waitingSubmission) : null;
+  const waitingVideoDecision = waitingForHost
+    ? resolvePreJoinMediaEnabled({
+        isLoadingDevices: devices.isLoadingDevices,
+        desiredEnabled: allowMedia && devices.videoEnabled,
+        available: devices.videoAvailable,
+      })
+    : null;
+  const waitingAudioDecision = waitingForHost
+    ? resolvePreJoinMediaEnabled({
+        isLoadingDevices: devices.isLoadingDevices,
+        desiredEnabled: allowMedia && devices.audioEnabled,
+        available: devices.audioAvailable,
+      })
+    : null;
+  const waitingDisplayName = (user ? user.name : displayName.trim()) || undefined;
+  const waitingSubmission = React.useMemo<PreJoinSubmission | null>(() => {
+    if (!waitingForHost || waitingVideoDecision === null || waitingAudioDecision === null) {
+      return null;
+    }
+    return {
+      videoDeviceId: devices.effectiveVideoDeviceId,
+      audioDeviceId: devices.effectiveAudioDeviceId,
+      audioOutputDeviceId: devices.selectedAudioOutputDevice,
+      videoEnabled: waitingVideoDecision,
+      audioEnabled: waitingAudioDecision,
+      displayName: waitingDisplayName,
+      captionLanguage,
+      bgMode: devices.bgMode,
+      bgImagePath: devices.bgImagePath,
+    };
+  }, [
+    waitingForHost,
+    waitingVideoDecision,
+    waitingAudioDecision,
+    devices.effectiveVideoDeviceId,
+    devices.effectiveAudioDeviceId,
+    devices.selectedAudioOutputDevice,
+    waitingDisplayName,
+    captionLanguage,
+    devices.bgMode,
+    devices.bgImagePath,
+  ]);
   React.useEffect(() => {
-    if (waitingSubmissionKey === null) return;
-    onWaitingSettingsChange?.(JSON.parse(waitingSubmissionKey) as PreJoinSubmission);
-  }, [onWaitingSettingsChange, waitingSubmissionKey]);
+    if (waitingSubmission === null) return;
+    onWaitingSettingsChange?.(waitingSubmission);
+  }, [onWaitingSettingsChange, waitingSubmission]);
 
   const cameraBlockedReason = getToggleBlockedReason("camera", devices.cameraStatus);
   const microphoneBlockedReason = getToggleBlockedReason("microphone", devices.microphoneStatus);

@@ -34,6 +34,8 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
   auth_failed: "Authentication failed. Please try again.",
   account_link_required:
     "An account already exists for this email. Sign in with your existing method, then link Google from account settings.",
+  email_signup_required:
+    "Google doesn't host this email address, so create your account with an email code first. You can then link Google from account settings.",
 };
 
 /**

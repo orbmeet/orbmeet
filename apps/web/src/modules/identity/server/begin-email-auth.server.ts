@@ -6,7 +6,7 @@ import { normalizeEmail } from "@/modules/identity/contract/auth/email-normaliza
 import { Errors } from "@/lib/app-errors";
 import { isEmailConfigured } from "@/platform/email/delivery";
 import { getEnv } from "@/platform/runtime/server-runtime.server";
-import { getClientIP } from "@/platform/http/client-ip.server";
+import { getClientNetwork } from "@/platform/http/client-ip.server";
 import { enforceIpRateLimit, enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { checkDisposableEmail } from "./disposable-email";
 import { createEmailAuthFlow } from "./email-flow";
@@ -36,7 +36,7 @@ export async function beginEmailAuthentication(
   const data = parseInput(beginEmailAuthSchema, input);
   const normalized = normalizeEmail(data.email);
   await enforceIpRateLimit(env, "login");
-  await enforceRateLimit(env, `login:${normalized}:${getClientIP()}`, true);
+  await enforceRateLimit(env, `login:${normalized}:${getClientNetwork()}`, true);
   if (!isEmailConfigured(env.EMAIL)) {
     throw Errors.CONFIG_ERROR("Email authentication is not configured");
   }

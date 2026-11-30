@@ -503,13 +503,19 @@ async function warmUploadedImage(
     const image = new Image();
     image.src = url;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     await Promise.race([
       image.decode(),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, IMAGE_WARM_TIMEOUT_MS);
-        signal?.addEventListener("abort", () => resolve(), { once: true });
+        onAbort = () => resolve();
+        signal?.addEventListener("abort", onAbort, { once: true });
       }),
-    ]).finally(() => clearTimeout(timer));
+    ]).finally(() => {
+      clearTimeout(timer);
+      // A signal shared by many imports outlives each of them.
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    });
   } catch {
     // Placing the image matters more than placing it pre-loaded.
   }

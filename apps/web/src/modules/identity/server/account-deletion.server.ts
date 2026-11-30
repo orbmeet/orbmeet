@@ -133,13 +133,16 @@ export async function cleanupAccountR2Objects(
     for (const artifact of await lookup) artifactKeys.add(artifact.r2Key);
   }
 
-  const pendingWhiteboardAssets = await db
-    .select({ id: whiteboardAssets.id, r2Key: whiteboardAssets.r2Key })
-    .from(whiteboardAssets)
-    .where(and(
-      eq(whiteboardAssets.uploadedByUserId, userId),
-      eq(whiteboardAssets.status, "pending"),
-    ));
+  const pendingWhiteboardAssets = personalSpaceId
+    ? await db
+      .select({ id: whiteboardAssets.id, r2Key: whiteboardAssets.r2Key })
+      .from(whiteboardAssets)
+      .where(and(
+        eq(whiteboardAssets.uploadedByUserId, userId),
+        eq(whiteboardAssets.spaceId, personalSpaceId),
+        eq(whiteboardAssets.status, "pending"),
+      ))
+    : [];
   for (const asset of pendingWhiteboardAssets) artifactKeys.add(asset.r2Key);
 
   // Each prefix normally costs one list plus one batch delete. Size the shared
@@ -165,7 +168,10 @@ export async function cleanupAccountR2Objects(
     }
   }
   for (const deletion of boundedStatements(pendingWhiteboardAssets.map((asset) => asset.id), (ids) =>
-    db.delete(whiteboardAssets).where(inArray(whiteboardAssets.id, ids)))) {
+    db.delete(whiteboardAssets).where(and(
+      inArray(whiteboardAssets.id, ids),
+      eq(whiteboardAssets.status, "pending"),
+    )))) {
     await withD1Retry(() => deletion, { idempotent: true });
   }
 

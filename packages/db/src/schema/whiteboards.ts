@@ -99,6 +99,7 @@ export const whiteboards = sqliteTable(
     ),
     check("whiteboards_archived_after_created_check", sql`${table.archivedAt} IS NULL OR ${table.archivedAt} >= ${table.createdAt}`),
     check("whiteboards_updated_after_created_check", sql`${table.updatedAt} >= ${table.createdAt}`),
+    check("whiteboards_sync_generation_nonnegative_check", sql`${table.syncGeneration} >= 0`),
   ],
 );
 

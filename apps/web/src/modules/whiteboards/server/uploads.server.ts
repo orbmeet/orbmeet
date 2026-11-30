@@ -11,7 +11,7 @@ import { getGuestCookieSecret } from "@/modules/meetings/server/access/guest-coo
 import { verifyGuestAdmissionBySecret } from "@/modules/meetings/server/access/guest-admission";
 import { requireAuth } from "@/modules/identity/server/session";
 import { getEnv } from "@/platform/runtime/server-runtime.server";
-import { getClientIP } from "@/platform/http/client-ip.server";
+import { getClientNetwork } from "@/platform/http/client-ip.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { stagingKey } from "@/platform/storage/r2-keys";
 import { promoteImmutableUpload } from "@/modules/assets/server/immutable-upload";
@@ -138,7 +138,7 @@ export async function getWhiteboardUploadUrlImpl({
     if (!access.canEditWhiteboard) throw Errors.FORBIDDEN("Whiteboard edit access is required");
     uploader = { uploadedByUserId: null, guestAdmissionId: access.admissionId };
 
-    await enforceRateLimit(env, `upload:ip:${getClientIP()}`);
+    await enforceRateLimit(env, `upload:ip:${getClientNetwork()}`);
     await enforceRateLimit(env, `upload:guest:${access.admissionId}`);
   }
 
@@ -279,9 +279,8 @@ export async function finalizeWhiteboardUploadImpl({
       spaceId: standaloneDocument.spaceId,
     };
   }
-  reservationPrincipal = storagePrincipalKey(
-    (await loadSpaceEntitlement(db, document.spaceId)).billingPrincipal,
-  );
+  const entitlement = await loadSpaceEntitlement(db, document.spaceId);
+  reservationPrincipal = storagePrincipalKey(entitlement.billingPrincipal);
 
   if (!data.meetingId) {
     const user = await requireAuth();
@@ -399,6 +398,29 @@ export async function finalizeWhiteboardUploadImpl({
         expectedSize: asset.size,
         maxSize: MAX_WHITEBOARD_FILE_SIZE,
         headerValidation: whiteboardImageHeaderValidation(asset.mimeType),
+        // The reservation taken when the upload was granted lapses after its
+        // TTL, and other uploads may have spent that room since. Refresh it
+        // against the bytes actually uploaded before they become permanent,
+        // as Space and handout PDFs do; the commit below releases it in the
+        // same batch that counts the asset as stored.
+        beforePromote: async (inspected) => {
+          try {
+            await reserveUploadBytes(db, {
+              id: asset.id,
+              principal: entitlement.billingPrincipal,
+              scope: `whiteboard:${data.whiteboardId}`,
+              bytes: inspected.size,
+              limitBytes: entitlement.limits.maxStorageBytes,
+            });
+          } catch (error) {
+            if (error instanceof Error && error.message === "upload_quota_exceeded") {
+              throw Errors.PLAN_LIMIT_REACHED(
+                asset.guestAdmissionId ? "Guest whiteboard upload quota exceeded" : "Storage quota exceeded",
+              );
+            }
+            throw error;
+          }
+        },
       });
     }
     if (!object || object.size !== asset.size)

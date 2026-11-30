@@ -2,7 +2,8 @@ import "@tanstack/react-start/server-only";
 
 import type { Database } from "@orbmeet/db";
 import { meetingLinks, meetings, spaces, users } from "@orbmeet/db/schema";
-import { and, asc, eq, inArray, isNotNull, isNull, lte } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte } from "drizzle-orm";
+import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { withD1Retry } from "@/platform/database/db-utils";
 import { logError, logInfo } from "@/lib/logger";
@@ -23,6 +24,7 @@ import { startJob, type Job, type JobStep } from "@/platform/jobs/jobs";
  */
 const STRANDED_DELETION_GRACE_MS = 60 * 60_000;
 const STRANDED_DELETION_BATCH_LIMIT = 10;
+const STRANDED_DELETION_CURSOR_JOB = "resume-stranded-account-deletions";
 
 
 type AccountDeletion = Extract<Job, { kind: "deleteAccount" }>;
@@ -197,12 +199,20 @@ export async function resumeStrandedAccountDeletions(
   now = new Date(),
 ): Promise<number> {
   const graceCutoff = new Date(now.getTime() - STRANDED_DELETION_GRACE_MS);
-  const stranded = await db
-    .select({ id: users.id, deletionStartedAt: users.deletionStartedAt })
-    .from(users)
-    .where(and(isNotNull(users.deletionStartedAt), lte(users.deletionStartedAt, graceCutoff)))
-    .orderBy(asc(users.deletionStartedAt))
-    .limit(STRANDED_DELETION_BATCH_LIMIT);
+  // Each run continues where the last stopped (see `readRotatingBatch`): a
+  // deletion still running, or failing every time, stays in the set and must
+  // not keep a newer stranded one from ever being restarted.
+  const stranded = await readRotatingBatch(db, STRANDED_DELETION_CURSOR_JOB, STRANDED_DELETION_BATCH_LIMIT, (afterId, limit) =>
+    db
+      .select({ id: users.id, deletionStartedAt: users.deletionStartedAt })
+      .from(users)
+      .where(and(
+        isNotNull(users.deletionStartedAt),
+        lte(users.deletionStartedAt, graceCutoff),
+        afterId === null ? undefined : gt(users.id, afterId),
+      ))
+      .orderBy(asc(users.id))
+      .limit(limit));
 
   await settleAllOrThrow(
     "Could not resume stranded account deletions",

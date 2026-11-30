@@ -1,6 +1,7 @@
 import { Errors } from "@/lib/app-errors";
 import type { MeetingRole } from "@/modules/meetings/contract/constants";
 import {
+  AUTHORITY_MEMORY,
   BARRED_MEMORY,
   roleOf,
   type Admission,
@@ -86,6 +87,7 @@ export function applyAuthority(
   readAt: number,
   now: number,
 ): void {
+  rememberAuthority(state, userId, spaceRole, readAt);
   const revoked = state.meta.spaceKind === "shared" && spaceRole === "visitor";
   for (const admission of Object.values(state.admissions)) {
     if (admission.userId !== userId || admission.spaceRoleAt > readAt) continue;
@@ -101,6 +103,47 @@ export function applyAuthority(
       touch(admission, now);
     }
   }
+}
+
+/**
+ * The newest authority read applied for `userId`, kept whether or not they
+ * have an admission yet (see `MeetingState.authorityReads`).
+ */
+function rememberAuthority(
+  state: MeetingState,
+  userId: string,
+  spaceRole: Admission["spaceRole"],
+  readAt: number,
+): void {
+  const known = state.authorityReads[userId];
+  // As on admissions, only a change is stamped: a read that finds the role as
+  // it was keeps nothing, so a request that changes nothing writes nothing.
+  if (known && (known.readAt >= readAt || known.spaceRole === spaceRole)) return;
+  state.authorityReads[userId] = { spaceRole, readAt };
+  const entries = Object.entries(state.authorityReads);
+  if (entries.length <= AUTHORITY_MEMORY) return;
+  // Users this meeting admitted are kept: their admissions are ordered against
+  // these reads. Of the rest, the stalest are forgotten first.
+  const admitted = new Set(Object.values(state.admissions).map((admission) => admission.userId));
+  const forgettable = entries
+    .filter(([id]) => !admitted.has(id))
+    .sort(([, a], [, b]) => a.readAt - b.readAt);
+  for (const [id] of forgettable.slice(0, entries.length - AUTHORITY_MEMORY)) {
+    delete state.authorityReads[id];
+  }
+}
+
+/**
+ * The Space role to act on for `userId`: `read`, unless this meeting has
+ * already applied a newer read for them.
+ */
+export function newestAuthority(
+  state: MeetingState,
+  userId: string,
+  read: { spaceRole: Admission["spaceRole"]; readAt: number },
+): { spaceRole: Admission["spaceRole"]; readAt: number } {
+  const known = state.authorityReads[userId];
+  return known && known.readAt > read.readAt ? known : read;
 }
 
 export function revokeUser(state: MeetingState, userId: string, reason: string, now: number): void {

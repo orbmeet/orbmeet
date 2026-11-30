@@ -52,7 +52,8 @@ export function projectMeetingChanges(
   }
   statements.push(...surfaceChanges(db, before, after, now));
   for (const admission of Object.values(after.admissions)) {
-    if (!sameJson(before?.admissions[admission.id], admission)) {
+    const previous = before?.admissions[admission.id];
+    if (!previous || !sameJson(admissionRowOf(previous), admissionRowOf(admission))) {
       statements.push(admissionUpsert(db, after.meta.meetingId, admission));
     }
   }
@@ -77,6 +78,22 @@ function meetingRowOf(state: MeetingState) {
     egress.mode,
     egress.egressId,
     egress.revision,
+  ];
+}
+
+/** An admission row's columns this projection owns. */
+function admissionRowOf(admission: Admission) {
+  return [
+    admission.userId,
+    admission.guestSecretHash,
+    admission.displayName,
+    admission.status,
+    admission.decisionReason,
+    admission.decidedByUserId,
+    admission.decidedAt,
+    admission.screenShare === "granted",
+    admission.boardEdit,
+    admission.moderator,
   ];
 }
 

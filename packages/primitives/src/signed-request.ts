@@ -13,6 +13,7 @@
  */
 
 import { hmacSha256Hex, sha256Hex } from "./crypto.ts";
+import { timingSafeEqual } from "./timing-safe-equal.ts";
 
 export const SIGNATURE_HEADER = "X-Orbmeet-Signature";
 
@@ -122,24 +123,28 @@ export async function postSignedJson(
   url: string | URL,
   body: unknown,
   keyring: Keyring,
-  { timeoutMs, headers = {}, redirect, fetch: send = fetch }: PostSignedJsonOptions,
+  { timeoutMs, headers = {}, redirect = "error", fetch: send = fetch }: PostSignedJsonOptions,
 ): Promise<Response> {
   const target = typeof url === "string" ? new URL(url) : url;
   const text = JSON.stringify(body);
+  const requestHeaders: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (lower === "content-type" || lower === SIGNATURE_HEADER) continue;
+    requestHeaders[name] = value;
+  }
+  requestHeaders["Content-Type"] = "application/json";
+  requestHeaders[SIGNATURE_HEADER] = await signRequest({
+    method: "POST",
+    target: signatureTarget(target),
+    body: text,
+    keyring,
+  });
   return send(target.toString(), {
     method: "POST",
-    headers: {
-      ...headers,
-      "Content-Type": "application/json",
-      [SIGNATURE_HEADER]: await signRequest({
-        method: "POST",
-        target: signatureTarget(target),
-        body: text,
-        keyring,
-      }),
-    },
+    headers: requestHeaders,
     body: text,
-    ...(redirect ? { redirect } : {}),
+    redirect,
     signal: AbortSignal.timeout(timeoutMs),
   });
 }
@@ -177,9 +182,5 @@ export async function verifySignedRequest(input: VerifyRequestInput): Promise<Si
     secret,
     canonicalString(input.method, input.target, timestamp, await sha256Hex(input.body)),
   );
-  let difference = 0;
-  for (let index = 0; index < expected.length; index++) {
-    difference |= expected.charCodeAt(index) ^ supplied.charCodeAt(index);
-  }
-  return difference === 0 ? { ok: true, keyId } : { ok: false, reason: "invalid" };
+  return (await timingSafeEqual(expected, supplied)) ? { ok: true, keyId } : { ok: false, reason: "invalid" };
 }

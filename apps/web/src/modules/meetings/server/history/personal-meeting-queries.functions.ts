@@ -17,6 +17,12 @@ const getMyMeetingsSchema = v.object({
   since: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
   /** Only meetings that started before this instant, in epoch milliseconds. */
   until: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
+  /**
+   * Leave out ended meetings shorter than this many seconds. Applied in the
+   * query, before the page is cut, so a page of short calls is never an empty
+   * page with nothing after it.
+   */
+  minDurationSeconds: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1))),
   /** Only meetings this person was let into, by the name they joined with. */
   person: v.optional(v.pipe(v.string(), v.trim(), v.nonEmpty(), v.maxLength(200))),
   cursor: v.optional(v.string()),

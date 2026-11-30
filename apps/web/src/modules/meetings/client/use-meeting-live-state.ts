@@ -38,12 +38,12 @@ export function useMeetingRoomState(
       setState(null);
       return;
     }
+    setState(parseMeetingRoomState(room.metadata));
     const update = (metadata: string | undefined) => {
       const next = parseMeetingRoomState(metadata);
       if (!next) return;
       setState((current) => (current && current.version >= next.version ? current : next));
     };
-    update(room.metadata);
     room.on(RoomEvent.RoomMetadataChanged, update);
     return () => {
       room.off(RoomEvent.RoomMetadataChanged, update);

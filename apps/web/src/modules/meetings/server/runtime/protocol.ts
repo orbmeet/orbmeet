@@ -20,7 +20,18 @@ import type { WhiteboardGrantPrincipal } from "@orbmeet/whiteboard-core/whiteboa
  * core sees the request.
  */
 export type Subject =
-  | { kind: "user"; userId: string; spaceRole: SpaceRole }
+  | {
+      kind: "user";
+      userId: string;
+      spaceRole: SpaceRole;
+      /**
+       * When `spaceRole` was read, on the room's clock. An admission this
+       * request creates is stamped with it, so a change read later — and
+       * applied after — is not mistaken for an older one. Absent, the request
+       * commits with a role read in the same commit.
+       */
+      spaceRoleReadAt?: number;
+    }
   | { kind: "guest"; admissionId: string | null; verified: boolean }
   | { kind: "system" };
 

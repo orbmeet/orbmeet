@@ -662,6 +662,31 @@ spaceKind: "shared" as const,
     expect(week.meetings.map((meeting) => meeting.id)).toEqual(["meeting_1"]);
   });
 
+  it("leaves short calls out before the page is cut, so a page of them hides nothing after it", async () => {
+    const db = await createTestDb();
+    await insertUser(db, "owner");
+    await insertEndedMeeting(db, "meeting_1", "owner");
+    await insertEndedMeeting(db, "meeting_2", "owner");
+    const long = new Date("2026-09-15T10:00:00Z");
+    const short = new Date("2026-09-16T10:00:00Z");
+    await db.update(meetings)
+      .set({ startedAt: long, endedAt: new Date(long.getTime() + 45 * 60_000) })
+      .where(eq(meetings.id, "meeting_1"));
+    // The newest is a 30-second mic check.
+    await db.update(meetings)
+      .set({ startedAt: short, endedAt: new Date(short.getTime() + 30_000) })
+      .where(eq(meetings.id, "meeting_2"));
+
+    const page = await selectMyMeetings(db, { id: "owner" }, {
+      status: "ended",
+      scope: "all",
+      minDurationSeconds: 5 * 60,
+      limit: 1,
+    });
+
+    expect(page.meetings.map((meeting) => meeting.id)).toEqual(["meeting_1"]);
+  });
+
   it("filters by Whiteboard use even when no PDF was generated", async () => {
     const db = await createTestDb();
     await insertUser(db, "owner");

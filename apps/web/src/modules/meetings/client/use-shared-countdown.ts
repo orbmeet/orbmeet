@@ -42,9 +42,19 @@ export function useSharedCountdown({
   const roomState = useMeetingRoomState(room, providedRoomState);
   const endsAtMs = roomState?.countdown.endsAt ?? null;
   const offsetMs = meetingClock.serverClockOffsetMs;
-  const now = useNow(500, endsAtMs !== null);
+  const [expiredForEndsAt, setExpiredForEndsAt] = React.useState<number | null>(null);
+  const ticking = endsAtMs !== null && expiredForEndsAt !== endsAtMs;
+  const now = useNow(500, ticking);
   const remainingSeconds =
     endsAtMs === null ? 0 : Math.max(0, Math.ceil((endsAtMs - (now + offsetMs)) / 1_000));
+
+  // Stop ticking at 2 Hz once the countdown has reached 00:00 so LiveMeeting
+  // does not keep re-rendering indefinitely while "Time's up" stays up.
+  React.useEffect(() => {
+    if (endsAtMs !== null && remainingSeconds === 0 && expiredForEndsAt !== endsAtMs) {
+      setExpiredForEndsAt(endsAtMs);
+    }
+  }, [endsAtMs, expiredForEndsAt, remainingSeconds]);
 
   const send = React.useCallback((endsAt: number | null) => {
     if (!canControl) return false;

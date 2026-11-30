@@ -34,10 +34,18 @@ export interface UploadedPage {
 /** A grant the app refused or could not be asked for, with the status to report. */
 export class GrantRefused extends Error {
   readonly status: number;
+  /**
+   * Whether the app may have acted on the request anyway. Only a 4xx is a
+   * definite refusal; a 5xx may follow a write that committed, and a 2xx with
+   * an unreadable body certainly does. Whoever made the request then still
+   * owes its release.
+   */
+  readonly mayHaveApplied: boolean;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, options: { mayHaveApplied: boolean }) {
     super(message);
     this.status = status;
+    this.mayHaveApplied = options.mayHaveApplied;
   }
 }
 
@@ -60,11 +68,12 @@ async function refusal(response: Response, phase: string): Promise<GrantRefused>
   const detail = await response.text().catch(() => "");
   logError(`PDF import ${phase} grant failed`, { status: response.status, detail: detail.slice(0, 1_000) });
   if (response.status === 403 && /quota/i.test(detail)) {
-    return new GrantRefused(403, "Storage quota exceeded");
+    return new GrantRefused(403, "Storage quota exceeded", { mayHaveApplied: false });
   }
   return new GrantRefused(
     response.status >= 400 ? response.status : 502,
     phase === "preflight" ? "Failed to reserve PDF import quota" : "Could not save the imported pages",
+    { mayHaveApplied: response.status >= 500 },
   );
 }
 
@@ -91,7 +100,7 @@ export async function requestPdfImportPreflight(
     | null;
   const uploadPrefix = grant?.uploadPrefix;
   if (!isSafeKey(uploadPrefix) || !uploadPrefix.endsWith("/")) {
-    throw new GrantRefused(502, "PDF import grant returned an invalid upload destination");
+    throw new GrantRefused(502, "PDF import grant returned an invalid upload destination", { mayHaveApplied: true });
   }
   if ("reserveBytes" in input) return { uploadPrefix };
 
@@ -104,7 +113,7 @@ export async function requestPdfImportPreflight(
     || size <= 0
     || size > PDF_MAX_IMPORT_SIZE
   ) {
-    throw new GrantRefused(502, "PDF import grant returned an invalid source");
+    throw new GrantRefused(502, "PDF import grant returned an invalid source", { mayHaveApplied: true });
   }
   return { uploadPrefix, source: { r2Key: source.r2Key, size } };
 }
@@ -132,19 +141,49 @@ export async function requestPdfImportRelease(
   if (!response.ok) throw await refusal(response, "release");
 }
 
+/**
+ * Upload one batch of pages: all of them, or none.
+ *
+ * Nothing registers a page until its batch is committed, so a batch that fails
+ * part-way — one upload refused or timed out, the import cancelled or the
+ * server stopping — would leave the pages already uploaded where no cleanup
+ * ever looks. On any failure every key of the batch is deleted before the
+ * error is rethrown: the ones that landed, and any whose upload outcome is
+ * unknown (a timed-out PUT may still have been written). A key never written
+ * deletes as a 404.
+ */
 export async function uploadPages(
   pages: ReadonlyArray<{ path: string; r2Key: string }>,
   r2Config: R2UploadConfig,
+  signal?: AbortSignal,
+): Promise<UploadedPage[]> {
+  try {
+    return await putPages(pages, r2Config, signal);
+  } catch (error) {
+    // `mapWithConcurrency` has settled every PUT by now, so none lands after this.
+    await deletePages(pages.map((page) => page.r2Key), r2Config).catch((cleanupError: unknown) => {
+      logError("[pdf-import] Could not delete a failed batch's pages", cleanupError);
+    });
+    throw error;
+  }
+}
+
+function putPages(
+  pages: ReadonlyArray<{ path: string; r2Key: string }>,
+  r2Config: R2UploadConfig,
+  signal?: AbortSignal,
 ): Promise<UploadedPage[]> {
   const { client: r2, endpoint } = buildR2Client(r2Config);
   return mapWithConcurrency(pages, UPLOAD_CONCURRENCY, async ({ path, r2Key }) => {
+    signal?.throwIfAborted();
     // A file-backed Blob: read as it is sent, and again if aws4fetch retries.
     const file = await openAsBlob(path, { type: "image/png" });
+    const timeout = AbortSignal.timeout(R2_REQUEST_TIMEOUT_MS);
     const response = await r2.fetch(new URL(`/${r2Config.bucketName}/${r2Key}`, endpoint).toString(), {
       method: "PUT",
       headers: { "Content-Type": "image/png", "Content-Length": String(file.size) },
       body: file,
-      signal: AbortSignal.timeout(R2_REQUEST_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");

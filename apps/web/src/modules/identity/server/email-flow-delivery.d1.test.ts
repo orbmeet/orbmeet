@@ -9,9 +9,13 @@ const email = vi.hoisted(() => ({
 
 const requester = vi.hoisted(() => ({ ip: "203.0.113.7" }));
 
-vi.mock("@/platform/http/client-ip.server", () => ({
-  getClientIP: () => requester.ip,
-}));
+vi.mock("@/platform/http/client-ip.server", async () => {
+  const { networkOf } = await import("@/platform/http/client-ip");
+  return {
+    getClientIP: () => requester.ip,
+    getClientNetwork: () => networkOf(requester.ip) ?? requester.ip,
+  };
+});
 
 vi.mock("@/platform/email/delivery", () => ({
   buildOtpEmail: () => ({ subject: "Verification", html: "<p>Code</p>", text: "Code" }),

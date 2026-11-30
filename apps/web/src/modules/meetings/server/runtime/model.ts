@@ -88,6 +88,8 @@ export const MAX_PENDING_ADMISSIONS = 100;
 export const PRUNED_ATTEMPT_MEMORY = 500;
 /** How many barred users, and barred guest networks, a meeting remembers; the oldest go first. */
 export const BARRED_MEMORY = 1_000;
+/** How many users' Space authority a meeting remembers beyond those it admitted; the stalest go first. */
+export const AUTHORITY_MEMORY = 1_000;
 /** Retry backoff for a failed effect: base, doubled per failure, capped. */
 export const EFFECT_RETRY_BASE_MS = 2_000;
 export const EFFECT_RETRY_MAX_MS = 60_000;
@@ -374,6 +376,15 @@ export interface MeetingState {
    * id, guests by the network they joined from.
    */
   barred: { userIds: string[]; guestNetworks: string[] };
+  /**
+   * The newest Space authority read this meeting has applied for each user,
+   * with the time the read began. Kept per user, not per admission: a user's
+   * standing can change before they have an admission — removed from the
+   * Space while their join was still on its way — and an admission created
+   * afterwards must start from the newest read, not from whatever its join
+   * happened to read first.
+   */
+  authorityReads: Record<string, { spaceRole: SpaceRole; readAt: number }>;
   room: {
     /** Room metadata content version; `appliedVersion` is what LiveKit holds. */
     version: number;
@@ -473,6 +484,7 @@ export function initialState(snapshot: MeetingSnapshot, now: number): MeetingSta
     countdown: { endsAt: null, version: 0 },
     admissionsVersion: 0,
     barred: { userIds: [], guestNetworks: [] },
+    authorityReads: {},
     room: {
       version: now,
       appliedVersion: 0,
@@ -520,6 +532,17 @@ export function upgradeState(state: MeetingState): MeetingState {
   // Attempts that ended before roles were kept resolve as they did then.
   for (const attempt of Object.values(state.attempts)) attempt.endedRole ??= null;
   state.egress.knownSince ??= null;
+  // Authority was kept on admissions alone: each user's starts from theirs.
+  if (!state.authorityReads) {
+    state.authorityReads = {};
+    for (const admission of Object.values(state.admissions)) {
+      if (!admission.userId) continue;
+      const known = state.authorityReads[admission.userId];
+      if (!known || known.readAt < admission.spaceRoleAt) {
+        state.authorityReads[admission.userId] = { spaceRole: admission.spaceRole, readAt: admission.spaceRoleAt };
+      }
+    }
+  }
   return state;
 }
 

@@ -10,7 +10,8 @@ import {
   spaces,
   whiteboards,
 } from "@orbmeet/db/schema";
-import { and, asc, eq, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
+import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
 import { getRunChanges } from "@/platform/database/db-utils";
 import {
   assertNoForeignWhiteboardUsage,
@@ -285,6 +286,10 @@ type SpacePurge = Extract<Job, { kind: "purgeSpace" }>;
 
 const WAIT_MIN_MS = 60_000;
 const WAIT_MAX_MS = 60 * 60_000;
+// Keep each Workflow run well below Cloudflare Workflows' 1,024-step limit.
+// If a massive Space needs more passes, ending the run in an errored state
+// lets `resumeStrandedSpacePurges` restart it cleanly from the next sweep.
+const MAX_PASSES_PER_RUN = 400;
 
 /**
  * Remove an archived Space and everything in it, a bounded pass per step.
@@ -294,41 +299,52 @@ const WAIT_MAX_MS = 60 * 60_000;
  */
 export async function purgeSpace(step: JobStep, db: Database, env: Env, job: SpacePurge): Promise<void> {
   let wait = WAIT_MIN_MS;
-  for (let pass = 1; ; pass += 1) {
-    const result = await step.do(`pass ${pass}`, () => cleanupArchivedSpace(db, env, job.spaceId));
+  for (let pass = 1; pass <= MAX_PASSES_PER_RUN; pass += 1) {
+    const { result, completedAtMs } = await step.do(`pass ${pass}`, async () => ({
+      result: await cleanupArchivedSpace(db, env, job.spaceId),
+      completedAtMs: Date.now(),
+    }));
     if (result === "done") return;
     if (result === "progress") {
       wait = WAIT_MIN_MS;
       continue;
     }
-    await step.sleepUntil(`wait ${pass}`, Date.now() + wait);
+    await step.sleepUntil(`wait ${pass}`, completedAtMs + wait);
     wait = Math.min(wait * 2, WAIT_MAX_MS);
   }
+  throw new Error(`Space purge ${job.spaceId} reached ${MAX_PASSES_PER_RUN} passes; awaiting stranded-purge resume`);
 }
 
 /** A purge normally starts with the deletion request; see resumeStrandedSpacePurges. */
 const STRANDED_PURGE_GRACE_MS = 60 * 60_000;
 const STRANDED_PURGE_BATCH_LIMIT = 25;
 
+const STRANDED_PURGE_CURSOR_JOB = "resume-stranded-space-purges";
+
 /**
  * Start again the purges that failed for good or never started: archived
  * Spaces past the grace period. Starting is idempotent (the job id names the
- * Space), so a purge still running is left alone.
+ * Space), so a purge still running is left alone — and still counts against
+ * the batch, which is why each run continues where the last stopped: one that
+ * always took the oldest would spend every run on purges still waiting for
+ * their meetings to drain, and never reach a newer one that had failed.
  */
 export async function resumeStrandedSpacePurges(
   db: Database,
   env: Pick<Env, "JOBS">,
   now = new Date(),
 ): Promise<number> {
-  const stranded = await db
-    .select({ id: spaces.id, archivedAt: spaces.archivedAt })
-    .from(spaces)
-    .where(and(
-      isNotNull(spaces.archivedAt),
-      lte(spaces.archivedAt, new Date(now.getTime() - STRANDED_PURGE_GRACE_MS)),
-    ))
-    .orderBy(asc(spaces.archivedAt), asc(spaces.id))
-    .limit(STRANDED_PURGE_BATCH_LIMIT);
+  const stranded = await readRotatingBatch(db, STRANDED_PURGE_CURSOR_JOB, STRANDED_PURGE_BATCH_LIMIT, (afterId, limit) =>
+    db
+      .select({ id: spaces.id, archivedAt: spaces.archivedAt })
+      .from(spaces)
+      .where(and(
+        isNotNull(spaces.archivedAt),
+        lte(spaces.archivedAt, new Date(now.getTime() - STRANDED_PURGE_GRACE_MS)),
+        afterId === null ? undefined : gt(spaces.id, afterId),
+      ))
+      .orderBy(asc(spaces.id))
+      .limit(limit));
   await settleAllOrThrow(
     "Could not resume stranded space purges",
     stranded.map((space) => ({

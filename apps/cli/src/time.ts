@@ -1,3 +1,4 @@
+import { SCHEDULE_DURATION_MINUTES } from "@orbmeet/public-api-contract";
 import {
   currentTimeZoneName,
   formatInTimeZone,
@@ -8,7 +9,11 @@ import {
 
 export { formatInTimeZone };
 
-const OFFSET_OR_UTC = /Z$|[+-]\d{2}:?\d{2}$/;
+/** Where the zone a command used came from, most explicit first. */
+export type TimeZoneSource = "option" | "environment" | "account" | "machine";
+
+// Case-insensitive like ISO_INSTANT below: `…z` is the same instant as `…Z`.
+const OFFSET_OR_UTC = /Z$|[+-]\d{2}:?\d{2}$/i;
 const ISO_INSTANT =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2}):?(\d{2}))$/i;
 const WALL_CLOCK = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})$/;
@@ -60,9 +65,10 @@ export function wallClockToIso(value: string, timeZone: string): string {
 }
 
 export function parseDurationMinutes(value: string | undefined, fallback: number): number {
+  const { min, max } = SCHEDULE_DURATION_MINUTES;
   const minutes = Number(value === undefined ? fallback : value);
-  if (!Number.isInteger(minutes) || minutes < 15 || minutes > 24 * 60) {
-    throw new Error("--duration must be a whole number of minutes between 15 and 1440");
+  if (!Number.isInteger(minutes) || minutes < min || minutes > max) {
+    throw new Error(`--duration must be a whole number of minutes between ${min} and ${max}`);
   }
   return minutes;
 }

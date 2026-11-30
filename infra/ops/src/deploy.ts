@@ -19,9 +19,11 @@ export interface Context {
   work: string;
   /** Restart media under live rooms at once, rather than drain the node first. */
   assumeYes: boolean;
+  /** Aborted on SIGINT so an in-progress drain restores the node's weight before exiting. */
+  signal?: AbortSignal;
   activity(name: string): Promise<Activity>;
-  /** Resolves after `ms`; a test passes one that does not wait. */
-  wait(ms: number): Promise<void>;
+  /** Resolves after `ms` (or early when `signal` aborts); a test passes one that does not wait. */
+  wait(ms: number, signal?: AbortSignal): Promise<void>;
   log(line: string): void;
 }
 
@@ -104,28 +106,43 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
   const media = changed.filter((service) => (SERVICES.media as readonly string[]).includes(service));
   if (media.length && !ctx.assumeYes && await runs(shell, inv, name, "livekit")) {
     let live = await liveOn(ctx, name);
-    if (busy(live)) {
-      // Drained, a node that alone takes Meetings would still be given every new one.
-      const others = Object.entries(inv.nodes).filter(([other, node]) =>
-        other !== name && node.services.includes("media") && node.weight > 0);
-      if (others.length === 0) {
-        throw new OpsError(`${name} is the only media node taking Meetings, so it cannot be drained; `
-          + `rerun with --yes to restart its ${describe(live)} now`);
-      }
+    // Drained, a node that alone takes Meetings would still be given every new one.
+    const others = Object.entries(inv.nodes).filter(([other, node]) =>
+      other !== name && node.services.includes("media") && node.weight > 0);
+    if (busy(live) && others.length === 0) {
+      throw new OpsError(`${name} is the only media node taking Meetings, so it cannot be drained; `
+        + `rerun with --yes to restart its ${describe(live)} now`);
+    }
+    if (others.length > 0) {
       await publish(ctx, name);
+      let applyStarted = false;
+      let applySucceeded = false;
       try {
-        ctx.log(`[drain] ${name}: replacing ${media.join(", ")}; no new Meetings go to it, and it restarts once its `
-          + `${describe(live)} end. Ctrl-C stops waiting (the next deploy gives it Meetings again); --yes restarts now.`);
-        while (busy(live)) {
-          await ctx.wait(DRAIN_POLL_MS);
-          const next = await liveOn(ctx, name);
-          if (describe(next) !== describe(live)) ctx.log(`[drain] ${name}: ${describe(next)} left`);
-          live = next;
+        if (busy(live)) {
+          ctx.log(`[drain] ${name}: replacing ${media.join(", ")}; no new Meetings go to it, and it restarts once its `
+            + `${describe(live)} end. Ctrl-C restores its weight and stops waiting; --yes restarts now.`);
+          while (busy(live)) {
+            if (ctx.signal?.aborted) throw new OpsError(`Drain of ${name} interrupted`);
+            await ctx.wait(DRAIN_POLL_MS, ctx.signal);
+            if (ctx.signal?.aborted) throw new OpsError(`Drain of ${name} interrupted`);
+            const next = await liveOn(ctx, name);
+            if (describe(next) !== describe(live)) ctx.log(`[drain] ${name}: ${describe(next)} left`);
+            live = next;
+          }
         }
+        if (ctx.signal?.aborted) throw new OpsError(`Drain of ${name} interrupted`);
+        applyStarted = true;
         ctx.log(`[apply] ${name}: ${changed.join(", ")}`);
         await deployScript(shell, inv, name, ["apply"]);
+        applySucceeded = true;
       } finally {
-        await publish(ctx);
+        // Restore weight if interrupted before apply began or once apply succeeds.
+        // If apply failed, leave the node drained so new Meetings are not routed to it.
+        if (!applyStarted || applySucceeded) {
+          await publish(ctx);
+        } else {
+          ctx.log(`[drain] ${name}: apply failed; leaving it drained (weight 0). Fix the node and rerun 'pnpm ops deploy ${name}' or 'pnpm ops publish'.`);
+        }
       }
       return;
     }
@@ -136,7 +153,10 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
 
 /** One node at a time, so a refused apply leaves later nodes untouched. */
 async function applyNodes(ctx: Context, names: readonly string[]): Promise<void> {
-  for (const name of names) await applyNode(ctx, name);
+  for (const name of names) {
+    if (ctx.signal?.aborted) throw new OpsError("Deploy interrupted");
+    await applyNode(ctx, name);
+  }
 }
 
 /**

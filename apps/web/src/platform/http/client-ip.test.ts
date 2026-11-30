@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getClientIPFromRequest, networkOf } from "./client-ip";
+import { clientNetworkFromRequest, getClientIPFromRequest, networkOf } from "./client-ip";
 
 const LOCAL = { appUrl: "http://localhost:3000", environment: "development" };
 const PRODUCTION = { appUrl: "https://app.example", environment: "production" };
@@ -58,5 +58,21 @@ describe("networkOf", () => {
     for (const value of ["unknown", "", "2001:db8::1::2", "1:2:3:4:5:6:7:8:9", "gggg::1"]) {
       expect(networkOf(value)).toBeNull();
     }
+  });
+});
+
+describe("clientNetworkFromRequest", () => {
+  const from = (ip: string) => request({ "CF-Connecting-IP": ip });
+
+  it("gives every address in one IPv6 /64 the same key", () => {
+    expect(clientNetworkFromRequest(from("2001:db8:1:2::1"), PRODUCTION))
+      .toBe(clientNetworkFromRequest(from("2001:db8:1:2:ffff:1:2:3"), PRODUCTION));
+    expect(clientNetworkFromRequest(from("2001:db8:1:3::1"), PRODUCTION))
+      .not.toBe(clientNetworkFromRequest(from("2001:db8:1:2::1"), PRODUCTION));
+  });
+
+  it("keys an IPv4 client by its address, and a missing one as unknown", () => {
+    expect(clientNetworkFromRequest(from("203.0.113.7"), PRODUCTION)).toBe("203.0.113.7");
+    expect(clientNetworkFromRequest(request({}), PRODUCTION)).toBe("unknown");
   });
 });

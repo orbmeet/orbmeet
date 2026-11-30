@@ -15,8 +15,11 @@ import {
   isDevelopment,
   validateProductionConfig,
 } from "./app/bootstrap/request-policy";
-import { enforceAutomationPreAuthRateLimit } from "./platform/http/rate-limit.server";
-import { getClientIPFromRequest } from "./platform/http/client-ip";
+import {
+  enforceAutomationAuthFailureRateLimit,
+  enforceAutomationPreAuthRateLimit,
+} from "./platform/http/rate-limit.server";
+import { clientNetworkFromRequest } from "./platform/http/client-ip";
 import { deploymentOf } from "./platform/http/deployment";
 
 // Cloudflare's env bindings and ExecutionContext travel through Start's request
@@ -62,11 +65,9 @@ export async function handleStartApiRequest(
     : "";
   if (isAutomationApiPath(pathname) && !tokenIdFromRaw(automationToken)) {
     try {
-      await enforceAutomationPreAuthRateLimit(
-        env,
-        null,
-        getClientIPFromRequest(request, deploymentOf(env)),
-      );
+      const clientNetwork = clientNetworkFromRequest(request, deploymentOf(env));
+      await enforceAutomationPreAuthRateLimit(env, clientNetwork);
+      await enforceAutomationAuthFailureRateLimit(env, clientNetwork);
       return Response.json(
         { error: { code: "UNAUTHORIZED", message: "Unauthorized" } },
         { status: 401, headers: { "Cache-Control": "no-store" } },

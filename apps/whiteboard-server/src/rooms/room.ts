@@ -19,7 +19,7 @@ import {
   type ImportedPdfPageSpec,
 } from "./room-page-commands.ts";
 import { RoomMessageGuard } from "./room-message-guard.ts";
-import { RoomPresenceLane } from "./room-presence-lane.ts";
+import { RoomPresenceLane, type PresenceOp } from "./room-presence-lane.ts";
 import { ROOM_NAVIGATION_ID, type RoomNavigationRecord } from "@orbmeet/whiteboard-core/room-navigation";
 import { roomRecordAuthorizers } from "./room-record-authorizers.ts";
 import { isValidRoomRecord } from "./record-rules.ts";
@@ -131,15 +131,8 @@ export class Room {
         canEditWhiteboardForMeta,
         canAcceptDocumentMutations: () => this.document.canAcceptMutations(),
         sendCustomMessage: (tldrawSessionId, data) => this.connections.send(tldrawSessionId, data),
-        discardPush: (tldrawSessionId, clientClock) =>
-          this.sync.handleSocketMessage(
-            tldrawSessionId,
-            JSON.stringify({
-              type: "push",
-              clientClock,
-              diff: {},
-            }),
-          ),
+        discardPush: (tldrawSessionId, clientClock, presence) =>
+          this.forwardPush(tldrawSessionId, { type: "push", clientClock, diff: {} }, presence),
         onRoomSizeRecovered: () => {
           this.broadcaster.broadcastToLiveConnections({
             type: WHITEBOARD_EVENTS.ROOM_SIZE_RECOVERED,
@@ -163,7 +156,7 @@ export class Room {
         runTransaction: (operation) =>
           this.sync.storage.transaction((transaction) => operation(transaction)).result,
         canAddPages: (userId) => this.canUserAddPages(userId),
-        canReplaceExistingPage: (userId) => this.authority.canManageWhiteboard(userId),
+        canReplaceExistingPage: (userId) => this.canUserReplaceExistingPage(userId),
         navigationForPageMutation: (current, target, userId) =>
           this.navigation.navigationForPageMutation(current, target, userId),
         navigated: (userId) => this.navigation.navigated(userId),
@@ -245,6 +238,11 @@ export class Room {
     );
   }
 
+  /** Replacing a page's content (a PDF imported onto it) is a manager's. */
+  canUserReplaceExistingPage(userId: string): boolean {
+    return this.authority.canManageWhiteboard(userId);
+  }
+
   /**
    * Put content from before everything was kept on a page — an older board,
    * a restored revision — onto the page it belongs to, once, as the document
@@ -297,6 +295,27 @@ export class Room {
     this.connections.connect(ws, data);
   }
 
+  /**
+   * Hand a push to TLSyncRoom, its presence as the presence lane decides —
+   * whole, as an operation, or not at all. Every push goes through here, a
+   * refused one too: the lane tracks what each client believes it has sent,
+   * so presence skipped once would leave it, and everyone else, out of step.
+   */
+  private forwardPush(tldrawSessionId: string, message: Record<string, unknown>, presence: PresenceOp | null): void {
+    const userId = this.connections.meta(tldrawSessionId)?.userId ?? tldrawSessionId;
+    const forwardedPresence = presence && this.presence.forward(tldrawSessionId, userId, presence);
+    this.sync.handleSocketMessage(
+      tldrawSessionId,
+      JSON.stringify(forwardedPresence ? { ...message, presence: forwardedPresence } : message),
+    );
+    // The push has now merged: presence is already inside this session's
+    // retained record, so this is the earliest point the retained ceiling can
+    // be measured against reality.
+    if (forwardedPresence) {
+      this.connections.enforcePresenceCeilings(tldrawSessionId, userId);
+    }
+  }
+
   handleMessage(tldrawSessionId: string, message: string | Uint8Array): void {
     if (this.closed) return;
     const sessionMeta = this.connections.meta(tldrawSessionId);
@@ -312,18 +331,7 @@ export class Room {
     // TLSyncRoom only once whole and approved. Its presence goes on as the
     // presence lane decides — whole, as an operation, or not at all — while the
     // rest of the push, and the client clock it carries, always does.
-    const { message: admitted, presence } = decision.forward;
-    const forwardedPresence = presence && this.presence.forward(tldrawSessionId, userId, presence);
-    this.sync.handleSocketMessage(
-      tldrawSessionId,
-      JSON.stringify(forwardedPresence ? { ...admitted, presence: forwardedPresence } : admitted),
-    );
-    // The push has now merged: presence is already inside this session's
-    // retained record, so this is the earliest point the retained ceiling can
-    // be measured against reality.
-    if (forwardedPresence) {
-      this.connections.enforcePresenceCeilings(tldrawSessionId, userId);
-    }
+    this.forwardPush(tldrawSessionId, decision.forward.message, decision.forward.presence);
     // Read only records touched by the accepted diff, keeping the page-frame
     // index synchronous.
     this.messageGuard.recordAcceptedMessage(decision);

@@ -12,6 +12,8 @@ import {
   tipTapDefaultExtensions,
   type TLArrowBinding,
   type TLGeoShape,
+  type TLLineShape,
+  type IndexKey,
   type TLShapeId,
   type TLTextShape,
 } from "tldraw";
@@ -110,6 +112,53 @@ describe("runCanvasTool", () => {
     });
     expect(shapes).toContainEqual({ _type: "line", shapeId: "rule", x1: 10, y1: 20, x2: 310, y2: 20, color: "red", note: undefined });
     expect(readPageShapes(editor, resolveAssistantPage(editor, PAGE_1)!)).toEqual([]);
+  });
+
+  it("keeps a multi-point line's shape when Orb restyles or moves it", async () => {
+    const editor = makeBoard();
+    await create(editor, PAGE_2, [{ _type: "line", shapeId: "zigzag", x1: 0, y1: 0, x2: 200, y2: 0 }]);
+    const id = createShapeId("zigzag");
+    const line = () => editor.getShape<TLLineShape>(id)!;
+    // A user bent it: a middle point above the midpoint.
+    editor.updateShape<TLLineShape>({
+      id,
+      type: "line",
+      props: {
+        points: {
+          a1: { id: "a1", index: "a1" as IndexKey, x: 0, y: 0 },
+          a15: { id: "a15", index: "a15" as IndexKey, x: 100, y: -50 },
+          a2: { id: "a2", index: "a2" as IndexKey, x: 200, y: 0 },
+        },
+      },
+    });
+
+    await runCanvasTool(editor, PAGE_2, "update_shapes", { updates: [{ shapeId: "zigzag", color: "red" }] });
+    expect(Object.keys(line().props.points)).toHaveLength(3);
+    expect(line().props.points.a15).toMatchObject({ x: 100, y: -50 });
+    expect(line().props.color).toBe("red");
+
+    // Twice as long: the bend stays at the middle, twice as high.
+    await runCanvasTool(editor, PAGE_2, "update_shapes", { updates: [{ shapeId: "zigzag", x2: 400 }] });
+    const [first, middle, last] = ["a1", "a15", "a2"].map((key) => line().props.points[key]);
+    expect(middle.x - first.x).toBeCloseTo(200);
+    expect(middle.y - first.y).toBeCloseTo(-100);
+    expect(last.x - first.x).toBeCloseTo(400);
+    expect(readPageShapes(editor, resolveAssistantPage(editor, PAGE_2)!)).toContainEqual(
+      expect.objectContaining({ shapeId: "zigzag", x1: 0, y1: 0, x2: 400, y2: 0 }),
+    );
+  });
+
+  it("puts a rotated line's endpoints where Orb asks, without rotating it again", async () => {
+    const editor = makeBoard();
+    await create(editor, PAGE_2, [{ _type: "line", shapeId: "tilted", x1: 0, y1: 0, x2: 100, y2: 0 }]);
+    const id = createShapeId("tilted");
+    editor.updateShape<TLLineShape>({ id, type: "line", rotation: Math.PI / 4 });
+
+    await runCanvasTool(editor, PAGE_2, "update_shapes", { updates: [{ shapeId: "tilted", x1: 10, y1: 20, x2: 110, y2: 20 }] });
+
+    expect(readPageShapes(editor, resolveAssistantPage(editor, PAGE_2)!)).toContainEqual(
+      expect.objectContaining({ shapeId: "tilted", x1: 10, y1: 20, x2: 110, y2: 20 }),
+    );
   });
 
   it("moves and restyles shapes on the page and leaves other pages alone", async () => {

@@ -54,7 +54,7 @@ export function useBoardRequests({
     parse: parseBoardRequest,
     canAsk: !canModerate && !boardOpen,
     canListRequests: canModerate,
-    isStillUnresolved: () => !boardOpen,
+    isStillUnresolved: () => !boardOpen && !canModerate,
     onDeclined,
     sendRequest,
   });

@@ -10,7 +10,7 @@ import { WHITEBOARD_PHONE_PORTRAIT_INSETS } from "../camera/viewport-insets";
 import { PageShadows } from "../pages/page-shadows";
 import { ShowSourcesOverlay } from "../sources/show-sources-overlay";
 import { WhiteboardToolbar } from "../toolbar/whiteboard-toolbar";
-import { WhiteboardCanvasOverlays } from "../toolbar/whiteboard-toolbar-overlays";
+import { WhiteboardCanvasOverlays, WhiteboardErrorListener } from "../toolbar/whiteboard-toolbar-overlays";
 import { WhiteboardInputRecovery, WhiteboardPenModeBridge } from "./whiteboard-editor-internals";
 
 // What the board puts inside tldraw's own tree: the overlays in front of the
@@ -39,6 +39,7 @@ function WhiteboardInFrontOfCanvas() {
   const { canEdit, readerEdge } = useWhiteboardCanvasSlots();
   return (
     <>
+      <WhiteboardErrorListener />
       <WhiteboardInputRecovery />
       <WhiteboardPenModeBridge />
       <ShowSourcesOverlay />

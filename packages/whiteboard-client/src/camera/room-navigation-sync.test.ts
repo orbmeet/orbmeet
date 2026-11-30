@@ -145,6 +145,29 @@ describe("RoomNavigationSync, following", () => {
     expect(navigator.currentPage.get()).toBe(3);
   });
 
+  it("stops following when the reader zooms with the controls, and follows again when asked", () => {
+    const { editor, navigator, pages } = boardWithPages(3);
+    present(editor, "presenter");
+    receive(editor, { pageId: pages[0].id, pageNumber: 1, presenterId: "presenter" });
+    const { sync } = start(editor, navigator, FOLLOWER);
+    glide(editor);
+
+    navigator.zoomIn();
+    glide(editor);
+    // What the follow pill shows agrees with what the camera does.
+    expect(sync.following.get()).toBe(false);
+    expect(navigator.director.isFollowingLive()).toBe(false);
+
+    receive(editor, { pageId: pages[2].id, pageNumber: 3, presenterId: "presenter" });
+    glide(editor);
+    expect(navigator.currentPage.get()).toBe(1);
+
+    sync.follow();
+    glide(editor);
+    expect(navigator.director.isFollowingLive()).toBe(true);
+    expect(navigator.currentPage.get()).toBe(3);
+  });
+
   it("lets everyone go when the presenter lets them roam, and takes them back after", () => {
     const { editor, navigator, pages } = boardWithPages(3);
     present(editor, "presenter");

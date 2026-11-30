@@ -3,14 +3,8 @@ import { serverInput } from "@/lib/validation";
 import * as v from "valibot";
 import { idSchema, pageLimitSchema, searchTextSchema } from "@orbmeet/public-api-contract/fields";
 import { authMiddleware } from "@/app/bootstrap/middleware";
+import { MIN_SPOKEN_SEARCH_LENGTH } from "../contract/spoken-search";
 import { searchMySpokenLinesImpl } from "./spoken-search.server";
-
-/**
- * The shortest text worth looking for in what was said. Every search reads
- * each line of every meeting the viewer can open, so a letter or two — which
- * matches nearly every line anyway — is not searched at all.
- */
-export const MIN_SPOKEN_SEARCH_LENGTH = 3;
 
 const searchMySpokenLinesSchema = v.object({
   search: v.pipe(searchTextSchema, v.minLength(MIN_SPOKEN_SEARCH_LENGTH)),

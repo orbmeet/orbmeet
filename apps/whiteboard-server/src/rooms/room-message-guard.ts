@@ -74,7 +74,12 @@ interface RoomMessageGuardOptions {
   canEditWhiteboardForMeta: (meta: SessionMeta) => boolean;
   canAcceptDocumentMutations?: () => boolean;
   sendCustomMessage: (tldrawSessionId: string, data: RoomMessage) => void;
-  discardPush: (tldrawSessionId: string, clientClock: number) => void;
+  /**
+   * Answer a push whose diff is refused, through tldraw's protocol, so the
+   * client rolls the diff back and stays connected. Its presence is not part
+   * of the refusal and goes on as any other push's would.
+   */
+  discardPush: (tldrawSessionId: string, clientClock: number, presence: PresenceOp | null) => void;
   onRoomSizeRecovered: () => void;
   closeSession: (tldrawSessionId: string, reason: CloseReason) => void;
   closeSessionTransiently: (tldrawSessionId: string) => void;
@@ -413,7 +418,7 @@ export class RoomMessageGuard {
       // connect request carrying a diff) gets the transient resync instead.
       logWarn(`[Room ${this.options.whiteboardRoomId}] Rejected a record id snapshots cannot hold from ${meta.userId}`);
       if (clientClock === null) this.options.closeSessionTransiently(tldrawSessionId);
-      else this.options.discardPush(tldrawSessionId, clientClock);
+      else this.options.discardPush(tldrawSessionId, clientClock, presence);
       return decide({ accept: false, hasPageFrameMutation: false });
     }
 
@@ -431,7 +436,7 @@ export class RoomMessageGuard {
       // Roll the push back through tldraw's protocol, so the client undoes
       // its delete, and keep the session.
       if (clientClock === null) this.options.closeSessionTransiently(tldrawSessionId);
-      else this.options.discardPush(tldrawSessionId, clientClock);
+      else this.options.discardPush(tldrawSessionId, clientClock, presence);
       return decide({ accept: false, hasPageFrameMutation: false });
     }
 
@@ -453,7 +458,7 @@ export class RoomMessageGuard {
         // Resolve the pending push through tldraw's protocol. Closing the socket
         // leaves the push pending, so the client replays it after reconnect and
         // can no longer make a deletion that would recover the room.
-        this.options.discardPush(tldrawSessionId, clientClock);
+        this.options.discardPush(tldrawSessionId, clientClock, presence);
       }
       return decide({ accept: false, hasPageFrameMutation: false });
     }

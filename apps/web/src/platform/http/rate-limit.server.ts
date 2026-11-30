@@ -2,8 +2,8 @@ import "@tanstack/react-start/server-only";
 
 import { Errors } from "@/lib/app-errors";
 import { logError } from "@/lib/logger";
-import { getClientIP } from "./client-ip.server";
-import { getClientIPFromRequest } from "./client-ip";
+import { getClientNetwork } from "./client-ip.server";
+import { clientNetworkFromRequest } from "./client-ip";
 import { deploymentOf, isLocalDevelopment } from "./deployment";
 
 // ─── Rate limiting ───────────────────────────────────────────────────
@@ -62,8 +62,7 @@ export async function enforceRateLimit(
 }
 
 export async function enforceIpRateLimit(env: Env, action: string): Promise<void> {
-  const ip = getClientIP();
-  await enforceRateLimit(env, `auth-ip:${action}:${ip}`, true);
+  await enforceRateLimit(env, `auth-ip:${action}:${getClientNetwork()}`, true);
 }
 
 /**
@@ -87,7 +86,7 @@ export async function enforceTranscriptIngestPreAuthRateLimit(env: Env): Promise
   await limit(
     env,
     { binding: env.TRANSCRIPT_INGEST_RATE_LIMITER, name: "Transcript ingest rate limiter" },
-    `transcript-ingest-ip:${getClientIP()}`,
+    `transcript-ingest-ip:${getClientNetwork()}`,
   );
 }
 
@@ -118,7 +117,7 @@ export async function enforceWebhookPreAuthRateLimit(
       binding: provider === "livekit" ? env.LIVEKIT_WEBHOOK_RATE_LIMITER : env.BILLING_WEBHOOK_RATE_LIMITER,
       name: "Webhook rate limiter",
     },
-    `${provider}-webhook-ip:${getClientIP()}`,
+    `${provider}-webhook-ip:${getClientNetwork()}`,
   );
 }
 
@@ -147,24 +146,28 @@ export function rateLimitErrorResponse(error: unknown, operation: string): Respo
 
 export async function enforceAutomationPreAuthRateLimit(
   env: Env,
-  credentialId: string | null,
-  clientIp?: string,
+  clientNetwork?: string,
 ): Promise<void> {
-  const ip = clientIp ?? getClientIP();
+  const ip = clientNetwork ?? getClientNetwork();
   await limit(
     env,
     { binding: env.AUTOMATION_IP_RATE_LIMITER, name: "Automation IP rate limiter" },
     `automation-ip:${ip}`,
   );
+}
 
-  // The caller supplies a digest of the full credential, not its attacker-
-  // chosen public id. Legitimate integrations behind one NAT keep independent
-  // budgets while rotating ids cannot manufacture free guessing buckets.
-  await enforceRateLimit(
-    env,
-    `automation-credential:${ip}:${credentialId ?? "malformed"}`,
-    true,
-  );
+/**
+ * Per-network ceiling on failed automation bearer-token attempts (malformed
+ * headers, unknown token ids, or wrong secrets). Charged only on auth failure
+ * so valid integrations keep their full per-token / per-user budget while
+ * rotating secrets cannot manufacture fresh guessing buckets.
+ */
+export async function enforceAutomationAuthFailureRateLimit(
+  env: Env,
+  clientNetwork?: string,
+): Promise<void> {
+  const ip = clientNetwork ?? getClientNetwork();
+  await enforceRateLimit(env, `automation-auth-fail:${ip}`, true);
 }
 
 /**
@@ -186,7 +189,7 @@ export async function enforceWhiteboardAssetRateLimit(
   env: Env,
   request?: Request,
 ): Promise<void> {
-  const ip = request ? getClientIPFromRequest(request, deploymentOf(env)) : getClientIP();
+  const ip = request ? clientNetworkFromRequest(request, deploymentOf(env)) : getClientNetwork();
   await limit(
     env,
     { binding: env.ASSET_RATE_LIMITER, name: "Whiteboard asset rate limiter" },

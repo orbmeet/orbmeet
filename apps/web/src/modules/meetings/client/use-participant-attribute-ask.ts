@@ -46,6 +46,7 @@ export function useParticipantAttributeAsk({
   /** Read after the grace window: true if the ask was NOT answered by a room state change. */
   isStillUnresolved: () => boolean;
   onDeclined: () => void;
+  /** Sends the ask, or its withdrawal; rejects when it did not reach the coordinator. */
   sendRequest: (requested: boolean) => Promise<unknown>;
 }) {
   const participants = useRoomParticipants(room, providedParticipants);
@@ -60,7 +61,7 @@ export function useParticipantAttributeAsk({
   React.useEffect(() => {
     const previous = previousOwnRef.current;
     previousOwnRef.current = own;
-    if (!previous || own) return;
+    if (!previous || own || !room) return;
     const takenBack = takenBackRef.current;
     takenBackRef.current = false;
     if (takenBack) return;
@@ -70,7 +71,7 @@ export function useParticipantAttributeAsk({
       if (isStillUnresolvedRef.current()) onDeclinedRef.current();
     }, DECLINE_GRACE_MS);
     return () => clearTimeout(timer);
-  }, [isStillUnresolvedRef, onDeclinedRef, own]);
+  }, [isStillUnresolvedRef, onDeclinedRef, own, room]);
 
   const requests = React.useMemo<PendingAttributeAsk[]>(
     () =>
@@ -103,10 +104,21 @@ export function useParticipantAttributeAsk({
     [sendRequest],
   );
 
-  const ask = React.useCallback(() => send(true), [send]);
-  const takeBack = React.useCallback(() => {
+  const ask = React.useCallback(() => {
+    takenBackRef.current = false;
+    return send(true);
+  }, [send]);
+  const takeBack = React.useCallback(async () => {
+    // Marked before sending: the attribute can clear before the reply lands.
+    // A take-back that never arrived clears nothing, so the mark goes with it,
+    // or the host's later decline would be read as this client's own.
     takenBackRef.current = true;
-    return send(false);
+    try {
+      await send(false);
+    } catch (error) {
+      takenBackRef.current = false;
+      throw error;
+    }
   }, [send]);
 
   return {

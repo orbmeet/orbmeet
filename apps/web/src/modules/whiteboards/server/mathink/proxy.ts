@@ -17,7 +17,7 @@ import {
   noStoreJsonResponse,
   readBoundedJsonRequestBody,
 } from "@/modules/whiteboards/server/http/json-proxy-helpers";
-import { getClientIPFromRequest } from "@/platform/http/client-ip";
+import { clientNetworkFromRequest } from "@/platform/http/client-ip";
 import { deploymentOf, isLocalDevelopment } from "@/platform/http/deployment";
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -52,7 +52,7 @@ export async function handleMathInkRequest(request: Request, env: Env): Promise<
   const limited = await enforceBindingRateLimit(
     env,
     env.MATHINK_RATE_LIMITER,
-    `mathink:${getClientIPFromRequest(request, deploymentOf(env))}`,
+    `mathink:${clientNetworkFromRequest(request, deploymentOf(env))}`,
     "[mathink]",
   );
   if (limited) return limited;

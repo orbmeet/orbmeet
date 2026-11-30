@@ -4,12 +4,13 @@ import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@t
 import { Plus, Presentation, Search, Video } from "lucide-react";
 import { myMeetingsQueryOptions } from "@/modules/meetings/client/meetings.queries";
 import { mySpokenLinesQueryOptions } from "@/modules/transcripts/client/transcripts.queries";
-import { MIN_SPOKEN_SEARCH_LENGTH } from "@/modules/transcripts/server/spoken-search.functions";
+import { MIN_SPOKEN_SEARCH_LENGTH } from "@/modules/transcripts/contract/spoken-search";
 import { mySpacesQueryOptions } from "@/modules/spaces/client/spaces.queries";
 import { myWhiteboardsQueryOptions } from "@/modules/whiteboards/client/whiteboards.queries";
 import { useAuthenticatedSession } from "@/app/query-client/use-authenticated-session";
+import { useUrlDraft } from "./use-url-draft";
 import { sinceFor, toLibraryMeetingsInput, type LibrarySearch, type LibraryType } from "./library-search";
-import { groupMeetingsByDay, isShortCall, MeetingRow } from "@/modules/meetings/client/components/meeting-row";
+import { groupMeetingsByDay, MeetingRow } from "@/modules/meetings/client/components/meeting-row";
 import { meetingDisplayTitle, formatMeetingDate } from "@/modules/meetings/client/components/meeting-format";
 import { beginMeetingEntryFlow } from "@/modules/meetings/client/entry-metrics";
 import { meetingEntryPath } from "@/modules/meetings/client/urls";
@@ -333,7 +334,7 @@ function HappeningNow() {
               </span>
             </div>
             <div {...stylex.props(styles.liveActions)}>
-              {meeting.startedByMe ? (
+              {meeting.canEnd ? (
                 <EndMeetingButton meetingId={meeting.id} peopleCount={inRoom} onEnded={handleEnded} />
               ) : null}
               <a
@@ -399,18 +400,16 @@ function SpokenMatches({ search, viewerName }: { search: LibrarySearch; viewerNa
 // ─── Meetings ────────────────────────────────────────────────────────────────
 
 function MeetingResults({ search, viewerName }: { search: LibrarySearch; viewerName: string }) {
+  const [showShort, setShowShort] = useState(false);
   const query = useInfiniteQuery({
-    ...myMeetingsQueryOptions(toLibraryMeetingsInput(search)),
+    ...myMeetingsQueryOptions(toLibraryMeetingsInput(search, { showShortCalls: showShort })),
     placeholderData: keepPreviousData,
   });
   const meetings = (query.data?.pages.flatMap((page) => page.meetings) ?? []).map((meeting) => ({
     ...meeting,
     hasWhiteboard: meeting.hasWhiteboardState || meeting.hasWhiteboardPdf,
   }));
-  // Short calls are mostly mic checks. A search, or asking for them, shows them anyway.
-  const [showShort, setShowShort] = useState(false);
-  const hideShort = !showShort && !search.q && search.type !== "recordings";
-  const days = groupMeetingsByDay(hideShort ? meetings.filter((meeting) => !isShortCall(meeting)) : meetings);
+  const days = groupMeetingsByDay(meetings);
   const filtered = Boolean(search.q || search.scope || search.spaceId || search.person || search.within);
   const narrowed = filtered || Boolean(search.type);
   // Asking for recordings and having none isn't a search that came up empty.
@@ -484,24 +483,16 @@ function MeetingResults({ search, viewerName }: { search: LibrarySearch; viewerN
 // ─── Boards ──────────────────────────────────────────────────────────────────
 
 function BoardResults({ search, onlyMatches }: { search: LibrarySearch; onlyMatches: boolean }) {
-  const query = useInfiniteQuery(myWhiteboardsQueryOptions("active"));
-  const q = search.q?.trim().toLowerCase() ?? "";
-  const boards = (query.data?.pages.flatMap((page) => page.whiteboards) ?? []).filter((board) => {
-    if (search.scope === "personal" && board.contextKind !== "personal") return false;
-    if (search.scope === "spaces" && board.contextKind !== "space") return false;
-    if (search.spaceId && board.spaceId !== search.spaceId) return false;
-    const since = sinceFor(search.within);
-    if (since && Date.parse(board.updatedAt) < since) return false;
-    if (!q) return true;
-    return `${board.title} ${board.lastUsedIn ?? ""}`.toLowerCase().includes(q);
-  });
-  // The filters run here, over what has been fetched: a board on a later page
-  // has to be fetched before it can be found.
-  const filtering = Boolean(q || search.scope || search.spaceId || search.within);
-  const { hasNextPage, isFetchingNextPage, isError, fetchNextPage } = query;
-  useEffect(() => {
-    if (filtering && hasNextPage && !isFetchingNextPage && !isError) void fetchNextPage();
-  }, [filtering, hasNextPage, isFetchingNextPage, isError, fetchNextPage]);
+  const q = search.q?.trim() ?? "";
+  const query = useInfiniteQuery(
+    myWhiteboardsQueryOptions("active", {
+      search: q || undefined,
+      scope: search.scope,
+      spaceId: search.spaceId,
+      updatedAfter: sinceFor(search.within),
+    }),
+  );
+  const boards = query.data?.pages.flatMap((page) => page.whiteboards) ?? [];
   const [creating, setCreating] = useState(false);
   const { data: spacesData } = useQuery({ ...mySpacesQueryOptions(), enabled: !onlyMatches });
   if (onlyMatches && boards.length === 0) return null;
@@ -605,16 +596,7 @@ export function LibraryPage() {
   const inputRef = useRef<HTMLInputElement>(null);
 
   const routeQuery = search.q ?? "";
-  const [previousRouteQuery, setPreviousRouteQuery] = useState(routeQuery);
-  const [draft, setDraft] = useState(routeQuery);
-  // What this box last put in the URL. The URL catching up with it is not
-  // news, and adopting it would undo whatever was typed while it caught up;
-  // any other change (back, the rail's search) replaces the draft.
-  const [sentQuery, setSentQuery] = useState(routeQuery);
-  if (previousRouteQuery !== routeQuery) {
-    setPreviousRouteQuery(routeQuery);
-    if (routeQuery !== sentQuery) setDraft(routeQuery);
-  }
+  const { draft, setDraft, noteSent } = useUrlDraft(routeQuery);
 
   const setFilters = useCallback(
     (patch: Partial<LibrarySearch>) => {
@@ -628,11 +610,11 @@ export function LibraryPage() {
     const next = draft.trim() || undefined;
     if (next === search.q) return;
     const timer = window.setTimeout(() => {
-      setSentQuery(next ?? "");
+      noteSent(next ?? "");
       setFilters({ q: next });
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [draft, search.q, setFilters]);
+  }, [draft, noteSent, search.q, setFilters]);
 
   // ⌘K, or the rail's search, lands here asking for the box.
   useEffect(() => {

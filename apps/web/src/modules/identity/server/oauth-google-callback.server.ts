@@ -90,6 +90,14 @@ export async function handleGoogleCallbackRequest(
     },
   });
 
+  // Whether this sign-in proves the mailbox itself: anyone who reads it can
+  // already sign in with an emailed code, and when Google hosts the mailbox a
+  // verified Google sign-in proves the same thing. For any other domain Google
+  // verified the address once, at some point — an employee who has since left
+  // still holds a consumer Google account on it — so it may neither claim an
+  // existing account nor create the account the mailbox's owner would get.
+  const provesMailbox = googleHostsMailbox(payload);
+
   let userId: string;
 
   if (existingAccount) {
@@ -100,13 +108,10 @@ export async function handleGoogleCallbackRequest(
     });
 
     if (existingUser) {
-      // People forget whether they signed up with an email code or Google.
-      // Anyone who reads the mailbox can already sign in with an emailed code,
-      // so when Google hosts that mailbox a verified Google sign-in proves the
-      // same thing and links on the spot. Otherwise the address was only
-      // verified at Google once, and linking stays behind a signed-in session
-      // in settings.
-      if (!googleHostsMailbox(payload)) {
+      // People forget whether they signed up with an email code or Google: a
+      // sign-in that proves the mailbox links on the spot. Otherwise linking
+      // stays behind a signed-in session in settings.
+      if (!provesMailbox) {
         throw Errors.ACCOUNT_LINK_REQUIRED(
           "An account already exists for this email. Sign in with your existing method, then link Google from account settings.",
         );
@@ -139,6 +144,11 @@ export async function handleGoogleCallbackRequest(
         userId = existingUser.id;
       }
     } else {
+      if (!provesMailbox) {
+        throw Errors.EMAIL_SIGNUP_REQUIRED(
+          "Create your account with an email code first, then link Google from account settings.",
+        );
+      }
       await checkDisposableEmail(normalized);
       userId = generateId("USER");
       const now = new Date();

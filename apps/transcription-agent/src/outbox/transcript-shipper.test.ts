@@ -202,6 +202,10 @@ describe("deliverTranscriptPayload", () => {
       return response;
     });
     expect((await outcome(Response.json({ submitted: 0 }))).kind).toBe("unresolved");
+    // A 2xx that is not the ingest route's answer says nothing about the speech.
+    expect((await outcome(new Response("<html>Down for maintenance</html>", { status: 200 }))).kind).toBe("unavailable");
+    expect((await outcome(Response.json({ ok: true }))).kind).toBe("unavailable");
+    expect((await outcome(Response.json({ submitted: 7 }))).kind).toBe("unavailable");
     expect((await outcome(new Response(null, { status: 400 }))).kind).toBe("refused");
     expect((await outcome(new Response(null, { status: 413 }))).kind).toBe("refused");
     expect((await outcome(new Response(null, { status: 401 }))).kind).toBe("unavailable");

@@ -136,7 +136,16 @@ describe("deploy", () => {
     expect(f.state.steps.some((step) => step.includes("apply") || step.includes("secrets bulk"))).toBe(false);
   });
 
-  it("restarts media on an idle node without asking", async () => {
+  it("drains an idle node while restarting media when another media node can take traffic", async () => {
+    f.state.plan = "livekit\negress\n";
+    await deploy(f.ctx(), ["my1"]);
+    expect(f.nodeSteps()).toEqual([
+      "my1 plan", "publish sg1=2 my1=0", "my1 apply", "publish sg1=2 my1=1",
+    ]);
+  });
+
+  it("restarts media on an idle node directly when it is the only active media node", async () => {
+    f.inv.nodes.sg1.weight = 0;
     f.state.plan = "livekit\negress\n";
     await deploy(f.ctx(), ["my1"]);
     expect(f.nodeSteps()).toEqual(["my1 plan", "my1 apply"]);
@@ -152,13 +161,34 @@ describe("deploy", () => {
     ]);
   });
 
-  it("gives a drained node Meetings again even when its apply fails", async () => {
+  it("leaves a drained node drained when its apply fails", async () => {
     f.state.plan = "transcription\n";
     f.state.live = { rooms: 1, recording: false };
     f.state.later = [{ rooms: 0, recording: false }];
     f.state.failApply = true;
     await expect(deploy(f.ctx(), ["my1"])).rejects.toThrow("my1: apply failed");
-    expect(f.nodeSteps().at(-1)).toBe("publish sg1=2 my1=1");
+    expect(f.nodeSteps()).toEqual([
+      "my1 plan", "publish sg1=2 my1=0", "wait", "my1 apply",
+    ]);
+  });
+
+  it("restores a drained node's weight when interrupted during drain", async () => {
+    f.state.plan = "livekit\n";
+    f.state.live = { rooms: 2, recording: false };
+    const abort = new AbortController();
+    const base = f.ctx();
+    const context: Context = {
+      ...base,
+      signal: abort.signal,
+      wait: async () => {
+        f.state.steps.push("wait");
+        abort.abort();
+      },
+    };
+    await expect(deploy(context, ["my1"])).rejects.toThrow("Drain of my1 interrupted");
+    expect(f.nodeSteps()).toEqual([
+      "my1 plan", "publish sg1=2 my1=0", "wait", "publish sg1=2 my1=1",
+    ]);
   });
 
   it("never drains the only media node taking Meetings", async () => {

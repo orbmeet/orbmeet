@@ -98,6 +98,7 @@ function renderCell(stub: ReturnType<typeof stubEditor>) {
     currentPage: 1,
     pages: [],
     canEditWhiteboard: true,
+          editAccess: true,
     whiteboardToken: "token",
   } as WhiteboardToolbarContextValue;
 
@@ -237,6 +238,7 @@ describe("running a cell", () => {
           currentPage: 1,
           pages: [],
           canEditWhiteboard: true,
+          editAccess: true,
         }}
       >
         {new CodeShapeUtil(stub.editor).component(stub.current())}

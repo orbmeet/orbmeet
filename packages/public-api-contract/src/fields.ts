@@ -19,6 +19,14 @@ export { MAX_TIME_ZONE_LENGTH, isValidTimeZone };
  */
 export const MAX_ID_LENGTH = 128;
 
+/**
+ * The body of a minted sortable id: exactly 26 lowercase Crockford Base32
+ * characters (no i, l, o, u) after the type prefix, as `generateId` in
+ * apps/web/src/lib/ids.ts encodes it. A regex source, not a `RegExp`, so
+ * callers can anchor it behind a prefix such as `schedule_`.
+ */
+export const SORTABLE_ID_BODY_PATTERN = "[0-9a-hjkmnp-tv-z]{26}";
+
 /** A non-empty identifier: a row id, token, or code minted by the system. */
 export const idSchema = v.pipe(v.string(), v.nonEmpty(), v.maxLength(MAX_ID_LENGTH));
 

@@ -302,6 +302,7 @@ export function renderNode(inv: Inventory, c: Secrets, name: string): Map<string
     // The agent joins its own node's rooms at LiveKit's API on the bridge's gateway.
     values.TRANSCRIPTION_LIVEKIT_URL = `ws://${GATEWAY}:7880`;
     values.TRANSCRIPTION_INTERNAL_KEY_ID = s.TRANSCRIPTION_INTERNAL_KEY_ID;
+    values.TRANSCRIPTION_MAX_ACTIVE_JOBS = String(node.mediaCapacity!);
     values.TRANSCRIPTION_CONFIG = fileDigest(Object.keys(secretFiles));
     values.TRANSCRIPTION_BUILD = imageBuild("transcription");
   }

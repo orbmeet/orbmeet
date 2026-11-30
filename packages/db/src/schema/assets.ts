@@ -5,7 +5,7 @@ import {
   FILE_STATUSES as FILE_STATUS_VALUES,
   FILE_TYPES as FILE_TYPE_VALUES,
 } from "@orbmeet/domain-model";
-import { oneOf, optionalExactTextLength, requiredTrimmedTextLength } from "./columns.ts";
+import { oneOf, requiredTrimmedTextLength } from "./columns.ts";
 import { users } from "./identity.ts";
 import { spaces } from "./spaces.ts";
 
@@ -33,7 +33,6 @@ export const files = sqliteTable(
     filename: text("filename").notNull(),
     mimeType: text("mime_type", { enum: FILE_MIME_TYPE_VALUES }).notNull(),
     size: integer("size").notNull(),
-    contentHash: text("content_hash"),
     uploadedByUserId: text("uploaded_by_id").references(() => users.id, {
       onDelete: "set null",
     }),
@@ -53,12 +52,10 @@ export const files = sqliteTable(
     // still backs the user FK while status/size make the aggregate covering.
     index("files_uploader_status_size_idx").on(table.uploadedByUserId, table.status, table.size),
     index("files_pending_expiry_idx").on(table.status, table.expiresAt),
-    index("files_content_hash_idx").on(table.contentHash),
     check("files_status_check", oneOf(table.status, FILE_STATUS_VALUES)),
     check("files_type_check", oneOf(table.type, FILE_TYPE_VALUES)),
     check("files_mime_type_check", oneOf(table.mimeType, FILE_MIME_TYPE_VALUES)),
     check("files_size_nonnegative_check", sql`${table.size} >= 0`),
-    check("files_content_hash_check", optionalExactTextLength(table.contentHash, 64)),
     check("files_filename_length_check", requiredTrimmedTextLength(table.filename, 255)),
     check("files_r2_key_length_check", sql`length(${table.r2Key}) <= 512`),
     check(

@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type React from "react";
 import {
   CODE_LANGUAGES,
   CODE_SHAPE_MIGRATIONS,
@@ -48,12 +49,14 @@ import {
   Play,
   Square,
 } from "lucide-react";
-import { composeOutput } from "./compose-output";
-import { cancelCodeRun, runCode } from "./run-code";
 import { useWhiteboardToolbarContext } from "../../toolbar/whiteboard-toolbar-context";
 import { useShapeInteractionState } from "../use-shape-interaction-state";
 import { codeColors } from "./code-shape-tokens.stylex";
-import { CODE_SVG_PALETTE, codeDark, type CodeSvgPalette } from "./code-shape-theme";
+import { codeDark } from "./code-shape-theme";
+import { LANGUAGE_LABELS, renderCodeSvg } from "./code-shape-svg";
+import { useCodeCellExecution } from "./use-code-cell-execution";
+
+export { renderCodeSvg };
 
 /**
  * How long typing settles before the source reaches the synced record. Long
@@ -72,14 +75,6 @@ const CODE_COMMIT_DEBOUNCE_MS = 200;
  */
 const CODE_FONT_SIZE_PX = 13;
 const LINE_HEIGHT_PX = 22;
-
-/**
- * How long a run may wait before the spinner admits it is waiting on a cold
- * container rather than on the program. Short enough to land before anyone
- * decides the button is broken, long enough that a warm run — the common case —
- * never shows it at all.
- */
-const COLD_START_NOTICE_MS = 3_000;
 
 const spin = stylex.keyframes({
   from: { transform: "rotate(0deg)" },
@@ -325,24 +320,11 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
 
   const [localCode, setLocalCode] = useState(shape.props.code);
   const [isOutputOpen, setIsOutputOpen] = useState(true);
-  const [isRunning, setIsRunning] = useState(false);
-  /**
-   * Set once a run has been waiting long enough that the container is probably
-   * still starting. Cold starts pull a multi-gigabyte toolchain image, so the
-   * first run on an idle board legitimately takes several seconds — long enough
-   * that an unchanging "Running…" reads as a hang.
-   */
-  const [isStartingRunner, setIsStartingRunner] = useState(false);
 
   // Runs happen on the server, so a cell can only run for someone the board has
   // already issued a whiteboard token to. Without one there is nothing to
   // authenticate with and the button says so by being disabled.
   const { whiteboardToken } = useWhiteboardToolbarContext();
-  const whiteboardTokenRef = useRef(whiteboardToken);
-  useLayoutEffect(() => {
-    whiteboardTokenRef.current = whiteboardToken;
-  }, [whiteboardToken]);
-  const canRun = !isReadonly && Boolean(whiteboardToken);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
@@ -350,21 +332,6 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
   const pendingCodeRef = useRef<string | null>(null);
   /** Set when a keystroke moves the caret itself, applied after React re-renders. */
   const pendingCaretRef = useRef<number | null>(null);
-  /**
-   * The run in flight, and what it was launched for.
-   *
-   * A result is only meaningful for the exact source and language that produced
-   * it, so the run carries them: anything that changes what the cell *would* run
-   * — a keystroke here, a collaborator's edit, a new language — makes the
-   * pending result an answer to a question nobody is asking any more, and the
-   * controller is how it gets abandoned rather than written to the board.
-   */
-  const activeRunRef = useRef<{
-    controller: AbortController;
-    runId: string;
-    source: string;
-    language: CodeLanguage;
-  } | null>(null);
 
   const flushCode = useCallback(() => {
     if (debounceRef.current) {
@@ -439,95 +406,18 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
     [editor, shape.id, updateProps],
   );
 
-  /** Ends the run in flight, if there is one, without touching what it would have written. */
-  const abandonRun = useCallback(() => {
-    const active = activeRunRef.current;
-    if (!active) return;
-    activeRunRef.current = null;
-    void cancelCodeRun(active.runId, { token: whiteboardTokenRef.current });
-    active.controller.abort();
-    setIsRunning(false);
-    setIsStartingRunner(false);
-  }, []);
-
-  // tldraw may unmount a shape merely because it left the viewport. The HTTP
-  // request belongs to the component that started it, so culling must stop the
-  // server process as well as prevent a late result from being published.
-  useEffect(() => () => abandonRun(), [abandonRun]);
-
-  const handleRun = useCallback(async () => {
-    if (!canRun) return;
-
-    // What this run is for. Captured before anything can change it, and the
-    // result is checked against it rather than against whatever the cell holds
-    // by the time the runner answers.
-    const source = localCode;
-    const language = shape.props.language;
-
-    // Publish the source before the result, so what the board shows as the
-    // output is never attributed to code nobody else has seen yet.
-    publishSource(source);
-    // Pressing Run again, or Ctrl+Enter, replaces the run rather than racing it.
-    abandonRun();
-
-    const controller = new AbortController();
-    const runId = crypto.randomUUID();
-    activeRunRef.current = { controller, runId, source, language };
-    setIsRunning(true);
-    const coldStartNotice = setTimeout(() => {
-      if (!controller.signal.aborted) setIsStartingRunner(true);
-    }, COLD_START_NOTICE_MS);
-
-    try {
-      const result = await runCode(source, language, {
-        token: whiteboardToken,
-        signal: controller.signal,
-        runId,
-      });
-      // Two guards for two different ways a result stops being the answer.
-      // Abandoned: someone changed the source, pressed Stop, or started another
-      // run — this component knows because it holds the controller. Moved on:
-      // the record itself no longer matches, which is the case this component
-      // cannot see, because tldraw culls a shape that leaves the viewport and
-      // the run outlives the component that started it.
-      if (controller.signal.aborted) return;
-      const current = editor.getShape<CodeShape>(shape.id);
-      if (!current || current.props.code !== source || current.props.language !== language) return;
-
-      updateProps({
-        output: composeOutput(result) || "(no output)",
-        status: result.status,
-        executionTimeMs: result.executionTimeMs,
-      });
-      setIsOutputOpen(true);
-    } finally {
-      clearTimeout(coldStartNotice);
-      if (activeRunRef.current?.controller === controller) {
-        activeRunRef.current = null;
-        setIsRunning(false);
-        setIsStartingRunner(false);
-      }
-    }
-  }, [
-    abandonRun,
-    canRun,
+  const openOutput = useCallback(() => setIsOutputOpen(true), []);
+  const { canRun, isRunning, isStartingRunner, handleRun, abandonRun } = useCodeCellExecution({
     editor,
+    shapeId: shape.id,
     localCode,
-    publishSource,
-    shape.id,
-    shape.props.language,
-    updateProps,
+    language: shape.props.language,
+    isReadonly,
     whiteboardToken,
-  ]);
-
-  // One place to notice that a run has been outlived by its own cell. `localCode`
-  // moves for a local keystroke and for a collaborator's edit alike, so watching
-  // it here covers both without either handler having to remember to.
-  useEffect(() => {
-    const active = activeRunRef.current;
-    if (!active) return;
-    if (active.source !== localCode || active.language !== shape.props.language) abandonRun();
-  }, [abandonRun, localCode, shape.props.language]);
+    publishSource,
+    updateProps,
+    onOutputReady: openOutput,
+  });
 
   const handleLanguageChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
     const language = event.target.value as CodeLanguage;
@@ -575,8 +465,9 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
       event.preventDefault();
       const textarea = event.currentTarget;
       const { selectionStart, selectionEnd, value } = textarea;
-      commitCode(`${value.slice(0, selectionStart)}  ${value.slice(selectionEnd)}`);
-      pendingCaretRef.current = selectionStart + 2;
+      const next = `${value.slice(0, selectionStart)}  ${value.slice(selectionEnd)}`.slice(0, MAX_CODE_CHARS);
+      commitCode(next);
+      pendingCaretRef.current = Math.min(selectionStart + 2, next.length);
     }
   };
 
@@ -776,17 +667,6 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
   );
 }
 
-const LANGUAGE_LABELS: Record<CodeLanguage, string> = {
-  python: "Python",
-  javascript: "JavaScript",
-  typescript: "TypeScript",
-  java: "Java",
-  c: "C",
-  cpp: "C++",
-  go: "Go",
-  rust: "Rust",
-};
-
 /**
  * "Running" is local: it describes this client's own in-flight run and is never
  * read from the record, which is why a run abandoned by a closing tab leaves no
@@ -831,81 +711,6 @@ function StatusPill({
   }
 
   return <span {...stylex.props(styles.statusPill, styles.statusIdle)}>Ready</span>;
-}
-
-const SVG_HEADER_HEIGHT = 28;
-const SVG_LINE_HEIGHT = 16;
-const SVG_PADDING = 12;
-const SVG_MAX_CHARS_PER_LINE = 72;
-
-/**
- * The export view of a cell: source, and the output it produced.
- *
- * Exports are read away from the board — in a PDF, in a thumbnail — where a
- * code block without its result is only half the record of what happened in
- * the meeting. Both are clipped to what the shape's own box can hold rather
- * than scaled down, so an export stays legible instead of becoming grey texture.
- */
-export function renderCodeSvg(shape: CodeShape, isDarkMode: boolean) {
-  const { w, h, language, code, output, status } = shape.props;
-  const palette: CodeSvgPalette = isDarkMode ? CODE_SVG_PALETTE.dark : CODE_SVG_PALETTE.light;
-
-  const outputLines = output ? clip(output, 4) : [];
-  const outputHeight = outputLines.length
-    ? outputLines.length * SVG_LINE_HEIGHT + SVG_PADDING
-    : 0;
-  const codeAreaHeight = h - SVG_HEADER_HEIGHT - outputHeight;
-  const codeLines = clip(code, Math.max(0, Math.floor((codeAreaHeight - SVG_PADDING) / SVG_LINE_HEIGHT)));
-
-  return (
-    <g>
-      <rect width={w} height={h} rx={8} fill={palette.surface} stroke={palette.border} strokeWidth={1} />
-      <rect width={w} height={SVG_HEADER_HEIGHT} fill={palette.chrome} />
-      <text x={SVG_PADDING} y={18} fill={palette.muted} fontSize={10} fontFamily="monospace">
-        {LANGUAGE_LABELS[language].toUpperCase()}
-      </text>
-
-      {codeLines.map((line, index) => (
-        <text
-          key={index}
-          x={SVG_PADDING}
-          y={SVG_HEADER_HEIGHT + SVG_PADDING + index * SVG_LINE_HEIGHT}
-          fill={palette.text}
-          fontSize={11}
-          fontFamily="monospace"
-        >
-          {line}
-        </text>
-      ))}
-
-      {outputLines.length > 0 && (
-        <>
-          <rect y={h - outputHeight} width={w} height={outputHeight} fill={palette.outputSurface} />
-          {outputLines.map((line, index) => (
-            <text
-              key={index}
-              x={SVG_PADDING}
-              y={h - outputHeight + SVG_PADDING + index * SVG_LINE_HEIGHT}
-              fill={status === "error" ? palette.errorText : palette.muted}
-              fontSize={10}
-              fontFamily="monospace"
-            >
-              {line}
-            </text>
-          ))}
-        </>
-      )}
-    </g>
-  );
-}
-
-/** First `maxLines` lines, each clipped to the width the box can show. */
-function clip(text: string, maxLines: number): string[] {
-  if (maxLines <= 0) return [];
-  return text
-    .split("\n")
-    .slice(0, maxLines)
-    .map((line) => (line.length > SVG_MAX_CHARS_PER_LINE ? `${line.slice(0, SVG_MAX_CHARS_PER_LINE - 1)}…` : line));
 }
 
 export class CodeShapeUtil extends BaseBoxShapeUtil<CodeShape> {

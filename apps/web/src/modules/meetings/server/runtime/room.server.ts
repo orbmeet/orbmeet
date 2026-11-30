@@ -30,6 +30,7 @@ import {
 import { nextWakeAt, plan } from "./plan";
 import { projectMeetingChanges } from "./projection.server";
 import type { Effect, Input, Reply, Subject } from "./protocol";
+import { newestAuthority } from "./state/authority";
 import { applyInputs } from "./step";
 
 /**
@@ -156,10 +157,20 @@ export class MeetingRoomHost {
   private async join(join: JoinRequest, deadline: number | undefined): Promise<JoinReply> {
     const newAdmissionId = generateId("MEETING_ADMISSION");
     const newAttemptId = generateId("MEETING_CONNECTION");
-    const placement = await this.placementFor(join);
+    const [placement, preloadedAuthority] = await Promise.all([
+      this.placementFor(join),
+      join.subject.kind === "user"
+        ? this.readAuthorityOutsideLock(join.subject.userId, "space_membership_removed")
+        : Promise.resolve(null),
+    ]);
 
     const reply = await this.apply(async (state) => {
-      const { subject, inputs } = await this.resolveSubject(state, join.subject, join.admissionId);
+      const { subject, inputs } = await this.resolveSubject(
+        state,
+        join.subject,
+        join.admissionId,
+        preloadedAuthority,
+      );
       inputs.push({
         kind: "join",
         subject,
@@ -208,15 +219,25 @@ export class MeetingRoomHost {
   }
 
   private async command(command: CoordinatorCommand, deadline: number | undefined): Promise<CoordinatorReply> {
+    const preloadedAuthority = command.kind === "refreshAuthority"
+      ? await this.readAuthorityOutsideLock(command.userId, command.reason)
+      : "subject" in command && command.subject.kind === "user"
+        ? await this.readAuthorityOutsideLock(command.subject.userId, "space_membership_removed")
+        : null;
     const reply = await this.apply(async (state) => {
       if (command.kind === "refreshAuthority") {
-        return [await this.readAuthority(state, command.userId, command.reason)];
+        return [preloadedAuthority ?? await this.readAuthority(state.meta, command.userId, command.reason)];
       }
       if (!("subject" in command)) return [command];
       const attemptAdmission = "attemptId" in command && command.attemptId
         ? state.attempts[command.attemptId]?.admissionId ?? null
         : null;
-      const { subject, inputs } = await this.resolveSubject(state, command.subject, attemptAdmission);
+      const { subject, inputs } = await this.resolveSubject(
+        state,
+        command.subject,
+        attemptAdmission,
+        preloadedAuthority,
+      );
       return [...inputs, { ...command, subject }];
     }, { deadline });
     return reply ?? { kind: "ok" };
@@ -266,8 +287,9 @@ export class MeetingRoomHost {
 
     // A request that finds the room as it was keeps nothing.
     if (!before || JSON.stringify(before) !== JSON.stringify(draft)) {
-      if (this.projectedFrom === undefined) this.projectedFrom = before;
-      await this.storage.save(draft, this.projectedFrom);
+      const nextProjectedFrom = this.projectedFrom === undefined ? before : this.projectedFrom;
+      await this.storage.save(draft, nextProjectedFrom);
+      this.projectedFrom = nextProjectedFrom;
       this.state = draft;
     }
     if (release) this.running.delete(release);
@@ -427,21 +449,29 @@ export class MeetingRoomHost {
 
   /**
    * Who is asking, and the inputs to apply before their request. A user's
-   * current Space authority is read here, inside the commit, and applied as
-   * its own input first, so a revocation it implies is kept even when the
-   * request is then refused.
+   * Space authority is read outside the commit queue with `readAt` stamped
+   * before the D1 read starts; the meeting keeps the newest read it applied
+   * per user (`authorityReads`), and both the request and any admission it
+   * creates act on that, whatever order reads arrive in.
    */
   private async resolveSubject(
     state: MeetingState,
     input: SubjectInput,
     admissionId: string | null,
+    preloadedAuthority: Extract<Input, { kind: "authority" }> | null,
   ): Promise<{ subject: Subject; inputs: Input[] }> {
     switch (input.kind) {
       case "system":
         return { subject: input, inputs: [] };
       case "user": {
-        const authority = await this.readAuthority(state, input.userId, "space_membership_removed");
-        return { subject: { kind: "user", userId: input.userId, spaceRole: authority.spaceRole }, inputs: [authority] };
+        const authority = preloadedAuthority ?? await this.readAuthority(state.meta, input.userId, "space_membership_removed");
+        // Read outside the commit queue, so a newer read may have been applied
+        // meanwhile; the request acts on whichever is newest.
+        const newest = newestAuthority(state, input.userId, authority);
+        return {
+          subject: { kind: "user", userId: input.userId, spaceRole: newest.spaceRole, spaceRoleReadAt: newest.readAt },
+          inputs: [authority],
+        };
       }
       case "guest": {
         const named = input.admissionId ?? admissionId;
@@ -455,17 +485,31 @@ export class MeetingRoomHost {
   }
 
   /**
-   * Read a user's Space authority from D1. Commits run one at a time, so a
-   * read made here is ordered with every other one this meeting applies;
-   * `readAt` is taken on the room's own clock before the read starts.
+   * Read a user's Space authority from D1 outside `this.tail` so concurrent
+   * commands in a busy meeting do not head-of-line block behind a D1 read.
+   * Falls back to reading inside the commit if the room has not loaded yet.
+   */
+  private async readAuthorityOutsideLock(
+    userId: string,
+    reason: string,
+  ): Promise<Extract<Input, { kind: "authority" }> | null> {
+    const meta = this.state?.meta;
+    if (!meta) return null;
+    return this.readAuthority(meta, userId, reason);
+  }
+
+  /**
+   * Read a user's Space authority from D1, stamping `readAt` on the room's own
+   * clock before the read starts so `applyAuthority` can order it against
+   * concurrent updates.
    */
   private async readAuthority(
-    state: MeetingState,
+    meta: MeetingState["meta"],
     userId: string,
     reason: string,
   ): Promise<Extract<Input, { kind: "authority" }>> {
     const readAt = this.now();
-    const spaceRole = await spaceRoleFor(this.db, state.meta, userId);
+    const spaceRole = await spaceRoleFor(this.db, meta, userId);
     return { kind: "authority", userId, spaceRole, reason, readAt };
   }
 }

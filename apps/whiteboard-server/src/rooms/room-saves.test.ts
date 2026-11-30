@@ -147,4 +147,81 @@ describe("saving rooms to R2", () => {
 
     expect(puts).toBe(1);
   });
+
+  it("skips clean rooms and saves only dirty rooms during closeAll", async () => {
+    const objects = createMemoryObjectStore();
+    const putKeys: string[] = [];
+    const counting: ObjectStore = {
+      ...objects,
+      put: async (key, body, metadata, expectedEtag) => {
+        putKeys.push(key);
+        await objects.put(key, body, metadata, expectedEtag);
+      },
+    };
+    const { dir, manager } = await openRoom(counting);
+    const cleanRoom = "meet-saves-clean" as WhiteboardRoomId;
+    await dispatchSyncCommand(
+      "open",
+      { whiteboardRoomId: cleanRoom, whiteboardId: "wb_clean", commandId: "cmd-open-clean", generation: 1 },
+      manager,
+    );
+
+    // Save both rooms so both are clean, then dirty only `ROOM`.
+    await manager.saveRooms([ROOM, cleanRoom], { fresh: true });
+    putKeys.length = 0;
+    touch(dir, "dirty-before-shutdown");
+
+    await manager.closeAll();
+
+    expect(putKeys).toEqual([whiteboardRoomCopyKey(ROOM, 1)]);
+  });
+
+  it("raises save concurrency during closeAll so dirty rooms drain faster than live traffic", async () => {
+    const gated = gatedObjects();
+    const { manager } = await openRoom(gated.store);
+    const others = ["meet-drain-b", "meet-drain-c", "meet-drain-d", "meet-drain-e"] as WhiteboardRoomId[];
+    for (const [index, room] of others.entries()) {
+      await dispatchSyncCommand(
+        "open",
+        { whiteboardRoomId: room, whiteboardId: `wb_drain_${index}`, commandId: `cmd-drain-${index}`, generation: 1 },
+        manager,
+      );
+    }
+
+    const closing = manager.closeAll();
+    // All 5 dirty rooms start uploading concurrently (live traffic limit is 2).
+    await expect.poll(() => gated.puts()).toBe(5);
+
+    for (let released = 0; released < 5; released += 1) await gated.releaseNext();
+    await closing;
+  });
+
+  it("retries a failed room save during closeAll even after the room left the resident map", async () => {
+    const objects = createMemoryObjectStore();
+    let failFirstPut = true;
+    let puts = 0;
+    const flaky: ObjectStore = {
+      ...objects,
+      async put(key, body, metadata, expectedEtag) {
+        puts += 1;
+        if (failFirstPut) {
+          failFirstPut = false;
+          throw new Error("transient R2 outage");
+        }
+        await objects.put(key, body, metadata, expectedEtag);
+      },
+    };
+    const { dir, manager } = await openRoom(flaky);
+    touch(dir, "edited-before-idle");
+
+    // Simulate a room whose idle save failed after leaving `this.rooms`.
+    await manager.saveRooms([ROOM], { fresh: true });
+    expect(puts).toBe(1);
+    expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(false);
+
+    await manager.closeAll();
+
+    expect(puts).toBe(2);
+    expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(true);
+  });
 });

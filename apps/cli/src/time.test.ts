@@ -10,6 +10,11 @@ import {
 } from "./time.ts";
 
 describe("wallClockToIso", () => {
+  it("reads an instant's UTC designator in either case", () => {
+    expect(wallClockToIso("2026-07-20T10:00:00z", "UTC")).toBe("2026-07-20T10:00:00.000Z");
+    expect(wallClockToIso("2026-07-20T10:00:00Z", "UTC")).toBe("2026-07-20T10:00:00.000Z");
+  });
+
   it("converts a wall clock time in a named zone", () => {
     expect(wallClockToIso("2026-07-20 10:00", "America/New_York")).toBe("2026-07-20T14:00:00.000Z");
     expect(wallClockToIso("2026-01-20T10:00", "America/New_York")).toBe("2026-01-20T15:00:00.000Z");

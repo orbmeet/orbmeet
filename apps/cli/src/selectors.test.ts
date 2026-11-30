@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildSelectorParams,
@@ -91,6 +91,25 @@ describe("meetingSelectionParams", () => {
       makeArgs(["meeting", "Standup"], [["timezone", "UTC"]]),
     );
     expect(Object.fromEntries(params)).toEqual({ title: "Standup", timezone: "UTC" });
+  });
+});
+
+describe("selector time zone", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("selects by title on a machine whose zone has no name, sending no zone", () => {
+    vi.stubEnv("ORBMEET_TIMEZONE", "");
+    vi.stubEnv("TZ", ":/etc/localtime");
+    expect(Object.fromEntries(buildSelectorParams(makeArgs(["cancel", "Standup"]), "schedule")))
+      .toEqual({ title: "Standup" });
+  });
+
+  it("still reads a --date in a zone", () => {
+    vi.stubEnv("ORBMEET_TIMEZONE", "Asia/Dhaka");
+    expect(Object.fromEntries(buildSelectorParams(makeArgs(["cancel"], [["date", "2026-07-20"]]), "schedule")))
+      .toEqual({ date: "2026-07-20", timezone: "Asia/Dhaka" });
   });
 });
 

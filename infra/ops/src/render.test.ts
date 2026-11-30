@@ -80,6 +80,7 @@ describe("rendering", () => {
       // Its own node's LiveKit, on the bridge.
       expect(values.TRANSCRIPTION_LIVEKIT_URL).toBe("ws://172.30.22.1:7880");
       expect(values.TRANSCRIPTION_INTERNAL_KEY_ID).toBe(s.TRANSCRIPTION_INTERNAL_KEY_ID);
+      expect(values.TRANSCRIPTION_MAX_ACTIVE_JOBS).toBe(String(INVENTORY.nodes[name as "sg1"].media_capacity));
       expect(nodes[name].transcription_internal_secret).toBe(`${s.TRANSCRIPTION_INTERNAL_SECRET}\n`);
       expect(livekit.redis).toEqual({ address: "172.30.22.10:6379", password: s.REDIS_PASSWORD });
       expect(livekit.bind_addresses).toEqual(["172.30.22.1"]);

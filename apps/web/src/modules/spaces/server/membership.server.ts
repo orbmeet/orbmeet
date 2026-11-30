@@ -37,7 +37,6 @@ import {
 import { recordSpaceAuditEvent } from "@/modules/spaces/server/audit.server";
 import type * as v from "valibot";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
-import { SPACE_MEMBERSHIP_ROLES } from "@/modules/spaces/contract/types";
 import { PLAN_LIMITS, type PlanLimits } from "@/modules/billing/contract/plan-limits";
 import { userPlanSql } from "@/modules/billing/server/entitlements.server";
 import type { SubscriptionTier } from "@/modules/billing/contract/types";
@@ -348,7 +347,6 @@ export async function removeMemberImpl({
   // it removes the row atomically with any live meeting-connection cleanup.
   const removed = await evictUserFromSpaceMeetings(db, env, data.spaceId, data.userId, {
     authorizedByUserId: user.id,
-    removableRoles: access.capabilities.canGrantAdmins ? SPACE_MEMBERSHIP_ROLES : ["member"],
     removedBy: { userId: user.id, at: new Date() },
   });
   if (!removed) {

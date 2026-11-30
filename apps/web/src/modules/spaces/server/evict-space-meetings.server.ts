@@ -7,7 +7,7 @@ import type { Database } from "@orbmeet/db";
 import { logError } from "@/lib/logger";
 import { getRunChanges } from "@/platform/database/db-utils";
 import { sendMeetingRoomRpc } from "@/platform/realtime/meeting-room-rpc.server";
-import { anotherSpaceManagerRemainsSql, isSpaceOwnerMembershipSql, retainsSpaceManagerSql } from "./helpers";
+import { anotherSpaceManagerRemainsSql, isSpaceOwnerMembershipSql, retainsSpaceAdminGrantAuthoritySql, retainsSpaceManagerSql } from "./helpers";
 
 /**
  * Push a Space membership change to every open meeting in `spaceId` where
@@ -58,16 +58,15 @@ export async function evictUserFromSpaceMeetings(
   spaceId: string,
   userId: string,
   options: {
-    authorizedByUserId?: string;
     /**
-     * The roles this actor is allowed to remove. `removeMember` reads the
-     * target's role and refuses an admin unless the actor may grant admins —
-     * but that read is a separate statement from the DELETE, so a promotion
-     * committing in between let an actor without that capability remove a
-     * brand-new admin. Restating the check as a predicate makes the check and
-     * the delete observe the same row.
+     * The admin removing this member. The authority the DELETE re-checks
+     * depends on the role it deletes, read off the same row: a member needs a
+     * Space manager, an admin needs someone who may still grant admin — the
+     * fence role changes use. Checking the target's role and the actor's
+     * authority in separate statements let a promotion, or an Organization
+     * ownership transfer, commit in between.
      */
-    removableRoles?: readonly ("admin" | "member")[];
+    authorizedByUserId?: string;
     /**
      * An admin removing someone: recorded, so the Space's invite link no
      * longer lets them back in (`space_member_removals`). A leave passes none.
@@ -91,9 +90,11 @@ export async function evictUserFromSpaceMeetings(
       )
       or ${anotherSpaceManagerRemainsSql(spaceId, userId)}
     )`,
-    options.removableRoles ? inArray(spaceMembers.role, [...options.removableRoles]) : undefined,
     options.authorizedByUserId
-      ? retainsSpaceManagerSql(spaceId, options.authorizedByUserId)
+      ? sql`(case ${spaceMembers.role}
+          when 'admin' then ${retainsSpaceAdminGrantAuthoritySql(spaceId, options.authorizedByUserId)}
+          else ${retainsSpaceManagerSql(spaceId, options.authorizedByUserId)}
+        end)`
       : undefined,
   );
 

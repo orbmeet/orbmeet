@@ -1,10 +1,10 @@
 import { isKey } from "@orbmeet/ui/keyboard";
 import * as React from "react";
-import { Hand, Lock, Mic, MessageSquareLock, MessageSquareText, Pencil, RefreshCw, Send, X } from "lucide-react";
-import { Avatar, Button, Tooltip } from "@orbmeet/ui/react";
+import { Lock, MessageSquareLock, MessageSquareText, Pencil, RefreshCw, Send, X } from "lucide-react";
+import { Button, Tooltip } from "@orbmeet/ui/react";
 import { enter } from "@orbmeet/ui/styles/animations";
 import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { accent, danger, ink, neutral, surface, violet, warning } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, danger, ink, neutral, surface, violet } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { duration } from "@orbmeet/ui/tokens/motion.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
@@ -15,7 +15,6 @@ import * as stylex from "@stylexjs/stylex";
 import type { StyleXStyles } from "@stylexjs/stylex";
 import type { CaptionTranscriptEntry } from "@/modules/meetings/client/captions/board";
 import { useIOSKeyboard } from "@/lib/hooks/use-ios-keyboard";
-import { useNow } from "@/lib/hooks/use-now";
 import { sidePanel } from "@/modules/meetings/client/meeting-styles";
 import { audienceKey, type AssistantAudienceRequest } from "@orbmeet/whiteboard-core/assistant";
 import {
@@ -45,18 +44,16 @@ import {
   saveOrbTipsOff,
   saveOrbTipTurn,
 } from "@/modules/meetings/client/orb-tips";
-import { SpeechWave } from "./dock-primitives";
 import { SpeechSwitch } from "./speech-switch";
+import { lastOrbWorkId, RaisedHands, TimelineEntry } from "./timeline-entries";
 import { OrbEntry, OrbMark, OrbRunBar } from "./timeline-orb";
 import { TimelineThreads, type TimelineThreadsProps } from "./timeline-threads";
+import { useOrbBoardAsk } from "./use-orb-board-ask";
 import { firstName } from "./meeting-format";
 
-const URL_REGEX = /https?:\/\/[^\s<>)"']*[^\s<>)"'.,;:!?]/g;
 const MAX_MESSAGE_LENGTH = MESSAGE_LIMITS.MAX_TEXT_LENGTH;
 /** How tall the message box grows before it scrolls: about five lines. */
 const COMPOSER_MAX_HEIGHT_PX = 120;
-/** How long a question waits for the board, and Orb with it, to come up. */
-const BOARD_OPEN_WAIT_MS = 20_000;
 
 const styles = stylex.create({
   shell: { height: "100%" },
@@ -68,59 +65,6 @@ const styles = stylex.create({
     fontSize: text.sm,
     fontWeight: weight.bold,
     color: ink.strong,
-  },
-
-  /** Raised hands wait above the stream: a person waiting is not history yet. */
-  hands: {
-    display: "flex",
-    flexDirection: "column",
-    gap: space.s1,
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: warning.w100,
-    backgroundColor: warning.w50,
-    paddingInline: space.s3,
-    paddingBlock: space.s2_5,
-  },
-  handsHeading: {
-    margin: 0,
-    display: "flex",
-    alignItems: "center",
-    gap: space.s1_5,
-    fontSize: text.xs,
-    fontWeight: weight.semibold,
-    color: warning.w700,
-  },
-  handRow: { display: "flex", alignItems: "center", gap: space.s2 },
-  saidMark: {
-    display: "inline-flex",
-    flexShrink: 0,
-    alignItems: "center",
-    gap: space.s1,
-    fontSize: text.xs2,
-    color: neutral.n500,
-  },
-  handName: { minWidth: 0, flexGrow: 1, fontSize: text.sm, fontWeight: weight.medium, color: neutral.n800 },
-  handWait: { flexShrink: 0, fontVariantNumeric: "tabular-nums", fontSize: text.xs2, color: neutral.n500 },
-  // Words, not a tick and a cross: which of the two let someone speak was a
-  // guess, and a wrong guess lowers the hand of the person you meant to call on.
-  handAction: {
-    display: "flex",
-    height: 30,
-    flexShrink: 0,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: radii.pill,
-    borderWidth: 0,
-    paddingInline: space.s3,
-    fontFamily: "inherit",
-    fontSize: text.xs,
-    fontWeight: weight.semibold,
-    cursor: "pointer",
-  },
-  handApprove: {
-    backgroundColor: { default: accent.a600, [env.hoverable]: { default: accent.a600, ":hover": accent.a700, ":disabled": neutral.n200 } },
-    color: ink.onDark,
   },
 
   /**
@@ -141,47 +85,6 @@ const styles = stylex.create({
     fontSize: text.xs2,
     color: neutral.n400,
   },
-  said: { display: "grid", gridTemplateColumns: "24px minmax(0, 1fr)", columnGap: space.s2_5 },
-  head: { display: "flex", minWidth: 0, alignItems: "baseline", gap: space.s1_5 },
-  name: { minWidth: 0, fontSize: text.xs, fontWeight: weight.semibold, color: neutral.n800 },
-  time: { flexShrink: 0, fontSize: text.xs3, fontVariantNumeric: "tabular-nums", color: neutral.n500 },
-  saidText: {
-    margin: 0,
-    marginTop: 1,
-    overflowWrap: "anywhere",
-    fontSize: text.sm,
-    lineHeight: leading.sm,
-    color: neutral.n800,
-  },
-  /** Words still being revised as the speaker talks. */
-  saying: { fontStyle: "italic", color: neutral.n500 },
-  wave: { display: "inline-flex", marginInlineStart: space.s1_5, color: accent.a600, verticalAlign: "middle" },
-  message: { display: "flex", flexDirection: "column", alignItems: "flex-start", gap: space.s1 },
-  messageMine: { alignItems: "flex-end" },
-  bubble: {
-    maxWidth: "85%",
-    margin: 0,
-    overflowWrap: "anywhere",
-    borderRadius: 16,
-    borderEndStartRadius: 5,
-    backgroundColor: neutral.n100,
-    paddingInline: space.s3,
-    paddingBlock: space.s2,
-    fontSize: text.sm,
-    lineHeight: leading.sm,
-    color: neutral.n900,
-  },
-  bubbleMine: { borderEndStartRadius: 16, borderEndEndRadius: 5, backgroundColor: accent.a600, color: ink.onDark },
-  /** Yours, in a private thread: slate, the colour the room keeps for privacy. */
-  bubblePrivateMine: { backgroundColor: neutral.n800 },
-  /** "@Orb" at the head of a question, so a question to Orb reads as one. */
-  orbToken: { fontWeight: weight.semibold, color: violet.v700 },
-  orbTokenOnDark: { color: violet.v100 },
-  link: {
-    color: { default: accent.a700, [env.hoverable]: { default: accent.a700, ":hover": accent.a900 } },
-    textDecoration: "underline",
-  },
-  linkOnAccent: { color: { default: ink.onDark, [env.hoverable]: { default: ink.onDark, ":hover": ink.onDark } } },
 
   empty: {
     display: "flex",
@@ -496,145 +399,6 @@ const styles = stylex.create({
   },
 });
 
-function Linkify({ value, onAccent = false }: { value: string; onAccent?: boolean }) {
-  const parts: React.ReactNode[] = [];
-  let lastIndex = 0;
-  for (const match of value.matchAll(URL_REGEX)) {
-    if (match.index > lastIndex) parts.push(value.slice(lastIndex, match.index));
-    const url = match[0];
-    parts.push(
-      <a
-        key={match.index}
-        href={url}
-        target="_blank"
-        rel="noopener noreferrer"
-        {...stylex.props(styles.link, onAccent && styles.linkOnAccent)}
-      >
-        {url}
-      </a>,
-    );
-    lastIndex = match.index + url.length;
-  }
-  if (lastIndex < value.length) parts.push(value.slice(lastIndex));
-  return <>{parts}</>;
-}
-
-function lastOrbWorkId(items: readonly TimelineItem[]): string | undefined {
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index];
-    if (item.kind === "orb-reply" || item.kind === "orb-steps") return item.id;
-  }
-  return undefined;
-}
-
-function clockTime(at: number) {
-  return new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
-
-function EntryHead({ name, at, said = false }: { name: string; at: number; said?: boolean }) {
-  return (
-    <div {...stylex.props(styles.head)}>
-      <span {...stylex.props(styles.name, layout.truncate)}>{name}</span>
-      {/* Spoken words sit in the same stream as typed ones; this is what
-          tells them apart at a glance, and to a screen reader. */}
-      {said && (
-        <span {...stylex.props(styles.saidMark)}>
-          <Mic size={11} strokeWidth={2.25} aria-hidden="true" />
-          said aloud
-        </span>
-      )}
-      <time dateTime={new Date(at).toISOString()} {...stylex.props(styles.time)}>
-        {clockTime(at)}
-      </time>
-    </div>
-  );
-}
-
-type PersonItem = Extract<TimelineItem, { kind: "chat" | "speech" | "orb-ask" }>;
-
-function TimelineEntry({ item, inPrivate, withOrb = false }: { item: PersonItem; inPrivate: boolean; withOrb?: boolean }) {
-  const name = item.mine ? "You" : item.userName;
-  if (item.kind === "chat" || item.kind === "orb-ask") {
-    const onDark = item.mine;
-    return (
-      <article {...stylex.props(styles.message, item.mine && styles.messageMine, enter.fade)}>
-        <EntryHead name={name} at={item.at} />
-        <p {...stylex.props(styles.bubble, item.mine && styles.bubbleMine, item.mine && inPrivate && styles.bubblePrivateMine)}>
-          {item.kind === "orb-ask" && !withOrb && (
-            <span {...stylex.props(styles.orbToken, onDark && styles.orbTokenOnDark)}>@{ORB_NAME} </span>
-          )}
-          <Linkify value={item.text} onAccent={onDark} />
-        </p>
-      </article>
-    );
-  }
-  const saying = item.segments.some((segment) => !segment.isFinal);
-  return (
-    <article {...stylex.props(styles.said, enter.fade)}>
-      <span aria-hidden="true">
-        <Avatar name={item.userName} sizePx={24} />
-      </span>
-      <div>
-        <EntryHead name={name} at={item.at} said />
-        <p {...stylex.props(styles.saidText)}>
-          {item.segments.map((segment, index) => (
-            <span key={segment.id} {...stylex.props(!segment.isFinal && styles.saying)}>
-              {index > 0 ? " " : ""}
-              {segment.text}
-            </span>
-          ))}
-          {saying && (
-            <span {...stylex.props(styles.wave)}>
-              <SpeechWave />
-            </span>
-          )}
-        </p>
-      </div>
-    </article>
-  );
-}
-
-function RaisedHands({
-  hands,
-  serverClockOffsetMs,
-  onResolve,
-}: {
-  hands: HandRaise[];
-  serverClockOffsetMs: number;
-  onResolve: (userId: string) => void;
-}) {
-  const now = useNow(1000, hands.length > 0);
-  const waited = (raisedAt: number) => {
-    const seconds = Math.max(0, Math.floor((now + serverClockOffsetMs - raisedAt) / 1000));
-    return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m`;
-  };
-  return (
-    <section aria-label="Raised hands" {...stylex.props(styles.hands)}>
-      <p {...stylex.props(styles.handsHeading)}>
-        <Hand size={13} strokeWidth={2} />
-        {hands.length === 1 ? "1 hand raised" : `${hands.length} hands raised`}
-      </p>
-      {hands.map((hand) => (
-        <div key={hand.nonce} {...stylex.props(styles.handRow)}>
-          <Avatar name={hand.userName} sizePx={24} />
-          <span {...stylex.props(styles.handName, layout.truncate)}>{hand.userName}</span>
-          <span {...stylex.props(styles.handWait)}>{waited(hand.raisedAt)}</span>
-          <Tooltip content={`Call on ${hand.userName} and lower their hand`} side="bottom">
-            <button
-              type="button"
-              aria-label={`Call on ${hand.userName}`}
-              onClick={() => onResolve(hand.userId)}
-              {...stylex.props(pressable.base, motion.tint, focus.ring, styles.handAction, styles.handApprove)}
-            >
-              Call on
-            </button>
-          </Tooltip>
-        </div>
-      ))}
-    </section>
-  );
-}
-
 export interface MeetingTimelineProps {
   /** Room messages and this viewer's private ones; `to` marks a private one. */
   messages: readonly TimelineChatInput[];
@@ -720,8 +484,13 @@ export function MeetingTimeline({
   const [sharedIds, setSharedIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [sharingIds, setSharingIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [sendError, setSendError] = React.useState<string | null>(null);
-  // A question is waiting on the board: the offer to open it, then the wait.
-  const [boardAsk, setBoardAsk] = React.useState<"offered" | "opening" | null>(null);
+  /**
+   * A send in flight. One message is one send: a second Enter before the first
+   * returns must not post it again (to everyone, or as a second Orb run).
+   * A ref, so two presses in one frame both see it; the state drives the button.
+   */
+  const sendingRef = React.useRef(false);
+  const [sending, setSending] = React.useState(false);
   const ownKeyboardOffset = useIOSKeyboard();
   const keyboardOffset = embeddedInSheet ? 0 : ownKeyboardOffset;
   const streamRef = React.useRef<HTMLDivElement>(null);
@@ -857,55 +626,55 @@ export function MeetingTimeline({
   };
 
   const submit = async () => {
-    const trimmed = inputValue.trim();
+    if (sendingRef.current) return;
+    const sentText = inputValue;
+    const trimmed = sentText.trim();
     if (!trimmed || trimmed.length > MAX_MESSAGE_LENGTH) return;
     if (thread.kind === "private" && partnerAway) return;
     const question = withOrb ? trimmed : orbHere ? orbQuestion(trimmed) : null;
     pinnedToBottomRef.current = true;
-    if (question !== null) {
-      const error = await askOrb(question, thread);
-      if (error) {
-        setSendError(error);
-        inputRef.current?.focus();
-        return;
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      if (question !== null) {
+        const error = await askOrb(question, thread);
+        if (error) {
+          setSendError(error);
+          inputRef.current?.focus();
+          return;
+        }
+      } else {
+        const to = thread.kind === "private" ? { id: thread.withId, name: partnerName } : undefined;
+        const sent = await onSendMessage(trimmed, to);
+        if (!sent) {
+          setSendError("Message not sent. Wait a moment and try again.");
+          inputRef.current?.focus();
+          return;
+        }
       }
-    } else {
-      const to = thread.kind === "private" ? { id: thread.withId, name: partnerName } : undefined;
-      const sent = await onSendMessage(trimmed, to);
-      if (!sent) {
-        setSendError("Message not sent. Wait a moment and try again.");
-        inputRef.current?.focus();
-        return;
-      }
+    } catch {
+      setSendError("Message not sent. Wait a moment and try again.");
+      inputRef.current?.focus();
+      return;
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
     }
     setSendError(null);
     setBoardAsk(null);
-    setInputValue("");
+    // What was typed while it was sending is the next message, not this one.
+    setInputValue((current) => (current === sentText ? "" : current));
     setTipTurn((turn) => turn + 1);
     setIdeaShift((shift) => shift + 1);
     inputRef.current?.focus();
   };
 
-  // Once the board is up and Orb with it, send the question that was waiting.
-  // Not `orb` alone: Orb arrives before it can be reached.
-  const submitRef = React.useRef(submit);
-  React.useEffect(() => {
-    submitRef.current = submit;
-  });
   const orbReady = Boolean(orb && (orb.live || !orb.available));
-  React.useEffect(() => {
-    if (boardAsk !== "opening") return;
-    if (orbReady) {
-      setBoardAsk(null);
-      void submitRef.current();
-      return;
-    }
-    const timer = setTimeout(() => {
-      setBoardAsk(null);
-      setSendError(`${ORB_NAME} can't be reached right now. Try again in a moment.`);
-    }, BOARD_OPEN_WAIT_MS);
-    return () => clearTimeout(timer);
-  }, [boardAsk, orbReady]);
+  const { boardAsk, setBoardAsk } = useOrbBoardAsk({
+    orbReady,
+    onSubmit: submit,
+    onTimeout: setSendError,
+  });
 
   // An answer seen in private can be put to the room, as yours — once, with
   // inline confirmation so double-clicking does not spam duplicates.
@@ -1265,7 +1034,7 @@ export function MeetingTimeline({
             <button
               type="submit"
               aria-label={addressingOrb ? `Ask ${ORB_NAME}` : "Send message"}
-              disabled={!inputValue.trim() || partnerAway}
+              disabled={!inputValue.trim() || partnerAway || sending}
               {...stylex.props(
                 pressable.base,
                 motion.tint,

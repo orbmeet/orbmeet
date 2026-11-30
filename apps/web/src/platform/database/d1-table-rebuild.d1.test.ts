@@ -9,7 +9,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 // pins the ways around it: D1 ignores `foreign_keys = off` inside a migration,
 // a column no table CHECK names can be dropped in place, and a table can be
 // rebuilt together with every table that depends on it, leaves dropped first.
-// packages/db/REBUILDS.md is the procedure.
 
 const db = () => env.DB;
 

@@ -1,6 +1,8 @@
 // Shapes the API payloads into the stable, id-free JSON this CLI documents.
 // Internal ids and server-only fields stay out unless --raw is used.
 
+import type { PublicMeetingSummary } from "@orbmeet/public-api-contract";
+
 import type { ApiAttendee, ApiSchedule, ApiTargets, RetrievedMeeting } from "./api.ts";
 import { apiBaseUrl } from "./config.ts";
 
@@ -51,7 +53,7 @@ export interface PublicRetrievedMeeting {
     participants: string[];
   };
   available: RetrievedMeeting["available"];
-  summary?: unknown;
+  summary?: PublicMeetingSummary | null;
   transcript?: PublicTranscriptSegment[] | null;
   transcriptTruncated?: true;
   recordings?: DownloadableArtifact[];

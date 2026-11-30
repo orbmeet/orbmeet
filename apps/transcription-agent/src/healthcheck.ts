@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { connect as tcpConnect } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { connect } from "node:tls";
 import { pathToFileURL } from "node:url";
 import * as v from "valibot";
@@ -8,7 +9,6 @@ import {
   readActiveTranscriptionConnectionStatuses,
 } from "./outbox/transcription-health.js";
 import { loadAgentConfig } from "./config.js";
-import { TranscriptJournal } from "./outbox/transcript-journal.js";
 
 const CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
 const PROBE_TIMEOUT_MS = 5_000;
@@ -91,19 +91,25 @@ async function fetchJson<Output>(url: string, schema: v.GenericSchema<unknown, O
  * fault a restart can act on. Its backlog is not. An unreachable app leaves
  * rows waiting, and restarting would only cut every meeting on this host
  * while the rows stay exactly where they are. The backlog is reported.
+ *
+ * Opened read-only so periodic healthchecks never run WAL setup or DDL
+ * against the live database.
  */
-function checkJournal(path: string): void {
-  const journal = new TranscriptJournal(path);
+export function checkJournal(path: string): { pending: number; oldestAt: number | null } {
+  const db = new DatabaseSync(path, { readOnly: true });
   try {
-    const { pending, oldestAt } = journal.status();
+    const row = db.prepare("SELECT count(*) AS count, min(created_at) AS oldest FROM segments").get()!;
+    const pending = Number(row.count);
+    const oldestAt = row.oldest === null ? null : Number(row.oldest);
     if (pending > 0) {
       console.error(
         `Transcript journal holds ${pending} undelivered segment(s), ` +
         `the oldest ${Math.round((Date.now() - (oldestAt ?? Date.now())) / 1_000)}s old`,
       );
     }
+    return { pending, oldestAt };
   } finally {
-    journal.close();
+    db.close();
   }
 }
 
@@ -118,16 +124,14 @@ async function checkAgent(): Promise<void> {
   // from the routine case where its room or publisher disappeared during
   // dispatch. It is therefore telemetry, not readiness evidence: restarting
   // this shared process would interrupt unrelated meetings and cannot repair a
-  // vanished job. Container-owned dependencies and active Deepgram connection
-  // states below remain authoritative readiness signals.
+  // vanished job. Container-owned dependencies below remain authoritative
+  // readiness signals.
   // A broken Deepgram connection belongs to one publisher job, for the same
   // reason a job-level ctx.connect() failure does: restarting this shared
   // process cannot re-issue a rejected API key or revive a refused upstream,
   // and it would cut every other meeting on this container while failing in
   // exactly the same way afterwards. Report each one loudly — the phase and
-  // its message are the whole diagnosis — and let `probeTls` below speak for
-  // the container's actual reachability of Deepgram, which is the only part of
-  // this a restart can repair.
+  // its message are the whole diagnosis.
   for (const status of connectionStatuses) {
     if (!isUnhealthyTranscriptionConnection(status)) continue;
     console.error(
@@ -148,11 +152,9 @@ async function checkAgent(): Promise<void> {
     }
   }
   checkJournal(config.transcriptJournalPath);
-  await Promise.all([
-    probeEndpoint(config.livekitUrl),
-    probeEndpoint(config.deepgramBaseUrl),
-    probeEndpoint(config.appUrl),
-  ]);
+  // Only probe node-local LiveKit; external upstreams (Deepgram, appUrl) are
+  // excluded so upstream blips do not flap container health or block deploys.
+  await probeEndpoint(config.livekitUrl);
 }
 
 async function runHealthcheck(service: string): Promise<void> {

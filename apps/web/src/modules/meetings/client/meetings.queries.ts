@@ -7,6 +7,7 @@ import { getMyThreads } from "@/modules/meetings/server/room/threads.functions";
 import { getSpaceDefaultMeetingLink } from "@/modules/meetings/server/space-default-meeting-link.functions";
 import { getClientMeetingHints } from "@/platform/http/client-hints.functions";
 import { queryKeys } from "@/lib/query-keys";
+import { SHORT_CALL_SECONDS } from "@/modules/meetings/contract/constants";
 
 export const clientMeetingHintsQueryOptions = () =>
   queryOptions({
@@ -45,6 +46,7 @@ export function myMeetingsQueryOptions(input: {
   since?: number;
   until?: number;
   person?: string;
+  minDurationSeconds?: number;
   limit?: number;
 }) {
   return infiniteQueryOptions({
@@ -60,12 +62,12 @@ export function myMeetingsQueryOptions(input: {
 }
 
 /**
- * The ended meetings Home reads, enough to fill it once short calls are left
- * out. The route prefetches exactly this, so the page renders what the server
- * already fetched instead of asking again.
+ * The ended meetings Home reads, short calls left out by the server. The route
+ * prefetches exactly this, so the page renders what the server already fetched
+ * instead of asking again.
  */
 export function homeRecentMeetingsQueryOptions() {
-  return myMeetingsQueryOptions({ status: "ended", limit: 12 });
+  return myMeetingsQueryOptions({ status: "ended", limit: 12, minDurationSeconds: SHORT_CALL_SECONDS });
 }
 
 export function spaceDefaultMeetingLinkQueryOptions(spaceId: string) {

@@ -55,9 +55,12 @@ export function hashPageContent(
   const frame = editor.getShape(pageId);
   if (frame) hash = fold(hash, describe(frame));
 
-  // Sorted so two clients that learned about the same shapes in a different
-  // order still agree, and so a hash is stable across a reload.
-  const ids = [...memberShapeIds].sort();
+  // Each member with everything inside it: a group or frame draws its
+  // children, and an edit to one of them changes the page as much as an edit
+  // to a shape sitting on it directly. Sorted so two clients that learned
+  // about the same shapes in a different order still agree, and so a hash is
+  // stable across a reload.
+  const ids = [...editor.getShapeAndDescendantIds([...memberShapeIds])].sort();
   for (const id of ids) {
     const shape = editor.getShape(id);
     if (!shape) continue;

@@ -35,6 +35,7 @@ import { WhiteboardTldraw } from "@/modules/whiteboards/client/surface/whiteboar
 import { uploadMeetingWhiteboardPdf } from "@/modules/whiteboards/client/upload-meeting-whiteboard-pdf";
 import { getWhiteboardClientCapabilities } from "@/lib/browser-capabilities";
 import { queryKeys } from "@/lib/query-keys";
+import { endedMeetingQueryOptions } from "@/modules/transcripts/client/transcripts.queries";
 import { reportBoundaryError } from "@/lib/telemetry/client-errors";
 import type { getEndedMeeting } from "@/modules/transcripts/server/meeting-summary.functions";
 import { setMeetingWhiteboardCopyPolicy } from "@/modules/whiteboards/server/api.functions";
@@ -511,13 +512,10 @@ export function MeetingWhiteboardPanel({
 }) {
   const queryClient = useQueryClient();
   const [selectedWhiteboardId, setSelectedWhiteboardId] = useState<string | null>(null);
-  const [captureOverride, setCaptureOverride] = useState<{
-    meetingId: string;
-    state: EndedMeeting["whiteboardCaptureState"];
-  } | null>(null);
-  const captureState = captureOverride?.meetingId === meeting.meetingId
-    ? captureOverride.state
-    : meeting.whiteboardCaptureState;
+  // The meeting's own record is the one source of the capture state: a retry
+  // writes what it started into it, and the meeting query keeps polling while
+  // a capture runs (`useEndedMeeting`), so the panel follows it to the end.
+  const captureState = meeting.whiteboardCaptureState;
 
   const historyQueryKey = useMemo(
     () => queryKeys.whiteboards.meetingHistory(meeting.meetingId),
@@ -610,7 +608,10 @@ export function MeetingWhiteboardPanel({
   const retryCaptureMutation = useMutation({
     mutationFn: () => retryWhiteboardCapture({ data: { meetingId: meeting.meetingId } }),
     onSuccess: (result) => {
-      setCaptureOverride({ meetingId: meeting.meetingId, state: result.captureState });
+      queryClient.setQueryData(endedMeetingQueryOptions(meeting.meetingId).queryKey, (current) =>
+        current?.meeting
+          ? { ...current, meeting: { ...current.meeting, whiteboardCaptureState: result.captureState } }
+          : current);
     },
   });
 
@@ -659,6 +660,7 @@ export function MeetingWhiteboardPanel({
     resetCopyFeedback();
   }, [meeting.meetingId, resetCopyFeedback]);
 
+  const { isBusy: pdfIsBusy, startGenerate: startPdfGenerate } = actions;
   const autoGenerateMeetingIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (
@@ -667,13 +669,14 @@ export function MeetingWhiteboardPanel({
       !hasCapturedWhiteboards ||
       whiteboards.length === 0 ||
       hasGeneratedPdf ||
-      actions.isBusy ||
+      pdfIsBusy ||
       autoGenerateMeetingIdRef.current === meeting.meetingId
     ) return;
     autoGenerateMeetingIdRef.current = meeting.meetingId;
-    void actions.startGenerate();
+    void startPdfGenerate();
   }, [
-    actions,
+    pdfIsBusy,
+    startPdfGenerate,
     hasCapturedWhiteboards,
     whiteboards.length,
     captureState,

@@ -28,7 +28,7 @@ const container = defineContainer({
 	// The spend ceiling. Each instance is one board's warm container, so this
 	// is "how many boards may be running code at once" — raise it deliberately,
 	// with the Containers bill in view.
-	maxInstances: 8,
+	maxInstances: 32,
 });
 
 export default defineConfig({

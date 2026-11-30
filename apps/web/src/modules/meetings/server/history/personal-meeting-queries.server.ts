@@ -9,8 +9,8 @@ import { meetingLinks, meetingSummaries, meetings, meetingWhiteboards, spaces, u
 import { and, desc, eq, lt, or, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { decodeKeysetCursor, encodeKeysetCursor } from "@/lib/keyset-cursor";
-import { buildD1ContainsPattern } from "@orbmeet/public-api-contract/search-pattern";
 import { d1UnicodeContains } from "@/platform/database/d1-unicode-like";
+import { retainsSpaceManagerSql } from "@/modules/spaces/server/helpers";
 import { bucketParticipantNames, partitionArtifactsByType, selectApprovedAdmissionCounts, selectLiveConnectionCounts, selectMeetingArtifactTypes, selectParticipantDisplayNames } from "./meeting-list-enrichment";
 import { meetingHistoryAccessPredicate, myMeetingUniverse } from "../access/resource-access";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
@@ -23,7 +23,6 @@ export async function selectMyMeetings(
   data: GetMyMeetingsInput,
 ) {
   const search = data.search?.trim() ?? "";
-  const searchLike = search ? buildD1ContainsPattern(search) : null;
 
   const myMeetings = myMeetingUniverse(db, user.id);
 
@@ -46,8 +45,13 @@ export async function selectMyMeetings(
       status: meetings.status,
       startedAt: meetings.startedAt,
       endedAt: meetings.endedAt,
-      // Whether the viewer started it: who may end a live one from the list.
-      startedByMe: sql<number>`${meetings.startedByUserId} = ${user.id}`,
+      // Whether the viewer may end a live meeting from outside the room: matches
+      // `requireHost(..., { fromOutside: true })` (personal Space owner, or live
+      // shared Space owner/admin).
+      canEnd: sql<number>`(
+        (${meetings.spaceKind} = 'personal' AND ${spaces.ownerUserId} = ${user.id})
+        OR (${meetings.spaceKind} = 'shared' AND ${retainsSpaceManagerSql(meetings.spaceId, user.id)})
+      )`,
       // The personal space is not addressable as a space in client payloads.
       spaceId: sql<
         string | null
@@ -75,7 +79,7 @@ export async function selectMyMeetings(
         data.scope === "spaces" ? eq(meetings.spaceKind, "shared") : undefined,
         data.spaceId ? eq(meetings.spaceId, data.spaceId) : undefined,
         meetingHistoryAccessPredicate(db, user.id),
-        searchLike
+        search
           ? sql`(
               ${d1UnicodeContains(sql`coalesce(${meetings.title}, ${meetingLinks.code})`, search)}
               OR ${d1UnicodeContains(users.name, search)}
@@ -89,6 +93,9 @@ export async function selectMyMeetings(
             )`
           : undefined,
         data.since ? sql`${meetings.startedAt} >= ${Math.floor(data.since / 1000)}` : undefined,
+        data.minDurationSeconds
+          ? sql`(${meetings.endedAt} is null or ${meetings.endedAt} - ${meetings.startedAt} >= ${data.minDurationSeconds})`
+          : undefined,
         data.until ? sql`${meetings.startedAt} < ${Math.ceil(data.until / 1000)}` : undefined,
         data.person
           ? sql`exists (
@@ -150,7 +157,7 @@ export async function selectMyMeetings(
   return {
     meetings: page.map((meeting) => ({
       ...meeting,
-      startedByMe: Boolean(meeting.startedByMe),
+      canEnd: Boolean(meeting.canEnd),
       hasSummary: Boolean(meeting.hasSummary),
       hasWhiteboardState: whiteboardStateMeetingIds.has(meeting.id),
       hasWhiteboardPdf: whiteboardPdfMeetingIds.has(meeting.id),

@@ -51,6 +51,7 @@ const SEAT_CHANGEABLE_POLAR_STATUSES: ReadonlySet<string> = new Set(["active", "
 export function seatChangeFor(
   subscription: Pick<PolarSubscription, "status" | "seats" | "pending_update" | "cancel_at_period_end">,
   memberCount: number,
+  { creditNow = false }: { creditNow?: boolean } = {},
 ): { seats: number; prorationBehavior: "invoice" | "next_period" } | null {
   const target = Math.max(1, memberCount);
   const current = subscription.seats;
@@ -59,7 +60,12 @@ export function seatChangeFor(
   }
   const pending = subscription.pending_update?.seats ?? null;
   if (target > current) return { seats: target, prorationBehavior: "invoice" };
-  if (target < current) return pending === target ? null : { seats: target, prorationBehavior: "next_period" };
+  if (target < current) {
+    // Undoing a seat this request just bought is credited at once: the
+    // Organization never had the member it was charged for.
+    if (creditNow) return { seats: target, prorationBehavior: "invoice" };
+    return pending === target ? null : { seats: target, prorationBehavior: "next_period" };
+  }
   return pending !== null && pending !== current ? { seats: target, prorationBehavior: "invoice" } : null;
 }
 
@@ -71,15 +77,25 @@ async function memberCountOf(db: Database, organizationId: string): Promise<numb
   return value;
 }
 
+/**
+ * Whether `reserveOrganizationSeat` actually increased active seats above the
+ * subscription's prior count. Only seats purchased in this request are rolled
+ * back with `creditNow`; previously removed seats still wait for renewal.
+ */
+export interface SeatReservation {
+  purchasedFromSeats: number | null;
+}
+
 async function setOrganizationSeats(
   db: Database,
   env: SeatsEnv,
   organizationId: string,
   memberCount: number,
-): Promise<void> {
+  options: { creditNow?: boolean } = {},
+): Promise<SeatReservation> {
   const liveId = await findLiveSubscriptionId(db, { kind: "organization", organizationId });
   // Never subscribed, or the subscription has ended: no seats to keep.
-  if (!liveId) return;
+  if (!liveId) return { purchasedFromSeats: null };
   const client = polarClientFromEnv(env);
   if (!client) throw new Error("Polar is not configured; cannot change Organization seats");
 
@@ -90,19 +106,24 @@ async function setOrganizationSeats(
       organizationId,
       subscriptionId: liveId,
     });
-    return;
+    return { purchasedFromSeats: null };
   }
   await syncSubscription(db, env, current);
-  const change = seatChangeFor(current, memberCount);
+  const change = seatChangeFor(current, memberCount, options);
   if (!change) {
     // Too few seats and no change possible: the subscription is ending, or
     // in a status Polar will not change it in.
     if ((current.seats ?? 0) < Math.max(1, memberCount)) throw new SeatChangeRefusedError("not_active");
-    return;
+    return { purchasedFromSeats: null };
   }
+  const purchasedFromSeats =
+    current.seats && change.seats > current.seats && change.prorationBehavior === "invoice"
+      ? current.seats
+      : null;
   try {
     const updated = await updateSubscriptionSeats(client, current.id, change.seats, change.prorationBehavior);
     await syncSubscription(db, env, updated);
+    return { purchasedFromSeats };
   } catch (error) {
     const refusal = seatChangeRefusal(error);
     if (refusal === "below_floor") {
@@ -114,7 +135,7 @@ async function setOrganizationSeats(
         subscriptionId: current.id,
         seats: change.seats,
       });
-      return;
+      return { purchasedFromSeats: null };
     }
     if (refusal) throw new SeatChangeRefusedError(refusal);
     throw error;
@@ -130,8 +151,29 @@ export async function reserveOrganizationSeat(
   db: Database,
   env: SeatsEnv,
   organizationId: string,
+): Promise<SeatReservation> {
+  return setOrganizationSeats(db, env, organizationId, (await memberCountOf(db, organizationId)) + 1);
+}
+
+/**
+ * Give back a seat `reserveOrganizationSeat` reserved for a member who was
+ * then not added. If the reservation actually purchased a new seat, credit
+ * only that increase now; otherwise restore the next-period seat target
+ * without prematurely crediting seats from earlier mid-cycle removals.
+ */
+export async function releaseReservedOrganizationSeat(
+  db: Database,
+  env: SeatsEnv,
+  organizationId: string,
+  reservation?: SeatReservation,
 ): Promise<void> {
-  await setOrganizationSeats(db, env, organizationId, (await memberCountOf(db, organizationId)) + 1);
+  const members = await memberCountOf(db, organizationId);
+  if (reservation?.purchasedFromSeats !== null && reservation?.purchasedFromSeats !== undefined) {
+    const target = Math.max(members, reservation.purchasedFromSeats);
+    await setOrganizationSeats(db, env, organizationId, target, { creditNow: true });
+    return;
+  }
+  await setOrganizationSeats(db, env, organizationId, members);
 }
 
 /** Bring seats to the members the Organization has now. */

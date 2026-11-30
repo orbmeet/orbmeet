@@ -6,7 +6,7 @@
 
 import type { Database } from "@orbmeet/db";
 import { whiteboardAssetReferences, whiteboardAssets, whiteboardRevisionAssetReferences, meetings, meetingWhiteboards, spaceMembers, spaces, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
-import { and, desc, eq, exists, isNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gte, isNull, lt, or, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { assertPastMeetingManager } from "@/modules/meetings/server/access/access-assertions";
 import { assertSpaceCapability, getSpaceAccess, retainsSpaceViewerSql } from "@/modules/spaces/server/helpers";
@@ -243,6 +243,21 @@ export async function listMyWhiteboardsImpl({
     lastUsedAt: whiteboardUsageColumns.lastUsedAt,
     lastUsedIn: whiteboardUsageColumns.lastUsedIn,
   } as const;
+  const trimmedSearch = data.search?.trim() ?? "";
+  const searchClause = trimmedSearch
+    ? or(
+        d1UnicodeContains(whiteboards.title, trimmedSearch),
+        sql`exists (
+          select 1 from ${meetingWhiteboards} matching_usage
+          left join ${meetings} matching_meeting on matching_meeting.id = matching_usage.meeting_id
+          where matching_usage.whiteboard_id = ${whiteboards.id}
+            and ${d1UnicodeContains(
+              sql`coalesce(matching_meeting.title, matching_usage.title_at_end, matching_usage.title_at_use)`,
+              trimmedSearch,
+            )}
+        )`,
+      )
+    : undefined;
   const rows = await db
     .select(columns)
     .from(whiteboards)
@@ -251,6 +266,14 @@ export async function listMyWhiteboardsImpl({
       and(
         isNull(spaces.archivedAt),
         eq(whiteboards.status, data.status),
+        data.scope === "personal"
+          ? eq(spaces.kind, "personal")
+          : data.scope === "spaces"
+            ? eq(spaces.kind, "shared")
+            : undefined,
+        data.spaceId ? eq(whiteboards.spaceId, data.spaceId) : undefined,
+        data.updatedAfter !== undefined ? gte(whiteboards.updatedAt, new Date(data.updatedAfter)) : undefined,
+        searchClause,
         exists(memberBoard),
         whiteboardCursorClause(data.cursor),
       ),
@@ -739,13 +762,16 @@ export async function restoreArchivedWhiteboard(
   await assertWhiteboardLifecycleAuthority(db, board, actorUserId);
 
   const now = new Date();
-  const restored = await db.run(sql`
-        update ${whiteboards}
-        set status = 'active', archived_at = null, updated_at = ${Math.floor(now.getTime() / 1000)}
-        where id = ${board.id}
-          and status = 'archived'
-      `);
-  if (!restored.meta.changes) {
+  const restored = await db
+    .update(whiteboards)
+    .set({
+      status: "active",
+      archivedAt: null,
+      updatedAt: now,
+    })
+    .where(and(eq(whiteboards.id, board.id), eq(whiteboards.status, "archived")))
+    .returning({ id: whiteboards.id });
+  if (restored.length === 0) {
     throw Errors.CONFLICT("This Whiteboard is no longer archived");
   }
   try {

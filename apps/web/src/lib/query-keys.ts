@@ -33,8 +33,11 @@ export const queryKeys = {
     // Follow-ups still open across the viewer's recent meetings (Home).
   },
   whiteboards: {
-    list: (status?: "active" | "archived") => status
-      ? (["whiteboards", "list", status] as const)
+    list: <T extends Record<string, unknown> | undefined = undefined>(
+      status?: "active" | "archived",
+      filters?: T,
+    ) => status
+      ? (filters ? (["whiteboards", "list", status, filters] as const) : (["whiteboards", "list", status] as const))
       : (["whiteboards", "list"] as const),
     details: () => ["whiteboards", "detail"] as const,
     detail: (whiteboardId: string) => [...queryKeys.whiteboards.details(), whiteboardId] as const,

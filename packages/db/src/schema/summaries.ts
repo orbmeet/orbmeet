@@ -66,6 +66,10 @@ export const meetingSummaries = sqliteTable(
       "meeting_summaries_transcript_segment_count_nonnegative_check",
       sql`${table.transcriptSegmentCount} >= 0`,
     ),
+    check(
+      "meeting_summaries_moments_json_check",
+      sql`${table.moments} IS NULL OR (json_valid(${table.moments}) AND json_type(${table.moments}) = 'array')`,
+    ),
   ]
 );
 
@@ -101,6 +105,8 @@ export const meetingFollowUps = sqliteTable(
   },
   (table) => [
     index("meeting_follow_ups_meeting_idx").on(table.meetingId, table.position),
+    // Backs the done_by_user_id FK set-null on account deletion.
+    index("meeting_follow_ups_done_by_user_id_idx").on(table.doneByUserId),
     check("meeting_follow_ups_position_check", sql`${table.position} >= 0`),
     check(
       "meeting_follow_ups_text_length_check",

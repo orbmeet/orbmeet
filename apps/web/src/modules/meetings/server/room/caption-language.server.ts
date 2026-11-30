@@ -15,7 +15,7 @@ import { connectionIsUnfinished } from "@/modules/meetings/server/connection/sta
 
 export async function updateCaptionLanguageForRequest(
   data: { meetingId: string; connectionId: string; language: string },
-  { env, db, user, clientIP }: RequestFnContext,
+  { env, db, user, clientNetwork }: RequestFnContext,
 ) {
   const language = normalizeSpeechLanguageTag(data.language);
   if (!language) throw Errors.VALIDATION("Unsupported caption language");
@@ -23,7 +23,7 @@ export async function updateCaptionLanguageForRequest(
   const userId = user?.id ?? null;
   await enforceRateLimit(
     env,
-    userId ? `caption-language:user:${userId}` : `caption-language:ip:${clientIP}`,
+    userId ? `caption-language:user:${userId}` : `caption-language:ip:${clientNetwork}`,
   );
 
   const connection = await db.query.meetingConnections.findFirst({

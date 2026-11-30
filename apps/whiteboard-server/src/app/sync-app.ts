@@ -12,8 +12,7 @@ import { RateLimiter } from "../lib/rate-limiter.ts";
 import { createCorsHelpers } from "../http/http.ts";
 import { Reply, sendReply } from "../http/reply.ts";
 import { admitWhiteboardSocket } from "../http/socket-admission.ts";
-import { initializePdfRenderScratchDir } from "../pdf/pdf-import-jobs.ts";
-import { stopPdfImportCleanup } from "../pdf/pdf-import.ts";
+import { PdfImportService } from "../pdf/pdf-import.ts";
 import type { WhiteboardServerConfig } from "../http/config.ts";
 import { createHttpRequestHandler, type HttpRouterDeps } from "./http-router.ts";
 import { RequestAuth } from "./request-auth.ts";
@@ -34,6 +33,7 @@ import { logError, logInfo } from "../lib/log.ts";
 export class WhiteboardSyncApp {
   readonly roomManager: RoomManager;
   readonly authority: AuthorityValidator;
+  readonly pdfImport: PdfImportService;
   private readonly rateLimiters: HttpRouterDeps["rateLimiters"];
   private readonly handleHttpRequest: ReturnType<typeof createHttpRequestHandler>;
   private readonly websocket: ReturnType<typeof createWebSocketGateway>;
@@ -50,6 +50,7 @@ export class WhiteboardSyncApp {
       /** Test seams; production builds them from the config. */
       authority?: AuthorityValidator;
       objects?: ObjectStore;
+      pdfScratchDir?: string;
     } = {},
   ) {
     this.config = config;
@@ -92,6 +93,8 @@ export class WhiteboardSyncApp {
       assistantModel: config.assistant ? createAssistantModel(config.assistant) : null,
     });
 
+    this.pdfImport = new PdfImportService({ scratchDir: options.pdfScratchDir });
+
     this.rateLimiters = {
       // Per-IP connection rate limiter.
       socketAdmission: new RateLimiter(ipRateLimit, ipRateWindowMs, { maxKeys: ipRateMaxKeys }),
@@ -110,6 +113,7 @@ export class WhiteboardSyncApp {
       callbackKeyring,
       jwtKeyring,
       pdfImportR2Config: config.r2Config,
+      pdfImport: this.pdfImport,
       originPolicy: { allowedOrigins, allowInsecureAllOrigins },
       trustedProxyIps: config.trustedProxyIps,
       roomManager: this.roomManager,
@@ -145,7 +149,7 @@ export class WhiteboardSyncApp {
    * recovery state.
    */
   async start(): Promise<void> {
-    await initializePdfRenderScratchDir();
+    await this.pdfImport.initialize();
     // Whatever an earlier run left unsaved goes to R2, in the background: a
     // board is served from its database here meanwhile, and a node taking it
     // over later starts from the copy.
@@ -173,7 +177,7 @@ export class WhiteboardSyncApp {
     } catch (error) {
       reply = this.renderError(error);
     }
-    if (!res.destroyed) sendReply(req, res, reply);
+    sendReply(req, res, reply);
   }
 
   private renderError(error: unknown): Reply {
@@ -197,7 +201,7 @@ export class WhiteboardSyncApp {
     this.rateLimiters.health.destroy();
     this.rateLimiters.publicHttp.destroy();
     this.rateLimiters.unfurl.destroy();
-    stopPdfImportCleanup();
+    const pdfShutdown = this.pdfImport.shutdown();
     this.roomManager.beginShutdown();
 
     const hardExit = setTimeout(() => {
@@ -216,7 +220,12 @@ export class WhiteboardSyncApp {
       this.websocket.closeAll(1012, "server restarting");
 
       try {
-        await this.roomManager.closeAll();
+        await Promise.all([
+          pdfShutdown.catch((error) => {
+            logError("[whiteboard-server] Failed to shut down PDF imports:", error);
+          }),
+          this.roomManager.closeAll(),
+        ]);
       } catch (error) {
         logError(
           "[whiteboard-server] Failed to close whiteboard rooms during shutdown:",

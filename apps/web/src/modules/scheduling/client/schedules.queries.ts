@@ -16,3 +16,7 @@ export function myUpcomingMeetingSchedulesQueryOptions(spaceId?: string) {
     gcTime: 300_000,
   });
 }
+
+export type UpcomingMeetingSchedule = Awaited<
+  ReturnType<typeof getMyUpcomingMeetingSchedules>
+>["schedules"][number];

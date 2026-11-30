@@ -1,34 +1,31 @@
 import { useMemo, useRef, useState } from "react";
 import { deviceTimeZone } from "@/lib/time-zone";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarCheck, Check, Copy } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
 
-import { cancelMeetingSchedule, createMeetingSchedule, rescheduleMeeting } from "@/modules/scheduling/server/api.functions";
-import type { getMyUpcomingMeetingSchedules } from "@/modules/scheduling/server/queries.functions";
+import { createMeetingSchedule, rescheduleMeeting } from "@/modules/scheduling/server/api.functions";
 import { getErrorMessage } from "@/lib/error-inspection";
 import { queryKeys } from "@/lib/query-keys";
-import { useCopyToClipboard } from "@/lib/hooks/use-copy-to-clipboard";
-import { Alert, Button } from "@orbmeet/ui/react";
 import {
+  Alert,
+  Button,
   Dialog,
+  DialogBody,
   DialogClose,
   DialogContent,
-  DialogBody,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Input,
+  Select,
+  Textarea,
+  TimeZoneSelect,
 } from "@orbmeet/ui/react";
-import { Input } from "@orbmeet/ui/react";
-import { Select } from "@orbmeet/ui/react";
-import { TimeZoneSelect } from "@orbmeet/ui/react";
-import { focus, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { accent, danger, ink, neutral, success, surface } from "@orbmeet/ui/tokens/colors.stylex";
-import { bp, env } from "@orbmeet/ui/tokens/media.stylex";
-import { radii } from "@orbmeet/ui/tokens/radii.stylex";
+import { danger, neutral } from "@orbmeet/ui/tokens/colors.stylex";
+import { bp } from "@orbmeet/ui/tokens/media.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
-import { fonts, leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
+import { leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import { mySpacesQueryOptions } from "@/modules/spaces/client/spaces.queries";
 import { myThreadsQueryOptions } from "@/modules/meetings/client/meetings.queries";
 import { sessionQueryOptions } from "@/modules/identity/client/session.queries";
@@ -42,6 +39,18 @@ import {
   parseGuestEmails,
   readableScheduleError,
 } from "@/modules/scheduling/client/schedule-form";
+import {
+  defaultStart,
+  isoToWallClock,
+  MIN_START_LEAD_MS,
+  wallClockToIso,
+} from "@/modules/scheduling/client/schedule-time-zone";
+import { ScheduledConfirmation, type CreatedSchedule } from "@/modules/scheduling/client/scheduled-confirmation";
+import type { UpcomingMeetingSchedule } from "@/modules/scheduling/client/schedules.queries";
+
+// Callers import the scheduling dialogs and their schedule type from here.
+export { CancelScheduledMeetingDialog } from "@/modules/scheduling/client/cancel-scheduled-meeting-dialog";
+export type { UpcomingMeetingSchedule };
 
 const MAX_NOTIFICATIONS = 10;
 
@@ -60,7 +69,6 @@ const styles = stylex.create({
     gridTemplateColumns: { default: "minmax(0, 1fr)", [bp.md]: "repeat(2, minmax(0, 1fr))" },
   },
   stack: { display: "flex", minWidth: 0, flexDirection: "column", gap: space.s4 },
-  cancelBody: { display: "flex", flexDirection: "column", gap: space.s3 },
   grid: {
     display: "grid",
     gap: space.s3,
@@ -71,41 +79,7 @@ const styles = stylex.create({
     gap: space.s3,
     gridTemplateColumns: { default: "minmax(0, 1fr)", [bp.sm]: "minmax(0, 1fr) 7rem" },
   },
-  /** A label that wraps its control, for the native inputs without a component. */
-  label: {
-    display: "block",
-    fontSize: text.sm,
-    lineHeight: leading.sm,
-    fontWeight: weight.medium,
-    color: neutral.n700,
-  },
   optional: { fontWeight: weight.normal, color: neutral.n400 },
-  labelControl: { marginTop: space.s1_5 },
-  /** The guest and reason textareas: the same focus surface `Input` draws. */
-  nativeControl: {
-    height: 40,
-    width: "100%",
-    borderRadius: radii.field,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: { default: neutral.n300, ":focus-visible": accent.a400 },
-    backgroundColor: surface.raised,
-    paddingInline: space.s3,
-    fontFamily: "inherit",
-    // 16px under a finger: iOS zooms the page into a smaller focused field (see styles.css).
-    fontSize: { default: text.sm, [env.touch]: text.base },
-    lineHeight: leading.sm,
-    color: ink.strong,
-    outlineStyle: "none",
-    boxShadow: { default: "none", ":focus-visible": `0 0 0 2px color-mix(in oklab, ${accent.a500} 20%, transparent)` },
-  },
-  textarea: {
-    height: "auto",
-    paddingBlock: space.s2,
-    resize: "none",
-    "::placeholder": { color: neutral.n400 },
-  },
-  controlInvalid: { borderColor: { default: danger.d600, ":focus-visible": danger.d600 } },
   count: {
     marginTop: space.s1,
     display: "block",
@@ -121,136 +95,7 @@ const styles = stylex.create({
     color: neutral.n500,
   },
   finePrint: { margin: 0, fontSize: text.xs, lineHeight: leading.sm, color: neutral.n400 },
-  error: {
-    margin: 0,
-    fontSize: text.xs,
-    fontWeight: weight.semibold,
-    color: danger.d600,
-  },
-
-  confirmTitle: { display: "inline-flex", alignItems: "center", gap: space.s2 },
-  confirmGlyph: { color: success.s600 },
-  copyButton: {
-    display: "flex",
-    width: "100%",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: space.s3,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: { default: neutral.n200, [env.hoverable]: { default: neutral.n200, ":hover": accent.a300 } },
-    backgroundColor: { default: neutral.n50, [env.hoverable]: { default: neutral.n50, ":hover": surface.raised } },
-    paddingInline: space.s3,
-    paddingBlock: space.s2_5,
-    textAlign: "left",
-  },
-  copyCode: {
-    minWidth: 0,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
-    fontFamily: fonts.mono,
-    fontSize: text.sm,
-    color: neutral.n700,
-  },
-  copiedLabel: {
-    display: "inline-flex",
-    flexShrink: 0,
-    alignItems: "center",
-    gap: space.s1_5,
-    fontSize: text.xs,
-    fontWeight: weight.medium,
-    color: success.s600,
-  },
-  /** Colours when the whole row is hovered, not just the label under the pointer. */
-  copyLabel: { color: { default: neutral.n500, [env.hoverable]: { default: neutral.n500, [stylex.when.ancestor(":hover")]: accent.a700 } } },
 });
-
-export type UpcomingMeetingSchedule = Awaited<
-  ReturnType<typeof getMyUpcomingMeetingSchedules>
->["schedules"][number];
-
-interface WallClockParts {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-}
-
-function formatInTimeZone(date: Date, timeZone: string): WallClockParts {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const read = (type: Intl.DateTimeFormatPartTypes) =>
-    Number(parts.find((part) => part.type === type)?.value);
-  return {
-    year: read("year"),
-    month: read("month"),
-    day: read("day"),
-    hour: read("hour"),
-    minute: read("minute"),
-  };
-}
-
-function wallClockValue(parts: WallClockParts): string {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${parts.year}-${pad(parts.month)}-${pad(parts.day)}T${pad(parts.hour)}:${pad(parts.minute)}`;
-}
-
-function isoToWallClock(iso: string, timeZone: string): string {
-  return wallClockValue(formatInTimeZone(new Date(iso), timeZone));
-}
-
-function wallClockToIso(value: string, timeZone: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
-  if (!match) throw new Error("Choose a valid date and time.");
-  const desired: WallClockParts = {
-    year: Number(match[1]),
-    month: Number(match[2]),
-    day: Number(match[3]),
-    hour: Number(match[4]),
-    minute: Number(match[5]),
-  };
-  const desiredUtc = Date.UTC(
-    desired.year,
-    desired.month - 1,
-    desired.day,
-    desired.hour,
-    desired.minute,
-  );
-  let instant = new Date(desiredUtc);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const observed = formatInTimeZone(instant, timeZone);
-    const observedUtc = Date.UTC(
-      observed.year,
-      observed.month - 1,
-      observed.day,
-      observed.hour,
-      observed.minute,
-    );
-    instant = new Date(instant.getTime() + desiredUtc - observedUtc);
-  }
-  if (wallClockValue(formatInTimeZone(instant, timeZone)) !== value) {
-    throw new Error("That local time does not exist in the selected time zone.");
-  }
-  return instant.toISOString();
-}
-
-function defaultStart(timeZone: string, nowMs = Date.now()): string {
-  // Keep the default one-hour reminder in the future even after rounding the
-  // meeting start down to second precision at an exact quarter hour.
-  const next = new Date(nowMs + 61 * 60_000);
-  next.setMinutes(Math.ceil(next.getMinutes() / 15) * 15, 0, 0);
-  return isoToWallClock(next.toISOString(), timeZone);
-}
 
 function durationMinutes(schedule: UpcomingMeetingSchedule): number {
   return Math.round((Date.parse(schedule.endsAt) - Date.parse(schedule.startsAt)) / 60_000);
@@ -284,16 +129,6 @@ export function ScheduleMeetingDialog({
       </DialogContent>
     </Dialog>
   );
-}
-
-/** What the create call hands back — enough to share the link without email. */
-interface CreatedSchedule {
-  code: string;
-  startsAt: string;
-  timeZone: string;
-  attendeeCount: number;
-  spaceName: string | null;
-  reminderMinutesBefore: number | null;
 }
 
 function ScheduleMeetingDialogForm({
@@ -373,7 +208,7 @@ function ScheduleMeetingDialogForm({
         ? isoToWallClock(schedule.startsAt, schedule.timeZone)
         : // A picked slot that is already past (or about to be) falls back to the
           // next quarter hour, as if nothing had been picked.
-          initialStartsAt && Date.parse(initialStartsAt) > openedAt + 61 * 60_000
+          initialStartsAt && Date.parse(initialStartsAt) > openedAt + MIN_START_LEAD_MS
           ? isoToWallClock(initialStartsAt, timeZone)
           : defaultStart(timeZone, openedAt),
     [initialStartsAt, openedAt, schedule, timeZone],
@@ -401,6 +236,7 @@ function ScheduleMeetingDialogForm({
     mutationFn: async (): Promise<CreatedSchedule | null> => {
       const startsAtIso = wallClockToIso(startsAt, timeZone.trim());
       if (schedule) {
+        const chosenReminder = reminder === "off" ? null : Number(reminder);
         await rescheduleMeeting({
           data: {
             scheduleId: schedule.id,
@@ -408,7 +244,10 @@ function ScheduleMeetingDialogForm({
             startsAt: startsAtIso,
             durationMinutes: duration,
             timeZone: timeZone.trim(),
-            reminderMinutesBefore: reminder === "off" ? null : Number(reminder),
+            // Sent only when the reminder itself was changed. Left as it was,
+            // the server keeps it — or retires it, when the new time leaves no
+            // room for it — rather than refusing a move closer to now.
+            ...(chosenReminder !== schedule.reminderMinutesBefore ? { reminderMinutesBefore: chosenReminder } : {}),
           },
         });
         return null;
@@ -603,37 +442,30 @@ function ScheduleMeetingDialogForm({
             {!isRescheduling && (
               <div {...stylex.props(styles.stack)}>
                 {!isSpaceMeeting && (
-                  <label {...stylex.props(styles.label)}>
-                    Notify by email <span {...stylex.props(styles.optional)}>(optional)</span>
-                    <textarea
-                      ref={guestField}
-                      value={attendeeText}
-                      onChange={(event) => {
-                        setAttendeeText(event.target.value);
-                        if (guestProblem) {
-                          setGuestProblem(null);
-                          setError(null);
-                        }
-                      }}
-                      rows={4}
-                      placeholder="maruf@example.com, sam@example.com"
-                      aria-invalid={guestProblem ? true : undefined}
-                      {...stylex.props(styles.labelControl, styles.nativeControl, styles.textarea, guestProblem ? styles.controlInvalid : null, motion.tint)}
-                    />
-                    <span
-                      {...stylex.props(
-                        styles.count,
-                        guestProblem || attendeeCount > MAX_NOTIFICATIONS ? styles.countOver : styles.countOk,
-                      )}
-                    >
-                      {guestProblem
-                        ?? (attendeeCount > MAX_NOTIFICATIONS
+                  <Textarea
+                    ref={guestField}
+                    label={<>Notify by email <span {...stylex.props(styles.optional)}>(optional)</span></>}
+                    value={attendeeText}
+                    onChange={(event) => {
+                      setAttendeeText(event.target.value);
+                      if (guestProblem) {
+                        setGuestProblem(null);
+                        setError(null);
+                      }
+                    }}
+                    rows={4}
+                    placeholder="maruf@example.com, sam@example.com"
+                    error={guestProblem ?? undefined}
+                    description={
+                      <span {...stylex.props(attendeeCount > MAX_NOTIFICATIONS ? styles.countOver : null)}>
+                        {attendeeCount > MAX_NOTIFICATIONS
                           ? `Email notifications are limited to ${MAX_NOTIFICATIONS} per Meeting — remove ${attendeeCount - MAX_NOTIFICATIONS}.`
                           : attendeeCount > 0
                             ? `${attendeeCount} of ${MAX_NOTIFICATIONS} — each person gets the scheduled time and join link. Orb Meet does not collect RSVPs.`
-                            : "Skip this to share the join link yourself — you'll get it next.")}
-                    </span>
-                  </label>
+                            : "Skip this to share the join link yourself — you'll get it next."}
+                      </span>
+                    }
+                  />
                 )}
 
                 <MeetingEntryModeField
@@ -671,170 +503,6 @@ function ScheduleMeetingDialogForm({
           >
             {/* The dialog's title already says personal or Space. */}
             {isRescheduling ? "Save new time" : "Schedule meeting"}
-          </Button>
-        </DialogFooter>
-    </>
-  );
-}
-
-/** The moment email becomes optional: the join link is right here to copy. */
-function ScheduledConfirmation({
-  created,
-  onDone,
-}: {
-  created: CreatedSchedule;
-  onDone: () => void;
-}) {
-  const { copied, copy } = useCopyToClipboard();
-  const when = new Intl.DateTimeFormat(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZone: created.timeZone,
-    timeZoneName: "short",
-  }).format(new Date(created.startsAt));
-  const reminderCopy = created.attendeeCount > 0 && created.reminderMinutesBefore
-    ? ` A reminder will be sent ${created.reminderMinutesBefore === 60 ? "1 hour" : created.reminderMinutesBefore === 1440 ? "1 day" : `${created.reminderMinutesBefore} minutes`} before it starts.`
-    : "";
-
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>
-          <span {...stylex.props(styles.confirmTitle)}>
-            <CalendarCheck size={18} {...stylex.props(styles.confirmGlyph)} />
-            Scheduled for {when}
-          </span>
-        </DialogTitle>
-        <DialogDescription>
-          {created.spaceName
-            ? `Current members of ${created.spaceName} were notified.${reminderCopy} Its permanent meeting link works only for people who are Space members when they enter:`
-            : created.attendeeCount > 0
-              ? `${created.attendeeCount === 1 ? "One person was notified" : `${created.attendeeCount} people were notified`} with the scheduled time and join link.${reminderCopy} Orb Meet does not collect RSVPs:`
-              : "Share the join link with everyone you want there:"}
-        </DialogDescription>
-      </DialogHeader>
-
-      <DialogBody>
-        <button
-          onClick={() => {
-            void copy(`${window.location.origin}/${created.code}`);
-          }}
-          {...stylex.props(pressable.base, motion.tint, focus.ring, styles.copyButton, stylex.defaultMarker())}
-          title="Copy link"
-        >
-          <span {...stylex.props(styles.copyCode)}>
-            {typeof window === "undefined" ? created.code : `${window.location.host}/${created.code}`}
-          </span>
-          {copied ? (
-            <span {...stylex.props(styles.copiedLabel)}>
-              <Check size={14} /> Copied
-            </span>
-          ) : (
-            <span {...stylex.props(styles.copiedLabel, styles.copyLabel)}>
-              <Copy size={14} /> Copy
-            </span>
-          )}
-        </button>
-      </DialogBody>
-
-      <DialogFooter>
-        <Button size="sm" onClick={onDone}>Done</Button>
-      </DialogFooter>
-    </>
-  );
-}
-
-export function CancelScheduledMeetingDialog({
-  schedule,
-  open,
-  onOpenChange,
-}: {
-  schedule: UpcomingMeetingSchedule | null;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent size="sm">
-        <CancelScheduledMeetingDialogForm
-          key={schedule?.id ?? "missing"}
-          schedule={schedule}
-          onOpenChange={onOpenChange}
-        />
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function CancelScheduledMeetingDialogForm({
-  schedule,
-  onOpenChange,
-}: {
-  schedule: UpcomingMeetingSchedule | null;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const queryClient = useQueryClient();
-  const [reason, setReason] = useState("");
-  const [error, setError] = useState<string | null>(null);
-
-  const mutation = useMutation({
-    mutationFn: () => {
-      if (!schedule) throw new Error("Scheduled meeting not found.");
-      return cancelMeetingSchedule({
-        data: {
-          scheduleId: schedule.id,
-          expectedRevision: schedule.revision,
-          reason: reason.trim() || undefined,
-        },
-      });
-    },
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.meetings.upcomingSchedules(),
-      });
-      onOpenChange(false);
-    },
-    onError: (caught) => {
-      setError(getErrorMessage(caught, "Could not cancel the scheduled meeting."));
-    },
-  });
-
-  return (
-    <>
-        <DialogHeader>
-          <DialogTitle>Cancel scheduled meeting?</DialogTitle>
-          <DialogDescription>
-            {schedule?.meetingLinkReusePolicy === "reusable"
-              ? "Every guest will receive a cancellation email. The permanent link keeps working for unscheduled meetings."
-              : "The join link will stop working and every guest will receive a cancellation email."}
-          </DialogDescription>
-        </DialogHeader>
-        <DialogBody sx={styles.cancelBody}>
-          <label {...stylex.props(styles.label)}>
-            Reason <span {...stylex.props(styles.optional)}>(optional)</span>
-            <textarea
-              value={reason}
-              onChange={(event) => setReason(event.target.value)}
-              maxLength={500}
-              rows={3}
-              {...stylex.props(styles.labelControl, styles.nativeControl, styles.textarea, motion.tint)}
-            />
-          </label>
-          {error && <p role="alert" {...stylex.props(styles.error)}>{error}</p>}
-        </DialogBody>
-        <DialogFooter>
-          <DialogClose render={<Button variant="ghost" size="sm" />}>Keep meeting</DialogClose>
-          <Button
-            variant="danger"
-            size="sm"
-            loading={mutation.isPending}
-            disabled={!schedule}
-            onClick={() => mutation.mutate()}
-          >
-            Cancel meeting
           </Button>
         </DialogFooter>
     </>

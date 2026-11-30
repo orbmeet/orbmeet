@@ -60,6 +60,10 @@ const meetingWhiteboardChoicesSchema = v.object({
 const listMyWhiteboardsSchema = v.object({
   ...whiteboardPageEntries,
   status: v.picklist(WHITEBOARD_STATUSES),
+  search: v.optional(searchTextSchema),
+  scope: v.optional(v.picklist(["personal", "spaces"])),
+  spaceId: v.optional(idSchema),
+  updatedAfter: v.optional(v.pipe(v.number(), v.safeInteger())),
 });
 
 const listWhiteboardsSchema = v.object({

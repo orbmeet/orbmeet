@@ -2,7 +2,9 @@ import {
   MAX_AUTOMATION_TRANSCRIPT_LIMIT,
   publicMeetingResponseSchema,
   publicMeetingTranscriptPageResponseSchema,
+  publicApiRoutes,
   publicTranscriptSchema,
+  withQuery,
   type PublicTranscript,
 } from "@orbmeet/public-api-contract";
 
@@ -61,18 +63,20 @@ export async function retrieveMeeting(
   if (includes.includes("transcript") && Number.isFinite(maxSegments)) {
     params.set("transcriptLimit", String(Math.min(maxSegments, PAGE_SIZE)));
   }
-  const initial = await request(`/api/v1/meetings/?${params.toString()}`);
+  const initial = await request(withQuery(publicApiRoutes.meetings, params));
   const envelopeData = parseResponse(publicMeetingResponseSchema, initial).data;
   const { transcript } = envelopeData;
   // The envelope schema leaves the transcript section unknown, so validate it
   // whenever the server sent one — even if it was not requested — before
   // re-typing the payload. `undefined` (absent) and `null` (unavailable) both
   // stay out of pagination.
-  const initialTranscript = transcript === undefined || transcript === null
+  const initialTranscript = transcript === undefined
     ? undefined
-    : parseTranscript(transcript, "response");
+    : transcript === null
+      ? null
+      : parseTranscript(transcript, "response");
   const data: RetrievedMeeting = { ...envelopeData, transcript: initialTranscript };
-  if (!includes.includes("transcript") || initialTranscript === undefined) {
+  if (!includes.includes("transcript") || !initialTranscript) {
     return { raw: initial, data };
   }
   if (!initialTranscript.nextCursor && initialTranscript.segments.length <= maxSegments) {
@@ -101,7 +105,7 @@ export async function retrieveMeeting(
       cursorId: cursor.id,
       transcriptLimit: String(Math.min(PAGE_SIZE, maxSegments - segments.length)),
     });
-    const page = await request(`/api/v1/meetings/?${pageParams.toString()}`);
+    const page = await request(withQuery(publicApiRoutes.meetings, pageParams));
     const transcript = readTranscriptPage(page, "page");
     segments.push(...transcript.segments);
     cursor = transcript.nextCursor ?? null;

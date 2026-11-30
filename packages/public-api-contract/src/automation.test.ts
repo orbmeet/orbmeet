@@ -67,10 +67,17 @@ describe("automation schemas", () => {
       include: ["transcript"],
       transcriptCursor: { startedAt: 1_752_828_400_000, id: "transcript_01example" },
     }).success).toBe(true);
+    // A time zone is what a date is read in: needed with one, not without.
     expect(v.safeParse(automationMeetingLookupSchema, {
       title: "Product sync",
       include: [],
+    }).success).toBe(true);
+    expect(v.safeParse(automationMeetingLookupSchema, {
+      date: "2026-07-18",
+      include: [],
     }).success).toBe(false);
+    expect(v.safeParse(automationScheduleSelectorSchema, { title: "sync" }).success).toBe(true);
+    expect(v.safeParse(automationScheduleSelectorSchema, { date: "2026-07-18" }).success).toBe(false);
   });
 
   it("rejects selectors that exceed D1's escaped UTF-8 LIKE limit", () => {

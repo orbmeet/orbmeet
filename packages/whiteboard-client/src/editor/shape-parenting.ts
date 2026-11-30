@@ -1,4 +1,4 @@
-import type { Editor, TLShapeId } from "tldraw";
+import type { Editor, TLShape, TLShapeId } from "tldraw";
 import type { PageManager } from "../pages/page-manager";
 import { getDocumentTextBoxLayout } from "./document-text";
 import { isPageFrameShape } from "@orbmeet/whiteboard-core/page-frame-model";
@@ -35,6 +35,25 @@ function findFrameForPoint(
   return page.id;
 }
 
+/**
+ * Where a shape sits. In a frame — a page, or a tldraw frame — it is placed. In
+ * a group it goes wherever its group goes, and is never taken out of it: the
+ * group is placed as a whole, children and all. Anything else sits loose on
+ * the canvas, outside every page.
+ *
+ * The one definition every placement decision here uses, so creating,
+ * editing, rejecting and repairing shapes cannot disagree about which shapes
+ * are already where they belong.
+ */
+type Placement = { kind: "frame"; frameId: TLShapeId } | { kind: "group" } | { kind: "loose" };
+
+function placementOf(editor: Editor, shape: TLShape): Placement {
+  const parent = editor.getShape(shape.parentId);
+  if (parent?.type === "frame" || (parent && isPageFrameShape(parent))) return { kind: "frame", frameId: parent.id };
+  if (parent?.type === "group") return { kind: "group" };
+  return { kind: "loose" };
+}
+
 function reparentShapeToFrame(
   editor: Editor,
   shapeId: TLShapeId,
@@ -44,14 +63,12 @@ function reparentShapeToFrame(
   if (!shape) return false;
   if (isPageFrameShape(shape)) return true;
 
-  const parent = editor.getShape(shape.parentId);
+  const placement = placementOf(editor, shape);
   let frameId: TLShapeId | null = null;
 
-  if (parent?.type === "frame" || (parent && isPageFrameShape(parent))) {
-    frameId = parent.id;
-  } else if (parent?.type === "group") {
-    // Shape is inside a group. Don't extract it; the group itself will be
-    // reparented to the frame, bringing its children along.
+  if (placement.kind === "frame") {
+    frameId = placement.frameId;
+  } else if (placement.kind === "group") {
     return true;
   } else {
     const bounds = editor.getShapePageBounds(shapeId);
@@ -118,9 +135,7 @@ function rejectShapeOutsidePages(
 ): boolean {
   const shape = editor.getShape(shapeId);
   if (!shape || isPageFrameShape(shape)) return false;
-
-  const parent = editor.getShape(shape.parentId);
-  if (parent?.type === "frame" || (parent && isPageFrameShape(parent)) || parent?.type === "group") return false;
+  if (placementOf(editor, shape).kind !== "loose") return false;
 
   const bounds = editor.getShapePageBounds(shapeId);
   if (!bounds) return false;
@@ -253,17 +268,26 @@ export function reparentOrphanedShapes(
   editor: Editor,
   getPageManager: () => PageManager | null
 ): void {
-  const shapes = editor.getCurrentPageShapes();
+  // A repair of what the document already held, not something this user did:
+  // it stays off their undo history.
+  editor.run(() => reparentLooseShapes(editor, getPageManager), { history: "ignore" });
+}
+
+function reparentLooseShapes(
+  editor: Editor,
+  getPageManager: () => PageManager | null
+): void {
   const idsByFrame = new Map<TLShapeId, TLShapeId[]>();
 
-  for (const shape of shapes) {
+  for (const shape of editor.getCurrentPageShapes()) {
     if (isPageFrameShape(shape)) continue;
 
-    const parent = editor.getShape(shape.parentId);
-    if (parent?.type === "frame" || (parent && isPageFrameShape(parent))) {
-      normalizeTextShapeToFrame(editor, shape.id, parent.id);
+    const placement = placementOf(editor, shape);
+    if (placement.kind === "frame") {
+      normalizeTextShapeToFrame(editor, shape.id, placement.frameId);
       continue;
     }
+    if (placement.kind === "group") continue;
 
     const bounds = editor.getShapePageBounds(shape.id);
     if (!bounds) continue;

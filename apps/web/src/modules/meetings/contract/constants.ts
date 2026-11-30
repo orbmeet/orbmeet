@@ -15,6 +15,8 @@ export {
 };
 
 export const MEETING_SUMMARY_MAX_LENGTH = 8_000;
+/** Under this long, a call is usually someone testing their mic; lists leave them out unless asked. */
+export const SHORT_CALL_SECONDS = 5 * 60;
 export const MEETING_CODE_GROUPS = [3, 4, 3] as const;
 export const MEETING_CODE_SOURCE = MEETING_CODE_GROUPS.map((size) => `[a-z]{${size}}`).join("-");
 export const MEETING_CODE_REGEX = new RegExp(`^${MEETING_CODE_SOURCE}$`);

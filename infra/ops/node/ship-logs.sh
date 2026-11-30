@@ -63,7 +63,7 @@ health_line() {
         elif $entry.UNIT == "orbmeet-health.service" and ($message | test("Failed with result")) then
           if .said then .said = false
           else {line: ("FAIL readiness: the check did not finish ("
-            + ($message | capture("result .(?<why>[a-z-]+).") .why) + ")"), said: false} end
+            + ($message | (try (capture("result .(?<why>[a-z-]+).").why) catch "unknown")) + ")"), said: false} end
         else . end)
     | .line // empty' "$1"
 }

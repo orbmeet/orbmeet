@@ -8,10 +8,8 @@ import {
   MAX_IMPORTS_PER_USER,
   MAX_RENDER_BYTES_PER_JOB,
   MAX_UPLOADS_PER_USER,
-  capacity,
+  type PdfImportState,
   pdfScratchReservationFits,
-  reservedRenderDirs,
-  scratch,
 } from "./pdf-import-jobs.ts";
 import { Reply } from "../http/reply.ts";
 
@@ -25,7 +23,7 @@ function adjust(counts: Map<string, number>, userId: string, delta: number): voi
 }
 
 /**
- * The process capacity one PDF import holds, from admission until it
+ * The instance capacity one PDF import holds, from admission until it
  * finishes: an import slot, an upload slot while the PDF arrives, a render
  * slot (reserved at admission, taken once the upload is on disk, given back
  * when mutool is done), the worst-case scratch space, and the claim on its
@@ -37,7 +35,9 @@ function adjust(counts: Map<string, number>, userId: string, delta: number): voi
  */
 export class ImportReservation {
   readonly id = randomUUID();
-  readonly dir = join(scratch.dir, this.id);
+  readonly dir: string;
+  readonly userId: string;
+  readonly #state: PdfImportState;
   #uploading = true;
   #renderReserved = true;
   #rendering = false;
@@ -46,9 +46,10 @@ export class ImportReservation {
   /**
    * Reserve an import for `userId`, or the refusal to send. Every check and
    * every reservation happens with no await between them, so concurrent
-   * requests in this process cannot all observe the same free capacity.
+   * requests in this instance cannot all observe the same free capacity.
    */
-  static admit(userId: string): ImportReservation | Reply {
+  static admit(userId: string, state: PdfImportState): ImportReservation | Reply {
+    const { capacity } = state;
     if (capacity.activeUploads >= MAX_CONCURRENT_UPLOADS) {
       return Reply.json(
         { error: "Server is busy receiving other PDFs. Please try again shortly." },
@@ -85,13 +86,14 @@ export class ImportReservation {
         503,
       );
     }
-    return new ImportReservation(userId);
+    return new ImportReservation(userId, state);
   }
 
-  readonly userId: string;
-
-  private constructor(userId: string) {
+  private constructor(userId: string, state: PdfImportState) {
     this.userId = userId;
+    this.#state = state;
+    this.dir = join(state.scratchDir, this.id);
+    const { capacity } = state;
     capacity.activeImports++;
     adjust(capacity.activeImportsByUser, userId, 1);
     capacity.reservedRenderSlots++;
@@ -100,14 +102,14 @@ export class ImportReservation {
     adjust(capacity.activeUploadsByUser, userId, 1);
     // Claim the directory name before it exists so orphan cleanup cannot
     // delete this import's files while it runs.
-    reservedRenderDirs.add(this.id);
+    state.reservedRenderDirs.add(this.id);
   }
 
   /** The PDF is on disk: trade the upload slot and the render reservation for a render slot. */
   startRendering(): void {
     this.#releaseUpload();
     this.#releaseRenderReservation();
-    capacity.activeRenders++;
+    this.#state.capacity.activeRenders++;
     this.#rendering = true;
   }
 
@@ -115,13 +117,14 @@ export class ImportReservation {
   finishRendering(): void {
     if (!this.#rendering) return;
     this.#rendering = false;
-    capacity.activeRenders = Math.max(0, capacity.activeRenders - 1);
+    this.#state.capacity.activeRenders = Math.max(0, this.#state.capacity.activeRenders - 1);
   }
 
   /** Give back everything still held. Idempotent. */
   release(): void {
     if (this.#released) return;
     this.#released = true;
+    const { capacity, reservedRenderDirs } = this.#state;
     reservedRenderDirs.delete(this.id);
     this.#releaseUpload();
     this.#releaseRenderReservation();
@@ -134,6 +137,7 @@ export class ImportReservation {
   #releaseUpload(): void {
     if (!this.#uploading) return;
     this.#uploading = false;
+    const { capacity } = this.#state;
     capacity.activeUploads--;
     adjust(capacity.activeUploadsByUser, this.userId, -1);
   }
@@ -141,6 +145,7 @@ export class ImportReservation {
   #releaseRenderReservation(): void {
     if (!this.#renderReserved) return;
     this.#renderReserved = false;
+    const { capacity } = this.#state;
     capacity.reservedRenderSlots = Math.max(0, capacity.reservedRenderSlots - 1);
   }
 }

@@ -38,6 +38,23 @@ export function getClientIPFromRequest(
 }
 
 /**
+ * The key every per-client limit and budget is held under: the client's
+ * network (see `networkOf`), or the raw value when it is not an address.
+ *
+ * Keying on the address itself hands an IPv6 client 2^64 independent budgets,
+ * one per address in its /64, so a limit keyed that way limits nothing. Every
+ * rate-limit key and per-source quota goes through here; nothing builds one
+ * from `getClientIPFromRequest` directly (rate-limit.test.ts enforces it).
+ */
+export function clientNetworkFromRequest(
+  request: Request,
+  deployment: Deployment | undefined,
+): string {
+  const ip = getClientIPFromRequest(request, deployment);
+  return networkOf(ip) ?? ip;
+}
+
+/**
  * The network a client address belongs to: an IPv4 address whole, an IPv6
  * one by its /64, which its client owns and can move within at will. Null
  * when the value is not an address (as "unknown" is).

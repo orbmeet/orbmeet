@@ -82,6 +82,9 @@ export const Errors = {
     new AppError("OAUTH_ERROR", message, 400),
   ACCOUNT_LINK_REQUIRED: (message: string) =>
     new AppError("ACCOUNT_LINK_REQUIRED", message, 409),
+  /** A Google sign-up for an address Google does not host: the mailbox has to be proven first. */
+  EMAIL_SIGNUP_REQUIRED: (message: string) =>
+    new AppError("EMAIL_SIGNUP_REQUIRED", message, 403),
   CONFIG_ERROR: (message: string) =>
     new AppError("CONFIG_ERROR", message, 500),
   /** The meeting's room had more queued than it could answer in time; the caller may ask again. */

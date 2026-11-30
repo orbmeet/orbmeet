@@ -7,12 +7,13 @@
 import type { Database } from "@orbmeet/db";
 import { decodeKeysetCursor, encodeKeysetCursor } from "@/lib/keyset-cursor";
 import { meetingLinks, meetings, meetingScheduleAttendees, meetingSchedules, spaceMembers, spaces, users, userContacts } from "@orbmeet/db/schema";
-import { and, asc, eq, exists, gt, gte, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { AppError } from "@/lib/app-errors";
 import { normalizeEmail } from "@/modules/identity/contract/auth/email-normalization";
 import { SCHEDULED_MEETING_LATE_JOIN_MS } from "@/modules/meetings/contract/constants";
 import type { AutomationScheduleSelector } from "@orbmeet/public-api-contract";
 import { d1UnicodeContains } from "@/platform/database/d1-unicode-like";
+import { boundedStatements } from "@/platform/database/db-batching";
 import { retainsSpaceManagerSql } from "@/modules/spaces/server/helpers";
 import { utcBoundsForLocalDate } from "@/lib/local-date-bounds";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
@@ -127,7 +128,8 @@ async function selectScheduleRows(
   },
 ) {
   const normalizedViewerEmail = normalizeEmail(filters.viewerEmail);
-  const bounds = filters.selector?.date
+  // The selector schema requires a time zone with a date.
+  const bounds = filters.selector?.date && filters.selector.timeZone
     ? utcBoundsForLocalDate(filters.selector.date, filters.selector.timeZone)
     : null;
   const titleQuery = filters.selector?.title ?? null;
@@ -238,7 +240,12 @@ async function selectScheduleRows(
           ? or(
               eq(meetings.status, "open"),
               and(
-                isNull(meetingLinks.archivedAt),
+                // Cancelling a schedule archives its one-time link, so a
+                // cancelled schedule asked for by name (a repeated cancel)
+                // is found by its occurrence window alone.
+                filters.includeCanceled
+                  ? or(isNull(meetingLinks.archivedAt), isNotNull(meetingSchedules.canceledAt))
+                  : isNull(meetingLinks.archivedAt),
                 or(
                   // Away from an open occurrence there are three visibility
                   // windows. Shared schedules advertise a permanent Space
@@ -340,7 +347,9 @@ function visibleAttendeeEmail(): SQL<string> {
 async function loadAttendees(db: Database, scheduleIds: string[]) {
   if (scheduleIds.length === 0)
     return new Map<string, Awaited<ReturnType<typeof selectAttendees>>>();
-  const rows = await selectAttendees(db, scheduleIds);
+  // Split as D1's bound-parameter cap requires: a page can carry as many
+  // schedules as the cap, and the statement binds more than their ids.
+  const rows = (await Promise.all(boundedStatements(scheduleIds, (ids) => selectAttendees(db, ids)))).flat();
   const bySchedule = new Map<string, typeof rows>();
   for (const attendee of rows) {
     const bucket = bySchedule.get(attendee.scheduleId) ?? [];

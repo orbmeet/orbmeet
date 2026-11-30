@@ -97,6 +97,14 @@ describe("retrieveMeeting", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("preserves explicit transcript: null when the server marks it unavailable", async () => {
+    const initial = envelope(null);
+    const { request, calls } = fakeRequest([initial]);
+    const result = await retrieveMeeting(request, makeArgs(), ["transcript"]);
+    expect(result.data.transcript).toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
   it("rejects a malformed transcript payload with a stable API error", async () => {
     const { request } = fakeRequest([envelope({ nextCursor: null })]);
     await expect(retrieveMeeting(request, makeArgs(), ["transcript"]))

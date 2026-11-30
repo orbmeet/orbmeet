@@ -52,7 +52,8 @@ interface PdfPageRange {
 interface PdfImportBaseOptions {
   pageManager: PageManager;
   whiteboardUrl: string;
-  token: string;
+  /** Current whiteboard bearer JWT, or a getter returning the newest token after reconnects. */
+  token: string | (() => string);
   onProgress?: (current: number, total: number) => void;
   insertPosition?: PdfInsertPosition;
   pageRange?: PdfPageRange;
@@ -136,6 +137,7 @@ async function readStatus(url: string, token: string, signal?: AbortSignal): Pro
 
 export async function importPdfToWhiteboard(opts: PdfImportOptions): Promise<PdfImportResult> {
   const { file, pageManager, whiteboardUrl, token, sourceFileId, onProgress, insertPosition, pageRange, signal } = opts;
+  const currentToken = () => (typeof token === "function" ? token() : token);
 
   if (pageRange) {
     if (
@@ -173,7 +175,7 @@ export async function importPdfToWhiteboard(opts: PdfImportOptions): Promise<Pdf
   const started = await fetch(startUrl.toString(), {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${currentToken()}`,
       "Content-Type": sourceFileId ? "application/json" : "application/pdf",
     },
     body: sourceFileId ? JSON.stringify({ sourceFileId }) : file,
@@ -191,7 +193,7 @@ export async function importPdfToWhiteboard(opts: PdfImportOptions): Promise<Pdf
   try {
     for (;;) {
       await sleep(POLL_MS, signal);
-      const status = await readStatus(statusUrl, token, signal);
+      const status = await readStatus(statusUrl, currentToken(), signal);
       if (status) {
         placed = status.placedCount;
         onProgress?.(placed, status.pageCount);
@@ -212,7 +214,7 @@ export async function importPdfToWhiteboard(opts: PdfImportOptions): Promise<Pdf
   } catch (error) {
     if (signal?.aborted || timedOut) {
       // The server stops before its next batch; pages already placed stay.
-      void fetch(statusUrl, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+      void fetch(statusUrl, { method: "DELETE", headers: { Authorization: `Bearer ${currentToken()}` } }).catch(() => {});
     }
     throw error;
   }

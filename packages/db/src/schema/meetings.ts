@@ -65,7 +65,7 @@ export const meetings = sqliteTable(
     allowGuests: integer("allow_guests", { mode: "boolean" }).default(false).notNull(),
     recordingEnabled: integer("recording_enabled", { mode: "boolean" }).default(false).notNull(),
     // Whether speech is being transcribed (sent to Deepgram) right now. Starts
-    // from the starter's account setting; a host or co-host turns it on or off.
+    // from the Space's `transcribeMeetings` setting; a host or co-host turns it on or off.
     transcriptionEnabled: integer("transcription_enabled", { mode: "boolean" }).default(true).notNull(),
     joinPolicy: text("join_policy", { enum: JOIN_POLICY_VALUES }).default("open").notNull(),
     startedAt: integer("started_at", { mode: "timestamp" })
@@ -206,6 +206,21 @@ export const meetings = sqliteTable(
     check(
       "meetings_ended_stream_egress_cleared_check",
       sql`${table.status} = 'open' OR ${table.activeStreamEgressId} IS NULL`,
+    ),
+    check("meetings_egress_state_revision_nonnegative_check", sql`${table.egressStateRevision} >= 0`),
+    check("meetings_summary_request_seq_nonnegative_check", sql`${table.summaryRequestSeq} >= 0`),
+    check("meetings_transcript_segment_count_nonnegative_check", sql`${table.transcriptSegmentCount} >= 0`),
+    check(
+      "meetings_summary_status_check",
+      sql`${table.summaryStatus} IS NULL OR ${oneOf(table.summaryStatus, MEETING_SUMMARY_STATUSES)}`,
+    ),
+    check(
+      "meetings_summary_skip_reason_check",
+      sql`${table.summarySkipReason} IS NULL OR (${table.summaryStatus} = 'settled' AND ${oneOf(table.summarySkipReason, MEETING_SUMMARY_SKIP_REASONS)})`,
+    ),
+    check(
+      "meetings_end_reason_check",
+      sql`${table.endReason} IS NULL OR (${table.status} = 'ended' AND ${oneOf(table.endReason, MEETING_END_REASONS)})`,
     ),
   ]
 );

@@ -6,6 +6,7 @@ import {
   createAutomationMeetingScheduleSchema,
   createMeetingScheduleSchema,
   rescheduleMeetingSchema,
+  SCHEDULE_DURATION_MINUTES,
 } from "./scheduling";
 
 const schedule = {
@@ -131,5 +132,15 @@ describe("automation schedule targets", () => {
     });
     expect(result.success).toBe(false);
     expect(result.issues?.map((issue) => v.getDotPath(issue))).toEqual(["durationMinutes", "spaceName"]);
+  });
+});
+
+describe("SCHEDULE_DURATION_MINUTES", () => {
+  it("is the range the schedule schemas enforce", () => {
+    const { min, max } = SCHEDULE_DURATION_MINUTES;
+    const accepts = (durationMinutes: number) =>
+      v.safeParse(createMeetingScheduleSchema, { ...schedule, durationMinutes }).success;
+    expect([min, max].map(accepts)).toEqual([true, true]);
+    expect([min - 1, max + 1].map(accepts)).toEqual([false, false]);
   });
 });

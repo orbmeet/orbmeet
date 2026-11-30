@@ -54,20 +54,37 @@ async function readStdin(): Promise<string> {
  * (Linux's /dev/shm), so secrets never reach the operator's disk. Removed on
  * exit, including Ctrl-C.
  */
-function privateDir(): string {
+function privateDir(exitOnSigint = true): { dir: string; remove: () => void } {
   const dir = mkdtempSync(join(existsSync("/dev/shm") ? "/dev/shm" : tmpdir(), "orbmeet-ops-"));
   const remove = () => rmSync(dir, { recursive: true, force: true });
   process.once("exit", remove);
-  process.once("SIGINT", () => {
-    remove();
-    process.exit(130);
+  if (exitOnSigint) {
+    process.once("SIGINT", () => {
+      remove();
+      process.exit(130);
+    });
+  }
+  return { dir, remove };
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
-  return dir;
 }
 
 /** Decrypt into a private file, edit, then validate and re-encrypt. */
 async function editSecrets(store: ReturnType<typeof ageStore>, inv: ReturnType<typeof loadInventory>): Promise<void> {
-  const file = join(privateDir(), "secrets.json");
+  const file = join(privateDir().dir, "secrets.json");
   writePrivate(file, `${JSON.stringify(await store.read() ?? { nodes: {} }, null, 2)}\n`);
   const editor = process.env.VISUAL ?? process.env.EDITOR ?? "vi";
   const result = spawnSync("sh", ["-c", `${editor} "$1"`, "editor", file], { stdio: "inherit" });
@@ -129,15 +146,33 @@ async function main(): Promise<void> {
   if (action === "check" && target) throw new OpsError("check does not accept a node");
   const names = target ? [target] : Object.keys(inv.nodes);
   const secrets = await loadSecrets(inv, store);
+  if (action === "check") {
+    return check(shell, inv, secrets, { externalOnly: options["external-only"] });
+  }
+  const work = privateDir(false);
+  const interrupt = new AbortController();
+  const onSigint = () => {
+    if (!interrupt.signal.aborted) {
+      interrupt.abort();
+      console.error("\nInterrupted; restoring drained node weights before exiting (press Ctrl-C again to force exit)...");
+      return;
+    }
+    work.remove();
+    process.exit(130);
+  };
+  process.on("SIGINT", onSigint);
   const ctx: Context = {
-    inv, secrets, shell, local: LOCAL, work: privateDir(), assumeYes: options.yes,
+    inv, secrets, shell, local: LOCAL, work: work.dir, assumeYes: options.yes,
+    signal: interrupt.signal,
     activity: (name) => activity(inv, secrets, name),
-    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    wait: waitWithSignal,
     log: (line) => console.log(line),
   };
-  switch (action) {
-    case "deploy": return deploy(ctx, names);
-    case "check": return check(shell, inv, secrets, { externalOnly: options["external-only"] });
+  try {
+    await deploy(ctx, names);
+  } finally {
+    process.off("SIGINT", onSigint);
+    if (interrupt.signal.aborted) process.exitCode = 130;
   }
 }
 
@@ -148,5 +183,5 @@ main().catch((error: unknown) => {
   } else {
     console.error(error);
   }
-  process.exitCode = 1;
+  process.exitCode ??= 1;
 });

@@ -27,14 +27,6 @@ export interface MeetingRowData {
   hasRecording: boolean;
 }
 
-/** Under this long, a call is usually someone testing their mic. */
-const SHORT_CALL_MS = 5 * 60_000;
-
-export function isShortCall(meeting: { startedAt: string | null; endedAt: string | null }): boolean {
-  if (!meeting.startedAt || !meeting.endedAt) return false;
-  return Date.parse(meeting.endedAt) - Date.parse(meeting.startedAt) < SHORT_CALL_MS;
-}
-
 const styles = stylex.create({
   row: {
     position: "relative",

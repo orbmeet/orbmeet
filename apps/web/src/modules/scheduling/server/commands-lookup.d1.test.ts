@@ -169,6 +169,28 @@ describe("Scheduled meeting commands: resolving and listing", () => {
     await expect(find()).resolves.toMatchObject({ id: second.id, state: "upcoming" });
   });
 
+  it("finds a cancelled personal schedule again by title, so a repeated cancel is answered", async () => {
+    const first = await createMeetingScheduleRecord(db, organizer, {
+      title: "Solo",
+      attendees: [],
+      startsAt: new Date(now.getTime() + 86_400_000).toISOString(),
+      durationMinutes: 30,
+      timeZone: "UTC",
+      joinPolicy: "open",
+    }, { now });
+    await cancelMeetingScheduleRecord(db, organizer.id, { scheduleId: first.id, expectedRevision: first.revision }, now);
+
+    await expect(resolveManageableMeetingScheduleForUser(
+      db,
+      organizer,
+      { title: "Solo", timeZone: "UTC" },
+      now,
+      { includeCanceled: true },
+    )).resolves.toMatchObject({ id: first.id, state: "canceled" });
+    await expect(cancelMeetingScheduleRecord(db, organizer.id, { scheduleId: first.id, expectedRevision: first.revision }, now))
+      .resolves.toMatchObject({ alreadyCanceled: true });
+  });
+
   it("applies human selectors before the bounded result window", async () => {
     let targetId = "";
     const base = Date.parse("2026-07-16T09:00:00.000Z");

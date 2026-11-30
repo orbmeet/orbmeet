@@ -215,7 +215,6 @@ export const meetingScheduleNotifications = sqliteTable(
       name: "meeting_schedule_notifications_attendee_schedule_fk",
     }).onDelete("cascade"),
     index("meeting_schedule_notifications_due_idx").on(table.status, table.nextAttemptAt),
-    index("meeting_schedule_notifications_schedule_idx").on(table.scheduleId),
     index("meeting_schedule_notifications_attendee_idx").on(table.attendeeId),
     check(
       "meeting_schedule_notifications_kind_check",

@@ -652,7 +652,9 @@ function join(
       updatedAt: now,
       moderator: false,
       spaceRole: subject.kind === "user" ? subject.spaceRole : "visitor",
-      spaceRoleAt: now,
+      // When that standing was read, not when this join commits: a change read
+      // in between, still to be applied, must not be taken for a stale one.
+      spaceRoleAt: subject.kind === "user" ? Math.min(subject.spaceRoleReadAt ?? now, now) : now,
       screenShare: "none",
       screenShareRevision: 0,
       screenShareAsk: null,

@@ -214,6 +214,7 @@ services:
       APP_URL: ${APP_URL}
       TRANSCRIPTION_INTERNAL_KEY_ID: ${TRANSCRIPTION_INTERNAL_KEY_ID:-}
       TRANSCRIPTION_INTERNAL_SECRET_FILE: /run/secrets/transcription_internal_secret
+      TRANSCRIPTION_MAX_ACTIVE_JOBS: ${TRANSCRIPTION_MAX_ACTIVE_JOBS:-}
       TRANSCRIPTION_JOURNAL_PATH: /var/lib/orbmeet/transcription/journal.db
     volumes:
       # Transcripts not yet delivered to the Worker survive a restart here.

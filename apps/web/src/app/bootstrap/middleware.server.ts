@@ -8,7 +8,7 @@ import {
   getAuthenticatedUser,
   getSessionFromRequest,
 } from "@/modules/identity/server/session";
-import { getClientIP } from "@/platform/http/client-ip.server";
+import { getClientIP, getClientNetwork } from "@/platform/http/client-ip.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { addLogContext } from "@/platform/runtime/log-context";
 import type { AuthFnContext, RequestFnContext } from "./middleware";
@@ -18,8 +18,9 @@ export async function resolveRequestContext(
 ): Promise<RequestFnContext> {
   const env = await getEnv();
   const clientIP = getClientIP();
+  const clientNetwork = getClientNetwork();
   if (preAuthRateLimitPrefix) {
-    await enforceRateLimit(env, `${preAuthRateLimitPrefix}:${clientIP}`);
+    await enforceRateLimit(env, `${preAuthRateLimitPrefix}:${clientNetwork}`);
   }
   const user = await getAuthenticatedUser();
   if (user) addLogContext({ userId: user.id });
@@ -28,6 +29,7 @@ export async function resolveRequestContext(
     db: createDb(env.DB),
     executionCtx: getCloudflareCtx(),
     clientIP,
+    clientNetwork,
     user,
   };
 }
@@ -47,6 +49,7 @@ export async function resolveAuthContext(
     db: createDb(env.DB),
     executionCtx: getCloudflareCtx(),
     clientIP: getClientIP(),
+    clientNetwork: getClientNetwork(),
     user: session.user,
     authSessionId: session.id,
   };

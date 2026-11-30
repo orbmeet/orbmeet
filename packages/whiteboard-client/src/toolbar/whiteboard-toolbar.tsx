@@ -4,7 +4,9 @@ import {
   useEffect,
   useCallback,
 } from "react";
+import type React from "react";
 import {
+  DefaultColorStyle,
   GeoShapeGeoStyle,
   useEditor,
   useActions,
@@ -15,20 +17,9 @@ import {
 } from "tldraw";
 import type { TLDefaultColorStyle, TLGeoShapeGeoStyle } from "tldraw";
 import {
-  DefaultColorStyle,
-} from "tldraw";
-import {
   BotMessageSquare,
-  ClipboardPaste,
-  Copy,
-  FileText,
-  Image,
-  MoreHorizontal,
   PencilOff,
-  Plus,
   Redo2,
-  Shapes,
-  Trash2,
   Undo2,
 } from "lucide-react";
 import { layout as layoutStyles } from "@orbmeet/ui/styles/atoms";
@@ -38,38 +29,25 @@ import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { duration, easing } from "@orbmeet/ui/tokens/motion.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
-import { leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
-import { boardDivider, boardPanel, boardTrigger } from "../styles/board";
+import { boardTrigger } from "../styles/board";
 import { useScrollOverflow } from "../chrome/use-scroll-overflow";
 import {
-  DEFAULT_TABLE_COLS,
-  DEFAULT_TABLE_HEIGHT,
-  DEFAULT_TABLE_ROWS,
-  DEFAULT_TABLE_WIDTH,
-  TABLE_SHAPE_TYPE,
-  type TableShapeProps,
-} from "@orbmeet/whiteboard-core/table-shape-schema";
-import {
-  CODE_SHAPE_TYPE,
-  createCodeShapeProps,
-  DEFAULT_CODE_HEIGHT,
-  DEFAULT_CODE_WIDTH,
-  type CodeShapeProps,
-} from "@orbmeet/whiteboard-core/code-shape-schema";
-import { createShapeId, type TLParentId } from "tldraw";
-import {
-  GeoToolIcon,
-  ToolIcon,
   TOOL_ICON_SIZE,
   TOOL_ICON_STROKE,
 } from "./whiteboard-toolbar-icons";
 import { useWhiteboardToolbarContext } from "./whiteboard-toolbar-context";
 import { PropertiesPanelToggle } from "./whiteboard-toolbar-properties";
-import { BackgroundPanelToggle } from "./whiteboard-toolbar-background";
-import { isPageFrameShape } from "@orbmeet/whiteboard-core/page-frame-model";
-import { WhiteboardToolbarPopover, WhiteboardToolbarPopoverSide } from "./whiteboard-toolbar-popover";
+import { WhiteboardToolbarPopoverSide } from "./whiteboard-toolbar-popover";
 import { useWhiteboardToast } from "../chrome/use-whiteboard-toast";
+import {
+  createCenteredCodeShape,
+  createCenteredTableShape,
+} from "./toolbar-shape-helpers";
+import { ToolButton } from "./toolbar-tool-button";
+import { ShapesMenu } from "./toolbar-shapes-menu";
+import { InsertMenuDropdown } from "./toolbar-insert-menu";
+import { CompactMoreMenu } from "./toolbar-compact-menu";
 
 type ToolbarPanel = "insert" | "background" | "properties" | "shapes";
 
@@ -179,7 +157,6 @@ const styles = stylex.create({
   },
   paletteRule: { height: 1, width: 24, flexShrink: 0, marginBlock: space.s1, backgroundColor: neutral.n150 },
   aiPalette: { borderWidth: 1, borderStyle: "solid" },
-  shapesGrid: { display: "grid", gridTemplateColumns: "repeat(3, 40px)", gap: space.s1 },
   /** A run of related controls. */
   group: { display: "flex", alignItems: "center", flexShrink: 0 },
   /** The tight runs: tools, and actions. */
@@ -229,114 +206,6 @@ const styles = stylex.create({
     color: violet.v600,
     borderColor: violet.v200,
   },
-
-  /** The insert trigger's `+`, which becomes an `×` while the menu is open. */
-  plusIcon: {
-    transitionProperty: "transform",
-    transitionDuration: { default: "300ms", [env.reducedMotion]: "0s" },
-    transitionTimingFunction: easing.stiff,
-  },
-  plusOpen: { transform: "rotate(45deg)" },
-  plusIdle: { transform: "none" },
-
-  /** Menu rules; geometry only, the rule is `boardDivider.horizontal`. */
-  insertRule: { marginBlock: space.s1, marginInline: space.s2 },
-  moreRule: { marginBlock: space.s2 },
-
-  tileGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-    gap: space.s1,
-  },
-  /** A tool as a labelled tile, in the phone More menu. */
-  compactTile: {
-    display: "flex",
-    minHeight: space.s16,
-    flexDirection: "column",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: space.s1,
-    paddingInline: space.s1,
-    borderRadius: radii.control,
-    borderWidth: 0,
-    fontFamily: "inherit",
-    fontSize: "11px",
-    fontWeight: weight.medium,
-    cursor: "pointer",
-    opacity: { default: 1, ":disabled": 0.3 },
-    pointerEvents: { default: "auto", ":disabled": "none" },
-    transitionProperty: "color, background-color",
-    transitionDuration: { default: duration.fast, [env.reducedMotion]: "0s" },
-    transitionTimingFunction: easing.stiff,
-  },
-  compactTileActive: { backgroundColor: accent.a800, color: ink.onDark },
-  compactTileIdle: {
-    color: neutral.n600,
-    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n100 } },
-  },
-
-  menuList: { display: "flex", flexDirection: "column", gap: space.s1 },
-  /** A row of the insert menu. */
-  dropdownItem: {
-    display: "flex",
-    width: "100%",
-    alignItems: "center",
-    gap: space.s3,
-    paddingInline: space.s3,
-    paddingBlock: space.s2,
-    borderRadius: radii.control,
-    borderWidth: 0,
-    fontFamily: "inherit",
-    fontSize: text.sm,
-    lineHeight: leading.sm,
-    fontWeight: weight.medium,
-    textAlign: "left",
-    cursor: "pointer",
-    color: { default: neutral.n700 },
-    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n100 } },
-    transitionProperty: "color, background-color",
-    transitionDuration: { default: duration.fast, [env.reducedMotion]: "0s" },
-    transitionTimingFunction: easing.stiff,
-  },
-  dropdownItemDanger: {
-    color: danger.d600,
-    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": danger.d50 } },
-  },
-  dropdownIconWell: {
-    display: "flex",
-    height: space.s8,
-    width: space.s8,
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-    borderRadius: radii.control,
-    backgroundColor: neutral.n50,
-  },
-  dropdownIconWellDanger: { backgroundColor: danger.d50 },
-  truncate: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-
-  /** The AI tile inside the phone More menu. */
-  aiTile: {
-    display: "flex",
-    height: 44,
-    flexGrow: 1,
-    flexShrink: 1,
-    flexBasis: "0%",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: space.s2,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderStyle: "solid",
-    fontFamily: "inherit",
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    fontWeight: weight.medium,
-    cursor: "pointer",
-  },
-  aiTileOpen: { borderColor: violet.v300, backgroundColor: violet.v100, color: violet.v700 },
-  aiTileIdle: { borderColor: violet.v200, backgroundColor: violet.v50, color: violet.v600 },
-  tileRow: { display: "flex", alignItems: "center", gap: space.s1 },
 });
 
 /**
@@ -451,32 +320,13 @@ export const WhiteboardToolbar = track(function WhiteboardToolbar() {
 
       if (toolId === "table") {
         setOpenPanel(null);
-        createCenteredEditableShape(editor, {
-          type: TABLE_SHAPE_TYPE,
-          width: DEFAULT_TABLE_WIDTH,
-          height: DEFAULT_TABLE_HEIGHT,
-          props: {
-            w: DEFAULT_TABLE_WIDTH,
-            h: DEFAULT_TABLE_HEIGHT,
-            headerRow: true,
-            cells: Array.from({ length: DEFAULT_TABLE_ROWS }, () =>
-              Array.from({ length: DEFAULT_TABLE_COLS }, () => ""),
-            ),
-          },
-          getVisibleViewportCenter,
-        });
+        createCenteredTableShape(editor, getVisibleViewportCenter);
         return;
       }
 
       if (toolId === "code") {
         setOpenPanel(null);
-        createCenteredEditableShape(editor, {
-          type: CODE_SHAPE_TYPE,
-          width: DEFAULT_CODE_WIDTH,
-          height: DEFAULT_CODE_HEIGHT,
-          props: createCodeShapeProps(),
-          getVisibleViewportCenter,
-        });
+        createCenteredCodeShape(editor, getVisibleViewportCenter);
         return;
       }
 
@@ -682,139 +532,6 @@ export const WhiteboardToolbar = track(function WhiteboardToolbar() {
   );
 });
 
-// ─── Centered editable shape creation helper ─────────────────────────────────
-
-/** The shapes the toolbar creates and opens for editing straight away. */
-type EditableShapeSpec =
-  | { type: typeof TABLE_SHAPE_TYPE; props: TableShapeProps }
-  | { type: typeof CODE_SHAPE_TYPE; props: CodeShapeProps };
-
-function createCenteredEditableShape(
-  editor: ReturnType<typeof useEditor>,
-  options: EditableShapeSpec & {
-    width: number;
-    height: number;
-    getVisibleViewportCenter?: () => { x: number; y: number } | null;
-  },
-) {
-  const { type, width, height, props, getVisibleViewportCenter } = options;
-  const center =
-    getVisibleViewportCenter?.() ?? editor.getViewportPageBounds().center;
-
-  // Parent the shape to whichever page frame contains the viewport center.
-  let parentId: TLParentId = editor.getCurrentPageId();
-  for (const shape of editor.getCurrentPageShapes()) {
-    if (!isPageFrameShape(shape)) continue;
-    const frameBounds = editor.getShapePageBounds(shape);
-    if (frameBounds?.containsPoint(center)) {
-      parentId = shape.id;
-      break;
-    }
-  }
-
-  let x = center.x - width / 2;
-  let y = center.y - height / 2;
-  if (parentId !== editor.getCurrentPageId()) {
-    const parentShape = editor.getShape(parentId);
-    if (parentShape) {
-      x -= parentShape.x;
-      y -= parentShape.y;
-    }
-  }
-
-  const id = createShapeId();
-  editor.createShape({
-    id,
-    type,
-    parentId,
-    x,
-    y,
-    props,
-  });
-
-  editor.setCurrentTool("select");
-  editor.setSelectedShapes([id]);
-  // Defer entering edit mode until after the shape mounts so the inner
-  // editor can receive focus reliably.
-  queueMicrotask(() => {
-    if (editor.getShape(id)) editor.setEditingShape(id);
-  });
-}
-
-
-// ─── Tool button ─────────────────────────────────────────────────────────────
-
-function ToolButton({
-  id,
-  current,
-  onSelect,
-  label,
-  compact,
-}: {
-  id: string;
-  current: string;
-  onSelect: (id: string) => void;
-  label: string;
-  compact?: boolean;
-}) {
-  // The eraser button drives the stroke-eraser tool, so it stays active when
-  // that tool is current even though the button's own id is "eraser".
-  const isActive =
-    current === id || (id === "eraser" && current === "stroke-eraser");
-  return (
-    <button
-      type="button"
-      onClick={() => onSelect(id)}
-      {...stylex.props(
-        boardTrigger.base,
-        compact ? boardTrigger.compact : boardTrigger.regular,
-        isActive ? boardTrigger.active : boardTrigger.idle,
-      )}
-      title={label}
-      aria-label={label}
-      aria-pressed={isActive}
-    >
-      <ToolIcon toolId={id} />
-    </button>
-  );
-}
-
-// ─── Geo Tool Button ─────────────────────────────────────────────────────────
-
-function GeoToolButton({
-  geoType,
-  currentToolId,
-  currentGeoType,
-  onSelect,
-  label,
-  compact,
-}: {
-  geoType: TLGeoShapeGeoStyle;
-  currentToolId: string;
-  currentGeoType: TLGeoShapeGeoStyle;
-  onSelect: (geoType: TLGeoShapeGeoStyle) => void;
-  label: string;
-  compact?: boolean;
-}) {
-  const isActive = currentToolId === "geo" && currentGeoType === geoType;
-  return (
-    <button
-      type="button"
-      onClick={() => onSelect(geoType)}
-      {...stylex.props(
-        boardTrigger.base,
-        compact ? boardTrigger.compact : boardTrigger.regular,
-        isActive ? boardTrigger.active : boardTrigger.idle,
-      )}
-      title={label}
-      aria-label={label}
-      aria-pressed={isActive}
-    >
-      <GeoToolIcon geoType={geoType} />
-    </button>
-  );
-}
-
 function ToolbarActionButton({
   onClick,
   disabled,
@@ -879,368 +596,4 @@ function PenModeToggle() {
 
 function PaletteRule() {
   return <div aria-hidden="true" {...stylex.props(styles.paletteRule)} />;
-}
-
-/**
- * Shapes, arrows, tables and code: the tools reached for less often than a
- * pen, behind one trigger that shows whichever of them is in hand.
- */
-function ShapesMenu({
-  currentToolId,
-  currentGeoType,
-  isOpen,
-  onToggle,
-  onClose,
-  onGeoSelect,
-  onToolSelect,
-}: {
-  currentToolId: string;
-  currentGeoType: TLGeoShapeGeoStyle;
-  isOpen: boolean;
-  onToggle: () => void;
-  onClose: () => void;
-  onGeoSelect: (geoType: TLGeoShapeGeoStyle) => void;
-  onToolSelect: (toolId: string) => void;
-}) {
-  const inHand = currentToolId === "geo" || currentToolId === "arrow";
-  return (
-    <WhiteboardToolbarPopover
-      label="Shapes"
-      isOpen={isOpen}
-      onToggle={onToggle}
-      onClose={onClose}
-      width={152}
-      sx={[boardPanel.surface, boardPanel.padSm]}
-      trigger={
-        <button
-          type="button"
-          title="Shapes, arrows, tables and code"
-          aria-label="Shapes"
-          {...stylex.props(
-            boardTrigger.base,
-            boardTrigger.regular,
-            inHand ? boardTrigger.active : isOpen ? boardTrigger.open : boardTrigger.idle,
-          )}
-        >
-          {currentToolId === "geo" ? (
-            <GeoToolIcon geoType={currentGeoType} />
-          ) : currentToolId === "arrow" ? (
-            <ToolIcon toolId="arrow" />
-          ) : (
-            <Shapes size={TOOL_ICON_SIZE} strokeWidth={TOOL_ICON_STROKE} />
-          )}
-        </button>
-      }
-    >
-      <div {...stylex.props(styles.shapesGrid)}>
-        <GeoToolButton geoType="rectangle" currentToolId={currentToolId} currentGeoType={currentGeoType} onSelect={(geo) => { onGeoSelect(geo); onClose(); }} label="Rectangle" />
-        <GeoToolButton geoType="ellipse" currentToolId={currentToolId} currentGeoType={currentGeoType} onSelect={(geo) => { onGeoSelect(geo); onClose(); }} label="Ellipse" />
-        <GeoToolButton geoType="diamond" currentToolId={currentToolId} currentGeoType={currentGeoType} onSelect={(geo) => { onGeoSelect(geo); onClose(); }} label="Diamond" />
-        <ToolButton id="arrow" current={currentToolId} onSelect={(id) => { onToolSelect(id); onClose(); }} label="Arrow" />
-        <ToolButton id="table" current={currentToolId} onSelect={(id) => { onToolSelect(id); onClose(); }} label="Table" />
-      </div>
-    </WhiteboardToolbarPopover>
-  );
-}
-
-
-// ─── Insert menu ─────────────────────────────────────────────────────────────
-
-interface ToolbarPopoverProps {
-  isOpen: boolean;
-  onToggle: () => void;
-  onClose: () => void;
-}
-
-function InsertMediaItems({
-  canEditWhiteboard,
-  onRun,
-}: {
-  canEditWhiteboard: boolean;
-  onRun: (action: () => void) => void;
-}) {
-  const { uploadFile, overlayActionsRef } = useWhiteboardToolbarContext();
-  if (!uploadFile) return null;
-
-  return (
-    <>
-      <DropdownItem
-        icon={<ClipboardPaste size={16} />}
-        label="Paste from clipboard"
-        onClick={() => onRun(() => overlayActionsRef?.current.paste?.())}
-      />
-      <DropdownItem
-        icon={<Image size={16} />}
-        label="Insert image"
-        onClick={() => onRun(() => overlayActionsRef?.current.openImagePicker?.())}
-      />
-      {canEditWhiteboard && (
-        <DropdownItem
-          icon={<FileText size={16} />}
-          label="Insert PDF"
-          onClick={() => onRun(() => overlayActionsRef?.current.openPdfPicker?.())}
-        />
-      )}
-    </>
-  );
-}
-
-function InsertMenuDropdown({
-  isOpen,
-  onToggle,
-  onClose,
-  currentToolId,
-  onToolSelect,
-}: ToolbarPopoverProps & {
-  currentToolId: string;
-  onToolSelect: (toolId: string) => void;
-}) {
-  const { pageManager, isCompactChrome, canEditWhiteboard, uploadFile } =
-    useWhiteboardToolbarContext();
-  const compact = !!isCompactChrome;
-  const actions = useActions();
-
-  if (!pageManager) return null;
-
-  const run = (action: () => void) => {
-    action();
-    onClose();
-  };
-
-  return (
-    <WhiteboardToolbarPopover
-      label="Insert"
-      isOpen={isOpen}
-      onToggle={onToggle}
-      onClose={onClose}
-      // Wide enough for its longest row, "Paste from clipboard", whole.
-      width={256}
-      sx={[boardPanel.surface, boardPanel.padSm]}
-      trigger={
-        <button
-          type="button"
-          {...stylex.props(
-            boardTrigger.base,
-            compact ? boardTrigger.compact : boardTrigger.regular,
-            currentToolId === "laser" || currentToolId === "screenshot"
-              ? boardTrigger.active
-              : isOpen
-                ? boardTrigger.open
-                : boardTrigger.idle,
-          )}
-          title="Insert & more tools"
-          aria-label="Insert"
-        >
-          <Plus
-            size={TOOL_ICON_SIZE}
-            strokeWidth={TOOL_ICON_STROKE}
-            {...stylex.props(styles.plusIcon, isOpen ? styles.plusOpen : styles.plusIdle)}
-          />
-        </button>
-      }
-    >
-      <DropdownItem icon={<ToolIcon toolId="code" />} label="Run code" onClick={() => run(() => onToolSelect("code"))} />
-      <DropdownItem icon={<ToolIcon toolId="laser" />} label="Laser pointer" onClick={() => run(() => onToolSelect("laser"))} />
-      {uploadFile && (
-        <DropdownItem icon={<ToolIcon toolId="screenshot" />} label="Snip to image" onClick={() => run(() => onToolSelect("screenshot"))} />
-      )}
-      {uploadFile && <div {...stylex.props(boardDivider.horizontal, styles.insertRule)} />}
-      <InsertMediaItems canEditWhiteboard={canEditWhiteboard} onRun={run} />
-      {/* Its result — an article or a picture — lands on the page, so it is
-          looked up from here rather than from a search box of its own. */}
-      <div {...stylex.props(boardDivider.horizontal, styles.insertRule)} />
-      <DropdownItem icon={<Copy size={16} />} label="Duplicate Selection" onClick={() => run(() => { void actions["duplicate"]?.onSelect("toolbar"); })} />
-      <DropdownItem icon={<Trash2 size={16} />} label="Delete Selection" onClick={() => run(() => { void actions["delete"]?.onSelect("toolbar"); })} variant="danger" />
-    </WhiteboardToolbarPopover>
-  );
-}
-
-function CompactMoreMenu({
-  canEditWhiteboard,
-  canManagePages,
-  currentGeoType,
-  currentToolId,
-  isOpen,
-  onClose,
-  onGeoSelect,
-  onToggle,
-  onToolSelect,
-  pages,
-}: {
-  canEditWhiteboard: boolean;
-  canManagePages: boolean;
-  currentGeoType: TLGeoShapeGeoStyle;
-  currentToolId: string;
-  isOpen: boolean;
-  onClose: () => void;
-  onGeoSelect: (geoType: TLGeoShapeGeoStyle) => void;
-  onToggle: () => void;
-  onToolSelect: (toolId: string) => void;
-  pages: Array<unknown>;
-}) {
-  const {
-    aiEnabled,
-    isAiPanelOpen,
-    onToggleAi,
-  } = useWhiteboardToolbarContext();
-  const [backgroundOpen, setBackgroundOpen] = useState(false);
-
-  const run = (action: () => void) => {
-    action();
-    onClose();
-  };
-
-  return (
-    <WhiteboardToolbarPopover
-      label="More whiteboard tools"
-      isOpen={isOpen}
-      onToggle={onToggle}
-      onClose={() => {
-        setBackgroundOpen(false);
-        onClose();
-      }}
-      width={280}
-      sx={[boardPanel.surface, boardPanel.padMd]}
-      trigger={
-        <button
-          type="button"
-          {...stylex.props(
-            boardTrigger.base,
-            boardTrigger.compact,
-            isOpen ? boardTrigger.open : boardTrigger.idle,
-          )}
-          // aria-expanded is Base UI's job now, via Popover.Trigger.
-          aria-label="More whiteboard tools"
-          title="More tools"
-        >
-          <MoreHorizontal size={TOOL_ICON_SIZE} strokeWidth={TOOL_ICON_STROKE} />
-        </button>
-      }
-    >
-      <div {...stylex.props(styles.tileGrid)}>
-        <CompactMenuItem
-          icon={<ToolIcon toolId="code" />}
-          label="Run code"
-          onClick={() => run(() => onToolSelect("code"))}
-        />
-        <CompactMenuItem
-          active={currentToolId === "arrow"}
-          icon={<ToolIcon toolId="arrow" />}
-          label="Arrow"
-          onClick={() => run(() => onToolSelect("arrow"))}
-        />
-        <CompactMenuItem
-          active={
-            currentToolId === "geo" && currentGeoType === "rectangle"
-          }
-          icon={<GeoToolIcon geoType="rectangle" />}
-          label="Rectangle"
-          onClick={() => run(() => onGeoSelect("rectangle"))}
-        />
-        <CompactMenuItem
-          icon={<ToolIcon toolId="table" />}
-          label="Table"
-          onClick={() => run(() => onToolSelect("table"))}
-        />
-        <CompactMenuItem
-          active={currentToolId === "laser"}
-          icon={<ToolIcon toolId="laser" />}
-          label="Laser"
-          onClick={() => run(() => onToolSelect("laser"))}
-        />
-      </div>
-
-      <div {...stylex.props(boardDivider.horizontal, styles.moreRule)} />
-
-      <div {...stylex.props(styles.menuList)}>
-        <InsertMediaItems canEditWhiteboard={canEditWhiteboard} onRun={run} />
-      </div>
-
-      {(canManagePages && pages.length > 0) ||
-      (aiEnabled && onToggleAi) ? (
-        <>
-          <div {...stylex.props(boardDivider.horizontal, styles.moreRule)} />
-          <div {...stylex.props(styles.tileRow)}>
-            {canManagePages && pages.length > 0 && (
-              <BackgroundPanelToggle
-                isOpen={backgroundOpen}
-                onToggle={() => setBackgroundOpen((value) => !value)}
-                onClose={() => setBackgroundOpen(false)}
-              />
-            )}
-            {aiEnabled && onToggleAi && (
-              <button
-                type="button"
-                onClick={() =>
-                  run(() => {
-                    onToggleAi();
-                  })
-                }
-                {...stylex.props(
-                  styles.aiTile,
-                  isAiPanelOpen ? styles.aiTileOpen : styles.aiTileIdle,
-                )}
-                aria-pressed={isAiPanelOpen}
-              >
-                <BotMessageSquare size={16} />
-                Ask Orb
-              </button>
-            )}
-          </div>
-        </>
-      ) : null}
-    </WhiteboardToolbarPopover>
-  );
-}
-
-function CompactMenuItem({
-  active = false,
-  disabled = false,
-  icon,
-  label,
-  onClick,
-}: {
-  active?: boolean;
-  disabled?: boolean;
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      {...stylex.props(
-        styles.compactTile,
-        active ? styles.compactTileActive : styles.compactTileIdle,
-      )}
-    >
-      {icon}
-      <span>{label}</span>
-    </button>
-  );
-}
-
-function DropdownItem({ icon, label, onClick, variant = "default" }: { icon: React.ReactNode, label: string, onClick: () => void, variant?: "default" | "danger" }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      {...stylex.props(
-        styles.dropdownItem,
-        variant === "danger" && styles.dropdownItemDanger,
-      )}
-    >
-      <div
-        {...stylex.props(
-          styles.dropdownIconWell,
-          variant === "danger" && styles.dropdownIconWellDanger,
-        )}
-      >
-        {icon}
-      </div>
-      <span {...stylex.props(styles.truncate)}>{label}</span>
-    </button>
-  );
 }

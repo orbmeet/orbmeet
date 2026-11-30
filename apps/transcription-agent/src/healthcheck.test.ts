@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { getTlsEndpoint } from "./healthcheck.js";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { checkJournal, getTlsEndpoint } from "./healthcheck.js";
+import { TranscriptJournal } from "./outbox/transcript-journal.js";
 import {
   isUnhealthyTranscriptionConnection,
   readActiveTranscriptionConnectionStatuses,
@@ -122,6 +127,60 @@ describe("transcription result loss counter", () => {
       expect(consoleError).not.toHaveBeenCalled();
     } finally {
       consoleError.mockRestore();
+    }
+  });
+});
+
+describe("read-only journal healthcheck", () => {
+  it("reads an initialized journal and reports pending backlog without writing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "orbmeet-healthcheck-"));
+    const dbPath = join(dir, "journal.db");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const journal = new TranscriptJournal(dbPath);
+      try {
+        expect(checkJournal(dbPath)).toEqual({ pending: 0, oldestAt: null });
+        expect(consoleError).not.toHaveBeenCalled();
+
+        journal.append("meeting-1", "participant-1", {
+          segmentId: "seg-1",
+          text: "hello world",
+          language: "en",
+          startedAt: Date.now(),
+        });
+        const status = checkJournal(dbPath);
+        expect(status.pending).toBe(1);
+        expect(status.oldestAt).toEqual(expect.any(Number));
+        expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("1 undelivered segment(s)"));
+      } finally {
+        journal.close();
+      }
+    } finally {
+      consoleError.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails without creating a file when the journal is missing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "orbmeet-healthcheck-"));
+    const missingPath = join(dir, "missing.db");
+    try {
+      expect(() => checkJournal(missingPath)).toThrow();
+      expect(existsSync(missingPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails when the sqlite file lacks the segments table", () => {
+    const dir = mkdtempSync(join(tmpdir(), "orbmeet-healthcheck-"));
+    const dbPath = join(dir, "empty.db");
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.close();
+      expect(() => checkJournal(dbPath)).toThrow(/no such table: segments/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

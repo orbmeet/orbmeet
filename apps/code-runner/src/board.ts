@@ -127,24 +127,31 @@ export class Board {
 
     let cleanup: { exited: boolean } | null = null;
     try {
+      const coldStart = !this.#container.running || this.#starting !== null;
       await this.#bounded(this.#ensureRunning(), CODE_CONTAINER_START_ALLOWANCE_MS, "the container did not start");
       if (generation !== this.#table.generation) {
         throw new RunnerUnavailableError("The container was replaced before the run began");
       }
       if (this.#table.isCancelled(runId)) return { kind: "cancelled" };
 
+      // `container.start()` returns synchronously before the image finishes
+      // booting; the first `exec()` is what actually waits for readiness, so
+      // give a cold-started container the full start allowance instead of
+      // replacing it mid-boot at EXEC_DEADLINE_MS.
+      const execDeadlineMs = coldStart ? CODE_CONTAINER_START_ALLOWANCE_MS : EXEC_DEADLINE_MS;
       const process = await this.#bounded(
         this.#container.exec(cellrunArgv(slot, request.language), {
           stdin: bytesStream(new TextEncoder().encode(request.source)),
           stdout: "pipe",
           stderr: "pipe",
         }),
-        EXEC_DEADLINE_MS,
+        execDeadlineMs,
         "cellrun did not start",
       );
       // Another run's failure can replace the container during that wait. The
       // table has then forgotten this run, which is not the same as a cancel.
       if (generation !== this.#table.generation) {
+        stop(process);
         throw new RunnerUnavailableError("The container was replaced before the run began");
       }
       // Drained from the start, so cellrun never blocks on a full pipe. It

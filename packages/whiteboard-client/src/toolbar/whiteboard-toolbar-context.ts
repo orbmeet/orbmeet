@@ -17,7 +17,14 @@ export interface WhiteboardToolbarContextValue {
   currentPage: number;
   pages: WhiteboardPage[];
   onPageChange?: (pageNumber: number) => void;
+  /** Whether the board takes this user's edits right now: they may edit, and it is connected. */
   canEditWhiteboard: boolean;
+  /**
+   * Whether this user may edit at all, connected or not. Work in progress
+   * (an open dialog, a chosen file) belongs to this, not to `canEditWhiteboard`:
+   * a moment offline pauses it, and only losing access discards it.
+   */
+  editAccess: boolean;
   canManagePages?: boolean;
   uploadFile?: UploadFileFn;
   /** Space Files integration. Absent falls back to upload-from-disk only. */
@@ -41,6 +48,7 @@ export const WhiteboardToolbarContext = createContext<WhiteboardToolbarContextVa
   currentPage: 1,
   pages: [],
   canEditWhiteboard: false,
+  editAccess: false,
   canManagePages: false,
   isCompactChrome: false,
   isAiPanelOpen: false,

@@ -383,27 +383,13 @@ export function updateCanvasShape(
       return;
     }
     case "line": {
-      const current = toCanvasShape(editor, page, shape) as Extract<CanvasShape, { _type: "line" }>;
-      const x1 = update.x1 ?? current.x1;
-      const y1 = update.y1 ?? current.y1;
-      const x2 = update.x2 ?? current.x2;
-      const y2 = update.y2 ?? current.y2;
-      const minX = Math.min(x1, x2);
-      const minY = Math.min(y1, y2);
-      const parentPoint = editor.getPointInParentSpace(shape, localToPage(page, { x: minX, y: minY }));
+      const line = shape;
+      const moved = update.x1 !== undefined || update.y1 !== undefined || update.x2 !== undefined || update.y2 !== undefined;
       editor.updateShape<TLLineShape>({
         id,
         type: "line",
-        x: parentPoint.x,
-        y: parentPoint.y,
         ...meta,
-        props: definedProps({
-          color: update.color,
-          points: {
-            a1: { id: "a1", index: "a1" as never, x: x1 - minX, y: y1 - minY },
-            a2: { id: "a2", index: "a2" as never, x: x2 - minX, y: y2 - minY },
-          },
-        }),
+        ...lineGeometry(moved ? movedLineGeometry(editor, page, line, update) : null, update.color),
       });
       return;
     }
@@ -616,6 +602,63 @@ function positionUpdate(editor: Editor, page: AssistantPage, shape: TLShape, upd
   const moved = { x: pagePoint.x + target.x - bounds.x, y: pagePoint.y + target.y - bounds.y };
   const parentPoint = editor.getPointInParentSpace(shape, moved);
   return { x: parentPoint.x, y: parentPoint.y };
+}
+
+/**
+ * A line moved to new endpoints, every point carried along: the endpoints go
+ * where they were asked to, and the points between keep their place relative
+ * to them (one scale and rotation about the first endpoint). Written in the
+ * parent's space with no rotation of its own, so a line that was rotated is
+ * not rotated a second time.
+ */
+function movedLineGeometry(
+  editor: Editor,
+  page: AssistantPage,
+  line: TLLineShape,
+  update: { x1?: number; y1?: number; x2?: number; y2?: number },
+): { x: number; y: number; rotation: number; points: TLLineShape["props"]["points"] } {
+  const ordered = Object.values(line.props.points).sort((a, b) => (a.index < b.index ? -1 : 1));
+  const transform = editor.getShapePageTransform(line);
+  const onPage = ordered.map((point) => transform.applyToPoint(point));
+  const from = { a: onPage[0], b: onPage.at(-1)! };
+  const current = { a: pageToLocal(page, from.a), b: pageToLocal(page, from.b) };
+  const to = {
+    a: localToPage(page, { x: update.x1 ?? current.a.x, y: update.y1 ?? current.a.y }),
+    b: localToPage(page, { x: update.x2 ?? current.b.x, y: update.y2 ?? current.b.y }),
+  };
+  // As complex numbers, the map is p -> to.a + k * (p - from.a), k = (to.b - to.a) / (from.b - from.a).
+  const span = Vec.Sub(from.b, from.a);
+  const target = Vec.Sub(to.b, to.a);
+  const spanLength2 = span.x * span.x + span.y * span.y;
+  const k = spanLength2 === 0
+    ? { re: 1, im: 0 }
+    : {
+        re: (target.x * span.x + target.y * span.y) / spanLength2,
+        im: (target.y * span.x - target.x * span.y) / spanLength2,
+      };
+  const mapped = onPage.map((point) => {
+    const d = Vec.Sub(point, from.a);
+    return new Vec(to.a.x + k.re * d.x - k.im * d.y, to.a.y + k.im * d.x + k.re * d.y);
+  });
+  const toParent = editor.getShapeParentTransform(line).clone().invert();
+  const inParent = mapped.map((point) => toParent.applyToPoint(point));
+  const origin = inParent[0];
+  const points = Object.fromEntries(ordered.map((point, index) => [
+    point.id,
+    { ...point, x: inParent[index].x - origin.x, y: inParent[index].y - origin.y },
+  ])) as TLLineShape["props"]["points"];
+  return { x: origin.x, y: origin.y, rotation: 0, points };
+}
+
+function lineGeometry(
+  moved: ReturnType<typeof movedLineGeometry> | null,
+  color: TLLineShape["props"]["color"] | undefined,
+): Partial<Pick<TLLineShape, "x" | "y" | "rotation">> & { props?: Partial<TLLineShape["props"]> } {
+  const props = definedProps({ points: moved?.points, color });
+  return {
+    ...(moved ? { x: moved.x, y: moved.y, rotation: moved.rotation } : {}),
+    ...(Object.keys(props).length > 0 ? { props } : {}),
+  };
 }
 
 function uniqueShapeId(editor: Editor, requested: string): string {

@@ -59,7 +59,10 @@ export const meetingScheduleAttendeeInputSchema = v.object({
   displayName: v.optional(trimmedText(100)),
 });
 
-const durationMinutesSchema = integerSchema(15, 24 * 60);
+/** How long a scheduled Meeting may run, in whole minutes. */
+export const SCHEDULE_DURATION_MINUTES = { min: 15, max: 24 * 60 } as const;
+
+const durationMinutesSchema = integerSchema(SCHEDULE_DURATION_MINUTES.min, SCHEDULE_DURATION_MINUTES.max);
 const reminderMinutesSchema = v.nullish(integerSchema(5, 7 * 24 * 60));
 const revisionSchema = integerSchema(1);
 
@@ -128,3 +131,18 @@ export const cancelMeetingScheduleSchema = v.object({
   expectedRevision: revisionSchema,
   reason: v.optional(trimmedText(500)),
 });
+
+/** What a client sends to create a schedule through the automation API. */
+export type CreateAutomationMeetingScheduleInput = v.InferInput<typeof createAutomationMeetingScheduleSchema>;
+
+/**
+ * A reschedule. The public API takes `scheduleId` from the request path
+ * (`publicApiRoutes.schedule`) and the rest from the JSON body.
+ */
+export type RescheduleMeetingInput = v.InferInput<typeof rescheduleMeetingSchema>;
+
+/**
+ * A cancellation. The public API takes `scheduleId` from the request path
+ * (`publicApiRoutes.schedule`) and the rest from the JSON body.
+ */
+export type CancelMeetingScheduleInput = v.InferInput<typeof cancelMeetingScheduleSchema>;

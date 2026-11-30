@@ -75,7 +75,7 @@ function createGuard(
   const roomSizeRecovered = vi.fn();
   const closedSessions: string[] = [];
   const closeReasons: Array<string | undefined> = [];
-  const discardedPushes: Array<{ sessionId: string; clientClock: number }> = [];
+  const discardedPushes: Array<{ sessionId: string; clientClock: number; presence?: unknown }> = [];
   const guard = new RoomMessageGuard({
     whiteboardRoomId: toWhiteboardRoomId("room"),
     getSnapshot,
@@ -85,8 +85,8 @@ function createGuard(
     sendCustomMessage: (_sessionId, data) => {
       sentMessages.push(data);
     },
-    discardPush: (sessionId, clientClock) => {
-      discardedPushes.push({ sessionId, clientClock });
+    discardPush: (sessionId, clientClock, presence) => {
+      discardedPushes.push({ sessionId, clientClock, ...(presence ? { presence } : {}) });
     },
     onRoomSizeRecovered: roomSizeRecovered,
     closeSession: (sessionId, reason) => {
@@ -161,6 +161,20 @@ describe("RoomMessageGuard room-size accounting", () => {
     expect(decision.accept).toBe(false);
     expect(discardedPushes).toHaveLength(1);
     expect(closedSessions).toEqual([]);
+  });
+
+  it("passes on the presence a refused push carried", () => {
+    const { guard, discardedPushes } = createGuard(snapshotOfBytes(MAX_ROOM_WRITE_BYTES));
+    const message = JSON.parse(putMessage()) as Record<string, unknown>;
+    message.presence = ["patch", { selectedShapeIds: ["put", ["shape:a"]] }];
+
+    expect(guard.evaluate(SESSION_ID, JSON.stringify(message)).accept).toBe(false);
+
+    expect(discardedPushes).toEqual([{
+      sessionId: SESSION_ID,
+      clientClock: 1,
+      presence: ["patch", expect.objectContaining({ selectedShapeIds: ["put", ["shape:a"]] })],
+    }]);
   });
 
   it("does not re-serialize the snapshot on remove-only messages", () => {

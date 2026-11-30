@@ -35,8 +35,6 @@ export const transcripts = sqliteTable(
     segmentId: text("segment_id").notNull(),
     /** Language code detected/used for this segment */
     language: text("language"),
-    /** Speaker ID from diarization (when enabled) */
-    speakerId: text("speaker_id"),
     /**
      * When the segment's audio was captured, in milliseconds: speakers overlap
      * within a second, and whole seconds cannot order them. `updated_at` is
@@ -72,7 +70,6 @@ export const transcripts = sqliteTable(
     check("transcripts_text_length_check", requiredTrimmedTextLength(table.text, JSON_TEXT_MAX_LENGTH)),
     check("transcripts_segment_id_length_check", requiredTrimmedTextLength(table.segmentId, 255)),
     check("transcripts_language_length_check", optionalTextLength(table.language, 35)),
-    check("transcripts_speaker_id_length_check", optionalTextLength(table.speakerId, 200)),
     foreignKey({
       columns: [table.admissionId, table.meetingId],
       foreignColumns: [meetingAdmissions.id, meetingAdmissions.meetingId],

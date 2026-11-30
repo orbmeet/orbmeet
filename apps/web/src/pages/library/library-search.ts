@@ -1,3 +1,5 @@
+import { SHORT_CALL_SECONDS } from "@/modules/meetings/contract/constants";
+
 export type LibraryType = "meetings" | "boards" | "recordings";
 export type LibraryWithin = "week" | "month" | "year";
 
@@ -31,9 +33,15 @@ export function sinceFor(within: LibraryWithin | undefined, now = Date.now()): n
  * warms the cache) and the page (which reads it), so both resolve the same
  * query key and nothing is fetched twice after a server prefetch.
  */
-export function toLibraryMeetingsInput(search: LibrarySearch) {
+export function toLibraryMeetingsInput(
+  search: LibrarySearch,
+  { showShortCalls = false }: { showShortCalls?: boolean } = {},
+) {
   const scope: "all" | "personal" | "spaces" = search.spaceId ? "spaces" : search.scope ?? "all";
+  // Short calls are mostly mic checks. A search, or asking for them, shows them anyway.
+  const hideShortCalls = !showShortCalls && !search.q?.trim() && search.type !== "recordings";
   return {
+    ...(hideShortCalls ? { minDurationSeconds: SHORT_CALL_SECONDS } : {}),
     search: search.q?.trim() || undefined,
     scope,
     spaceId: search.spaceId,

@@ -27,8 +27,7 @@ export async function writeMaintenanceCursor(
     });
     return;
   }
-  // `cursor_at` only satisfies the table's shape check; the position is the id.
-  const row = { cursorAt: new Date(0), cursorId: cursor, updatedAt: new Date() };
+  const row = { cursorId: cursor, updatedAt: new Date() };
   await withD1Retry(
     () =>
       db
@@ -37,4 +36,30 @@ export async function writeMaintenanceCursor(
         .onConflictDoUpdate({ target: maintenanceCursors.job, set: row }),
     { idempotent: true },
   );
+}
+
+/**
+ * The next `limit` rows of a set a periodic job works through, taking up where
+ * its last run stopped and wrapping to the start: each run reaches rows the
+ * one before did not, so rows that stay in the set (still running, or failing
+ * every time) cannot keep the rest from ever being reached. `fetch` reads
+ * rows of the set in ascending `id` order, after `afterId` when it is given.
+ */
+export async function readRotatingBatch<T extends { id: string }>(
+  db: Database,
+  job: string,
+  limit: number,
+  fetch: (afterId: string | null, limit: number) => Promise<T[]>,
+): Promise<T[]> {
+  const cursor = await readMaintenanceCursor(db, job);
+  const batch = await fetch(cursor, limit);
+  if (batch.length < limit && cursor !== null) {
+    const seen = new Set(batch.map((row) => row.id));
+    for (const row of await fetch(null, limit - batch.length)) {
+      if (!seen.has(row.id)) batch.push(row);
+    }
+  }
+  // A short batch covered the whole set: the next run starts over.
+  await writeMaintenanceCursor(db, job, batch.length === limit ? batch[batch.length - 1].id : null);
+  return batch;
 }

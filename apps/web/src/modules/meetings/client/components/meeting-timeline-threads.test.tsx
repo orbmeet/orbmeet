@@ -97,6 +97,21 @@ function privateWithFayaz(present = true): TimelineThreadsProps {
 }
 
 describe("asking Orb from the Timeline", () => {
+  it("sends a message once however fast Enter is pressed, and keeps what was typed meanwhile", async () => {
+    let finish: (sent: boolean) => void = () => {};
+    const onSendMessage = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    await mount({ onSendMessage });
+
+    await type("hello");
+    await send();
+    await send();
+    expect(onSendMessage).toHaveBeenCalledTimes(1);
+
+    await type("next one");
+    await act(async () => finish(true));
+    expect(input().value).toBe("next one");
+  });
+
   it("sends '@Orb …' in the room to Orb, not to the chat", async () => {
     const assistant = orb();
     const props = await mount({ orb: assistant });

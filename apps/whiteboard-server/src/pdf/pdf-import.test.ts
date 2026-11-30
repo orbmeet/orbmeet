@@ -2,18 +2,12 @@ import { TEST_CALLBACK_KEYRING } from "../http/test-keyrings.ts";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IncomingMessage } from "node:http";
 import { installMutoolDouble, installPdfImportFetchStub } from "../../test/pdf-doubles.ts";
 import { incomingRequest } from "../../test/requests.ts";
 import { Reply } from "../http/reply.ts";
-import {
-  type ImportRoom,
-  handlePdfImportCancel,
-  handlePdfImportStart,
-  handlePdfImportStatus,
-} from "./pdf-import.ts";
-import { capacity, initializePdfRenderScratchDir } from "./pdf-import-jobs.ts";
+import { type ImportRoom, PdfImportService } from "./pdf-import.ts";
 
 vi.mock("./mutool.ts", async (importOriginal) => ({
   ...await importOriginal<typeof import("./mutool.ts")>(),
@@ -39,11 +33,13 @@ type InsertSpec = Parameters<ImportRoom["insertImportedPages"]>[1];
 /** A room that places whatever it is given, unless told otherwise. */
 function fakeRoom(options: {
   canAdd?: () => boolean;
+  canReplace?: () => boolean;
   insert?: (spec: InsertSpec) => ReturnType<ImportRoom["insertImportedPages"]>;
 } = {}) {
   const inserts: InsertSpec[] = [];
   const room: ImportRoom = {
     canUserAddPages: () => options.canAdd?.() ?? true,
+    canUserReplaceExistingPage: () => options.canReplace?.() ?? true,
     insertImportedPages: (_userId, spec) => {
       inserts.push(spec);
       return options.insert?.(spec) ?? {
@@ -65,12 +61,16 @@ function uploadRequest(query: string): IncomingMessage {
   });
 }
 
-let userCount = 0;
-/** A participant of their own: the per-user rate limits outlast one test. */
-let currentUser = "user-0";
+let service: PdfImportService;
+const currentUser = "user-1";
 
-async function start(request: IncomingMessage, room: ImportRoom, userId = currentUser) {
-  const reply = await handlePdfImportStart(request, new URL(request.url!, "http://localhost"), grantFor(userId), {
+async function start(
+  request: IncomingMessage,
+  room: ImportRoom,
+  userId = currentUser,
+  targetService = service,
+) {
+  const reply = await targetService.handleStart(request, new URL(request.url!, "http://localhost"), grantFor(userId), {
     r2Config: R2_CONFIG,
     findRoom: () => room,
   });
@@ -84,9 +84,9 @@ function until(condition: () => boolean) {
   });
 }
 
-async function finished(id: string, userId = currentUser) {
+async function finished(id: string, userId = currentUser, targetService = service) {
   const status = await vi.waitFor(async () => {
-    const status = handlePdfImportStatus(id, grantFor(userId)).json as {
+    const status = targetService.handleStatus(id, grantFor(userId)).json as {
       state: string;
       placedCount: number;
       pageCount: number;
@@ -99,20 +99,18 @@ async function finished(id: string, userId = currentUser) {
   // its scratch directory, then its capacity, in that order and synchronously
   // after the directory goes. Wait for all of it, so no test races cleanup.
   await vi.waitFor(() => {
-    if (existsSync(join(TMP_DIR, id))) throw new Error("still cleaning up");
+    if (existsSync(join(targetService.state.scratchDir, id))) throw new Error("still cleaning up");
   });
   return status;
 }
 
-beforeAll(async () => {
-  await initializePdfRenderScratchDir(TMP_DIR);
+beforeEach(async () => {
+  service = new PdfImportService({ scratchDir: TMP_DIR });
+  await service.initialize();
 });
 
-beforeEach(() => {
-  currentUser = `user-${++userCount}`;
-});
-
-afterEach(() => {
+afterEach(async () => {
+  await service.shutdown();
   vi.unstubAllGlobals();
 });
 
@@ -141,8 +139,8 @@ describe("PDF import", () => {
 
     // The import leaves nothing behind on this node.
     expect(readdirSync(TMP_DIR)).toEqual([]);
-    expect(capacity.activeImports).toBe(0);
-    expect(capacity.reservedScratchBytes).toBe(0);
+    expect(service.state.capacity.activeImports).toBe(0);
+    expect(service.state.capacity.reservedScratchBytes).toBe(0);
   });
 
   it("positions only the first batch, and follows its own last page after that", async () => {
@@ -260,7 +258,7 @@ describe("PDF import", () => {
     const { room, inserts } = fakeRoom();
 
     const { body } = await start(uploadRequest("insertIndex=0"), room);
-    expect(handlePdfImportCancel(body.id, currentUser, "meet-pdf-import").status).toBe(204);
+    expect(service.handleCancel(body.id, currentUser, "meet-pdf-import").status).toBe(204);
     mutool.releaseRender();
     expect(await finished(body.id)).toMatchObject({ state: "failed", placedCount: 0, error: "PDF import was cancelled" });
     expect(inserts).toEqual([]);
@@ -272,8 +270,8 @@ describe("PDF import", () => {
     const { room } = fakeRoom();
 
     const { body } = await start(uploadRequest("insertIndex=0"), room);
-    expect(handlePdfImportStatus(body.id, grantFor("someone-else")).status).toBe(403);
-    expect(handlePdfImportCancel(body.id, "someone-else", "meet-pdf-import").status).toBe(403);
+    expect(service.handleStatus(body.id, grantFor("someone-else")).status).toBe(403);
+    expect(service.handleCancel(body.id, "someone-else", "meet-pdf-import").status).toBe(403);
     await finished(body.id);
   });
 
@@ -287,6 +285,178 @@ describe("PDF import", () => {
     expect(body.error).toBe("PDF has 150 pages. Select a range of at most 100 pages.");
     // The quota reserved for it is given back at once.
     expect(stub.grants.map((grant) => grant.phase)).toEqual(["preflight", "release"]);
-    expect(capacity.activeImports).toBe(0);
+    expect(service.state.capacity.activeImports).toBe(0);
+  });
+
+  it("cancels in-flight imports, kills mutool, and awaits quota releases on shutdown", async () => {
+    const mutool = installMutoolDouble({ pageCount: 4, blockRender: true });
+    const stub = installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX, blockRelease: true });
+    const { room, inserts } = fakeRoom();
+
+    const { reply, body } = await start(uploadRequest("insertIndex=0"), room);
+    expect(reply.status).toBe(200);
+    expect(service.activeImportCount).toBe(1);
+
+    let shutdownCompleted = false;
+    const shutdownPromise = service.shutdown().then(() => {
+      shutdownCompleted = true;
+    });
+
+    // Shutdown kills mutool immediately and waits for the quota release callback.
+    expect(mutool.killedDrawSignals).toContain("SIGKILL");
+    await until(() => stub.grants.some((grant) => grant.phase === "release"));
+    expect(shutdownCompleted).toBe(false);
+
+    // New imports are refused once shutdown has begun.
+    const refused = await start(uploadRequest("insertIndex=0"), room);
+    expect(refused.reply.status).toBe(503);
+
+    stub.releaseGrant();
+    await shutdownPromise;
+
+    expect(shutdownCompleted).toBe(true);
+    expect(service.activeImportCount).toBe(0);
+    expect(service.state.capacity.activeImports).toBe(0);
+    expect(service.state.capacity.activeRenders).toBe(0);
+    expect(service.state.capacity.reservedScratchBytes).toBe(0);
+    expect(readdirSync(TMP_DIR)).toEqual([]);
+    expect(inserts).toEqual([]);
+    expect(service.handleStatus(body.id, grantFor(currentUser)).json).toMatchObject({
+      state: "failed",
+      placedCount: 0,
+      error: "PDF import was cancelled",
+    });
+  });
+
+  it("isolates jobs, capacity, and scratch directories across PdfImportService instances", async () => {
+    const otherDir = mkdtempSync(join(tmpdir(), "orbmeet-pdf-import-other-"));
+    const other = new PdfImportService({ scratchDir: otherDir });
+    await other.initialize();
+    try {
+      installMutoolDouble({ pageCount: 2, blockRender: true });
+      installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+      const { room } = fakeRoom();
+
+      const { body } = await start(uploadRequest("insertIndex=0"), room);
+      expect(service.state.capacity.activeImports).toBe(1);
+      expect(other.state.capacity.activeImports).toBe(0);
+      expect(other.handleStatus(body.id, grantFor(currentUser)).status).toBe(404);
+    } finally {
+      await other.shutdown();
+      rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PDF import cleanup", () => {
+  /** Wrap the installed fetch stub, answering what `override` returns instead. */
+  function intercept(override: (url: string, method: string, body: string) => Promise<Response | undefined>) {
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const method = input instanceof Request ? input.method : (init?.method ?? "GET");
+      return (await override(url, method, String(init?.body ?? ""))) ?? inner(input, init);
+    });
+  }
+
+  it("deletes every page of a batch one of whose uploads failed", async () => {
+    installMutoolDouble({ pageCount: 4 });
+    const stub = installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    intercept(async (url, method) => {
+      if (method !== "PUT" || !url.includes("page-2.png")) return undefined;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return new Response("refused", { status: 403 });
+    });
+    const { room, inserts } = fakeRoom();
+
+    const { body } = await start(uploadRequest("insertIndex=0"), room);
+    expect((await finished(body.id)).state).toBe("failed");
+
+    // Pages render as they go, so an earlier batch may have landed whole
+    // before the failing one: its pages are on the board. Every other
+    // uploaded page — the failed batch's — is deleted, and none is left
+    // unregistered in R2.
+    const placed = new Set(inserts.flatMap((spec) => spec.pages.map((page) => page.r2Key)));
+    expect(stub.uploadedKeys.every((key) => placed.has(key) || stub.deletedKeys.includes(key))).toBe(true);
+    // The refused upload's own key is deleted too: its outcome is not trusted.
+    expect(stub.deletedKeys.some((key) => key.endsWith("page-2.png"))).toBe(true);
+    expect([...placed].some((key) => key.endsWith("page-2.png"))).toBe(false);
+  });
+
+  it("does not place a batch whose commit was in flight when the import was cancelled", async () => {
+    installMutoolDouble({ pageCount: 2 });
+    const stub = installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    let releaseCommit = () => {};
+    const commitHeld = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+    let committing = false;
+    intercept(async (url, _method, body) => {
+      if (!url.includes("pdf-import-grant") || !body.includes('"commit"')) return undefined;
+      committing = true;
+      await commitHeld;
+      return undefined;
+    });
+    const { room, inserts } = fakeRoom();
+
+    const { body } = await start(uploadRequest("insertIndex=0"), room);
+    await until(() => committing);
+    service.handleCancel(body.id, currentUser, grantFor(currentUser).meetingSid);
+    releaseCommit();
+
+    expect(await finished(body.id)).toMatchObject({ state: "failed", placedCount: 0 });
+    expect(inserts).toEqual([]);
+    expect(stub.grants.at(-1)).toMatchObject({ phase: "release", placedKeys: [] });
+  });
+
+  it("refuses an import onto an existing page by a non-manager before receiving the PDF", async () => {
+    installMutoolDouble({ pageCount: 2 });
+    const stub = installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    const { room } = fakeRoom({ canReplace: () => false });
+
+    const { reply } = await start(uploadRequest("insertIndex=0&reuseFrameId=shape:page-1"), room);
+
+    expect(reply.status).toBe(403);
+    expect(stub.grants).toEqual([]);
+  });
+
+  it("releases a reservation the app may have made before answering 5xx", async () => {
+    installMutoolDouble({ pageCount: 1 });
+    const stub = installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    intercept(async (url, _method, body) =>
+      url.includes("pdf-import-grant") && body.includes('"preflight"')
+        ? new Response("upstream failed", { status: 503 })
+        : undefined);
+    const { room } = fakeRoom();
+
+    const { reply } = await start(uploadRequest("insertIndex=0"), room);
+
+    expect(reply.status).toBe(503);
+    expect(stub.grants.map((grant) => grant.phase)).toContain("release");
+  });
+
+  it("renders only the pages the board will take", async () => {
+    const mutool = installMutoolDouble({ pageCount: 8 });
+    const stub = installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    const { room } = fakeRoom();
+
+    const { body } = await start(uploadRequest("insertIndex=0&maxPages=3"), room);
+    await finished(body.id);
+
+    expect(body.pageCount).toBe(3);
+    expect(stub.uploadedKeys).toHaveLength(3);
+    expect(Math.max(...mutool.drawnRanges.map(([, last]) => last))).toBe(3);
+  });
+
+  it("cancels an import whose start reply never reached the client", async () => {
+    installMutoolDouble({ pageCount: 2, blockRender: true });
+    installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    const { room, inserts } = fakeRoom();
+
+    const { reply, body } = await start(uploadRequest("insertIndex=0"), room);
+    reply.onUndelivered?.();
+
+    expect(await finished(body.id)).toMatchObject({ state: "failed", placedCount: 0 });
+    expect(inserts).toEqual([]);
   });
 });

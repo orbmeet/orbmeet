@@ -17,7 +17,8 @@ function arePagesEqual(a: WhiteboardPage[], b: WhiteboardPage[]): boolean {
       left.id !== right.id ||
       left.number !== right.number ||
       left.y !== right.y ||
-      left.height !== right.height
+      left.height !== right.height ||
+      left.width !== right.width
     ) {
       return false;
     }

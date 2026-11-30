@@ -7,16 +7,37 @@ import {
 import { getStandaloneWhiteboardAccess } from "@/modules/whiteboards/server/standalone.functions";
 import { queryKeys } from "@/lib/query-keys";
 
-export const myWhiteboardsQueryOptions = (status: "active" | "archived") =>
-  infiniteQueryOptions({
-    queryKey: queryKeys.whiteboards.list(status),
+export interface MyWhiteboardsFilter {
+  search?: string;
+  scope?: "personal" | "spaces";
+  spaceId?: string;
+  updatedAfter?: number;
+}
+
+export const myWhiteboardsQueryOptions = (
+  status: "active" | "archived",
+  filters?: MyWhiteboardsFilter,
+) => {
+  const activeFilters = filters && (
+    filters.search || filters.scope || filters.spaceId || filters.updatedAfter !== undefined
+  )
+    ? {
+        ...(filters.search ? { search: filters.search } : {}),
+        ...(filters.scope ? { scope: filters.scope } : {}),
+        ...(filters.spaceId ? { spaceId: filters.spaceId } : {}),
+        ...(filters.updatedAfter !== undefined ? { updatedAfter: filters.updatedAfter } : {}),
+      }
+    : undefined;
+  return infiniteQueryOptions({
+    queryKey: queryKeys.whiteboards.list(status, activeFilters),
     queryFn: ({ pageParam, signal }) =>
-      listMyWhiteboards({ data: { status, cursor: pageParam }, signal }),
+      listMyWhiteboards({ data: { status, ...activeFilters, cursor: pageParam }, signal }),
     initialPageParam: undefined as { updatedAt: number; id: string } | undefined,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     staleTime: 15 * 1000,
     gcTime: 5 * 60 * 1000,
   });
+};
 
 export const spaceWhiteboardsQueryOptions = (spaceId: string) =>
   infiniteQueryOptions({

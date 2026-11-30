@@ -172,6 +172,27 @@ export async function loadRoomCopy(options: {
 }
 
 /**
+ * Whether the room's database on disk already matches its last saved copy in R2
+ * (or has no database on disk at all). Safe to call once a room is closed.
+ */
+export function isRoomCopyCurrent(dataDir: string, whiteboardRoomId: string): boolean {
+  const path = join(dataDir, `${whiteboardRoomId}.db`);
+  if (!existsSync(path)) return true;
+  const marker = readMarker(dataDir, whiteboardRoomId);
+  if (marker === null) return false;
+  try {
+    const db = openForCopy(path);
+    try {
+      return roomDatabaseFingerprint(db) === marker;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Save the room's database to R2 when it changed since its last saved copy.
  * Returns the generation it is saved at, or null when there is no database.
  * Throws when the copy could not be saved, leaving the room to be tried again.

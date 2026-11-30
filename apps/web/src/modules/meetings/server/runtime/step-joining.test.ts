@@ -8,6 +8,7 @@ import {
   SETTLED_ATTEMPT_RETENTION_MS,
 } from "./model";
 import { nextWakeAt } from "./plan";
+import { newestAuthority } from "./state/authority";
 import type { Subject } from "./protocol";
 import { T0, host, ada, bob, Meeting, kinds } from "./step-test-support";
 
@@ -458,5 +459,34 @@ describe("a meeting nobody joined", () => {
     m.admitted(host);
     m.apply({ kind: "end", subject: host, reason: "host" });
     expect(m.state.meta.endReason).toBe("discarded");
+  });
+});
+
+describe("Space authority read while a join is on its way", () => {
+  const eve = (m: Meeting) => Object.values(m.state.admissions).find((admission) => admission.userId === "eve")!;
+
+  it("applies a demotion read after the join's read, even when it commits after the join", () => {
+    const m = new Meeting({ spaceKind: "shared", startedByUserId: "starter" });
+    m.now = T0 + 500;
+    m.apply({ kind: "authority", userId: "eve", spaceRole: "admin", reason: "joining", readAt: T0 });
+    m.admitted({ kind: "user", userId: "eve", spaceRole: "admin", spaceRoleReadAt: T0 });
+    expect(eve(m).spaceRoleAt).toBe(T0);
+
+    m.now = T0 + 600;
+    m.apply({ kind: "authority", userId: "eve", spaceRole: "member", reason: "space_role_changed", readAt: T0 + 200 });
+    expect(eve(m).spaceRole).toBe("member");
+  });
+
+  it("remembers a removal applied before the user had an admission", () => {
+    const m = new Meeting({ spaceKind: "shared", startedByUserId: "starter" });
+    m.now = T0 + 300;
+    m.apply({ kind: "authority", userId: "eve", spaceRole: "visitor", reason: "space_membership_removed", readAt: T0 + 200 });
+    // The join read "member" at T0, before the removal; the newer read wins.
+    expect(newestAuthority(m.state, "eve", { spaceRole: "member", readAt: T0 })).toEqual({
+      spaceRole: "visitor",
+      readAt: T0 + 200,
+    });
+    // A read newer than the removal (re-added since) wins in turn.
+    expect(newestAuthority(m.state, "eve", { spaceRole: "member", readAt: T0 + 400 }).spaceRole).toBe("member");
   });
 });

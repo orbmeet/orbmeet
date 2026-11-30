@@ -22,7 +22,7 @@ import {
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import { Errors, createValidationError } from "@/lib/app-errors";
 import { generateId } from "@/lib/ids";
-import { getClientIP } from "@/platform/http/client-ip.server";
+import { getClientNetwork } from "@/platform/http/client-ip.server";
 import { enforceIpRateLimit, enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { getEnv } from "@/platform/runtime/server-runtime.server";
 import { sanitizeUser } from "./session";
@@ -67,8 +67,8 @@ export const MAX_ACTIVE_PASSKEY_AUTH_CHALLENGES = 10_000;
  * thousand slots inside the ten-minute TTL and deny passkey sign-in to
  * everyone.
  *
- * Partitioning by source turns "fill the pool" into "control hundreds of
- * addresses" without invalidating anything: oldest-first eviction would have
+ * Partitioning by source network turns "fill the pool" into "control hundreds
+ * of networks" without invalidating anything: oldest-first eviction would have
  * bounded the pool too, and handed an attacker the power to cancel legitimate
  * in-flight challenges instead. The number is generous because a shared office
  * or campus NAT is one address to us and many people to itself.
@@ -76,14 +76,16 @@ export const MAX_ACTIVE_PASSKEY_AUTH_CHALLENGES = 10_000;
 export const MAX_ACTIVE_PASSKEY_AUTH_CHALLENGES_PER_SOURCE = 200;
 
 /**
- * A stable, non-reversible bucket for the requester's address.
+ * A stable, non-reversible bucket for the requester's network (an IPv6
+ * client's whole /64, which it can move within at will: per address, one
+ * client could hold every slot in the pool).
  *
  * Stored beside the challenge only to partition the pool — never read back for
  * authentication, and deliberately not the address itself, since these rows
  * outlive the request by the challenge TTL.
  */
 async function passkeyChallengeSourceBucket(): Promise<string> {
-  return (await sha256Hex(`passkey-auth-source:${getClientIP()}`)).slice(0, 32);
+  return (await sha256Hex(`passkey-auth-source:${getClientNetwork()}`)).slice(0, 32);
 }
 
 function getRpConfig(env: Env): { rpID: string; origin: string } {
@@ -417,7 +419,7 @@ export async function startPasskeyAuthenticationImpl() {
   const env = await getEnv();
   const db = createDb(env.DB);
   await enforceIpRateLimit(env, "passkey-auth-start");
-  await enforceRateLimit(env, `passkey-auth-start:${getClientIP()}`, true);
+  await enforceRateLimit(env, `passkey-auth-start:${getClientNetwork()}`, true);
 
   const { rpID } = getRpConfig(env);
   const options = await generateAuthenticationOptions({
@@ -488,7 +490,7 @@ export async function finishPasskeyAuthenticationImpl({
   const db = createDb(env.DB);
 
   await enforceIpRateLimit(env, "passkey-auth-finish");
-  await enforceRateLimit(env, `passkey-auth-finish:${getClientIP()}`, true);
+  await enforceRateLimit(env, `passkey-auth-finish:${getClientNetwork()}`, true);
 
   const challengeRow = await consumePasskeyChallenge(
     db,

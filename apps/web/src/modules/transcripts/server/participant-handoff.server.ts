@@ -95,12 +95,12 @@ function unavailableReason(state: SummaryState, nobodySpoke: boolean): HandoffUn
 
 export async function getParticipantHandoffSummaryImpl({
   data,
-  context: { env, db, user, clientIP },
+  context: { env, db, user, clientNetwork },
 }: {
   data: ParticipantHandoffInput;
   context: RequestFnContext;
 }) {
-  await enforceRateLimit(env, `summary:get:${clientIP}`);
+  await enforceRateLimit(env, `summary:get:${clientNetwork}`);
 
   const meeting = await db.query.meetings.findFirst({
     where: { id: data.meetingId },
@@ -177,12 +177,12 @@ export async function getParticipantHandoffSummaryImpl({
 
 export async function getParticipantHandoffWhiteboardImpl({
   data,
-  context: { env, db, user, clientIP },
+  context: { env, db, user, clientNetwork },
 }: {
   data: ParticipantHandoffWhiteboardInput;
   context: RequestFnContext;
 }) {
-  await enforceRateLimit(env, `whiteboard:get:${clientIP}`);
+  await enforceRateLimit(env, `whiteboard:get:${clientNetwork}`);
   await assertParticipantHandoffAccess(db, user, data.meetingId, data.admissionId);
   const [captured] = await db
     .select({

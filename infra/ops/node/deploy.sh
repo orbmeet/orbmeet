@@ -93,10 +93,10 @@ fi
 # Normally cached by the build step; repeated so an apply never runs an image it lacks.
 build
 # Validate before replacing any running configuration. No public listeners.
-source .runtime/compose.env
 if assigned caddy; then
+  caddy_image=$("${compose[@]}" config --images caddy)
   docker run --rm --network none --user 0 --entrypoint caddy \
-    -v "$PWD/.runtime/Caddyfile:/etc/caddy/Caddyfile:ro" "orbmeet-caddy:$CADDY_BUILD" \
+    -v "$PWD/.runtime/Caddyfile:/etc/caddy/Caddyfile:ro" "$caddy_image" \
     validate --config /etc/caddy/Caddyfile --adapter caddyfile
 fi
 
@@ -125,7 +125,7 @@ done
 bash host.sh
 # The minutely check would report containers mid-replacement as failures. It
 # resumes however this deploy ends, and reports a failed one.
-systemctl stop orbmeet-health.timer
+systemctl stop orbmeet-health.timer orbmeet-health.service
 trap 'systemctl enable --now orbmeet-health.timer' EXIT
 # --remove-orphans: a service deleted from compose.yaml has no name left to
 # retire it by below.

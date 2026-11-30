@@ -4,6 +4,7 @@ import { boardCacheKey, hashPageContent } from "./page-thumbnail-signature";
 
 type FakeShape = Pick<TLShape, "id" | "type" | "x" | "y" | "rotation" | "opacity" | "index"> & {
   props: Record<string, unknown>;
+  parentId?: string;
 };
 
 function shape(id: string, props: Record<string, unknown> = {}): FakeShape {
@@ -25,8 +26,18 @@ function fakeEditor(
   assets: Record<string, { src: string | null }> = {},
 ): Editor {
   const byId = new Map(shapes.map((s) => [String(s.id), s]));
+  const withDescendants = (ids: Iterable<unknown>): Set<TLShapeId> => {
+    const found = new Set<TLShapeId>();
+    const visit = (id: string) => {
+      found.add(id as TLShapeId);
+      for (const child of shapes) if (child.parentId === id) visit(String(child.id));
+    };
+    for (const id of ids) visit(String(id));
+    return found;
+  };
   return {
     getShape: (id: unknown) => byId.get(String(id)),
+    getShapeAndDescendantIds: withDescendants,
     getAsset: (id: unknown) => {
       const asset = assets[String(id)];
       return asset ? { props: asset } : undefined;
@@ -57,6 +68,14 @@ describe("hashPageContent", () => {
     expect(hashPageContent(editor, PAGE, forward)).toBe(
       hashPageContent(editor, PAGE, backward),
     );
+  });
+
+  it("moves when a shape inside a group changes", () => {
+    const child = { ...shape("shape:child"), parentId: "shape:group" };
+    const before = fakeEditor([shape("shape:page-1"), { ...shape("shape:group"), type: "group" }, child]);
+    const after = fakeEditor([shape("shape:page-1"), { ...shape("shape:group"), type: "group" }, { ...child, x: 40 }]);
+    const ids = ["shape:group" as TLShapeId];
+    expect(hashPageContent(after, PAGE, ids)).not.toBe(hashPageContent(before, PAGE, ids));
   });
 
   it("moves when a stroke moves", () => {

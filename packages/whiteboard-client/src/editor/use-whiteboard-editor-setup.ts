@@ -14,6 +14,7 @@ import { registerPageFrameProtection } from "../shapes/page/protect-page-frames"
 import { registerMathTextPaste } from "../shapes/math/math-text-shapes";
 import { configureCoalescedPointerEvents } from "./disable-coalesced-pointer-events";
 import { registerStrayPenStrokeFilter } from "./filter-stray-pen-strokes";
+import { registerOrphanShapeGuard } from "./orphan-shape-guard";
 import { registerShapeAuthorStamp } from "./shape-author-stamp";
 import type { ShapeAuthor } from "@orbmeet/whiteboard-core/shape-author";
 import {
@@ -74,6 +75,11 @@ export function useWhiteboardEditorSetup({
   useEffect(() => {
     if (!editor) return;
     return registerPageFrameProtection(editor);
+  }, [editor]);
+
+  useEffect(() => {
+    if (!editor) return;
+    return registerOrphanShapeGuard(editor);
   }, [editor]);
 
   useEffect(() => {

@@ -22,6 +22,7 @@ vi.mock("@/platform/http/rate-limit.server", async (importOriginal) => ({
 }));
 vi.mock("@/platform/http/client-ip.server", () => ({
   getClientIP: () => "192.0.2.1",
+  getClientNetwork: () => "192.0.2.1",
 }));
 vi.mock("@/platform/runtime/cloudflare-context", () => ({ readCloudflareContext: () => null }));
 

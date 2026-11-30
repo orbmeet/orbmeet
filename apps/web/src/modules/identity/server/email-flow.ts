@@ -20,8 +20,7 @@ import {
   hashSessionToken,
   hmacSha256Hex,
 } from "@/platform/crypto/tokens.server";
-import { networkOf } from "@/platform/http/client-ip";
-import { getClientIP } from "@/platform/http/client-ip.server";
+import { getClientNetwork } from "@/platform/http/client-ip.server";
 import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
 import {
   claimOtpDeliveryLease,
@@ -53,7 +52,7 @@ const DELIVERY_DAY_MS = 24 * 60 * 60 * 1000;
  * server secret so the table holds nothing that maps back to an address.
  */
 function deliveryRequester(env: Env): Promise<string> {
-  return hmacSha256Hex(env.AUTH_SECRET, `otp-delivery-requester:${networkOf(getClientIP()) ?? "unknown"}`);
+  return hmacSha256Hex(env.AUTH_SECRET, `otp-delivery-requester:${getClientNetwork()}`);
 }
 
 async function withinDailyDeliveryCap(

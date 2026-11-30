@@ -46,8 +46,8 @@ export const Route = createFileRoute("/api/v1/schedules/")({
               throw Errors.VALIDATION("limit must be an integer between 1 and 100");
             }
             const rawCursor = url.searchParams.get("cursor");
-            const decodedCursor = rawCursor ? decodeScheduleCursor(rawCursor) : null;
-            if (rawCursor && !decodedCursor) throw Errors.VALIDATION("Invalid schedule cursor");
+            const decodedCursor = rawCursor !== null ? decodeScheduleCursor(rawCursor) : null;
+            if (rawCursor !== null && !decodedCursor) throw Errors.VALIDATION("Invalid schedule cursor");
             const page = await listMeetingSchedulesPageForUser(principal.db, principal.user, {
               limit,
               cursor: decodedCursor ?? undefined,

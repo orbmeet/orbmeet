@@ -361,8 +361,9 @@ export function addWhiteboardPageInTransaction(
  * Where this batch goes, resolved against the document as it is right now.
  *
  * A pipelined import places its pages in several batches, each its own
- * transaction. Only the first can be positioned by number: it is chosen from
- * the board the user was looking at, and nothing of this import exists yet.
+ * transaction. Only a first batch onto a new page is positioned by number: it
+ * is chosen from the board the user was looking at, and nothing of this import
+ * exists yet. One onto an existing page follows that page.
  * Every later batch instead names the page this import placed immediately
  * before it, and the position is read off that frame's live index here — so an
  * insert by someone else landing between two batches shifts the anchor and the
@@ -373,12 +374,23 @@ function resolveImportInsertIndex(
   spec: {
     importId: string;
     insertIndex: number;
+    reuse?: { frameId: string };
     after?: { pageIndex: number };
   },
   frames: readonly PageFrameShape[],
   recordsById: ReadonlyMap<string, TLRecord>,
 ): number {
-  if (!spec.after) return spec.insertIndex;
+  if (!spec.after) {
+    // A first batch onto an existing page continues right after that page,
+    // wherever it is now: the number the client saw is from before the
+    // render, and a page added above it since would put the rest of the PDF
+    // ahead of its own first page.
+    if (spec.reuse) {
+      const reusePosition = frames.findIndex((frame) => frame.id === spec.reuse?.frameId);
+      if (reusePosition >= 0) return reusePosition + 1;
+    }
+    return spec.insertIndex;
+  }
   const anchorImage = recordsById.get(
     getPdfImportImageShapeId(spec.importId, spec.after.pageIndex),
   );

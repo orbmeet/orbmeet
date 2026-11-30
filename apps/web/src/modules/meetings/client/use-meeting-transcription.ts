@@ -80,14 +80,10 @@ export function useMeetingTranscription({
         await requestTranscriptionStop({ data: { meetingId, connectionId, requested } });
       } catch (error) {
         logError("[Meeting] Could not send the transcription ask:", error);
-        addToastRef.current({
-          title: "Couldn't reach the host",
-          description: "Try asking again in a moment.",
-          data: { variant: "error" },
-        });
+        throw error;
       }
     },
-    [addToastRef, connectionId, meetingId],
+    [connectionId, meetingId],
   );
 
   const askState = useParticipantAttributeAsk({
@@ -106,6 +102,18 @@ export function useMeetingTranscription({
     },
     sendRequest: sendAsk,
   });
+
+  // The ask's own failures are told here, once; callers need not handle them.
+  const toastUnreachable = React.useCallback(() => {
+    addToastRef.current({
+      title: "Couldn't reach the host",
+      description: "Try asking again in a moment.",
+      data: { variant: "error" },
+    });
+  }, [addToastRef]);
+  const { ask, takeBack } = askState;
+  const askToStop = React.useCallback(() => ask().catch(toastUnreachable), [ask, toastUnreachable]);
+  const takeBackAsk = React.useCallback(() => takeBack().catch(toastUnreachable), [takeBack, toastUnreachable]);
 
   const requests = React.useMemo<HostPermissionRequest[]>(
     () =>
@@ -170,8 +178,8 @@ export function useMeetingTranscription({
     setOn: turn,
     /** This attendee is waiting on a host to answer their ask. */
     asked: askState.asked,
-    askToStop: askState.ask,
-    takeBackAsk: askState.takeBack,
+    askToStop,
+    takeBackAsk,
     /** Moderators: who is asking, as tray requests. */
     requests,
     answerRequest,

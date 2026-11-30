@@ -24,13 +24,29 @@ export const mutoolModule = {
 };
 
 /** A process that prints `stdout`, then exits with what `exit` resolves to. */
-function fakeProcess(exit: Promise<number>, stdout?: string): MutoolProcess {
+function fakeProcess(
+  exit: Promise<number>,
+  stdout?: string,
+  onKill?: (signal: NodeJS.Signals | number | undefined) => void,
+): MutoolProcess {
+  let closed = false;
   const proc = Object.assign(new EventEmitter(), {
     stdout: stdout === undefined ? null : Readable.from([Buffer.from(stdout)]),
     stderr: null,
-    kill: () => true,
+    kill: (signal?: NodeJS.Signals | number) => {
+      onKill?.(signal);
+      if (!closed) {
+        closed = true;
+        proc.emit("close", null, typeof signal === "string" ? signal : "SIGKILL");
+      }
+      return true;
+    },
   });
-  void exit.then((code) => proc.emit("close", code, null));
+  void exit.then((code) => {
+    if (closed) return;
+    closed = true;
+    proc.emit("close", code, null);
+  });
   return proc;
 }
 
@@ -39,6 +55,10 @@ export interface MutoolDouble {
   releaseRender(): void;
   /** Let the failing shard (see `failDrawShardFromPage`) finally exit. */
   releaseFailingShard(): void;
+  /** Signals sent to `mutool draw` child processes via `kill()`. */
+  readonly killedDrawSignals: Array<NodeJS.Signals | number | undefined>;
+  /** The page range each `mutool draw` was asked for, as `[first, last]`. */
+  readonly drawnRanges: Array<[number, number]>;
 }
 
 export interface MutoolDoubleOptions {
@@ -88,6 +108,9 @@ export function installMutoolDouble(
       })
     : null;
 
+  const killedDrawSignals: Array<NodeJS.Signals | number | undefined> = [];
+  const drawnRanges: Array<[number, number]> = [];
+
   currentMutool = (args) => {
     // `mutool show … trailer/Root/Pages/Count` is the page-count pre-pass the
     // render handler runs before planning shards.
@@ -103,8 +126,11 @@ export function installMutoolDouble(
     const range = args[args.length - 1].match(/^(\d+)-(\d+)$/);
     const first = range ? Number(range[1]) : 1;
     const last = range ? Math.min(Number(range[2]), pageCount) : pageCount;
+    drawnRanges.push([first, range ? Number(range[2]) : pageCount]);
+    let killed = false;
     const exited = (async () => {
       if (gate) await gate;
+      if (killed) return 1;
       if (failDrawShardFromPage !== undefined && first >= failDrawShardFromPage) {
         await failureGate;
         return 1;
@@ -121,12 +147,17 @@ export function installMutoolDouble(
       }
       return 0;
     })();
-    return fakeProcess(exited);
+    return fakeProcess(exited, undefined, (signal) => {
+      killed = true;
+      killedDrawSignals.push(signal);
+    });
   };
 
   return {
     releaseRender: () => release(),
     releaseFailingShard: () => releaseFailure(),
+    killedDrawSignals,
+    drawnRanges,
   };
 }
 
@@ -139,6 +170,8 @@ export interface R2FetchStub {
   downloadedKeys: string[];
   /** Every grant call the import made, in order. */
   grants: Array<{ phase: string; [field: string]: unknown }>;
+  /** Resolve a gated `release` grant call (when `blockRelease` is set). */
+  releaseGrant(): void;
 }
 
 /**
@@ -150,6 +183,7 @@ export function installPdfImportFetchStub(
     uploadPrefix,
     sourcePdf,
     refuseCommit = false,
+    blockRelease = false,
   }: {
     uploadPrefix: (importId: string) => string;
     sourcePdf?: {
@@ -161,12 +195,20 @@ export function installPdfImportFetchStub(
     };
     /** Answer every commit grant with a quota refusal. */
     refuseCommit?: boolean;
+    /** Hold the `release` grant response until `releaseGrant()` is called. */
+    blockRelease?: boolean;
   },
 ): R2FetchStub {
   const uploadedKeys: string[] = [];
   const deletedKeys: string[] = [];
   const downloadedKeys: string[] = [];
   const grants: R2FetchStub["grants"] = [];
+  let allowRelease = () => {};
+  const releaseGate = blockRelease
+    ? new Promise<void>((resolve) => {
+        allowRelease = resolve;
+      })
+    : null;
 
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const asRequest = input instanceof Request ? input : null;
@@ -191,6 +233,9 @@ export function installPdfImportFetchStub(
       if (body.phase === "commit" && refuseCommit) {
         return new Response("Storage quota exceeded", { status: 403 });
       }
+      if (body.phase === "release" && releaseGate) {
+        await releaseGate;
+      }
       return Response.json({ ok: true });
     }
 
@@ -212,5 +257,5 @@ export function installPdfImportFetchStub(
     throw new Error(`unexpected fetch in test: ${method} ${url}`);
   });
 
-  return { uploadedKeys, deletedKeys, downloadedKeys, grants };
+  return { uploadedKeys, deletedKeys, downloadedKeys, grants, releaseGrant: () => allowRelease() };
 }

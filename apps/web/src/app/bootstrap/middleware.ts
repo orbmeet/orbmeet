@@ -19,6 +19,8 @@ export type RequestFnContext = {
   /** Request-scoped execution context for deferred work; absent outside Workers. */
   executionCtx: ExecutionContext | undefined;
   clientIP: string;
+  /** /64-normalized client network key; use this (not clientIP) for rate-limit and quota buckets. */
+  clientNetwork: string;
   user: SessionUser | null;
 };
 

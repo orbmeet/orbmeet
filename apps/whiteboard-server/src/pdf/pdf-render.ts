@@ -10,8 +10,6 @@ import {
   MAX_RENDER_BYTES_PER_JOB,
   type R2UploadConfig,
   type StoredPdfSource,
-  capacity,
-  checkUploadAttemptRateLimit,
   hasR2Config,
 } from "./pdf-import-jobs.ts";
 import { buildR2Client } from "./pdf-import-control-plane.ts";
@@ -71,16 +69,19 @@ const PAGE_COUNT_OUTPUT = /^(?:\d+ \d+ obj\s+)?(\d+)\s*(?:endobj\s*)?$/;
  * writes, before its own `Pages:` line, and walks every page before printing
  * anything.)
  */
-export async function readPdfPageCount(pdfPath: string): Promise<number | null> {
+export async function readPdfPageCount(pdfPath: string, signal?: AbortSignal): Promise<number | null> {
+  if (signal?.aborted) return null;
   const proc = spawnMutool(["show", pdfPath, "trailer/Root/Pages/Count"], {
     stdout: "pipe",
     stderr: "ignore",
   });
+  const onAbort = () => proc.kill("SIGKILL");
+  signal?.addEventListener("abort", onAbort, { once: true });
   const exited = mutoolExited(proc);
   const timer = setTimeout(() => proc.kill("SIGKILL"), PAGE_COUNT_TIMEOUT_MS);
   try {
     const [exitCode, stdout] = await Promise.all([exited, readBoundedText(proc, PAGE_COUNT_MAX_OUTPUT_BYTES)]);
-    if (exitCode !== 0 || stdout === null) return null;
+    if (signal?.aborted || exitCode !== 0 || stdout === null) return null;
     const match = stdout.trim().match(PAGE_COUNT_OUTPUT);
     if (!match) return null;
     const pageCount = Number(match[1]);
@@ -88,6 +89,7 @@ export async function readPdfPageCount(pdfPath: string): Promise<number | null> 
   } catch {
     return null;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     clearTimeout(timer);
     // The timer was the only thing that would ever kill this process, so
     // cancelling it without killing leaks `mutool` for as long as it chooses to
@@ -154,11 +156,14 @@ async function downloadStoredPdf(
   source: StoredPdfSource,
   filePath: string,
   r2Config: R2UploadConfig,
+  signal?: AbortSignal,
 ): Promise<number> {
+  signal?.throwIfAborted();
   const { client: r2, endpoint } = buildR2Client(r2Config);
   const url = new URL(`/${r2Config.bucketName}/${source.r2Key}`, endpoint);
+  const timeout = AbortSignal.timeout(R2_SOURCE_READ_TIMEOUT_MS);
   const response = await r2.fetch(url.toString(), {
-    signal: AbortSignal.timeout(R2_SOURCE_READ_TIMEOUT_MS),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   });
   if (response.status === 404) throw new Error("stored_pdf_not_found");
   if (!response.ok) throw new Error("stored_pdf_fetch_failed");
@@ -202,6 +207,7 @@ export async function readRenderInput(
   req: IncomingMessage,
   userId: string,
   r2Config: R2UploadConfig | undefined,
+  checkUploadAttemptRateLimit: (userId: string) => boolean,
 ): Promise<PdfRenderInput | Reply> {
   if (header(req, "Content-Type")?.includes("application/json")) {
     // `readBoundedJson` already rejects a non-object body, so this only has to
@@ -257,6 +263,7 @@ export async function stagePdfInput(
   input: PdfRenderInput,
   storedSource: StoredPdfSource | undefined,
   pdfPath: string,
+  signal?: AbortSignal,
 ): Promise<void | Reply> {
   if (input.type === "stored" && !storedSource) throw new Error("Stored PDF grant omitted its source");
   const stored = input.type === "stored" ? { source: storedSource!, r2Config: input.r2Config } : null;
@@ -265,7 +272,7 @@ export async function stagePdfInput(
   let writtenBytes: number;
   try {
     writtenBytes = stored
-      ? await downloadStoredPdf(stored.source, pdfPath, stored.r2Config)
+      ? await downloadStoredPdf(stored.source, pdfPath, stored.r2Config, signal)
       : await writeBodyToFile(req, pdfPath, PDF_MAX_IMPORT_SIZE);
   } catch (err) {
     const reason = err instanceof Error ? err.message : "";
@@ -316,6 +323,7 @@ function spawnRenderShards(
   pdfPath: string,
   outputPrefix: string,
   range: { start: number; count: number },
+  activeRenders: number,
 ): RenderShards {
   // Divide the process budget by the renders already in flight (this one
   // included) so a lone import uses the whole allowance and three concurrent
@@ -324,7 +332,7 @@ function spawnRenderShards(
   // above the budget; it bounds the steady state, not every instant.
   const shards = planRenderShards(
     range.count,
-    Math.max(1, Math.floor(RENDER_PROCESS_BUDGET / Math.max(1, capacity.activeRenders))),
+    Math.max(1, Math.floor(RENDER_PROCESS_BUDGET / Math.max(1, activeRenders))),
     range.start,
   );
   const procs = shards.map((shard) => spawnMutool(
@@ -386,9 +394,9 @@ export class PageRender {
 
   private readonly range: { start: number; count: number };
 
-  constructor(pdfPath: string, dir: string, range: { start: number; count: number }) {
+  constructor(pdfPath: string, dir: string, range: { start: number; count: number }, activeRenders = 1) {
     this.range = range;
-    this.#shards = spawnRenderShards(pdfPath, join(dir, "page"), range);
+    this.#shards = spawnRenderShards(pdfPath, join(dir, "page"), range, activeRenders);
     this.finished = this.#drain(dir).finally(() => {
       this.#settled = true;
       this.#wake();

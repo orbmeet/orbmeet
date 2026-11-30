@@ -2,32 +2,9 @@ import type { Keyring } from "@orbmeet/primitives";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { PDF_MAX_IMPORT_SIZE } from "@orbmeet/whiteboard-core/pdf-geometry";
+import type { R2Config } from "../persistence/r2.ts";
 
 const DEFAULT_RENDER_SCRATCH_DIR = "/tmp/pdf-render";
-
-/**
- * Root for render output, mutable so a process can be pointed at a private
- * scratch directory. `cleanupOrphanedRenderDirs` deletes every entry this
- * process does not own, so two processes sharing one root would delete each
- * other's in-flight renders — and a test sharing it with the real default
- * inherits whatever a previous run left behind.
- */
-export const scratch = { dir: DEFAULT_RENDER_SCRATCH_DIR };
-
-/**
- * Process-wide import budgets. Slots are reserved synchronously before the
- * first await so concurrent requests cannot all pass the check and then all
- * discover the slots were already taken (see ImportReservation).
- */
-export const capacity = {
-  activeImports: 0,
-  activeRenders: 0,
-  reservedRenderSlots: 0,
-  activeUploads: 0,
-  reservedScratchBytes: 0,
-  activeImportsByUser: new Map<string, number>(),
-  activeUploadsByUser: new Map<string, number>(),
-};
 
 /** How long a finished import's outcome stays readable for the client's last poll. */
 const FINISHED_JOB_TTL_MS = 10 * 60 * 1000;
@@ -55,10 +32,7 @@ export function pdfScratchReservationFits(reservedBytes: number): boolean {
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = 5;
 const UPLOAD_ATTEMPT_LIMIT = 10;
-const userRenderTimestamps = new Map<string, number[]>();
-const userUploadAttemptTimestamps = new Map<string, number[]>();
 
-import type { R2Config } from "../persistence/r2.ts";
 export type R2UploadConfig = R2Config;
 export { hasR2Config } from "../persistence/r2.ts";
 
@@ -88,82 +62,121 @@ export interface ImportJob {
   /** Pages on the board so far. */
   placedCount: number;
   error?: string;
-  /** Set by the client's cancel; the import stops before its next batch. */
+  /** Set by the client's cancel or server shutdown; the import stops before its next batch. */
   cancelled: boolean;
   finishedAt?: number;
-}
-
-export const jobs = new Map<string, ImportJob>();
-
-// Render directories in use. A render creates its directory before mutool
-// runs, so orphan cleanup must skip every directory an import has claimed.
-export const reservedRenderDirs = new Set<string>();
-
-export function checkUserRateLimit(userId: string): boolean {
-  const now = Date.now();
-  const timestamps = userRenderTimestamps.get(userId) ?? [];
-  const recent = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) return false;
-  recent.push(now);
-  userRenderTimestamps.set(userId, recent);
-  return true;
-}
-
-export function checkUploadAttemptRateLimit(userId: string): boolean {
-  const now = Date.now();
-  const timestamps = userUploadAttemptTimestamps.get(userId) ?? [];
-  const recent = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-  if (recent.length >= UPLOAD_ATTEMPT_LIMIT) return false;
-  recent.push(now);
-  userUploadAttemptTimestamps.set(userId, recent);
-  return true;
-}
-
-/** Forget finished imports nobody polled, and rate-limit windows that have passed. */
-export function expireFinishedJobs(now = Date.now()): void {
-  for (const [id, job] of jobs) {
-    if (job.finishedAt !== undefined && now - job.finishedAt > FINISHED_JOB_TTL_MS) jobs.delete(id);
-  }
-  for (const timestamps of [userRenderTimestamps, userUploadAttemptTimestamps]) {
-    for (const [userId, times] of timestamps) {
-      const fresh = times.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-      if (fresh.length === 0) timestamps.delete(userId);
-      else timestamps.set(userId, fresh);
-    }
-  }
-}
-
-/**
- * Drop render directories left behind by a previous process: every entry no
- * in-flight import has claimed.
- */
-async function cleanupOrphanedRenderDirs(): Promise<void> {
-  try {
-    const entries = await readdir(scratch.dir);
-    for (const entry of entries) {
-      if (!reservedRenderDirs.has(entry)) {
-        rm(join(scratch.dir, entry), { recursive: true, force: true }).catch(() => {});
-      }
-    }
-  } catch {
-    // The scratch root may not exist yet.
-  }
-}
-
-/**
- * Point this process at its render scratch root and reap what a previous one
- * left there. Awaited at startup, so an import can never start against a
- * half-reaped root.
- */
-export async function initializePdfRenderScratchDir(
-  dir: string = DEFAULT_RENDER_SCRATCH_DIR,
-): Promise<void> {
-  scratch.dir = dir;
-  await mkdir(scratch.dir, { recursive: true });
-  await cleanupOrphanedRenderDirs();
 }
 
 export interface StoredPdfSource {
   r2Key: string;
   size: number;
+}
+
+/**
+ * Instance-scoped import budgets. Slots are reserved synchronously before the
+ * first await so concurrent requests cannot all pass the check and then all
+ * discover the slots were already taken (see ImportReservation).
+ */
+export interface PdfImportCapacity {
+  activeImports: number;
+  activeRenders: number;
+  reservedRenderSlots: number;
+  activeUploads: number;
+  reservedScratchBytes: number;
+  activeImportsByUser: Map<string, number>;
+  activeUploadsByUser: Map<string, number>;
+}
+
+/**
+ * Instance-scoped state for a `PdfImportService`: scratch directory, capacity
+ * counters, job table, reserved render directories, and per-user rate-limit
+ * windows. Keeping this per-instance lets each `WhiteboardSyncApp` (and each
+ * test) isolate its own state and clean it up on shutdown.
+ */
+export class PdfImportState {
+  /**
+   * Root for render output, configurable so each instance or test can be
+   * pointed at a private scratch directory. `cleanupOrphanedRenderDirs`
+   * deletes every entry this instance does not own.
+   */
+  scratchDir: string;
+  readonly capacity: PdfImportCapacity = {
+    activeImports: 0,
+    activeRenders: 0,
+    reservedRenderSlots: 0,
+    activeUploads: 0,
+    reservedScratchBytes: 0,
+    activeImportsByUser: new Map<string, number>(),
+    activeUploadsByUser: new Map<string, number>(),
+  };
+  readonly jobs = new Map<string, ImportJob>();
+  // Render directories in use. A render creates its directory before mutool
+  // runs, so orphan cleanup must skip every directory an import has claimed.
+  readonly reservedRenderDirs = new Set<string>();
+  private readonly userRenderTimestamps = new Map<string, number[]>();
+  private readonly userUploadAttemptTimestamps = new Map<string, number[]>();
+
+  constructor(scratchDir: string = DEFAULT_RENDER_SCRATCH_DIR) {
+    this.scratchDir = scratchDir;
+  }
+
+  checkUserRateLimit(userId: string): boolean {
+    const now = Date.now();
+    const timestamps = this.userRenderTimestamps.get(userId) ?? [];
+    const recent = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    if (recent.length >= RATE_LIMIT_MAX_REQUESTS) return false;
+    recent.push(now);
+    this.userRenderTimestamps.set(userId, recent);
+    return true;
+  }
+
+  checkUploadAttemptRateLimit(userId: string): boolean {
+    const now = Date.now();
+    const timestamps = this.userUploadAttemptTimestamps.get(userId) ?? [];
+    const recent = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    if (recent.length >= UPLOAD_ATTEMPT_LIMIT) return false;
+    recent.push(now);
+    this.userUploadAttemptTimestamps.set(userId, recent);
+    return true;
+  }
+
+  /** Forget finished imports nobody polled, and rate-limit windows that have passed. */
+  expireFinishedJobs(now = Date.now()): void {
+    for (const [id, job] of this.jobs) {
+      if (job.finishedAt !== undefined && now - job.finishedAt > FINISHED_JOB_TTL_MS) this.jobs.delete(id);
+    }
+    for (const timestamps of [this.userRenderTimestamps, this.userUploadAttemptTimestamps]) {
+      for (const [userId, times] of timestamps) {
+        const fresh = times.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+        if (fresh.length === 0) timestamps.delete(userId);
+        else timestamps.set(userId, fresh);
+      }
+    }
+  }
+
+  /**
+   * Drop render directories left behind by a previous process: every entry no
+   * in-flight import has claimed.
+   */
+  private async cleanupOrphanedRenderDirs(): Promise<void> {
+    try {
+      const entries = await readdir(this.scratchDir);
+      await Promise.all(entries
+        .filter((entry) => !this.reservedRenderDirs.has(entry))
+        .map((entry) => rm(join(this.scratchDir, entry), { recursive: true, force: true }).catch(() => {})));
+    } catch {
+      // The scratch root may not exist yet.
+    }
+  }
+
+  /**
+   * Point this instance at its render scratch root and reap what a previous
+   * run left there. Awaited at startup, so an import can never start against a
+   * half-reaped root.
+   */
+  async initializeScratchDir(dir?: string): Promise<void> {
+    if (dir !== undefined) this.scratchDir = dir;
+    await mkdir(this.scratchDir, { recursive: true });
+    await this.cleanupOrphanedRenderDirs();
+  }
 }

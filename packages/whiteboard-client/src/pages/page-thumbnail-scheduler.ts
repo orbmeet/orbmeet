@@ -1,4 +1,4 @@
-import type { Editor, TLAssetId, TLShapeId } from "tldraw";
+import type { Editor, TLAssetId, TLShape, TLShapeId } from "tldraw";
 import { Box, isPageId } from "tldraw";
 import type { WhiteboardPage } from "./page-manager";
 import {
@@ -281,6 +281,15 @@ export class PageThumbnailScheduler {
       this.restartRenderLoop();
     }
 
+    if (prevBoardKey !== this.boardKey && this.entries.size > 0) {
+      for (const entry of this.entries.values()) {
+        if (entry.thumbnail) URL.revokeObjectURL(entry.thumbnail.url);
+      }
+      this.entries.clear();
+      this.dirty.clear();
+      this.publish();
+    }
+
     if (prevPages !== this.pages) {
       this.evictDeletedPages();
     }
@@ -495,6 +504,22 @@ export class PageThumbnailScheduler {
     const vacatedBoxes: Box[] = [];
     const touchedAssetIds = new Set<string>();
 
+    /**
+     * The page a shape (or a record id that was a shape's parent) is drawn
+     * on: the page frame it sits in, through any groups and frames between.
+     * Null for something loose on the canvas, which is placed by geometry.
+     */
+    const owningPage = (id: string, pageIds: ReadonlySet<string>): string | null => {
+      let current: string | undefined = id;
+      while (current) {
+        if (pageIds.has(current)) return current;
+        const shape: TLShape | undefined = editor.getShape(current as TLShapeId);
+        if (!shape) return null;
+        current = String(shape.parentId);
+      }
+      return null;
+    };
+
     /** Which pages hold a shape referencing any of the given assets. */
     const pagesUsingAssets = (assetIds: ReadonlySet<string>): string[] => {
       if (assetIds.size === 0) return [];
@@ -503,9 +528,9 @@ export class PageThumbnailScheduler {
       for (const shape of editor.getCurrentPageShapes()) {
         const assetId = (shape.props as { assetId?: string | null }).assetId;
         if (!assetId || !assetIds.has(assetId)) continue;
-        const parent = String(shape.parentId);
-        if (pageIds.has(parent)) {
-          hits.push(parent);
+        const owner = owningPage(String(shape.id), pageIds);
+        if (owner) {
+          hits.push(owner);
           continue;
         }
         // A loose image: fall back to where it sits.
@@ -544,8 +569,11 @@ export class PageThumbnailScheduler {
       // A removed or moved shape's former parent was captured while its old
       // record existed, so the change lands on the page it left — including a
       // remote peer's on a page nobody here is looking at.
+      // A shape removed from inside a group or frame names that container,
+      // which still sits on the page.
       for (const parent of parents) {
-        if (pageIds.has(parent)) dirtyNow.add(parent);
+        const owner = owningPage(parent, pageIds);
+        if (owner) dirtyNow.add(owner);
       }
 
       // Loose shapes (top-level, not parented to a frame) still need geometry,
@@ -566,11 +594,10 @@ export class PageThumbnailScheduler {
         }
       }
       for (const shapeId of shapeIds) {
-        const shape = editor.getShape(shapeId);
-        if (!shape) continue;
-        const parent = String(shape.parentId);
-        if (pageIds.has(parent)) {
-          dirtyNow.add(parent);
+        if (!editor.getShape(shapeId)) continue;
+        const owner = owningPage(String(shapeId), pageIds);
+        if (owner) {
+          dirtyNow.add(owner);
           continue;
         }
         const bounds = editor.getShapePageBounds(shapeId);

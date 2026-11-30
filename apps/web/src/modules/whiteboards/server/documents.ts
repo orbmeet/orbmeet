@@ -13,6 +13,7 @@ import type { BatchItem } from "drizzle-orm/batch";
 import { Errors } from "@/lib/app-errors";
 import { coerceSuggestedTimeZone, formatCalendarDayLabel } from "@/lib/time-zone";
 import { generateId } from "@/lib/ids";
+import { isLiveSpaceMember } from "@/modules/spaces/server/helpers";
 import { getRunChanges, isUniqueConstraintError, withD1Retry } from "@/platform/database/db-utils";
 import { logError } from "@/lib/logger";
 import { startWhiteboardPurge } from "./purge.server";
@@ -451,11 +452,9 @@ export async function attachExistingWhiteboardToMeeting(
   if (!row || row.status !== "active") {
     throw Errors.NOT_FOUND("Whiteboard");
   }
-  const canPresent = await db.query.spaceMembers.findFirst({
-    where: { spaceId: row.boardSpaceId, userId: input.presentedByUserId },
-    columns: { id: true },
-  });
-  if (!canPresent) throw Errors.NOT_FOUND("Whiteboard");
+  if (!(await isLiveSpaceMember(db, row.boardSpaceId, input.presentedByUserId))) {
+    throw Errors.NOT_FOUND("Whiteboard");
+  }
   if (row.boardSpaceId !== row.meetingSpaceId) {
     throw Errors.CONFLICT(
       "This Whiteboard belongs to another Space and must be copied before it can be presented",

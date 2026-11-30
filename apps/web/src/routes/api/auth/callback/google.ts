@@ -46,6 +46,7 @@ export const Route = createFileRoute("/api/auth/callback/google")({
             if (err && typeof err === "object" && "code" in err) {
               const code = (err as { code: string }).code;
               if (code === "ACCOUNT_LINK_REQUIRED") errorCode = "account_link_required";
+              else if (code === "EMAIL_SIGNUP_REQUIRED") errorCode = "email_signup_required";
               else if (code === "RATE_LIMITED") errorCode = "rate_limited";
               else if (code === "OAUTH_ERROR") errorCode = "oauth_error";
             } else if (err instanceof Error) {

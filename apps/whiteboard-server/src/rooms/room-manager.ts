@@ -24,6 +24,7 @@ import { mapWithConcurrency } from "@orbmeet/primitives";
 import {
   deleteRoomCopies,
   forgetRoomCopy,
+  isRoomCopyCurrent,
   loadRoomCopy,
   newestRoomCopy,
   removeLegacyCopyMarker,
@@ -65,8 +66,10 @@ type SeedSource = SyncCommands["seed"]["request"]["source"];
  */
 export class RoomManager {
   private static readonly MAX_ROOMS = 500;
-  /** Room saves running at once; libuv's thread pool has four threads by default. */
+  /** Room saves running at once during live traffic; libuv's thread pool has four threads by default. */
   private static readonly SAVE_CONCURRENCY = 2;
+  /** Higher save concurrency once live traffic has stopped, so shutdown drains well within the 110s budget. */
+  private static readonly SHUTDOWN_SAVE_CONCURRENCY = 8;
   /** How long a handoff refuses its generation: far longer than the Worker takes to record the move. */
   private static readonly HANDOFF_FENCE_MS = 2 * 60_000;
   private readonly rooms = new Map<WhiteboardRoomId, Room>();
@@ -96,6 +99,12 @@ export class RoomManager {
   private readonly newBoardGenerations = new Map<WhiteboardRoomId, number>();
   /** Each room's save in flight. A room is saved by at most one at a time. */
   private readonly saves = new Map<WhiteboardRoomId, Promise<number | null>>();
+  /**
+   * Rooms whose last save failed (including rooms that went idle and left
+   * `this.rooms`) so the next periodic save round or graceful shutdown retries
+   * them instead of silently dropping their dirty SQLite state.
+   */
+  private readonly pendingSaveRooms = new Set<WhiteboardRoomId>();
   private activeSaves = 0;
   private readonly saveWaiters: Array<() => void> = [];
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -136,7 +145,8 @@ export class RoomManager {
   }
 
   private async runSaveRound(): Promise<void> {
-    await this.saveRooms([...this.rooms.keys()], { fresh: false });
+    const roomIdsToSave = [...new Set([...this.rooms.keys(), ...this.pendingSaveRooms])];
+    await this.saveRooms(roomIdsToSave, { fresh: false });
     if (this.lifecycle === "active") this.scheduleSaveRound();
   }
 
@@ -228,6 +238,9 @@ export class RoomManager {
       // what it holds is older than what was saved meanwhile.
       await this.closeResidentRoom(resident, TLSyncErrorCloseEventReason.NOT_AUTHENTICATED);
     }
+    // Wait for any in-flight save of an older generation to finish before
+    // touching or replacing the database files on disk.
+    await this.saves.get(whiteboardRoomId)?.catch(() => undefined);
     this.assertAcceptingWork();
     const onDisk = roomGenerationOnDisk(this.dataDir, whiteboardRoomId);
     if (onDisk === generation) return null;
@@ -345,18 +358,36 @@ export class RoomManager {
     if (running && !fresh) return running;
     const save: Promise<number | null> = (running ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => this.withSaveSlot(() => {
-        // Checked once it is this save's turn: a board being deleted is not
-        // saved, because its copy would outlive the purge.
-        if (this.purges.has(whiteboardRoomId)) return null;
+      .then(() => this.withSaveSlot(async () => {
+        // Checked once it is this save's turn: a board being deleted or replaced
+        // by a newer generation is not saved, because its copy would outlive
+        // the purge or overwrite the newer copy state.
+        if (this.purges.has(whiteboardRoomId) || this.preparing.has(whiteboardRoomId)) return null;
         this.assertStorageWriterOwned();
-        return saveRoomCopy({ dataDir: this.dataDir, objects: this.options.objects, whiteboardRoomId });
+        const saved = await saveRoomCopy({ dataDir: this.dataDir, objects: this.options.objects, whiteboardRoomId });
+        this.pendingSaveRooms.delete(whiteboardRoomId);
+        return saved;
       }))
       .finally(() => {
         if (this.saves.get(whiteboardRoomId) === save) this.saves.delete(whiteboardRoomId);
       });
     this.saves.set(whiteboardRoomId, save);
     return save;
+  }
+
+  private saveConcurrency(): number {
+    return this.lifecycle === "active"
+      ? RoomManager.SAVE_CONCURRENCY
+      : RoomManager.SHUTDOWN_SAVE_CONCURRENCY;
+  }
+
+  private drainSaveWaiters(): void {
+    const limit = this.saveConcurrency();
+    while (this.activeSaves < limit && this.saveWaiters.length > 0) {
+      this.activeSaves += 1;
+      const next = this.saveWaiters.shift()!;
+      next();
+    }
   }
 
   /**
@@ -366,8 +397,8 @@ export class RoomManager {
    * thread pool, reads it into memory and uploads it.
    */
   private async withSaveSlot<T>(save: () => T | Promise<T>): Promise<T> {
-    if (this.activeSaves >= RoomManager.SAVE_CONCURRENCY) {
-      // The save that finishes hands its slot straight to this one.
+    if (this.activeSaves >= this.saveConcurrency()) {
+      // Wait until a slot opens (either a save finishes or shutdown raises the limit).
       await new Promise<void>((resolve) => this.saveWaiters.push(resolve));
     } else {
       this.activeSaves += 1;
@@ -375,18 +406,26 @@ export class RoomManager {
     try {
       return await save();
     } finally {
-      const next = this.saveWaiters.shift();
-      if (next) next();
-      else this.activeSaves -= 1;
+      this.activeSaves -= 1;
+      this.drainSaveWaiters();
     }
   }
 
   /** Save each of these rooms that changed. A failure is logged and the room tried again next round. */
-  async saveRooms(whiteboardRoomIds: readonly WhiteboardRoomId[], { fresh }: { fresh: boolean }): Promise<void> {
-    await mapWithConcurrency(whiteboardRoomIds, RoomManager.SAVE_CONCURRENCY, async (whiteboardRoomId) => {
+  async saveRooms(
+    whiteboardRoomIds: readonly WhiteboardRoomId[],
+    { fresh, concurrency }: { fresh: boolean; concurrency?: number },
+  ): Promise<void> {
+    const limit = concurrency ?? this.saveConcurrency();
+    await mapWithConcurrency(whiteboardRoomIds, limit, async (whiteboardRoomId) => {
       try {
         await this.saveRoom(whiteboardRoomId, { fresh });
       } catch (error) {
+        if (!this.purges.has(whiteboardRoomId) && roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
+          this.pendingSaveRooms.add(whiteboardRoomId);
+        } else {
+          this.pendingSaveRooms.delete(whiteboardRoomId);
+        }
         logError(`[RoomManager] ${whiteboardRoomId}: could not save to R2`, error);
       }
     });
@@ -535,6 +574,7 @@ export class RoomManager {
     // Shutdown may have begun while commands drained; the files are then
     // no longer this process's to delete, and the Worker retries.
     this.assertAcceptingWork();
+    this.pendingSaveRooms.delete(whiteboardRoomId);
     removeRoomFiles(this.dataDir, whiteboardRoomId);
     forgetRoomCopy(this.dataDir, whiteboardRoomId);
     this.newBoardGenerations.delete(whiteboardRoomId);
@@ -601,7 +641,11 @@ export class RoomManager {
     try {
       room = new Room(whiteboardRoomId, this.dataDir, () => {
         if (this.rooms.get(whiteboardRoomId) === room) this.rooms.delete(whiteboardRoomId);
-        // Nobody is left: save what they did now rather than at the next tick.
+        // Nobody is left: mark dirty and save what they did now rather than at
+        // the next tick; if that upload fails, the next round or closeAll retries it.
+        if (!this.purges.has(whiteboardRoomId) && roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
+          this.pendingSaveRooms.add(whiteboardRoomId);
+        }
         if (this.servesLiveTraffic()) void this.saveRooms([whiteboardRoomId], { fresh: true });
       }, {
         snapshots: this.snapshots,
@@ -632,8 +676,8 @@ export class RoomManager {
 
   getRoomIfExists(whiteboardRoomId: WhiteboardRoomId): Room | null {
     if (!this.servesLiveTraffic()) return null;
-    // A room draining for its purge takes no more work, live or managed.
-    if (this.purges.has(whiteboardRoomId)) return null;
+    // A room draining for a purge, handoff, or prepare takes no more work.
+    if (this.isFenced(whiteboardRoomId)) return null;
     return this.rooms.get(whiteboardRoomId) ?? null;
   }
 
@@ -658,6 +702,7 @@ export class RoomManager {
     this.tickTimer = null;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;
+    this.drainSaveWaiters();
   }
 
   /** Let running commands finish, then close every room. Each database already holds its state. */
@@ -670,8 +715,25 @@ export class RoomManager {
     for (const room of rooms) room.close();
     this.rooms.clear();
     // What the closed rooms did since their last save goes to R2 before the
-    // process stops: the next node to hold them starts from it.
-    if (!this.writerLockLost) await this.saveRooms(rooms.map((room) => room.whiteboardRoomId), { fresh: true });
+    // process stops: the next node to hold them starts from it. Rooms whose
+    // database already matches their last saved copy are skipped outright.
+    if (!this.writerLockLost) {
+      const candidates = new Set<WhiteboardRoomId>([
+        ...rooms.map((room) => room.whiteboardRoomId),
+        ...this.pendingSaveRooms,
+      ]);
+      const dirtyRoomIds = [...candidates]
+        .filter((id) =>
+          roomDatabaseExists(this.dataDir, id)
+          && (this.saves.has(id) || this.pendingSaveRooms.has(id) || !isRoomCopyCurrent(this.dataDir, id)),
+        );
+      if (dirtyRoomIds.length > 0) {
+        await this.saveRooms(dirtyRoomIds, {
+          fresh: true,
+          concurrency: RoomManager.SHUTDOWN_SAVE_CONCURRENCY,
+        });
+      }
+    }
     // So does what is already on its way: a room that went idle just before
     // has its save running on its own, and a handoff, purge or load may still
     // be writing the data directory. The lock is held until all of it is

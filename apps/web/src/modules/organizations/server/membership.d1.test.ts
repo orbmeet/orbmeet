@@ -127,6 +127,23 @@ describe("addOrganizationMember", () => {
       .resolves.toMatchObject({ organizationId: "org_1", role: "member" });
   });
 
+  it("credits the seat back when the add is refused after it was bought", async () => {
+    // The account starts its deletion between the seat purchase and the write.
+    updateSubscriptionSeatsMock.mockImplementationOnce(async (_client: unknown, _id: string, seats: number) => {
+      await db.update(users).set({ deletionStartedAt: new Date() }).where(eq(users.id, "target"));
+      polar.seats = seats;
+      polar.version += 1;
+      return snapshot();
+    });
+
+    await expect(addOrganizationMember(db, env, invite)).rejects.toMatchObject({ code: "CONFLICT" });
+
+    expect(updateSubscriptionSeatsMock).toHaveBeenLastCalledWith(expect.anything(), "sub_org_1", 1, "invoice");
+    expect(await storedSeats()).toBe(1);
+    await expect(db.query.organizationMembers.findFirst({ where: { userId: "target" } }))
+      .resolves.toBeUndefined();
+  });
+
   it("uses a seat already bought when the membership failed the first time", async () => {
     const batch = vi.spyOn(db, "batch").mockRejectedValueOnce(new Error("D1 unavailable"));
     try {

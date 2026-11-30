@@ -420,6 +420,17 @@ export class CameraDirector {
     if (!own) return;
     if (this.following) this.followSuspended = true;
     this.go(own, { animate });
+    this.announceOwnMove();
+  }
+
+  /**
+   * The reader has taken the board: whoever tracks following (the follow
+   * pill, the room sync) learns it, however the move was made — a gesture
+   * on the canvas or a control such as zoom. Told only some of the time, they
+   * would go on showing "following" for a reader the leader no longer moves.
+   */
+  private announceOwnMove(): void {
+    for (const listener of this.ownMoveListeners) listener();
   }
 
   private zoomStep(direction: 1 | -1): void {
@@ -591,9 +602,9 @@ export class CameraDirector {
    * A zoom is the reader's only when they have just pinched, scrolled or
    * pressed a key; any other is tldraw putting the camera back as the layout
    * settles, and the view is put back where it was. A reader's zoom sets
-   * their zoom, and a follower who zooms is still following: they are moved
-   * back to the leader at their new zoom once their hand is off the board.
-   * Anything else is the reader looking around on their own.
+   * their zoom; it, and anything else they do, is the reader looking around
+   * on their own, which takes the board from a leader they were following
+   * (as the zoom controls do, `chooseZoom`).
    */
   private onForeignCameraChange(zoomed: boolean): void {
     if (this.geometryKey() !== this.appliedGeometry) {
@@ -616,7 +627,7 @@ export class CameraDirector {
     if (this.following) this.followSuspended = true;
     this.view.set(own);
     this.updateCurrentPage();
-    for (const listener of this.ownMoveListeners) listener();
+    this.announceOwnMove();
   }
 
   /**

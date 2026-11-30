@@ -1,13 +1,19 @@
 let timingSafeKeyPromise: Promise<CryptoKey> | null = null;
 
 function getTimingSafeKey(): Promise<CryptoKey> {
-  timingSafeKeyPromise ??= crypto.subtle.importKey(
-    "raw",
-    crypto.getRandomValues(new Uint8Array(32)),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  if (!timingSafeKeyPromise) {
+    const promise = crypto.subtle.importKey(
+      "raw",
+      crypto.getRandomValues(new Uint8Array(32)),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    timingSafeKeyPromise = promise.catch((error) => {
+      if (timingSafeKeyPromise === promise) timingSafeKeyPromise = null;
+      throw error;
+    });
+  }
   return timingSafeKeyPromise;
 }
 

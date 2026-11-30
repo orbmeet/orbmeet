@@ -88,7 +88,10 @@ export function nearestByLatency<T extends { id: string; region?: string }>(
   candidates: readonly T[],
   latency: (node: T) => number | undefined,
 ): T[] {
-  const measured = candidates.filter((node) => latency(node) !== undefined);
+  const measured = candidates.filter((node) => {
+    const ms = latency(node);
+    return ms !== undefined && Number.isFinite(ms) && ms >= 0;
+  });
   if (measured.length === 0) return [...candidates];
   const fastest = measured.reduce((best, node) => (latency(node)! < latency(best)! ? node : best));
   const region = regionOf(fastest);

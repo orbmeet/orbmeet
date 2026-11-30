@@ -2,6 +2,8 @@ import "@tanstack/react-start/server-only";
 
 import type { Database } from "@orbmeet/db";
 import { emailSuppressions } from "@orbmeet/db/schema";
+import { inArray } from "drizzle-orm";
+import { boundedStatements } from "@/platform/database/db-batching";
 
 import { normalizeEmailAddress } from "@/platform/email/address";
 import type { EmailSuppressionReason } from "@/platform/email/delivery";
@@ -32,10 +34,11 @@ export async function loadSuppressedEmails(
 ): Promise<Set<string>> {
   const normalized = [...new Set(emails.map(normalizeEmailAddress))].filter(Boolean);
   if (normalized.length === 0) return new Set();
-  const rows = await db.query.emailSuppressions.findMany({
-    columns: { normalizedEmail: true },
-    where: { normalizedEmail: { in: normalized } },
-  });
+  const lookups = boundedStatements(normalized, (emails) =>
+    db.select({ normalizedEmail: emailSuppressions.normalizedEmail })
+      .from(emailSuppressions)
+      .where(inArray(emailSuppressions.normalizedEmail, emails)));
+  const rows = (await Promise.all(lookups)).flat();
   return new Set(rows.map((row) => row.normalizedEmail));
 }
 

@@ -1,16 +1,14 @@
-import type { AutomationMeetingContent } from "@orbmeet/public-api-contract";
+import { SORTABLE_ID_BODY_PATTERN, type AutomationMeetingContent } from "@orbmeet/public-api-contract";
 import { option, optionList, type ParsedArgs } from "./args.ts";
 import { assertTimeZone, requireLocalTimeZone } from "./time.ts";
 
 /** Meeting content kinds the API accepts in `include`. */
 export type MeetingInclude = AutomationMeetingContent;
 
-// Server IDs are a type prefix plus exactly 26 lowercase Crockford Base32
-// characters (apps/web/src/lib/ids.ts). Matching the full shape keeps
-// titles that merely start with "schedule_" usable as selectors.
-const SORTABLE_ID_BODY = "[0-9a-hjkmnp-tv-z]{26}";
-const SCHEDULE_ID = new RegExp(`^schedule_${SORTABLE_ID_BODY}$`);
-const MEETING_ID = new RegExp(`^meeting_${SORTABLE_ID_BODY}$`);
+// Matching a minted id's full shape, not just its prefix, keeps titles that
+// merely start with "schedule_" usable as selectors.
+const SCHEDULE_ID = new RegExp(`^schedule_${SORTABLE_ID_BODY_PATTERN}$`);
+const MEETING_ID = new RegExp(`^meeting_${SORTABLE_ID_BODY_PATTERN}$`);
 
 export function looksLikeScheduleId(value: string | undefined): boolean {
   return SCHEDULE_ID.test(value || "");
@@ -24,13 +22,19 @@ export function selectionTitle(args: ParsedArgs): string {
   return (option(args, "title") ?? args.positional.slice(1).join(" ")).trim();
 }
 
-function selectorTimeZone(args: ParsedArgs): string {
+/**
+ * The zone a selector's --date is read in. Only a date needs one: a title,
+ * space or person selects the same meeting from anywhere, so without a date
+ * the machine's zone is never asked for (a container whose TZ names no zone
+ * can still select by title). A zone given explicitly is checked and sent.
+ */
+function selectorTimeZone(args: ParsedArgs, hasDate: boolean): string | undefined {
   const explicit = option(args, "selector-timezone") || option(args, "timezone");
   if (explicit) return assertTimeZone(explicit, "Selector time zone");
   if (process.env.ORBMEET_TIMEZONE) {
     return assertTimeZone(process.env.ORBMEET_TIMEZONE, "ORBMEET_TIMEZONE");
   }
-  return requireLocalTimeZone();
+  return hasDate ? requireLocalTimeZone() : undefined;
 }
 
 export function buildSelectorParams(args: ParsedArgs, subject: string): URLSearchParams {
@@ -49,7 +53,8 @@ export function buildSelectorParams(args: ParsedArgs, subject: string): URLSearc
   if ([...params.keys()].length === 0) {
     throw new Error(`Select the ${subject} with a title, --date, --space, or --with`);
   }
-  params.set("timezone", selectorTimeZone(args));
+  const timeZone = selectorTimeZone(args, Boolean(date));
+  if (timeZone) params.set("timezone", timeZone);
   return params;
 }
 

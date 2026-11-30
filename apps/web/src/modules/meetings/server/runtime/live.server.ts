@@ -77,8 +77,8 @@ async function requester(
   action: string,
   data: { meetingId: string; connectionId?: string },
 ): Promise<{ meetingId: string; subject: SubjectInput }> {
-  const { env, db, user, clientIP } = context;
-  await enforceRateLimit(env, `meeting:${action}:${user?.id ?? clientIP}`);
+  const { env, db, user, clientNetwork } = context;
+  await enforceRateLimit(env, `meeting:${action}:${user?.id ?? clientNetwork}`);
   const meeting = await meetingRow(db, data.meetingId);
   const subject = await requestSubject(db, meeting.id, user, { attemptId: data.connectionId ?? null });
   return { meetingId: meeting.id, subject };

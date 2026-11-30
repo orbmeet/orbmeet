@@ -81,16 +81,14 @@ export const emailSuppressions = sqliteTable(
 );
 
 /**
- * Where each resumable maintenance scan stopped, by job name. The position is
- * `cursor_id`; `cursor_at` is written only to satisfy the shape check. No row
- * means the next run starts from the beginning.
+ * Where each resumable maintenance scan stopped, by job name. No row means
+ * the next run starts from the beginning.
  */
 export const maintenanceCursors = sqliteTable(
   "maintenance_cursors",
   {
     job: text("job").notNull().primaryKey(),
-    cursorAt: integer("cursor_at", { mode: "timestamp" }),
-    cursorId: text("cursor_id"),
+    cursorId: text("cursor_id").notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
       .notNull()
       .$defaultFn(() => new Date())
@@ -98,10 +96,7 @@ export const maintenanceCursors = sqliteTable(
   },
   (table) => [
     check("maintenance_cursors_job_length_check", requiredTrimmedTextLength(table.job, 100)),
-    check(
-      "maintenance_cursors_shape_check",
-      sql`(${table.cursorAt} IS NULL AND ${table.cursorId} IS NULL) OR (${table.cursorAt} IS NOT NULL AND ${table.cursorId} IS NOT NULL)`,
-    ),
+    check("maintenance_cursors_cursor_id_length_check", requiredTrimmedTextLength(table.cursorId, 255)),
   ],
 );
 
