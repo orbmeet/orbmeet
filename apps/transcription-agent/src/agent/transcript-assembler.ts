@@ -114,6 +114,13 @@ export function reduceTranscript(state: AssemblerState, event: TranscriptEvent, 
   const text = event.text.trim();
   let next: AssemblerState = event.trackSid ? { ...state, lastTrackSid: event.trackSid } : state;
 
+  // A microphone republish changes the LiveKit track SID mid-utterance. Close
+  // the open caption on the retired track (the browser's isFinal fallback still
+  // accepts it) so subsequent interim updates start on the new track SID.
+  if (next.open && event.trackSid && event.trackSid !== next.open.trackSid) {
+    next = close(next, captions, "committed");
+  }
+
   if (text && !next.open) {
     const trackSid = event.trackSid ?? next.lastTrackSid;
     // Words whose audio cannot be traced to a track cannot be captioned, since

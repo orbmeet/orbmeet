@@ -282,6 +282,102 @@ describe("Meeting Whiteboard documents: duplicating", () => {
       .resolves.toHaveLength(1);
   });
 
+  it("cleans up the seeded destination room when an R2 HEAD check throws", async () => {
+    const { db, now } = await seedMeeting("ended");
+    const assetKey = "whiteboards/whiteboard_source/assets/flaky.png";
+    const snapshot = JSON.stringify({
+      documents: [{
+        state: { id: "asset:image", typeName: "asset", props: { src: `/api/wb-assets/${assetKey}` } },
+      }],
+    });
+    await seedMeetingWhiteboard(db, {
+      whiteboardId: "whiteboard_source",
+      meetingId: "meeting_1",
+      spaceId: "user_host_space",
+      now,
+    });
+    const r2 = fakeR2();
+    rooms(r2).set("whiteboard_source", snapshot);
+    const originalHead = r2.bucket.head.bind(r2.bucket);
+    r2.bucket.head = async (key: string) => {
+      if (key === assetKey) throw new Error("R2 head unavailable");
+      return originalHead(key);
+    };
+    const createJob = vi.fn(async () => ({}));
+    const env = { ...syncEnv(r2), JOBS: { create: createJob } } as unknown as Env;
+
+    await expect(copyWhiteboard(db, env, {
+      whiteboardId: "whiteboard_source",
+      userId: "user_host",
+    })).rejects.toThrow("R2 head unavailable");
+
+    const seededIds = [...rooms(r2).keys()].filter((id) => id !== "whiteboard_source");
+    expect(seededIds).toHaveLength(1);
+    expect(createJob).toHaveBeenCalledWith(expect.objectContaining({
+      params: expect.objectContaining({ kind: "purgeWhiteboard", whiteboardId: seededIds[0] }),
+    }));
+    await expect(db.query.whiteboards.findMany({ columns: { id: true } }))
+      .resolves.toEqual([{ id: "whiteboard_source" }]);
+  });
+
+  it("retains an asset reference when an upload commits between the initial R2 HEAD and DB check", async () => {
+    const { db, now } = await seedMeeting("ended");
+    const assetKey = "whiteboards/whiteboard_source/assets/just-finished.png";
+    const snapshot = JSON.stringify({
+      documents: [{
+        state: { id: "asset:image", typeName: "asset", props: { src: `/api/wb-assets/${assetKey}` } },
+      }],
+    });
+    await seedMeetingWhiteboard(db, {
+      whiteboardId: "whiteboard_source",
+      meetingId: "meeting_1",
+      spaceId: "user_host_space",
+      now,
+    });
+    await db.insert(whiteboardAssets).values({
+      id: "whiteboard_asset_finishing",
+      whiteboardId: "whiteboard_source",
+      spaceId: "user_host_space",
+      r2Key: assetKey,
+      filename: "just-finished.png",
+      mimeType: "image/png",
+      size: 11,
+      status: "pending",
+      expiresAt: new Date(now.getTime() + 600_000),
+      createdAt: now,
+    });
+    const r2 = fakeR2();
+    rooms(r2).set("whiteboard_source", snapshot);
+    const originalHead = r2.bucket.head.bind(r2.bucket);
+    let initialMiss = true;
+    r2.bucket.head = async (key: string) => {
+      if (key === assetKey && initialMiss) {
+        initialMiss = false;
+        // Upload finishes and commits right after the initial HEAD returns null.
+        r2.objects.set(assetKey, "image-bytes");
+        await db
+          .update(whiteboardAssets)
+          .set({ status: "committed", committedAt: now, expiresAt: null })
+          .where(eq(whiteboardAssets.id, "whiteboard_asset_finishing"));
+        return null;
+      }
+      return originalHead(key);
+    };
+
+    const copy = await duplicateWhiteboard(syncEnv(r2), {
+      whiteboardId: "whiteboard_source",
+      userId: "user_host",
+    });
+
+    await expect(db.query.whiteboardAssetReferences.findFirst({
+      where: { whiteboardId: copy.whiteboardId, r2Key: assetKey },
+    })).resolves.toMatchObject({
+      whiteboardId: copy.whiteboardId,
+      sourceWhiteboardId: "whiteboard_source",
+      r2Key: assetKey,
+    });
+  });
+
   it("refuses to reference an asset the cleanup queue is deleting", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/image.png";

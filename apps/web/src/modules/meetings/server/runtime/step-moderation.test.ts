@@ -429,6 +429,59 @@ describe("Space authority read order", () => {
     expect(m.state.admissions[a.admissionId]).toMatchObject({ spaceRole: "member", status: "approved" });
     expect(m.refuse({ kind: "end", subject: { ...manager, spaceRole: "member" }, reason: "host" }).code).toBe("FORBIDDEN");
   });
+
+  it("advances observation timestamps on confirming reads so older A->B->A reads cannot win", () => {
+    const m = new Meeting({ spaceKind: "shared" });
+    const manager: Subject = { kind: "user", userId: "ada", spaceRole: "admin" };
+    const a = m.admitted(manager);
+    m.joined(a.identity);
+
+    // Slow read sees an interim demotion at T+1s; a newer read at T+2s confirms
+    // admin and commits first. The older member read arriving last must not
+    // strip host controls.
+    const staleDemotionAt = m.now + 1_000;
+    const confirmingReadAt = m.now + 2_000;
+    m.now = confirmingReadAt;
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "admin", reason: "space_role_changed", readAt: confirmingReadAt });
+    m.now += 500;
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "member", reason: "space_membership_removed", readAt: staleDemotionAt });
+
+    expect(m.state.admissions[a.admissionId]).toMatchObject({ spaceRole: "admin", spaceRoleAt: confirmingReadAt, status: "approved" });
+    expect(m.state.authorityReads.ada).toEqual({ spaceRole: "admin", readAt: confirmingReadAt });
+  });
+
+  it("prevents a stale admin read from escalating a member after a newer confirming member read", () => {
+    const m = new Meeting({ spaceKind: "shared" });
+    const member: Subject = { kind: "user", userId: "ada", spaceRole: "member" };
+    const a = m.admitted(member);
+    m.joined(a.identity);
+
+    const stalePromotionAt = m.now + 1_000;
+    const confirmingMemberAt = m.now + 2_000;
+    m.now = confirmingMemberAt;
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "member", reason: "space_role_changed", readAt: confirmingMemberAt });
+    m.now += 500;
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "admin", reason: "space_membership_removed", readAt: stalePromotionAt });
+
+    expect(m.state.admissions[a.admissionId]).toMatchObject({ spaceRole: "member", spaceRoleAt: confirmingMemberAt, status: "approved" });
+  });
+
+  it("ignores stale reads older than authorityReads before touching admissions", () => {
+    const m = new Meeting({ spaceKind: "shared" });
+    const member: Subject = { kind: "user", userId: "ada", spaceRole: "member" };
+    const a = m.admitted(member);
+    m.joined(a.identity);
+
+    const staleAdminAt = m.now + 500;
+    const removedAt = m.now + 1_000;
+    m.now = removedAt;
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "visitor", reason: "space_membership_removed", readAt: removedAt });
+    m.now += 500;
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "admin", reason: "space_role_changed", readAt: staleAdminAt });
+
+    expect(m.state.admissions[a.admissionId]).toMatchObject({ status: "revoked", spaceRole: "visitor", spaceRoleAt: removedAt });
+    expect(m.state.authorityReads.ada).toEqual({ spaceRole: "visitor", readAt: removedAt });
+  });
 });
 
 describe("what a removal keeps out", () => {

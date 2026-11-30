@@ -5,7 +5,7 @@ import * as v from "valibot";
 import { generateId } from "@/lib/ids";
 import { logError, logWarn } from "@/lib/logger";
 import { principalStoredBytesSql } from "@/modules/assets/server/storage";
-import { r2KeyBeingDeletedSql } from "@/modules/assets/server/r2-cleanup.server";
+import { deleteUnreferencedR2ObjectNow, r2KeyBeingDeletedSql } from "@/modules/assets/server/r2-cleanup.server";
 import { resolveMeetingEntitlement } from "@/modules/billing/server/entitlements.server";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { readMaintenanceCursor, writeMaintenanceCursor } from "@/platform/database/maintenance-cursor";
@@ -58,8 +58,10 @@ export async function registerUploadedRecording(db: Database, bucket: R2Bucket, 
     logError("[recordings] Ignoring a malformed R2 event notification:", body);
     return;
   }
-  await registerRecordingObject(db, bucket, event.output.object, new Date());
+  await registerRecordingObject(db, bucket, event.output.object, new Date(), { retryOnReservation: true });
 }
+
+type RecordingRegistrationOutcome = "committed" | "blocked_by_reservation" | "rejected";
 
 /**
  * Register an object in R2 as its meeting's recording, or delete it when it
@@ -70,17 +72,35 @@ async function registerRecordingObject(
   bucket: R2Bucket,
   object: { key: string; size: number },
   now: Date,
-): Promise<void> {
+  options: { retryOnReservation?: boolean } = {},
+): Promise<boolean> {
   const meetingId = meetingIdOfRecordingKey(object.key);
-  if (meetingId === null) return;
+  if (meetingId === null) return false;
 
-  const committed = await commitRecordingArtifact(db, bucket, { meetingId, r2Key: object.key, bytes: object.size, now });
-  if (!committed) {
-    // Its meeting is gone, it does not fit the quota, or it is already being
-    // deleted: nothing may keep it.
-    logWarn("[recordings] Deleting a recording that cannot be registered", { key: object.key });
-    await bucket.delete(object.key);
+  const outcome = await attemptRecordingRegistration(db, bucket, {
+    meetingId,
+    r2Key: object.key,
+    bytes: object.size,
+    now,
+  });
+  if (outcome === "committed") return true;
+  if (outcome === "blocked_by_reservation") {
+    if (options.retryOnReservation) {
+      throw new Error("Recording registration is temporarily blocked by an active upload reservation");
+    }
+    logWarn("[recordings] Deferring unregistered recording blocked by a temporary upload reservation", {
+      key: object.key,
+    });
+    return false;
   }
+  // Its meeting is gone, committed storage exceeds the quota, or it is already
+  // being deleted: delete only through the cleanup deletion fence so a
+  // concurrent delivery that registers the recording first is never clobbered.
+  const deleted = await deleteUnreferencedR2ObjectNow(db, bucket, object.key, now);
+  if (deleted) {
+    logWarn("[recordings] Deleting a recording that cannot be registered", { key: object.key });
+  }
+  return false;
 }
 
 /** Where the walk over every meeting's objects resumes. */
@@ -117,8 +137,9 @@ export async function registerUnregisteredRecordings(
     for (const object of recordings) {
       if (known.has(object.key)) continue;
       logError("[recordings] Registering a recording its upload notification did not", { key: object.key });
-      await registerRecordingObject(db, bucket, object, now);
-      registered += 1;
+      if (await registerRecordingObject(db, bucket, object, now)) {
+        registered += 1;
+      }
     }
     if (listed.truncated && !listed.cursor) throw new Error("R2 returned a truncated page without a cursor for meetings/");
     cursor = listed.truncated ? listed.cursor : undefined;
@@ -146,6 +167,14 @@ export async function commitRecordingArtifact(
   bucket: R2Bucket,
   input: { meetingId: string; r2Key: string; bytes: number; now: Date },
 ): Promise<boolean> {
+  return (await attemptRecordingRegistration(db, bucket, input)) === "committed";
+}
+
+async function attemptRecordingRegistration(
+  db: Database,
+  bucket: R2Bucket,
+  input: { meetingId: string; r2Key: string; bytes: number; now: Date },
+): Promise<RecordingRegistrationOutcome> {
   if (meetingIdOfRecordingKey(input.r2Key) !== input.meetingId) {
     throw new Error(`Recording key is outside meeting ${input.meetingId}'s recording prefix`);
   }
@@ -160,7 +189,7 @@ export async function commitRecordingArtifact(
       billingPlan: true,
     },
   });
-  if (!meeting) return false;
+  if (!meeting) return "rejected";
   const { limits, billingPrincipal } = await resolveMeetingEntitlement(db, meeting);
   const principalKey = `${billingPrincipal.type}:${billingPrincipal.id}`;
   const nowSeconds = Math.floor(input.now.getTime() / 1000);
@@ -190,8 +219,21 @@ export async function commitRecordingArtifact(
     where: { RAW: (row) => eq(row.r2Key, input.r2Key) },
     columns: { id: true },
   });
-  if (!registered) return false;
-  if (await bucket.head(input.r2Key)) return true;
+  if (!registered) {
+    if (limits.maxStorageBytes !== null) {
+      const blockedByReservation = await db.get<{ blocked: number }>(sql`
+        select 1 as blocked
+        from ${meetings}
+        where ${meetings.id} = ${input.meetingId}
+          and not ${r2KeyBeingDeletedSql(input.r2Key)}
+          and ${principalStoredBytesSql(billingPrincipal)} + ${input.bytes} <= ${limits.maxStorageBytes}
+        limit 1
+      `);
+      if (blockedByReservation) return "blocked_by_reservation";
+    }
+    return "rejected";
+  }
+  if (await bucket.head(input.r2Key)) return "committed";
   await db.delete(meetingArtifacts).where(and(eq(meetingArtifacts.id, registered.id), eq(meetingArtifacts.r2Key, input.r2Key)));
-  return false;
+  return "rejected";
 }

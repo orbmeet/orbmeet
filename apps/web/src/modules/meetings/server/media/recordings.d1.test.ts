@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { env as testEnv } from "cloudflare:workers";
-import { meetingLinks, meetings, r2ObjectCleanupTasks, uploadReservations, users } from "@orbmeet/db/schema";
+import { createDb } from "@orbmeet/db";
+import { files, meetingLinks, meetings, r2ObjectCleanupTasks, uploadReservations, users } from "@orbmeet/db/schema";
 import { eq } from "drizzle-orm";
 import { createTestDb, type TestDb } from "@/test/db";
 import { seedPersonalSpace } from "@/test/fixtures";
@@ -74,17 +75,113 @@ describe("registerUploadedRecording", () => {
     expect(r2.deleted).toEqual([]);
   });
 
-  it("deletes a recording that does not fit the quota", async () => {
+  it("deletes a recording that does not fit committed storage quota", async () => {
     const r2 = storage();
-    await db.insert(uploadReservations).values({
-      id: "reservation_1", principal: "user:host", scope: "upload", bytes: 1024 * 1024 * 1024,
-      expiresAt: new Date(Date.now() + 60_000), createdAt: new Date(T0),
+    await db.insert(files).values({
+      id: "file_1",
+      spaceId: "host_space",
+      type: "pdf",
+      status: "committed",
+      r2Key: "spaces/host_space/uploads/full.pdf",
+      filename: "full.pdf",
+      mimeType: "application/pdf",
+      size: 1024 * 1024 * 1024,
+      uploadedByUserId: "host",
+      committedAt: new Date(T0),
+      createdAt: new Date(T0),
     });
 
     await registerUploadedRecording(db, r2.bucket, uploaded());
 
     expect(await artifacts()).toEqual([]);
     expect(r2.deleted).toEqual([KEY]);
+  });
+
+  it("retries instead of deleting when only a temporary upload reservation blocks quota", async () => {
+    const r2 = storage();
+    await db.insert(uploadReservations).values({
+      id: "reservation_1", principal: "user:host", scope: "upload", bytes: 1024 * 1024 * 1024,
+      expiresAt: new Date(Date.now() + 60_000), createdAt: new Date(T0),
+    });
+
+    await expect(registerUploadedRecording(db, r2.bucket, uploaded())).rejects.toThrow(/upload reservation/);
+    expect(await artifacts()).toEqual([]);
+    expect(r2.deleted).toEqual([]);
+
+    // Once the temporary reservation clears, the retry registers the recording.
+    await db.delete(uploadReservations).where(eq(uploadReservations.id, "reservation_1"));
+    await registerUploadedRecording(db, r2.bucket, uploaded());
+    expect(await artifacts()).toHaveLength(1);
+    expect(r2.deleted).toEqual([]);
+  });
+
+  it("does not delete a recording that another delivery registered before cleanup runs", async () => {
+    const r2 = storage();
+    await db.insert(files).values({
+      id: "file_full",
+      spaceId: "host_space",
+      type: "pdf",
+      status: "committed",
+      r2Key: "spaces/host_space/uploads/full.pdf",
+      filename: "full.pdf",
+      mimeType: "application/pdf",
+      size: 1024 * 1024 * 1024,
+      uploadedByUserId: "host",
+      committedAt: new Date(T0),
+      createdAt: new Date(T0),
+    });
+
+    // Simulate Delivery 1 failing quota while Delivery 2 registers after space
+    // frees up before Delivery 1 reaches its fenced deletion step.
+    let raced = false;
+    const racingD1 = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop !== "prepare") {
+          const value: unknown = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return (query: string) => {
+          const stmt = target.prepare(query);
+          if (raced || !query.toLowerCase().includes("insert into \"meeting_artifacts\"")) return stmt;
+          return new Proxy(stmt, {
+            get(stmtTarget, stmtProp) {
+              const value: unknown = Reflect.get(stmtTarget, stmtProp, stmtTarget);
+              if (stmtProp === "bind" && typeof value === "function") {
+                return (...params: unknown[]) => {
+                  const bound = (value as (...args: unknown[]) => D1PreparedStatement).apply(stmtTarget, params);
+                  return new Proxy(bound, {
+                    get(boundTarget, boundProp) {
+                      const boundValue: unknown = Reflect.get(boundTarget, boundProp, boundTarget);
+                      if (boundProp === "run" && typeof boundValue === "function") {
+                        return async () => {
+                          const result: unknown = await (boundValue as () => Promise<unknown>).call(boundTarget);
+                          if (!raced) {
+                            raced = true;
+                            await db.delete(files).where(eq(files.id, "file_full"));
+                            // Delivery 2 registers the recording before Delivery 1 deletes it.
+                            await registerUploadedRecording(db, r2.bucket, uploaded());
+                          }
+                          return result;
+                        };
+                      }
+                      return typeof boundValue === "function" ? boundValue.bind(boundTarget) : boundValue;
+                    },
+                  });
+                };
+              }
+              return typeof value === "function" ? value.bind(stmtTarget) : value;
+            },
+          });
+        };
+      },
+    });
+
+    await registerUploadedRecording(createDb(racingD1), r2.bucket, uploaded());
+
+    expect(raced).toBe(true);
+    expect(await artifacts()).toHaveLength(1);
+    expect(r2.deleted).toEqual([]);
+    expect(r2.objects.has(KEY)).toBe(true);
   });
 
   it("deletes a recording whose meeting is gone", async () => {

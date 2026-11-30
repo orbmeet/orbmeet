@@ -2,11 +2,13 @@ import type { Database } from "@orbmeet/db";
 import {
   whiteboardFileReferences,
   meetingArtifacts,
+  meetingHandoutPublishes,
   meetings,
   files,
   spaces,
   uploadReservations,
 } from "@orbmeet/db/schema";
+import { r2KeyBeingDeletedSql } from "./r2-cleanup.server";
 import { isMeetingArtifactR2Key } from "@/platform/storage/r2-keys";
 import { and, eq, sql } from "drizzle-orm";
 import { generateId } from "@/lib/ids";
@@ -276,11 +278,30 @@ export async function replaceMeetingWhiteboardPdfMetadata(
   db: Database,
   input: Omit<RegisterMeetingArtifactInput, "overwriteOnConflict" | "type"> & {
     type: "whiteboard_pdf";
+    uploadId?: string;
   },
 ): Promise<string | null> {
   if (!isMeetingArtifactR2Key(input.type, { meetingId: input.meetingId }, input.r2Key)) {
     throw new Error(`Meeting artifact key does not match meeting ${input.meetingId}`);
   }
+
+  const createdAt = input.createdAt ?? new Date();
+  const createdAtSeconds = Math.floor(createdAt.getTime() / 1000);
+  const recordPublishStatement = input.uploadId
+    ? [
+        db.run(sql`
+          insert into ${meetingHandoutPublishes} (upload_id, meeting_id, published_at)
+          select ${input.uploadId}, ${input.meetingId}, ${createdAtSeconds}
+          where exists (
+            select 1 from ${meetingArtifacts}
+            where ${meetingArtifacts.meetingId} = ${input.meetingId}
+              and ${meetingArtifacts.type} = 'whiteboard_pdf'
+              and ${meetingArtifacts.r2Key} = ${input.r2Key}
+          )
+          on conflict (upload_id) do nothing
+        `),
+      ]
+    : [];
 
   const previous = await db.query.meetingArtifacts.findFirst({
     where: { meetingId: input.meetingId, type: "whiteboard_pdf" },
@@ -288,23 +309,74 @@ export async function replaceMeetingWhiteboardPdfMetadata(
     orderBy: { createdAt: "desc" },
   });
   if (!previous) {
-    await registerMeetingArtifactMetadata(db, { ...input, overwriteOnConflict: false });
+    const [insertResult] = await db.batch([
+      db.run(sql`
+        insert into ${meetingArtifacts} (
+          id,
+          meeting_id,
+          space_id,
+          revision_id,
+          type,
+          r2_key,
+          filename,
+          mime_type,
+          size,
+          uploaded_by_id,
+          created_at
+        )
+        select
+          ${generateId("MEETING_ARTIFACT")},
+          ${meetings.id},
+          ${meetings.spaceId},
+          ${input.revisionId ?? null},
+          'whiteboard_pdf',
+          ${input.r2Key},
+          ${input.filename},
+          ${input.mimeType},
+          ${input.size},
+          ${input.uploadedByUserId},
+          ${createdAtSeconds}
+        from ${meetings}
+        where ${meetings.id} = ${input.meetingId}
+          and not ${r2KeyBeingDeletedSql(input.r2Key)}
+        on conflict(r2_key) do nothing
+      `),
+      ...recordPublishStatement,
+    ]);
+    if (getRunChanges(insertResult) === 0) {
+      const existing = await db.query.meetingArtifacts.findFirst({
+        where: { r2Key: input.r2Key },
+        columns: { id: true },
+      });
+      if (!existing) {
+        throw new Error(`Failed to register meeting artifact metadata for key: ${input.r2Key}`);
+      }
+    }
     return null;
   }
 
-  const result = await db
-    .update(meetingArtifacts)
-    .set({
-      revisionId: input.revisionId ?? null,
-      r2Key: input.r2Key,
-      filename: input.filename,
-      mimeType: input.mimeType,
-      size: input.size,
-      uploadedByUserId: input.uploadedByUserId,
-      createdAt: input.createdAt ?? new Date(),
-    })
-    .where(and(eq(meetingArtifacts.id, previous.id), eq(meetingArtifacts.r2Key, previous.r2Key)));
-  if (getRunChanges(result) !== 1) {
+  const [updateResult] = await db.batch([
+    db
+      .update(meetingArtifacts)
+      .set({
+        revisionId: input.revisionId ?? null,
+        r2Key: input.r2Key,
+        filename: input.filename,
+        mimeType: input.mimeType,
+        size: input.size,
+        uploadedByUserId: input.uploadedByUserId,
+        createdAt,
+      })
+      .where(
+        and(
+          eq(meetingArtifacts.id, previous.id),
+          eq(meetingArtifacts.r2Key, previous.r2Key),
+          sql`not ${r2KeyBeingDeletedSql(input.r2Key)}`,
+        ),
+      ),
+    ...recordPublishStatement,
+  ]);
+  if (getRunChanges(updateResult) !== 1) {
     throw new Error(`Meeting handout changed while publishing: ${input.meetingId}`);
   }
   return previous.r2Key;

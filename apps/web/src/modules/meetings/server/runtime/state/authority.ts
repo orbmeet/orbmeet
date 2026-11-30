@@ -75,9 +75,10 @@ export function decide(
 
 /**
  * Apply a user's Space authority as read no earlier than `readAt`. A read
- * requested before an admission's role last changed (a periodic check that
- * was in flight when a change was pushed) is not applied over it. Only a
- * change is stamped, so a read that finds the role as it was keeps nothing.
+ * requested before a newer read already applied for the user (a periodic check
+ * or slow command that was in flight when a newer read landed) is ignored.
+ * Every accepted read advances the observation timestamp — even when the role
+ * is unchanged — so an older out-of-order read can never overwrite it.
  */
 export function applyAuthority(
   state: MeetingState,
@@ -87,41 +88,45 @@ export function applyAuthority(
   readAt: number,
   now: number,
 ): void {
-  rememberAuthority(state, userId, spaceRole, readAt);
+  if (!rememberAuthority(state, userId, spaceRole, readAt)) return;
   const revoked = state.meta.spaceKind === "shared" && spaceRole === "visitor";
   for (const admission of Object.values(state.admissions)) {
     if (admission.userId !== userId || admission.spaceRoleAt > readAt) continue;
     if (revoked) {
       if (admission.status === "approved" || admission.status === "pending") {
         decide(state, admission, "revoked", null, reason, now);
+        admission.spaceRole = spaceRole;
       }
+      admission.spaceRoleAt = readAt;
       continue;
     }
     if (admission.spaceRole !== spaceRole) {
       admission.spaceRole = spaceRole;
       admission.spaceRoleAt = readAt;
       touch(admission, now);
+    } else if (admission.spaceRoleAt < readAt) {
+      admission.spaceRoleAt = readAt;
     }
   }
 }
 
 /**
- * The newest authority read applied for `userId`, kept whether or not they
- * have an admission yet (see `MeetingState.authorityReads`).
+ * Record the newest authority read applied for `userId`, kept whether or not
+ * they have an admission yet (see `MeetingState.authorityReads`). Returns
+ * `false` when a strictly newer read has already been applied for `userId`.
  */
 function rememberAuthority(
   state: MeetingState,
   userId: string,
   spaceRole: Admission["spaceRole"],
   readAt: number,
-): void {
+): boolean {
   const known = state.authorityReads[userId];
-  // As on admissions, only a change is stamped: a read that finds the role as
-  // it was keeps nothing, so a request that changes nothing writes nothing.
-  if (known && (known.readAt >= readAt || known.spaceRole === spaceRole)) return;
+  if (known && known.readAt > readAt) return false;
+  if (known && known.readAt === readAt && known.spaceRole === spaceRole) return true;
   state.authorityReads[userId] = { spaceRole, readAt };
   const entries = Object.entries(state.authorityReads);
-  if (entries.length <= AUTHORITY_MEMORY) return;
+  if (entries.length <= AUTHORITY_MEMORY) return true;
   // Users this meeting admitted are kept: their admissions are ordered against
   // these reads. Of the rest, the stalest are forgotten first.
   const admitted = new Set(Object.values(state.admissions).map((admission) => admission.userId));
@@ -131,6 +136,7 @@ function rememberAuthority(
   for (const [id] of forgettable.slice(0, entries.length - AUTHORITY_MEMORY)) {
     delete state.authorityReads[id];
   }
+  return true;
 }
 
 /**

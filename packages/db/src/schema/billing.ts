@@ -1,7 +1,7 @@
 import { check, index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import { PAID_SUBSCRIPTION_TIERS, SUBSCRIPTION_STATUSES as SUBSCRIPTION_STATUS_VALUES } from "@orbmeet/domain-model";
-import { billingEventTimestamp, oneOf } from "./columns.ts";
+import { billingEventTimestamp, oneOf, requiredTrimmedTextLength } from "./columns.ts";
 import { users } from "./identity.ts";
 import { organizations } from "./organizations.ts";
 
@@ -57,3 +57,47 @@ export const billingSubscriptions = sqliteTable(
     ),
   ],
 );
+
+/**
+ * Records an in-flight or unconsumed seat purchase for an Organization invite.
+ *
+ * Invitations buy a paid seat before inserting `organization_members`. Keeping
+ * the pre-purchase seat count durably in D1 ensures that if the membership
+ * insert fails (or immediate rollback fails) and the caller does not retry,
+ * later seat reconciliation credits those unconsumed seats immediately
+ * (`invoice`) rather than deferring the reduction to `next_period`.
+ */
+export const organizationSeatReservations = sqliteTable(
+  "organization_seat_reservations",
+  {
+    organizationId: text("organization_id")
+      .notNull()
+      .primaryKey()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    subscriptionId: text("subscription_id").notNull(),
+    purchasedFromSeats: integer("purchased_from_seats").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    check(
+      "organization_seat_reservations_subscription_id_length_check",
+      requiredTrimmedTextLength(table.subscriptionId, 255),
+    ),
+    check(
+      "organization_seat_reservations_purchased_from_seats_check",
+      sql`${table.purchasedFromSeats} >= 1`,
+    ),
+    check(
+      "organization_seat_reservations_updated_after_created_check",
+      sql`${table.updatedAt} >= ${table.createdAt}`,
+    ),
+  ],
+);
+
+export type OrganizationSeatReservation = typeof organizationSeatReservations.$inferSelect;

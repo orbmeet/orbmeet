@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { defaultStart, isoToWallClock, MIN_START_LEAD_MS, wallClockToIso } from "./schedule-time-zone";
+import {
+  defaultStart,
+  isoToWallClock,
+  MIN_START_LEAD_MS,
+  resolveSubmittedStartIso,
+  wallClockToIso,
+} from "./schedule-time-zone";
 
 describe("isoToWallClock", () => {
   it("reads an instant on the meeting's clock, not the device's", () => {
@@ -79,11 +85,20 @@ describe("defaultStart", () => {
     expect(defaultStart("UTC", at("2026-07-21T14:14:00Z"))).toBe("2026-07-21T15:15");
   });
 
-  it("stays more than an hour away when seconds are rounded off", () => {
+  it("stays at least MIN_START_LEAD_MS away when seconds are rounded off", () => {
     const now = at("2026-07-21T14:14:30Z");
     const start = Date.parse(wallClockToIso(defaultStart("UTC", now), "UTC"));
-    expect(start - now).toBeGreaterThan(60 * 60_000);
-    expect(start - now).toBeLessThanOrEqual(MIN_START_LEAD_MS + 15 * 60_000);
+    expect(start - now).toBeGreaterThanOrEqual(MIN_START_LEAD_MS);
+    expect(start - now).toBeLessThan(MIN_START_LEAD_MS + 15 * 60_000);
+  });
+
+  it("preserves MIN_START_LEAD_MS across a DST fall-back transition", () => {
+    // 05:01 UTC on Nov 7, 2027 is 01:01 EDT in America/New_York; adding 61m
+    // crosses into the second 01:00 hour (06:02 UTC = 01:02 EST).
+    const now = at("2027-11-07T05:01:00Z");
+    const start = Date.parse(wallClockToIso(defaultStart("UTC", now), "UTC"));
+    expect(start - now).toBeGreaterThanOrEqual(MIN_START_LEAD_MS);
+    expect(start).toBe(at("2027-11-07T06:15:00Z"));
   });
 
   it("carries into the next hour and the next day", () => {
@@ -94,5 +109,39 @@ describe("defaultStart", () => {
   it("reads the rounded instant on the meeting's clock", () => {
     expect(defaultStart("Asia/Dhaka", at("2026-07-21T14:07:00Z"))).toBe("2026-07-21T21:15");
     expect(defaultStart("Asia/Kathmandu", at("2026-07-21T14:07:00Z"))).toBe("2026-07-21T21:00");
+  });
+});
+
+describe("resolveSubmittedStartIso", () => {
+  it("preserves the saved instant when rescheduling without changing start or time zone", () => {
+    // Second 01:30 during New York fall-back (EST = UTC-5 -> 06:30Z).
+    const savedFallBack = { startsAt: "2027-11-07T06:30:00.000Z", timeZone: "America/New_York" };
+    const wallClock = isoToWallClock(savedFallBack.startsAt, savedFallBack.timeZone);
+    expect(wallClock).toBe("2027-11-07T01:30");
+    expect(resolveSubmittedStartIso({
+      startsAt: wallClock,
+      defaultStartsAt: wallClock,
+      timeZone: savedFallBack.timeZone,
+      schedule: savedFallBack,
+    })).toBe("2027-11-07T06:30:00.000Z");
+
+    // API-created schedule with non-zero seconds.
+    const savedWithSeconds = { startsAt: "2026-10-10T10:15:30.000Z", timeZone: "UTC" };
+    const secWallClock = isoToWallClock(savedWithSeconds.startsAt, savedWithSeconds.timeZone);
+    expect(resolveSubmittedStartIso({
+      startsAt: secWallClock,
+      defaultStartsAt: secWallClock,
+      timeZone: "UTC",
+      schedule: savedWithSeconds,
+    })).toBe("2026-10-10T10:15:30.000Z");
+  });
+
+  it("parses the submitted wall clock when creating or when start or time zone changed", () => {
+    expect(resolveSubmittedStartIso({
+      startsAt: "2026-07-21T15:30",
+      defaultStartsAt: "2026-07-21T15:30",
+      timeZone: "UTC",
+      schedule: null,
+    })).toBe("2026-07-21T15:30:00.000Z");
   });
 });

@@ -9,6 +9,7 @@ import {
   groupRowsForDelivery,
   runTranscriptShipper,
   shipJournalBatch,
+  type DeliverTranscripts,
   type DeliveryOutcome,
 } from "./transcript-shipper.js";
 
@@ -145,6 +146,43 @@ describe("shipJournalBatch", () => {
       maxUnresolvedAgeMs: 60_000,
       now: () => Date.now() + 120_000,
     });
+    expect(journal.status().pending).toBe(0);
+  });
+
+  it("holds back newly appended rows for a throttled meeting until its Retry-After expires", async () => {
+    let clock = 10_000;
+    const sent: Array<{ meetingId: string; segments: string[] }> = [];
+    const deliver: DeliverTranscripts = async (payload) => {
+      sent.push({ meetingId: payload.meetingId, segments: payload.segments.map((s) => s.segmentId) });
+      if (payload.meetingId === "m1" && clock < 70_000) {
+        return { kind: "throttled", reason: "429", retryAfterMs: 60_000 };
+      }
+      return { kind: "committed" };
+    };
+
+    journal.append("m1", "p1", { segmentId: "s1", startedAt: 1_000, language: "en-US", text: "first" });
+    await shipJournalBatch(journal, deliver, { maxUnresolvedAgeMs: 60_000, now: () => clock });
+    expect(sent).toEqual([{ meetingId: "m1", segments: ["s1"] }]);
+
+    // One second into the 60s Retry-After window, a new segment arrives for m1
+    // alongside a segment for another meeting m2. Only m2 may be delivered.
+    clock = 11_000;
+    journal.append("m1", "p1", { segmentId: "s2", startedAt: 2_000, language: "en-US", text: "second" });
+    journal.append("m2", "p2", { segmentId: "o1", startedAt: 2_000, language: "en-US", text: "other" });
+    await shipJournalBatch(journal, deliver, { maxUnresolvedAgeMs: 60_000, now: () => clock });
+    expect(sent).toEqual([
+      { meetingId: "m1", segments: ["s1"] },
+      { meetingId: "m2", segments: ["o1"] },
+    ]);
+
+    // Once the Retry-After deadline passes, both s1 and s2 ship together.
+    clock = 70_000;
+    await shipJournalBatch(journal, deliver, { maxUnresolvedAgeMs: 60_000, now: () => clock });
+    expect(sent).toEqual([
+      { meetingId: "m1", segments: ["s1"] },
+      { meetingId: "m2", segments: ["o1"] },
+      { meetingId: "m1", segments: ["s1", "s2"] },
+    ]);
     expect(journal.status().pending).toBe(0);
   });
 });

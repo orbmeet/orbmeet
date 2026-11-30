@@ -80,6 +80,10 @@ export class TranscriptJournal {
         created_at INTEGER NOT NULL,
         rejected_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS meeting_backoffs (
+        meeting_id TEXT PRIMARY KEY NOT NULL,
+        next_attempt_at INTEGER NOT NULL
+      );
     `);
     const columns = this.db.prepare("PRAGMA table_info(segments)").all().map((column) => String(column.name));
     if (!columns.includes("next_attempt_at")) {
@@ -105,9 +109,10 @@ export class TranscriptJournal {
         segments: [boundPersistedSegment(segment)],
       });
       this.db.prepare(`INSERT INTO segments
-        (meeting_id, participant_identity, segment_id, payload, created_at)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(
-        meetingId, participantIdentity, segment.segmentId, JSON.stringify(payload), Date.now(),
+        (meeting_id, participant_identity, segment_id, payload, created_at, next_attempt_at)
+        VALUES (?, ?, ?, ?, ?, COALESCE((SELECT next_attempt_at FROM meeting_backoffs WHERE meeting_id = ?), 0))
+        ON CONFLICT DO NOTHING`).run(
+        meetingId, participantIdentity, segment.segmentId, JSON.stringify(payload), Date.now(), meetingId,
       );
     } catch (cause) {
       throw new TranscriptPersistenceError("Could not journal transcript segment", { cause });
@@ -120,8 +125,15 @@ export class TranscriptJournal {
    */
   pending(limit = 100, now = Date.now()): JournalRow[] {
     const rows = this.db.prepare(
-      "SELECT id, payload, created_at FROM segments WHERE next_attempt_at <= ? ORDER BY id LIMIT ?",
-    ).all(now, limit);
+      `SELECT id, payload, created_at FROM segments
+       WHERE next_attempt_at <= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM meeting_backoffs
+           WHERE meeting_backoffs.meeting_id = segments.meeting_id
+             AND meeting_backoffs.next_attempt_at > ?
+         )
+       ORDER BY id LIMIT ?`,
+    ).all(now, now, limit);
     const readable: JournalRow[] = [];
     for (const row of rows) {
       const id = Number(row.id);
@@ -150,7 +162,15 @@ export class TranscriptJournal {
    * meeting waiting behind it.
    */
   deferMeeting(meetingId: string, until: number): void {
-    this.db.prepare("UPDATE segments SET next_attempt_at = MAX(next_attempt_at, ?) WHERE meeting_id = ?").run(until, meetingId);
+    this.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO meeting_backoffs (meeting_id, next_attempt_at)
+        VALUES (?, ?)
+        ON CONFLICT (meeting_id) DO UPDATE SET
+          next_attempt_at = MAX(next_attempt_at, excluded.next_attempt_at)
+      `).run(meetingId, until);
+      this.db.prepare("UPDATE segments SET next_attempt_at = MAX(next_attempt_at, ?) WHERE meeting_id = ?").run(until, meetingId);
+    });
   }
 
   /** Leave these rows out of delivery until `until`, so rows behind them are not held up. */
@@ -181,9 +201,12 @@ export class TranscriptJournal {
     logError("Transcript journal set aside segments the app refused", { ids, reason });
   }
 
-  /** Forget rejected rows older than `maxAgeMs`: they hold participants' speech. */
+  /** Forget rejected rows older than `maxAgeMs` and expired meeting backoffs. */
   pruneRejected(maxAgeMs: number, now = Date.now()): void {
-    this.db.prepare("DELETE FROM rejected_segments WHERE rejected_at < ?").run(now - maxAgeMs);
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM rejected_segments WHERE rejected_at < ?").run(now - maxAgeMs);
+      this.db.prepare("DELETE FROM meeting_backoffs WHERE next_attempt_at <= ?").run(now);
+    });
   }
 
   status(): { pending: number; oldestAt: number | null } {

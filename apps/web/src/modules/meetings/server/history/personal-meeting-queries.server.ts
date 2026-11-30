@@ -92,11 +92,14 @@ export async function selectMyMeetings(
               )
             )`
           : undefined,
-        data.since ? sql`${meetings.startedAt} >= ${Math.floor(data.since / 1000)}` : undefined,
+        data.since !== undefined ? sql`${meetings.startedAt} >= ${Math.floor(data.since / 1000)}` : undefined,
+        data.overlapsSince !== undefined
+          ? sql`(${meetings.startedAt} >= ${Math.floor(data.overlapsSince / 1000)} OR ${meetings.endedAt} IS NULL OR ${meetings.endedAt} > ${Math.floor(data.overlapsSince / 1000)})`
+          : undefined,
         data.minDurationSeconds
           ? sql`(${meetings.endedAt} is null or ${meetings.endedAt} - ${meetings.startedAt} >= ${data.minDurationSeconds})`
           : undefined,
-        data.until ? sql`${meetings.startedAt} < ${Math.ceil(data.until / 1000)}` : undefined,
+        data.until !== undefined ? sql`${meetings.startedAt} < ${Math.ceil(data.until / 1000)}` : undefined,
         data.person
           ? sql`exists (
               select 1 from meeting_admissions admission

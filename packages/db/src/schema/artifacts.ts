@@ -91,3 +91,34 @@ export const meetingArtifacts = sqliteTable(
 );
 
 export type MeetingArtifact = typeof meetingArtifacts.$inferSelect;
+
+/**
+ * Published Meeting whiteboard handout uploads, keyed by `upload_id`.
+ *
+ * A finalized handout upload's immutable R2 object stays in the bucket through
+ * the cleanup grace period after a newer handout replaces it. Persisting each
+ * published `upload_id` lets a retried finalize recognize both an already
+ * current handout (avoiding quota double-counting) and an older superseded one
+ * (so a late retry can never replace the latest handout).
+ */
+export const meetingHandoutPublishes = sqliteTable(
+  "meeting_handout_publishes",
+  {
+    uploadId: text("upload_id").notNull().primaryKey(),
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.id, { onDelete: "cascade" }),
+    publishedAt: integer("published_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [
+    index("meeting_handout_publishes_meeting_idx").on(table.meetingId),
+    check(
+      "meeting_handout_publishes_upload_id_length_check",
+      requiredTrimmedTextLength(table.uploadId, 64),
+    ),
+  ],
+);
+
+export type MeetingHandoutPublish = typeof meetingHandoutPublishes.$inferSelect;

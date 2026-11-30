@@ -161,6 +161,54 @@ describe("addOrganizationMember", () => {
       .resolves.toMatchObject({ organizationId: "org_1" });
   });
 
+  it("credits an unused seat immediately during reconciliation when a failed invite is not retried", async () => {
+    const batch = vi.spyOn(db, "batch").mockRejectedValueOnce(new Error("D1 unavailable"));
+    try {
+      await expect(addOrganizationMember(db, env, invite)).rejects.toThrow("D1 unavailable");
+    } finally {
+      batch.mockRestore();
+    }
+    expect(await storedSeats()).toBe(2);
+
+    await syncOrganizationSeats(db, env, "org_1");
+
+    expect(updateSubscriptionSeatsMock).toHaveBeenLastCalledWith(expect.anything(), "sub_org_1", 1, "invoice");
+    expect(await storedSeats()).toBe(1);
+  });
+
+  it("credits an unused seat on reconciliation when immediate rollback after a fence refusal fails", async () => {
+    updateSubscriptionSeatsMock.mockImplementationOnce(async (_client, _id, seats) => {
+      await db.update(users).set({ deletionStartedAt: new Date() }).where(eq(users.id, "target"));
+      polar.seats = seats;
+      polar.version += 1;
+      return snapshot();
+    });
+    // Immediate rollback fails transiently.
+    updateSubscriptionSeatsMock.mockRejectedValueOnce(new Error("Polar unavailable"));
+
+    await expect(addOrganizationMember(db, env, invite)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await storedSeats()).toBe(2);
+
+    await syncOrganizationSeats(db, env, "org_1");
+
+    expect(updateSubscriptionSeatsMock).toHaveBeenLastCalledWith(expect.anything(), "sub_org_1", 1, "invoice");
+    expect(await storedSeats()).toBe(1);
+  });
+
+  it("does not repeat a below-floor seat decrease during reconciliation of an unconsumed seat", async () => {
+    const batch = vi.spyOn(db, "batch").mockRejectedValueOnce(new Error("D1 unavailable"));
+    try {
+      await expect(addOrganizationMember(db, env, invite)).rejects.toThrow("D1 unavailable");
+    } finally {
+      batch.mockRestore();
+    }
+    updateSubscriptionSeatsMock.mockClear();
+    updateSubscriptionSeatsMock.mockRejectedValueOnce(new PolarApiError(422, "BelowMinimumSeats", "minimum is 2"));
+
+    await expect(syncOrganizationSeats(db, env, "org_1")).resolves.toBeUndefined();
+    expect(updateSubscriptionSeatsMock).toHaveBeenCalledOnce();
+  });
+
   it.each([
     [402, "PaymentFailed", "payment method was declined"],
     [403, "AlreadyCanceledSubscription", "ending or not active"],

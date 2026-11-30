@@ -161,8 +161,10 @@ function useEvents(days: Date[], viewerName: string, now: number): CalendarEvent
   const from = days[0].getTime();
   const to = addDays(days[days.length - 1], 1).getTime();
   // Bounded on both sides: newest first with only a start would fill its
-  // pages with meetings after the shown days and leave them empty.
-  const past = useInfiniteQuery(myMeetingsQueryOptions({ status: "ended", since: from, until: to, limit: 100 }));
+  // pages with meetings after the shown days and leave them empty. Use
+  // `overlapsSince` so ended meetings crossing Sunday→Monday midnight still
+  // appear on Monday, matching `occursOnDay`.
+  const past = useInfiniteQuery(myMeetingsQueryOptions({ status: "ended", overlapsSince: from, until: to, limit: 100 }));
   const open = useInfiniteQuery(myMeetingsQueryOptions({ status: "open", limit: 100 }));
   const planned = useInfiniteQuery(myUpcomingMeetingSchedulesQueryOptions());
   useLoadUntil(past, false);

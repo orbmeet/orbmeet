@@ -44,6 +44,7 @@ export function myMeetingsQueryOptions(input: {
   hasRecording?: boolean;
   hasWhiteboard?: boolean;
   since?: number;
+  overlapsSince?: number;
   until?: number;
   person?: string;
   minDurationSeconds?: number;

@@ -7,6 +7,7 @@
 import type { Database } from "@orbmeet/db";
 import {
   organizationMembers,
+  organizationSeatReservations,
   organizations,
   spaces,
   spaceMembers,
@@ -86,6 +87,15 @@ export async function insertOrganizationMemberByEmail(
             )`,
           ),
         ),
+    ),
+    db.delete(organizationSeatReservations).where(
+      and(
+        eq(organizationSeatReservations.organizationId, organizationId),
+        sql`exists (
+          select 1 from ${organizationMembers}
+          where ${organizationMembers.id} = ${membershipId}
+        )`,
+      ),
     ),
   ]);
 

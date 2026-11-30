@@ -144,6 +144,20 @@ describe("reduceTranscript", () => {
     expect(captions.map((caption) => caption.trackSid)).toEqual(["TR_old", "TR_new"]);
   });
 
+  it("closes the old caption segment and switches tracks when the microphone is replaced mid-utterance", () => {
+    const { captions } = run([
+      words("before switch", { isFinal: false, trackSid: "TR_old" }),
+      words("after switch", { isFinal: false, trackSid: "TR_new" }),
+      words("after switch done", { isFinal: true, endpoint: true, trackSid: "TR_new" }),
+    ]);
+    expect(captions).toEqual([
+      { segmentId: "job-1:u0", trackSid: "TR_old", text: "before switch", isFinal: false, language: "en-US" },
+      { segmentId: "job-1:u0", trackSid: "TR_old", text: "", isFinal: true, language: "en-US" },
+      { segmentId: "job-1:u1", trackSid: "TR_new", text: "after switch", isFinal: false, language: "en-US" },
+      { segmentId: "job-1:u1", trackSid: "TR_new", text: "after switch done", isFinal: true, language: "en-US" },
+    ]);
+  });
+
   it("continues an oversized utterance in a new caption part without losing words", () => {
     const sentence = "word ".repeat(Math.ceil((MAX_CAPTION_TEXT_LENGTH * 1.5) / 5)).trim();
     const { finals, captions } = run([words(sentence, { isFinal: true, endpoint: true })]);

@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { useNow } from "@/lib/hooks/use-now";
 import { deviceTimeZone } from "@/lib/time-zone";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as stylex from "@stylexjs/stylex";
@@ -43,7 +44,7 @@ import {
   defaultStart,
   isoToWallClock,
   MIN_START_LEAD_MS,
-  wallClockToIso,
+  resolveSubmittedStartIso,
 } from "@/modules/scheduling/client/schedule-time-zone";
 import { ScheduledConfirmation, type CreatedSchedule } from "@/modules/scheduling/client/scheduled-confirmation";
 import type { UpcomingMeetingSchedule } from "@/modules/scheduling/client/schedules.queries";
@@ -157,10 +158,12 @@ function ScheduleMeetingDialogForm({
     [threadsQuery.data?.threads],
   );
 
-  const [openedAt] = useState(() => Date.now());
   const [contextOverride, setContextOverride] = useState<string | null>(null);
   const [timeZoneOverride, setTimeZoneOverride] = useState<string | null>(null);
   const [startsAtOverride, setStartsAtOverride] = useState<string | null>(null);
+  // Keep an untouched default start fresh while the dialog stays open so the
+  // displayed value never drifts inside the server's reminder lead window.
+  const now = useNow(5_000, !schedule && startsAtOverride === null);
   const [duration, setDuration] = useState(schedule ? durationMinutes(schedule) : 30);
   const [title, setTitle] = useState(schedule?.title ?? "");
   const [attendeeText, setAttendeeText] = useState("");
@@ -208,10 +211,10 @@ function ScheduleMeetingDialogForm({
         ? isoToWallClock(schedule.startsAt, schedule.timeZone)
         : // A picked slot that is already past (or about to be) falls back to the
           // next quarter hour, as if nothing had been picked.
-          initialStartsAt && Date.parse(initialStartsAt) > openedAt + MIN_START_LEAD_MS
+          initialStartsAt && Date.parse(initialStartsAt) > now + MIN_START_LEAD_MS
           ? isoToWallClock(initialStartsAt, timeZone)
-          : defaultStart(timeZone, openedAt),
-    [initialStartsAt, openedAt, schedule, timeZone],
+          : defaultStart(timeZone, now),
+    [initialStartsAt, now, schedule, timeZone],
   );
   const startsAt = startsAtOverride ?? defaultStartsAt;
 
@@ -234,7 +237,12 @@ function ScheduleMeetingDialogForm({
 
   const mutation = useMutation({
     mutationFn: async (): Promise<CreatedSchedule | null> => {
-      const startsAtIso = wallClockToIso(startsAt, timeZone.trim());
+      const startsAtIso = resolveSubmittedStartIso({
+        startsAt,
+        defaultStartsAt,
+        timeZone,
+        schedule,
+      });
       if (schedule) {
         const chosenReminder = reminder === "off" ? null : Number(reminder);
         await rescheduleMeeting({

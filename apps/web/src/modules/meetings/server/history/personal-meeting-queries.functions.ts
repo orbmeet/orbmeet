@@ -15,6 +15,11 @@ const getMyMeetingsSchema = v.object({
   hasWhiteboard: v.optional(v.boolean()),
   /** Only meetings that started at or after this instant, in epoch milliseconds. */
   since: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
+  /**
+   * Only meetings whose [startedAt, endedAt) range reaches at or past this
+   * instant, in epoch milliseconds (matches Calendar's `occursOnDay` overlap).
+   */
+  overlapsSince: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
   /** Only meetings that started before this instant, in epoch milliseconds. */
   until: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
   /**

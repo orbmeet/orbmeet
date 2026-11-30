@@ -662,6 +662,31 @@ spaceKind: "shared" as const,
     expect(week.meetings.map((meeting) => meeting.id)).toEqual(["meeting_1"]);
   });
 
+  it("includes ended meetings that cross into Monday when queried with overlapsSince", async () => {
+    const db = await createTestDb();
+    await insertUser(db, "owner");
+    await insertEndedMeeting(db, "meeting_1", "owner");
+    await insertEndedMeeting(db, "meeting_2", "owner");
+    await db.update(meetings).set({
+      startedAt: new Date("2026-09-13T23:45:00Z"),
+      endedAt: new Date("2026-09-14T00:15:00Z"),
+    }).where(eq(meetings.id, "meeting_1"));
+    await db.update(meetings).set({
+      startedAt: new Date("2026-09-13T23:00:00Z"),
+      endedAt: new Date("2026-09-14T00:00:00Z"),
+    }).where(eq(meetings.id, "meeting_2"));
+
+    const mondayWeek = await selectMyMeetings(db, { id: "owner" }, {
+      status: "ended",
+      scope: "all",
+      overlapsSince: Date.parse("2026-09-14T00:00:00Z"),
+      until: Date.parse("2026-09-21T00:00:00Z"),
+      limit: 30,
+    });
+
+    expect(mondayWeek.meetings.map((meeting) => meeting.id)).toEqual(["meeting_1"]);
+  });
+
   it("leaves short calls out before the page is cut, so a page of them hides nothing after it", async () => {
     const db = await createTestDb();
     await insertUser(db, "owner");

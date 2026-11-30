@@ -285,17 +285,21 @@ export class MeetingRoomHost {
       forgetSettled: this.projectedFrom === undefined,
     });
 
-    // A request that finds the room as it was keeps nothing.
-    if (!before || JSON.stringify(before) !== JSON.stringify(draft)) {
+    // A request that finds the room as it was keeps nothing on disk, while
+    // still keeping newer authority-read watermarks in memory for the life of
+    // this instance (any eviction cancels every earlier in-flight read).
+    if (!before || durableStateSignature(before) !== durableStateSignature(draft)) {
       const nextProjectedFrom = this.projectedFrom === undefined ? before : this.projectedFrom;
       await this.storage.save(draft, nextProjectedFrom);
       this.projectedFrom = nextProjectedFrom;
+      this.state = draft;
+    } else {
       this.state = draft;
     }
     if (release) this.running.delete(release);
     await this.project(now);
 
-    const state = this.state!;
+    const state = this.state;
     if (state.meta.phase === "drained") {
       await this.storage.clear();
       this.state = null;
@@ -512,6 +516,18 @@ export class MeetingRoomHost {
     const spaceRole = await spaceRoleFor(this.db, meta, userId);
     return { kind: "authority", userId, spaceRole, reason, readAt };
   }
+}
+
+function durableStateSignature(state: MeetingState): string {
+  return JSON.stringify({
+    ...state,
+    authorityReads: Object.fromEntries(
+      Object.entries(state.authorityReads).map(([userId, entry]) => [userId, entry.spaceRole]),
+    ),
+    admissions: Object.fromEntries(
+      Object.entries(state.admissions).map(([id, admission]) => [id, { ...admission, spaceRoleAt: 0 }]),
+    ),
+  });
 }
 
 async function accessFor(

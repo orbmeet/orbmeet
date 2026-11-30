@@ -21,7 +21,7 @@ import {
 import { and, asc, eq, inArray, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import type { BatchStatement } from "@/platform/database/db-batching";
 import { boundedStatements } from "@/platform/database/db-batching";
-import { withD1Retry } from "@/platform/database/db-utils";
+import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
 import { readMaintenanceCursor, writeMaintenanceCursor } from "@/platform/database/maintenance-cursor";
 
 const DEFAULT_R2_CLEANUP_OPERATIONS = 16;
@@ -227,6 +227,47 @@ export async function cleanupQueuedR2Objects(
     }
   }
   return cleaned;
+}
+
+/**
+ * Delete `r2Key`'s object immediately, fenced by `r2_object_cleanup_tasks.deleting_at`.
+ *
+ * The key is marked deleting in the same statement that finds no row referencing
+ * it, so a concurrent registration either commits its reference first (and this
+ * deletes nothing) or observes the mark via `r2KeyBeingDeletedSql` and refuses to
+ * commit. If `bucket.delete` fails after marking, the row remains marked for
+ * `cleanupQueuedR2Objects` to finish on a later pass.
+ */
+export async function deleteUnreferencedR2ObjectNow(
+  db: Database,
+  bucket: R2Bucket,
+  r2Key: string,
+  now = new Date(),
+): Promise<boolean> {
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const marked = await withD1Retry(
+    () =>
+      db.run(sql`
+        insert into ${r2ObjectCleanupTasks}
+          (r2_key, not_before, attempts, last_error, deleting_at, created_at, updated_at)
+        select
+          ${r2Key}, ${nowSeconds}, 0, null, ${nowSeconds}, ${nowSeconds}, ${nowSeconds}
+        where ${unreferencedR2KeySql(r2Key)}
+        on conflict (r2_key) do update set
+          deleting_at = coalesce(${r2ObjectCleanupTasks.deletingAt}, excluded.deleting_at),
+          not_before = min(${r2ObjectCleanupTasks.notBefore}, excluded.not_before),
+          updated_at = excluded.updated_at
+        where ${unreferencedR2KeySql(r2Key)}
+      `),
+    { idempotent: true },
+  );
+  if (getRunChanges(marked) === 0) return false;
+  await bucket.delete(r2Key);
+  await withD1Retry(
+    () => db.delete(r2ObjectCleanupTasks).where(eq(r2ObjectCleanupTasks.r2Key, r2Key)),
+    { idempotent: true },
+  );
+  return true;
 }
 
 /**

@@ -1,4 +1,5 @@
 import { createDb, type Database } from "@orbmeet/db";
+import { meetingHandoutPublishes } from "@orbmeet/db/schema";
 import { verifySessionFromRawRequest } from "@/modules/identity/server/session";
 import { canManagePastMeeting } from "@/modules/meetings/server/access/access-assertions";
 import { replaceMeetingWhiteboardPdfMetadata } from "@/modules/assets/server/register";
@@ -202,6 +203,28 @@ export async function publishMeetingWhiteboardPdf(
   const r2Key = meetingWhiteboardHandoutKey(meetingId, uploadId);
   let stagingCleanupReady = false;
   try {
+    const existingPublish = await db.query.meetingHandoutPublishes.findFirst({
+      where: { uploadId },
+      columns: { meetingId: true },
+    });
+    if (existingPublish) {
+      if (existingPublish.meetingId !== meetingId) return { kind: "invalid" };
+      stagingCleanupReady = true;
+      return { kind: "published", r2Key };
+    }
+    const alreadyCommitted = await db.query.meetingArtifacts.findFirst({
+      where: { meetingId, type: "whiteboard_pdf", r2Key },
+      columns: { id: true },
+    });
+    if (alreadyCommitted) {
+      await db
+        .insert(meetingHandoutPublishes)
+        .values({ uploadId, meetingId })
+        .onConflictDoNothing();
+      stagingCleanupReady = true;
+      return { kind: "published", r2Key };
+    }
+
     // The reconciliation intent is durable before promotion (same rationale as
     // Space PDFs): the permanent handout key exists before its meeting_artifacts
     // row commits, and a death between the two must leave a trace the
@@ -244,6 +267,7 @@ export async function publishMeetingWhiteboardPdf(
       mimeType: "application/pdf",
       size: completeObject.size,
       uploadedByUserId: userId,
+      uploadId,
     });
     // Best-effort: a marker that survives a successful commit is retired by
     // the promotion-intent sweep, which finds the registered row.

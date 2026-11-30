@@ -1,9 +1,10 @@
 import "@tanstack/react-start/server-only";
 
 import type { Database } from "@orbmeet/db";
-import { organizationMembers } from "@orbmeet/db/schema";
-import { count, eq } from "drizzle-orm";
+import { organizationMembers, organizationSeatReservations } from "@orbmeet/db/schema";
+import { count, eq, sql } from "drizzle-orm";
 import { logError, logWarn } from "@/lib/logger";
+import { withD1Retry } from "@/platform/database/db-utils";
 import {
   getSubscription,
   polarClientFromEnv,
@@ -86,16 +87,50 @@ export interface SeatReservation {
   purchasedFromSeats: number | null;
 }
 
-async function setOrganizationSeats(
+async function persistSeatReservation(
+  db: Database,
+  organizationId: string,
+  subscriptionId: string,
+  purchasedFromSeats: number,
+): Promise<void> {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  await withD1Retry(
+    () =>
+      db.run(sql`
+        insert into ${organizationSeatReservations}
+          (organization_id, subscription_id, purchased_from_seats, created_at, updated_at)
+        values (${organizationId}, ${subscriptionId}, ${purchasedFromSeats}, ${nowSeconds}, ${nowSeconds})
+        on conflict (organization_id) do update set
+          subscription_id = excluded.subscription_id,
+          purchased_from_seats = case
+            when ${organizationSeatReservations.subscriptionId} = excluded.subscription_id
+            then min(${organizationSeatReservations.purchasedFromSeats}, excluded.purchased_from_seats)
+            else excluded.purchased_from_seats
+          end,
+          updated_at = excluded.updated_at
+      `),
+    { idempotent: true },
+  );
+}
+
+async function clearSeatReservation(db: Database, organizationId: string): Promise<void> {
+  await withD1Retry(
+    () =>
+      db
+        .delete(organizationSeatReservations)
+        .where(eq(organizationSeatReservations.organizationId, organizationId)),
+    { idempotent: true },
+  );
+}
+
+async function loadPolarSubscription(
   db: Database,
   env: SeatsEnv,
   organizationId: string,
-  memberCount: number,
-  options: { creditNow?: boolean } = {},
-): Promise<SeatReservation> {
+): Promise<{ client: NonNullable<ReturnType<typeof polarClientFromEnv>>; current: PolarSubscription } | null> {
   const liveId = await findLiveSubscriptionId(db, { kind: "organization", organizationId });
   // Never subscribed, or the subscription has ended: no seats to keep.
-  if (!liveId) return { purchasedFromSeats: null };
+  if (!liveId) return null;
   const client = polarClientFromEnv(env);
   if (!client) throw new Error("Polar is not configured; cannot change Organization seats");
 
@@ -106,26 +141,52 @@ async function setOrganizationSeats(
       organizationId,
       subscriptionId: liveId,
     });
-    return { purchasedFromSeats: null };
+    return null;
   }
   await syncSubscription(db, env, current);
+  return { client, current };
+}
+
+async function applySeatChange(
+  db: Database,
+  env: SeatsEnv,
+  client: NonNullable<ReturnType<typeof polarClientFromEnv>>,
+  organizationId: string,
+  current: PolarSubscription,
+  memberCount: number,
+  options: { creditNow?: boolean; persistPurchase?: boolean } = {},
+): Promise<{ subscription: PolarSubscription; purchasedFromSeats: number | null; belowFloor: boolean }> {
   const change = seatChangeFor(current, memberCount, options);
   if (!change) {
     // Too few seats and no change possible: the subscription is ending, or
     // in a status Polar will not change it in.
     if ((current.seats ?? 0) < Math.max(1, memberCount)) throw new SeatChangeRefusedError("not_active");
-    return { purchasedFromSeats: null };
+    return { subscription: current, purchasedFromSeats: null, belowFloor: false };
   }
   const purchasedFromSeats =
     current.seats && change.seats > current.seats && change.prorationBehavior === "invoice"
       ? current.seats
       : null;
+
+  let persistedNewReservation = false;
+  if (options.persistPurchase && purchasedFromSeats !== null) {
+    const existing = await db.query.organizationSeatReservations.findFirst({
+      where: { organizationId },
+      columns: { organizationId: true },
+    });
+    await persistSeatReservation(db, organizationId, current.id, purchasedFromSeats);
+    persistedNewReservation = !existing;
+  }
+
   try {
     const updated = await updateSubscriptionSeats(client, current.id, change.seats, change.prorationBehavior);
     await syncSubscription(db, env, updated);
-    return { purchasedFromSeats };
+    return { subscription: updated, purchasedFromSeats, belowFloor: false };
   } catch (error) {
     const refusal = seatChangeRefusal(error);
+    if (refusal && persistedNewReservation) {
+      await clearSeatReservation(db, organizationId).catch(() => undefined);
+    }
     if (refusal === "below_floor") {
       // The product's minimum, or seats assigned in Polar's portal, hold the
       // count up. The Organization keeps paying for those seats; nothing here
@@ -135,7 +196,7 @@ async function setOrganizationSeats(
         subscriptionId: current.id,
         seats: change.seats,
       });
-      return { purchasedFromSeats: null };
+      return { subscription: current, purchasedFromSeats: null, belowFloor: true };
     }
     if (refusal) throw new SeatChangeRefusedError(refusal);
     throw error;
@@ -152,7 +213,77 @@ export async function reserveOrganizationSeat(
   env: SeatsEnv,
   organizationId: string,
 ): Promise<SeatReservation> {
-  return setOrganizationSeats(db, env, organizationId, (await memberCountOf(db, organizationId)) + 1);
+  const loaded = await loadPolarSubscription(db, env, organizationId);
+  if (!loaded) return { purchasedFromSeats: null };
+  const { purchasedFromSeats } = await applySeatChange(
+    db,
+    env,
+    loaded.client,
+    organizationId,
+    loaded.current,
+    (await memberCountOf(db, organizationId)) + 1,
+    { persistPurchase: true },
+  );
+  return { purchasedFromSeats };
+}
+
+/**
+ * Reconcile seats back to `memberCount`, immediately crediting any unconsumed
+ * seat increase recorded by `reserveOrganizationSeat` and scheduling any
+ * remaining reduction (from normal mid-cycle member removals) for `next_period`.
+ */
+async function reconcileOrganizationSeats(
+  db: Database,
+  env: SeatsEnv,
+  organizationId: string,
+  reservation?: SeatReservation,
+): Promise<void> {
+  const [members, stored, loaded] = await Promise.all([
+    memberCountOf(db, organizationId),
+    db.query.organizationSeatReservations.findFirst({
+      where: { organizationId },
+      columns: { subscriptionId: true, purchasedFromSeats: true },
+    }),
+    loadPolarSubscription(db, env, organizationId),
+  ]);
+  if (!loaded) {
+    if (stored) await clearSeatReservation(db, organizationId);
+    return;
+  }
+  let { current } = loaded;
+  const storedBaseline = stored?.subscriptionId === current.id ? stored.purchasedFromSeats : null;
+  const memoryBaseline = reservation?.purchasedFromSeats ?? null;
+  const purchasedFromSeats =
+    storedBaseline !== null && memoryBaseline !== null
+      ? Math.min(storedBaseline, memoryBaseline)
+      : storedBaseline ?? memoryBaseline;
+
+  let floorReachedAt: number | null = null;
+  if (purchasedFromSeats !== null) {
+    const creditTarget = Math.max(members, purchasedFromSeats);
+    if ((current.seats ?? 0) > creditTarget) {
+      const credited = await applySeatChange(
+        db,
+        env,
+        loaded.client,
+        organizationId,
+        current,
+        creditTarget,
+        { creditNow: true },
+      );
+      current = credited.subscription;
+      if (credited.belowFloor) floorReachedAt = creditTarget;
+    }
+    if (stored) await clearSeatReservation(db, organizationId);
+  } else if (stored) {
+    // The stored purchase belonged to an earlier subscription; drop it.
+    await clearSeatReservation(db, organizationId);
+  }
+
+  // If Polar already refused to lower seats to `floorReachedAt >= members`,
+  // asking for `members` would hit the same floor a second time.
+  if (floorReachedAt !== null && members <= floorReachedAt) return;
+  await applySeatChange(db, env, loaded.client, organizationId, current, members);
 }
 
 /**
@@ -167,13 +298,7 @@ export async function releaseReservedOrganizationSeat(
   organizationId: string,
   reservation?: SeatReservation,
 ): Promise<void> {
-  const members = await memberCountOf(db, organizationId);
-  if (reservation?.purchasedFromSeats !== null && reservation?.purchasedFromSeats !== undefined) {
-    const target = Math.max(members, reservation.purchasedFromSeats);
-    await setOrganizationSeats(db, env, organizationId, target, { creditNow: true });
-    return;
-  }
-  await setOrganizationSeats(db, env, organizationId, members);
+  await reconcileOrganizationSeats(db, env, organizationId, reservation);
 }
 
 /** Bring seats to the members the Organization has now. */
@@ -182,5 +307,5 @@ export async function syncOrganizationSeats(
   env: SeatsEnv,
   organizationId: string,
 ): Promise<void> {
-  await setOrganizationSeats(db, env, organizationId, await memberCountOf(db, organizationId));
+  await reconcileOrganizationSeats(db, env, organizationId);
 }
