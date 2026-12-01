@@ -16,6 +16,8 @@ import { hmacSha256Hex, sha256Hex } from "./crypto.ts";
 import { timingSafeEqual } from "./timing-safe-equal.ts";
 
 export const SIGNATURE_HEADER = "X-Orbmeet-Signature";
+const SIGNATURE_HEADER_LOWER = SIGNATURE_HEADER.toLowerCase();
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export type Keyring = ReadonlyMap<string, string>;
 
@@ -130,7 +132,7 @@ export async function postSignedJson(
   const requestHeaders: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     const lower = name.toLowerCase();
-    if (lower === "content-type" || lower === SIGNATURE_HEADER) continue;
+    if (lower === "content-type" || lower === SIGNATURE_HEADER_LOWER) continue;
     requestHeaders[name] = value;
   }
   requestHeaders["Content-Type"] = "application/json";
@@ -140,13 +142,24 @@ export async function postSignedJson(
     body: text,
     keyring,
   });
-  return send(target.toString(), {
+  // Cloudflare Workers rejects `redirect: "error"` without a compat flag (and
+  // refuses it on some edge paths), so enforce no-redirect portably via
+  // `redirect: "manual"` plus an explicit 3xx rejection.
+  const response = await send(target.toString(), {
     method: "POST",
     headers: requestHeaders,
     body: text,
-    redirect,
+    redirect: redirect === "error" ? "manual" : redirect,
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (
+    redirect === "error"
+    && (response.type === "opaqueredirect" || REDIRECT_STATUSES.has(response.status))
+  ) {
+    await response.body?.cancel().catch(() => {});
+    throw new TypeError(`Signed request was redirected (HTTP ${response.status})`);
+  }
+  return response;
 }
 
 export type SignatureVerification =

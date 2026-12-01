@@ -91,7 +91,11 @@ describe("postSignedJson", () => {
 
     await postSignedJson("https://app.test/api/x?y=1", { a: "é" }, ring, {
       timeoutMs: 1_000,
-      headers: { "X-Extra": "1" },
+      headers: {
+        "X-Extra": "1",
+        "x-orbmeet-signature": "forged",
+        "content-type": "text/plain",
+      },
       redirect: "error",
       fetch: send,
     });
@@ -100,8 +104,11 @@ describe("postSignedJson", () => {
     const headers = init.headers as Record<string, string>;
     expect(url).toBe("https://app.test/api/x?y=1");
     expect(headers["X-Extra"]).toBe("1");
+    expect(headers["x-orbmeet-signature"]).toBeUndefined();
+    expect(headers["content-type"]).toBeUndefined();
     expect(headers["Content-Type"]).toBe("application/json");
-    expect(init.redirect).toBe("error");
+    // Must pass "manual" rather than "error" so Cloudflare Workers accepts the init.
+    expect(init.redirect).toBe("manual");
     await expect(verifySignedRequest({
       header: headers[SIGNATURE_HEADER],
       method: "POST",
@@ -109,5 +116,42 @@ describe("postSignedJson", () => {
       body: init.body as string,
       keyring: ring,
     })).resolves.toEqual({ ok: true, keyId: "primary" });
+  });
+
+  it("rejects redirect responses by default and when redirect is 'error', without following them", async () => {
+    const ring = keyring({ primary: SECRET_A });
+    let cancelled = false;
+    const send = async () => {
+      const body = new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 302,
+        headers: { Location: "https://other.test/" },
+      });
+    };
+
+    await expect(
+      postSignedJson("https://app.test/commands/pageAdd", { x: 1 }, ring, {
+        timeoutMs: 1_000,
+        fetch: send,
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(cancelled).toBe(true);
+  });
+
+  it("returns redirect responses untouched when redirect is explicitly 'manual'", async () => {
+    const ring = keyring({ primary: SECRET_A });
+    const send = async () =>
+      new Response(null, { status: 307, headers: { Location: "https://other.test/" } });
+
+    const response = await postSignedJson("https://app.test/commands/pageAdd", { x: 1 }, ring, {
+      timeoutMs: 1_000,
+      redirect: "manual",
+      fetch: send,
+    });
+    expect(response.status).toBe(307);
   });
 });
