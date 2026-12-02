@@ -85,7 +85,7 @@ async function endedMeeting() {
     kind: "join",
     join: {
       subject: { kind: "user", userId: "host" }, admissionId: null, clientAttemptId: crypto.randomUUID(),
-      displayName: "host", captionLanguage: "en-US", unreachableMediaUrl: null, nodeLatencies: {}, replacesAttemptId: null,
+      displayName: "host", captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null,
       newGuestSecretHash: null, guestNetworkKey: null,
     },
   }) as Extract<JoinReply, { kind: "admitted" }>;

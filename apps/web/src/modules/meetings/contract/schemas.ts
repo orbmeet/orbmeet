@@ -40,19 +40,6 @@ export const joinMeetingSchema = v.object({
   // Names a guest's first join, however many requests it takes: each retry
   // carries the same key, so it gets the same admission and seat back.
   firstJoinKey: v.optional(v.pipe(v.string(), v.uuid())),
-  // The media node URL a rejoining client could not reach; the Worker probes
-  // that node before sending the client back to it.
-  unreachableMediaUrl: v.optional(v.pipe(v.string(), v.nonEmpty(), v.maxLength(256))),
-  // Milliseconds from the browser to each media node it reached, by node id:
-  // what places a meeting its join starts. Absent, the Worker measures from
-  // its data centre instead.
-  nodeLatencies: v.optional(v.pipe(
-    v.record(
-      v.pipe(v.string(), v.regex(/^[a-z][a-z0-9-]{0,30}$/)),
-      v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(10_000)),
-    ),
-    v.check((latencies) => Object.keys(latencies).length <= 16, "Too many nodes"),
-  )),
   // The connection a removed client lost, when it asks why it was removed. If
   // another tab or device took over from it, the answer is to stay out.
   replacesConnectionId: v.optional(idSchema),

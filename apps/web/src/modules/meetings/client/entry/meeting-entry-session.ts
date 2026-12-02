@@ -107,7 +107,6 @@ export interface MeetingJoinRequest {
    */
   firstJoinKey?: string;
   captionLanguage: string;
-  unreachableMediaUrl?: string;
   /**
    * The connection a recovery or removal lost. The server refuses to
    * take the seat back if another tab or device took it over.
@@ -178,7 +177,6 @@ interface Episode {
   nextStepAt: number | null;
   won: boolean;
   lobbyDelayMs: number;
-  unreachableMediaUrl?: string;
   /** For a recovery or removal recheck: the connection that was lost. */
   replacesConnectionId?: string;
   /** A recovery or removal recheck came due while offline and waits for the network. */
@@ -243,7 +241,6 @@ export class MeetingEntrySession {
   private peer: MeetingEntryLink["peer"] = "standard";
   private compatTried = false;
   private displayName: string | null = null;
-  private lastServerUrl: string | null = null;
   private lastRemovalRecheckAt: number | null = null;
   /** The first join under way, until the server names its admission. */
   private firstJoinKey: string | null = null;
@@ -335,7 +332,7 @@ export class MeetingEntrySession {
     if ((this.phase === "connecting" || this.phase === "connected") && this.link) {
       this.link = null;
       this.phase = "recovering";
-      this.startEpisode("recover", 0, this.access?.connectionId, false);
+      this.startEpisode("recover", 0, this.access?.connectionId);
       this.changed();
       return;
     }
@@ -522,7 +519,7 @@ export class MeetingEntrySession {
         this.phase = "recovering";
         // Named, so a server that saw this participant move to another device
         // meanwhile answers "open elsewhere" instead of taking it back.
-        this.startEpisode("recover", 0, this.access?.connectionId, disposition.nodeLost);
+        this.startEpisode("recover", 0, this.access?.connectionId);
         this.changed();
         return;
     }
@@ -530,7 +527,7 @@ export class MeetingEntrySession {
 
   // ── Episodes ──────────────────────────────────────────────────────────────
 
-  private startEpisode(kind: Episode["kind"], carryStep = 0, replacesConnectionId?: string, nodeLost = true): void {
+  private startEpisode(kind: Episode["kind"], carryStep = 0, replacesConnectionId?: string): void {
     this.endEpisode();
     const episode: Episode = {
       id: ++this.episodeSeq,
@@ -542,10 +539,6 @@ export class MeetingEntrySession {
       won: false,
       lobbyDelayMs: LOBBY_POLL.baseMs,
       heldOffline: false,
-      // A rejoin after the link failed names the node it lost, so the Worker
-      // can move the meeting off a node that is down for everyone.
-      unreachableMediaUrl:
-        kind === "recover" && nodeLost ? (this.lastServerUrl ?? undefined) : undefined,
       replacesConnectionId,
     };
     this.episode = episode;
@@ -637,7 +630,6 @@ export class MeetingEntrySession {
         reconnectAdmissionId,
         firstJoinKey: reconnectAdmissionId ? undefined : (this.firstJoinKey ??= crypto.randomUUID()),
         captionLanguage: this.intent.get()?.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE,
-        unreachableMediaUrl: episode.unreachableMediaUrl,
         replacesConnectionId: episode.replacesConnectionId,
         resumeMeetingId: episode.kind === "recover" || episode.kind === "removal"
           ? this.access?.meetingId
@@ -795,7 +787,6 @@ export class MeetingEntrySession {
       this.stepTimer = null;
     }
     this.displayName = access.participantName;
-    this.lastServerUrl = access.serverUrl;
     this.rememberAdmission(access.admissionId);
     this.deps.metric?.("joinCredentialsReadyAt");
     this.diagnostic("access_issued");

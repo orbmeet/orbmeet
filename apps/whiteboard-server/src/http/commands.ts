@@ -46,8 +46,8 @@ function withResidentRoom(
   return operation(room);
 }
 
-/** Commands that never prepare a room: snapshot copies touch none, and handoff and purge act on whatever is here. */
-const UNPREPARED: ReadonlySet<SyncCommandName> = new Set(["copySnapshot", "readSnapshot", "handoff", "purge"]);
+/** Commands that never prepare a room: snapshot copies touch none, and purge acts on whatever is here. */
+const UNPREPARED: ReadonlySet<SyncCommandName> = new Set(["copySnapshot", "readSnapshot", "purge"]);
 
 export async function dispatchSyncCommand<C extends SyncCommandName>(
   name: C,
@@ -56,8 +56,6 @@ export async function dispatchSyncCommand<C extends SyncCommandName>(
 ): Promise<AnyResult> {
   const request = parseSyncCommandRequest(name, body);
   if (isFailure(request)) return request;
-  // With or without a generation: one without is still refused for a board
-  // this node has just handed off, rather than reopened here.
   if ("whiteboardRoomId" in request && !UNPREPARED.has(name)) {
     const failure = await roomManager.prepare(request.whiteboardRoomId, request.generation);
     if (failure) return failure;
@@ -104,12 +102,6 @@ function run(command: Command, roomManager: RoomManager): AnyResult | Promise<An
     case "seed": {
       const { request } = command;
       return roomManager.seed(request.whiteboardRoomId, request.whiteboardId, request.commandId, request.source);
-    }
-    case "handoff": {
-      const { request } = command;
-      return roomManager.handoff(request.whiteboardRoomId, request.whiteboardId, request.generation, {
-        ifIdle: request.ifIdle === true,
-      });
     }
     case "purge":
       return roomManager.purge(command.request.whiteboardRoomId, command.request.whiteboardId);

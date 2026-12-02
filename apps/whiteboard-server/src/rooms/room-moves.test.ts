@@ -8,11 +8,10 @@ import { dispatchSyncCommand } from "../http/commands.ts";
 import { createMemoryObjectStore, type ObjectStore } from "../persistence/r2.ts";
 import { roomDatabaseExists } from "../persistence/room-storage.ts";
 import { RoomManager } from "./room-manager.ts";
-import { Room } from "./room.ts";
 import { fakeAuthority } from "./room-test-support.ts";
 
-// Two nodes sharing one R2 bucket, as production's do: a board moves between
-// them by its generation.
+// Two nodes sharing one R2 bucket, as production's do: on cold failover the
+// surviving node loads the latest saved copy at the next generation.
 
 const managers: RoomManager[] = [];
 const dirs: string[] = [];
@@ -44,7 +43,7 @@ function shapes(manager: RoomManager): number {
   return snapshot.documents.filter((document) => document.state.typeName === "shape").length;
 }
 
-describe("moving a board between nodes", () => {
+describe("cold failover and generations", () => {
   it("creates a new board at the generation it is first used at", async () => {
     const objects = createMemoryObjectStore();
     const { manager } = node(objects);
@@ -54,15 +53,12 @@ describe("moving a board between nodes", () => {
     expect(manager.openRoom(ROOM, "wb_a")!.document.generation).toBe(1);
   });
 
-  it("hands a board off and loads it on the next node at the next generation", async () => {
+  it("loads a board's saved R2 copy on another node at the next generation", async () => {
     const objects = createMemoryObjectStore();
     const singapore = node(objects);
     const amsterdam = node(objects);
     await dispatchSyncCommand("open", open(1), singapore.manager);
-
-    await expect(dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, singapore.manager))
-      .resolves.toEqual({ ok: true, savedGeneration: 1 });
-    expect(roomDatabaseExists(singapore.dir, ROOM)).toBe(false);
+    await singapore.manager.saveAllRooms();
     expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(true);
 
     await expect(dispatchSyncCommand("open", open(2), amsterdam.manager)).resolves.toMatchObject({ ok: true });
@@ -77,54 +73,6 @@ describe("moving a board between nodes", () => {
 
     await expect(dispatchSyncCommand("open", open(2), manager))
       .resolves.toMatchObject({ ok: false, reason: "conflict" });
-    await expect(dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 2 }, manager))
-      .resolves.toMatchObject({ ok: false, reason: "conflict" });
-  });
-
-  it("refuses the generation it handed off while the Worker records the move", async () => {
-    const objects = createMemoryObjectStore();
-    const { dir, manager } = node(objects);
-    await dispatchSyncCommand("open", open(1), manager);
-    await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, manager);
-
-    // A request decided before D1 named the next node must not reopen the
-    // board here from the copy the handoff just saved.
-    await expect(manager.prepare(ROOM, 1)).resolves.toMatchObject({ ok: false, reason: "conflict" });
-    await expect(manager.prepare(ROOM, undefined)).resolves.toMatchObject({ ok: false, reason: "conflict" });
-    await expect(dispatchSyncCommand("open", open(1), manager))
-      .resolves.toMatchObject({ ok: false, reason: "conflict" });
-    await expect(dispatchSyncCommand("open", open(), manager))
-      .resolves.toMatchObject({ ok: false, reason: "conflict" });
-    expect(roomDatabaseExists(dir, ROOM)).toBe(false);
-
-    // The board coming back at a newer generation is served.
-    await expect(dispatchSyncCommand("open", open(2), manager)).resolves.toMatchObject({ ok: true });
-    expect(shapes(manager)).toBe(1);
-  });
-
-  it("serves the handed-off generation again once the short fence passes, avoiding a 2-minute blackout (n#3.3)", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      const objects = createMemoryObjectStore();
-      const { manager } = node(objects);
-      await dispatchSyncCommand("open", open(1), manager);
-      await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, manager);
-
-      // Immediately after handoff, generation 1 is fenced while D1 commits the move.
-      await expect(dispatchSyncCommand("open", open(1), manager)).resolves.toMatchObject({
-        ok: false,
-        reason: "conflict",
-      });
-
-      // If D1 never commits the move (e.g. reply timed out or Worker crashed),
-      // the fence expires after seconds instead of a 2-minute blackout.
-      vi.setSystemTime(Date.now() + 5_000);
-
-      await expect(dispatchSyncCommand("open", open(1), manager)).resolves.toMatchObject({ ok: true });
-      expect(shapes(manager)).toBe(1);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("keeps a copy of its own that is newer than the newest saved one", async () => {
@@ -132,7 +80,6 @@ describe("moving a board between nodes", () => {
     const { manager } = node(objects);
     await dispatchSyncCommand("open", open(1), manager);
     await manager.saveAllRooms();
-    // A save that never reached R2: what this node holds is newer.
     objects.objects.clear();
 
     await dispatchSyncCommand("open", open(2), manager);
@@ -141,18 +88,16 @@ describe("moving a board between nodes", () => {
     expect(manager.openRoom(ROOM, "wb_a")!.document.generation).toBe(2);
   });
 
-  it("never lets a node the board moved on from overwrite the newer copy", async () => {
+  it("never lets a stale node overwrite a newer generation copy", async () => {
     const objects = createMemoryObjectStore();
     const stale = node(objects);
     const current = node(objects);
     await dispatchSyncCommand("open", open(1), stale.manager);
     await stale.manager.saveAllRooms();
-    // The board moves without the stale node hearing (it was unreachable).
     await dispatchSyncCommand("open", open(2), current.manager);
     current.manager.openRoom(ROOM, "wb_a")!.document.store.setMeta("written-by", "current");
     await current.manager.saveAllRooms();
 
-    // The stale node keeps writing, and saves: only under its own generation.
     stale.manager.openRoom(ROOM, "wb_a")!.document.store.setMeta("written-by", "stale");
     await stale.manager.saveAllRooms();
     expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(true);
@@ -167,38 +112,12 @@ describe("moving a board between nodes", () => {
     const singapore = node(objects);
     const amsterdam = node(objects);
     await dispatchSyncCommand("open", open(1), singapore.manager);
-    await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, singapore.manager);
+    await singapore.manager.saveAllRooms();
     await dispatchSyncCommand("open", open(2), amsterdam.manager);
 
     await amsterdam.manager.saveAllRooms();
 
     expect([...objects.objects.keys()]).toEqual([whiteboardRoomCopyKey(ROOM, 2)]);
-  });
-
-  it("hands an idle board off only while no one is connected to it", async () => {
-    const objects = createMemoryObjectStore();
-    const singapore = node(objects);
-    await dispatchSyncCommand("open", open(1), singapore.manager);
-    const handoff = { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1, ifIdle: true };
-
-    const connected = vi.spyOn(Room.prototype, "isEmpty").mockReturnValue(false);
-    await expect(dispatchSyncCommand("handoff", handoff, singapore.manager))
-      .resolves.toMatchObject({ ok: false, reason: "busy" });
-    // Refused before anything changed: the board stays open here.
-    expect(singapore.manager.openRoom(ROOM, "wb_a")).not.toBeNull();
-    expect(roomDatabaseExists(singapore.dir, ROOM)).toBe(true);
-
-    connected.mockReturnValue(true);
-    await expect(dispatchSyncCommand("handoff", handoff, singapore.manager))
-      .resolves.toEqual({ ok: true, savedGeneration: 1 });
-    connected.mockRestore();
-  });
-
-  it("answers a handoff of a board this node does not hold", async () => {
-    const { manager } = node(createMemoryObjectStore());
-
-    await expect(dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a" }, manager))
-      .resolves.toEqual({ ok: true, savedGeneration: null });
   });
 
   it("deletes a purged board's saved copies", async () => {
@@ -212,47 +131,11 @@ describe("moving a board between nodes", () => {
     expect(objects.objects.size).toBe(0);
   });
 
-  it("creates a board at its own generation after it was read here as new and then moved away", async () => {
-    // Seeding from a board nobody opened prepares it without creating it; the
-    // generation it would have been created at must not outlive the move.
-    const objects = createMemoryObjectStore();
-    const singapore = node(objects);
-    const amsterdam = node(objects);
-    await expect(singapore.manager.seed("meet-b", "wb_b", "cmd-seed-1", {
-      whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1,
-    })).resolves.toMatchObject({ ok: true });
-    await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, singapore.manager);
-    await dispatchSyncCommand("open", open(2), amsterdam.manager);
-    await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 2 }, amsterdam.manager);
-
-    await expect(dispatchSyncCommand("open", open(3), singapore.manager)).resolves.toMatchObject({ ok: true });
-
-    expect(singapore.manager.openRoom(ROOM, "wb_a")!.document.generation).toBe(3);
-    await expect(dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 3 }, singapore.manager))
-      .resolves.toEqual({ ok: true, savedGeneration: 3 });
-  });
-
-  it("leaves no handoff fence behind a purge that ran while the board was being handed off", async () => {
-    const objects = createMemoryObjectStore();
-    const { dir, manager } = node(objects);
-    await dispatchSyncCommand("open", open(1), manager);
-
-    const handoff = manager.handoff(ROOM, "wb_a", 1);
-    const purge = manager.purge(ROOM, "wb_a");
-    await Promise.all([handoff, purge]);
-
-    await expect(purge).resolves.toEqual({ ok: true, status: "purged" });
-    await expect(manager.prepare(ROOM, undefined)).resolves.toBeNull();
-    expect(roomDatabaseExists(dir, ROOM)).toBe(false);
-    expect(objects.objects.size).toBe(0);
-  });
-
   it("leaves a room it was refused to purge as it found it", async () => {
     const objects = createMemoryObjectStore();
     const first = node(objects);
     await dispatchSyncCommand("open", open(1), first.manager);
     await first.manager.closeAll();
-    // A restarted process: the database is on disk, and no room is open.
     const manager = new RoomManager(first.dir, { objects, authority: fakeAuthority() });
     managers.push(manager);
 
@@ -266,7 +149,7 @@ describe("moving a board between nodes", () => {
     const singapore = node(objects);
     const amsterdam = node(objects);
     await dispatchSyncCommand("open", open(1), amsterdam.manager);
-    await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, amsterdam.manager);
+    await amsterdam.manager.saveAllRooms();
 
     const preparing = singapore.manager.prepare(ROOM, 2);
     await expect(singapore.manager.seed(ROOM, "wb_a", "cmd-seed-2", {
@@ -280,7 +163,7 @@ describe("moving a board between nodes", () => {
     const inner = createMemoryObjectStore();
     const amsterdam = node(inner);
     await dispatchSyncCommand("open", open(1), amsterdam.manager);
-    await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, amsterdam.manager);
+    await amsterdam.manager.saveAllRooms();
 
     let getCalls = 0;
     let releaseGet = () => {};
@@ -318,11 +201,9 @@ describe("moving a board between nodes", () => {
     const { manager } = node(objects);
     await dispatchSyncCommand("open", open(2), manager);
 
-    // Concurrent prepare() + openRoomForSocket()/withRoom() on a hot resident board all succeed.
     const results = await Promise.all(
       Array.from({ length: 5 }, async (_, index) => {
         const preparing = manager.prepare(ROOM, 2);
-        // Fast path never fences the resident room while resolving.
         expect(manager.getRoomIfExists(ROOM)).not.toBeNull();
         expect(await preparing).toBeNull();
         if (index % 2 === 0) {
@@ -333,7 +214,6 @@ describe("moving a board between nodes", () => {
     );
     expect(results).toEqual([2, 2, 2, 2, 2]);
 
-    // A stale-generation prepare() returns conflict without fencing the live room.
     const stale = manager.prepare(ROOM, 1);
     expect(manager.getRoomIfExists(ROOM)).not.toBeNull();
     await expect(stale).resolves.toMatchObject({ ok: false, reason: "conflict" });

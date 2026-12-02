@@ -222,7 +222,7 @@ export class MeetingRoomHost {
     const seen = await this.peek((state) => (state === null ? null : { open: isOpen(state), nodeId: state.meta.nodeId }));
     if (seen && !seen.open) return null;
     const from = seen ? seen.nodeId : (await this.snapshot()).nodeId;
-    const node = await choosePlacement(this.db, this.env, from, join.unreachableMediaUrl, join.nodeLatencies);
+    const node = await choosePlacement(this.db, this.env, from, join.nodeLatencies);
     return node.id === from ? null : { nodeId: node.id, from };
   }
 

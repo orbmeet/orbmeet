@@ -26,7 +26,6 @@ export interface JoinRequest {
   clientAttemptId: string;
   displayName: string;
   captionLanguage: string;
-  unreachableMediaUrl: string | null;
   /**
    * Each node's latency from the Cloudflare data centre the joiner came in
    * through: a Meeting placed by their join goes to a node fast for them.

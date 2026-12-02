@@ -452,16 +452,17 @@ describe("WhiteboardSyncApp sync sockets", () => {
 
     // HTTP stays up while closeAll flushes dirty SQLite and answers structured JSON
     // syncCommandFailure("unavailable"), so the Worker does not treat drain as unreachable.
-    const handoff = await fetchRequired(
+    const openDuringShutdown = await fetchRequired(
       app,
-      await signedCommand("/commands/handoff", {
+      await signedCommand("/commands/open", {
         whiteboardRoomId: ROOM,
         whiteboardId: "wb_app",
+        commandId: "cmd_shutdown_1",
         generation: 1,
       }),
     );
-    expect(handoff.status).toBe(503);
-    const body = await handoff.json();
+    expect(openDuringShutdown.status).toBe(503);
+    const body = await openDuringShutdown.json();
     expect(parseSyncCommandResult(body)).toEqual({
       ok: false,
       reason: "unavailable",

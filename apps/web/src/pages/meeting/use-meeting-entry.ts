@@ -20,7 +20,6 @@ import {
   type MeetingEntryLink,
   type MeetingEntrySnapshot,
 } from "@/modules/meetings/client/entry/meeting-entry-session";
-import { settledNodeLatencies } from "@/modules/meetings/client/entry/node-latency";
 import { releaseMeetingAccess } from "@/modules/meetings/server/runtime/live.functions";
 import { loadStoredMeetingDisplayName } from "@/modules/meetings/client/display-name-storage";
 import {
@@ -34,12 +33,6 @@ import {
   loadReconnectAdmissionId,
   persistReconnectAdmissionId,
 } from "@/modules/meetings/client/reconnect-storage";
-
-/**
- * How long a join waits for the pre-join screen's node measurement to finish.
- * It is usually done already; past this, the Worker measures instead.
- */
-const JOIN_LATENCY_WAIT_MS = 1_500;
 
 /**
  * Why this browser cannot join, or null when it can.
@@ -63,10 +56,7 @@ function createSession(
   authenticatedUserName: { readonly current: string | undefined },
 ): MeetingEntrySession {
   return new MeetingEntrySession({
-    joinMeeting: async (request) => {
-      const nodeLatencies = await settledNodeLatencies(JOIN_LATENCY_WAIT_MS);
-      return joinMeeting({ data: { code, ...request, ...(nodeLatencies && { nodeLatencies }) } });
-    },
+    joinMeeting: (request) => joinMeeting({ data: { code, ...request } }),
     releaseAccess: (access) => releaseMeetingAccess({ data: access }),
     admissionIds: {
       load: () => loadReconnectAdmissionId(code),

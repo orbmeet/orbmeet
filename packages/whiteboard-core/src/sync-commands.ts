@@ -133,18 +133,6 @@ export interface SyncCommands {
     };
     result: { assetKeys: string[] };
   };
-  /**
-   * The board is moving to another node: close every socket as
-   * NOT_AUTHENTICATED (each client asks the Worker again and is sent to the
-   * new node), save the room to R2 and delete this node's copy. Answers which
-   * generation it saved, or null when this node held no copy. With
-   * `ifIdle`, refused as `busy` while anyone is connected: the board moves
-   * toward whoever opens it only when no one is using it where it is.
-   */
-  handoff: {
-    request: RoomTarget & { whiteboardId: string; ifIdle?: boolean };
-    result: { savedGeneration: number | null };
-  };
   /** Close the board's room and delete its database and saved copies: the board is gone. */
   purge: {
     request: RoomTarget & { whiteboardId: string };
@@ -333,7 +321,6 @@ export const SYNC_COMMAND_REQUESTS = {
       "Invalid seed source",
     ),
   }),
-  handoff: v.object({ ...roomTarget, whiteboardId, ifIdle: v.optional(v.boolean()) }),
   purge: v.object({ ...roomTarget, whiteboardId }),
   refreshAuthority: v.object({ ...roomTarget, principalKey: v.optional(principalKey) }),
   copySnapshot: v.object({ sourceKey: objectKey, destinationKey: objectKey }),
@@ -433,7 +420,6 @@ const COMMAND_NAMES: Record<SyncCommandName, true> = {
   reopen: true,
   restore: true,
   seed: true,
-  handoff: true,
   purge: true,
   copySnapshot: true,
   readSnapshot: true,

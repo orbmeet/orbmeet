@@ -59,7 +59,6 @@ describe("parseSyncCommandRequest", () => {
     reopen: document,
     restore: { ...document, sourceKey: "a.json", restorePointKey: "b.json" },
     seed: { ...document, source: { whiteboardRoomId: "meet-room_2", whiteboardId: "wb_2" } },
-    handoff: { ...room, whiteboardId: "wb_1", ifIdle: true },
     purge: { ...room, whiteboardId: "wb_1" },
     refreshAuthority: { ...room, principalKey: "user:user_1" },
     copySnapshot: { sourceKey: "a.json", destinationKey: "b.json" },
@@ -82,7 +81,7 @@ describe("parseSyncCommandRequest", () => {
       .toMatchObject({ ok: false, reason: "invalid", message: expect.stringContaining("whiteboardRoomId") });
     expect(parseSyncCommandRequest("capture", { ...document, toKey: "" }))
       .toMatchObject({ ok: false, reason: "invalid" });
-    expect(parseSyncCommandRequest("handoff", { ...room, whiteboardId: "../wb" }))
+    expect(parseSyncCommandRequest("purge", { ...room, whiteboardId: "../wb" }))
       .toMatchObject({ ok: false, reason: "invalid" });
     expect(parseSyncCommandRequest("open", { ...document, generation: -1 }))
       .toMatchObject({ ok: false, reason: "invalid" });

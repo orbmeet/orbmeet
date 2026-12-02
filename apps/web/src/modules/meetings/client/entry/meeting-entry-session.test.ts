@@ -586,13 +586,13 @@ describe("the lobby", () => {
 // ── Recovery ─────────────────────────────────────────────────────────────────
 
 describe("recovery after losing an established connection", () => {
-  it("rejoins naming the node it lost", async () => {
+  it("rejoins immediately after losing a connection", async () => {
     const h = createHarness();
     const link = await joinAndConnect(h);
     h.session.linkDisconnected(link.id, undefined);
     expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.requests[0].request.unreachableMediaUrl).toBe("wss://node-a.test");
+    expect(h.requests).toHaveLength(1);
   });
 
   it("names the connection it lost, and stops when the participant moved to another device", async () => {
@@ -650,7 +650,6 @@ describe("recovery after losing an established connection", () => {
     expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.requests).toHaveLength(1);
-    expect(h.requests[0].request.unreachableMediaUrl).toBeUndefined();
   });
 
   it("does not rejoin a meeting the participant is leaving", async () => {
@@ -663,7 +662,7 @@ describe("recovery after losing an established connection", () => {
     expect(h.snapshot().phase).toBe("leaving");
   });
 
-  it("carries on recovering once the page is shown again, still naming the node it lost", async () => {
+  it("carries on recovering once the page is shown again", async () => {
     const h = createHarness();
     const link = await joinAndConnect(h);
     h.session.linkDisconnected(link.id, undefined);
@@ -671,7 +670,6 @@ describe("recovery after losing an established connection", () => {
     h.session.activate();
     await vi.advanceTimersByTimeAsync(0);
     expect(h.requests).toHaveLength(1);
-    expect(h.requests[0].request.unreachableMediaUrl).toBe("wss://node-a.test");
     await h.answer(joined());
     expect(h.snapshot().phase).toBe("connecting");
   });
@@ -912,7 +910,6 @@ describe("removal by the server", () => {
     h.session.linkDisconnected(link.id, DisconnectReason.PARTICIPANT_REMOVED);
     expect(h.snapshot().phase).toBe("recovering");
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.requests[0].request.unreachableMediaUrl).toBeUndefined();
     await h.answer(blocked("PLAN_LIMIT_REACHED", false));
     expect(h.snapshot()).toMatchObject({ phase: "failed", failure: { code: "PLAN_LIMIT_REACHED" } });
   });
@@ -1086,7 +1083,6 @@ describe("pageShown and bfcache recovery (N2-5, N2-6/C5)", () => {
     expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.requests).toHaveLength(1);
-    expect(h.requests[0].request.unreachableMediaUrl).toBeUndefined();
     expect(h.requests[0].request.replacesConnectionId).toBe("conn-1");
 
     await h.answer(joined(access({ connectionId: "conn-2" })));
@@ -1106,6 +1102,5 @@ describe("pageShown and bfcache recovery (N2-5, N2-6/C5)", () => {
     expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.requests).toHaveLength(1);
-    expect(h.requests[0].request.unreachableMediaUrl).toBeUndefined();
   });
 });

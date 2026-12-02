@@ -157,7 +157,7 @@ async function join(
     kind: "join",
     join: {
       subject, admissionId: null, clientAttemptId, displayName: subject.userId,
-      captionLanguage: "en-US", unreachableMediaUrl: null, nodeLatencies: {}, replacesAttemptId: null, newGuestSecretHash: null, guestNetworkKey: null,
+      captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null, newGuestSecretHash: null, guestNetworkKey: null,
     },
   });
   if (reply.kind !== "admitted") throw new Error(reply.kind);
@@ -406,7 +406,7 @@ describe("MeetingRoomHost", () => {
       deadline: Date.now() - 1,
       join: {
         subject: hostSubject, admissionId: null, clientAttemptId: "late", displayName: "host",
-        captionLanguage: "en-US", unreachableMediaUrl: null, nodeLatencies: {}, replacesAttemptId: null,
+        captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null,
         newGuestSecretHash: null, guestNetworkKey: null,
       },
     })).rejects.toMatchObject({ code: "MEETING_BUSY", statusCode: 503 });
@@ -424,7 +424,7 @@ describe("MeetingRoomHost", () => {
       kind: "join",
       join: {
         subject: ada, admissionId: null, clientAttemptId: "moving", displayName: "ada",
-        captionLanguage: "en-US", unreachableMediaUrl: TEST_MEDIA_NODE.url, nodeLatencies: {}, replacesAttemptId: null,
+        captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null,
         newGuestSecretHash: null, guestNetworkKey: null,
       },
     });

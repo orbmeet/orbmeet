@@ -30,7 +30,6 @@ import { PreJoinDeviceForm, PreJoinDeviceNotice } from "@/modules/meetings/clien
 import { useRotationRepaintRef } from "@/modules/meetings/client/components/meeting-video-track";
 import { videoTrack } from "@/modules/meetings/client/meeting-styles";
 import type { MeetingWaitingReason } from "@/modules/meetings/client/entry/join-outcome";
-import { useNodeLatencyPrefetch } from "@/modules/meetings/client/entry/use-node-latency-prefetch";
 import type { PreJoinSubmission } from "@/modules/meetings/client/types";
 import { resolvePreJoinMediaEnabled, selectedDeviceLabel } from "@/modules/meetings/client/device-selection";
 import {
@@ -530,7 +529,7 @@ export function PreJoinScreen({
   onWaitingSettingsChange,
 }: PreJoinScreenProps) {
   const devices = usePreJoinDevices();
-  useNodeLatencyPrefetch();
+  // Measure media devices before join.
   // Read out before use: a value handed to a JSX `ref` makes React Compiler
   // treat the object it came from as a ref, which would bail out this screen.
   const { previewVideo, bgPicker } = devices;

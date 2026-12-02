@@ -1002,22 +1002,18 @@ describe("manager lookup fencing", () => {
     };
     const manager = new RoomManager(makeDataDir(), { objects, authority: fakeAuthority() });
     manager.withRoom(whiteboardRoomId, BOARD, () => null);
-    // A move off this node: its save is mid-upload when the process stops.
-    const handoff = manager.handoff(whiteboardRoomId, BOARD, undefined);
+    const saving = manager.saveAllRooms();
     await vi.waitFor(() => expect(uploading).toBe(true));
 
     let closed = false;
     const closing = manager.closeAll().then(() => { closed = true; });
-    const settledHandoff = handoff.then(() => "saved", () => "refused");
     await vi.advanceTimersByTimeAsync(1_000);
     expect(closed).toBe(false);
 
     releaseUpload();
     for (let tick = 0; tick < 100 && !closed; tick++) await vi.advanceTimersByTimeAsync(100);
-    await closing;
+    await Promise.all([closing, saving]);
     expect(closed).toBe(true);
-    // Stopping came first: the handoff's save landed, and the rest of it was refused.
-    expect(await settledHandoff).toBe("refused");
   });
 
   it("stops room background work immediately when writer ownership is lost", async () => {

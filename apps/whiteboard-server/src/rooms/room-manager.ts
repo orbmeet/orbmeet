@@ -70,39 +70,20 @@ export class RoomManager {
   private static readonly SAVE_CONCURRENCY = 2;
   /** Higher save concurrency once live traffic has stopped, so shutdown drains well within the 110s budget. */
   private static readonly SHUTDOWN_SAVE_CONCURRENCY = 8;
-  /**
-   * How long a handoff refuses its generation locally before D1's own move
-   * takes over: long enough to outlast the Worker's single D1 UPDATE and any
-   * request already in flight, short enough that an uncommitted move (lost
-   * reply or Worker crash) recovers in seconds instead of a 2-minute blackout.
-   */
-  private static readonly HANDOFF_FENCE_MS = 5_000;
   private readonly rooms = new Map<WhiteboardRoomId, Room>();
   /** Boards being deleted: their rooms take no new work and are never reopened. */
   private readonly purges = new Map<WhiteboardRoomId, Promise<SyncCommandResult<"purge">>>();
-  /** Boards moving to another node: like purges, their rooms take no new work. */
-  private readonly handoffs = new Map<WhiteboardRoomId, Promise<SyncCommandResult<"handoff">>>();
   /** Rooms being brought to a newer generation; they open once it lands. */
   private readonly preparing = new Map<
     WhiteboardRoomId,
     { generation: number; promise: Promise<SyncCommandFailure | null> }
   >();
   /**
-   * Boards this node just handed off: the generation it handed each off at,
-   * and until when that refuses requests. The Worker records a move in D1
-   * only after the handoff answers, so in between a request at the handed-off
-   * generation still looks current to it, and must not reopen the board here
-   * from the copy just saved. Once D1 has the move, D1 refuses those requests
-   * itself; and if the Worker never records it, the board is still here at
-   * that generation, so the fence only has to outlast that one write.
-   */
-  private readonly handedOff = new Map<WhiteboardRoomId, { generation: number; until: number }>();
-  /**
    * The generation a board this node has no database for yet is created at:
    * what the last `prepare` found when the board was nowhere, here or in R2.
    * It describes that absence only, so whatever decides the board's state
-   * otherwise (a later prepare, a handoff, a purge) forgets it, and it is
-   * applied only to a database created new.
+   * otherwise (a later prepare, a purge) forgets it, and it is applied only
+   * to a database created new.
    */
   private readonly newBoardGenerations = new Map<WhiteboardRoomId, number>();
   /** Each room's save in flight. A room is saved by at most one at a time. */
@@ -189,10 +170,9 @@ export class RoomManager {
     return room && this.hostsBoard(room, whiteboardRoomId, whiteboardId) ? room : null;
   }
 
-  /** Purged, moving away, or still loading a newer copy: the room must not open now. */
+  /** Purged or still loading a newer copy: the room must not open now. */
   private isFenced(whiteboardRoomId: WhiteboardRoomId): boolean {
     return this.purges.has(whiteboardRoomId)
-      || this.handoffs.has(whiteboardRoomId)
       || this.preparing.has(whiteboardRoomId);
   }
 
@@ -200,21 +180,13 @@ export class RoomManager {
    * Bring the room to `generation` before a request for it is served: load
    * the newest saved copy when this node's copy is older (or absent), and
    * refuse with `conflict` when it is newer, since the request was made for
-   * a generation the board has moved on from. Null when the request may go
-   * ahead; with no generation, it may unless this node handed the board off.
+   * a generation the board has moved on from.
    */
   async prepare(whiteboardRoomId: WhiteboardRoomId, generation: number | undefined): Promise<SyncCommandFailure | null> {
-    if (generation === undefined) {
-      return this.handedOffAt(whiteboardRoomId) === null
-        ? null
-        : syncCommandFailure("conflict", "This whiteboard has moved to another node");
-    }
+    if (generation === undefined) return null;
     this.assertAcceptingWork();
     for (;;) {
       if (this.purges.has(whiteboardRoomId)) return syncCommandFailure("not_found", "This whiteboard is being deleted");
-      if (this.handoffs.has(whiteboardRoomId)) {
-        return syncCommandFailure("conflict", "This whiteboard is moving to another node");
-      }
       const running = this.preparing.get(whiteboardRoomId);
       if (running) {
         if (running.generation === generation) return running.promise;
@@ -222,17 +194,10 @@ export class RoomManager {
         this.assertAcceptingWork();
         continue;
       }
-      const handedOff = this.handedOffAt(whiteboardRoomId);
-      if (handedOff !== null && generation <= handedOff) {
-        return syncCommandFailure("conflict", "This whiteboard has moved to another node");
-      }
       const resident = this.rooms.get(whiteboardRoomId);
       if (resident) {
         const held = resident.document.generation;
-        if (held === generation) {
-          if (handedOff !== null) this.handedOff.delete(whiteboardRoomId);
-          return null;
-        }
+        if (held === generation) return null;
         if (held > generation) {
           return syncCommandFailure("conflict", "This whiteboard has moved to another node");
         }
@@ -255,12 +220,6 @@ export class RoomManager {
 
   private async prepareNow(whiteboardRoomId: WhiteboardRoomId, generation: number): Promise<SyncCommandFailure | null> {
     const moved = () => syncCommandFailure("conflict", "This whiteboard has moved to another node");
-    const handedOff = this.handedOffAt(whiteboardRoomId);
-    if (handedOff !== null) {
-      if (generation <= handedOff) return moved();
-      // The board came back to this node at a newer generation.
-      this.handedOff.delete(whiteboardRoomId);
-    }
     const resident = this.rooms.get(whiteboardRoomId);
     if (resident) {
       const held = resident.document.generation;
@@ -294,28 +253,12 @@ export class RoomManager {
     return null;
   }
 
-  private fenceHandedOff(whiteboardRoomId: WhiteboardRoomId, generation: number): void {
-    this.handedOff.set(whiteboardRoomId, { generation, until: Date.now() + RoomManager.HANDOFF_FENCE_MS });
-  }
-
-  /** The generation this node just handed the board off at, while that still refuses requests. */
-  private handedOffAt(whiteboardRoomId: WhiteboardRoomId): number | null {
-    const fence = this.handedOff.get(whiteboardRoomId);
-    if (!fence) return null;
-    if (Date.now() < fence.until) return fence.generation;
-    this.handedOff.delete(whiteboardRoomId);
-    return null;
-  }
-
   /** Close a resident room once its running commands finish, sending its clients away with `reason`. */
   private async closeResidentRoom(room: Room, reason: CloseReason): Promise<void> {
     room.connections.stopAcceptingOperations();
     await room.connections.waitForOperations();
     room.connections.revokeAll(reason);
     room.close();
-    // Track before dropping from `this.rooms` so an interrupted handoff or
-    // failed R2 upload never strands a dirty database outside `runSaveRound`
-    // and `closeAll`.
     if (!this.purges.has(room.whiteboardRoomId) && roomDatabaseExists(this.dataDir, room.whiteboardRoomId)) {
       this.pendingSaveRooms.add(room.whiteboardRoomId);
     }
@@ -323,74 +266,13 @@ export class RoomManager {
   }
 
   /**
-   * The board is moving to another node: send its clients to the Worker
-   * (which names the new node), save the room to R2, and delete this node's
-   * copy. Refused with `conflict` when this node holds a newer generation
-   * than the move was decided from, and with `ifIdle` refused with `busy`
-   * while anyone is connected. Idempotent; a handoff already running is
-   * joined.
-   */
-  handoff(
-    whiteboardRoomId: WhiteboardRoomId,
-    whiteboardId: string,
-    generation: number | undefined,
-    { ifIdle = false }: { ifIdle?: boolean } = {},
-  ): Promise<SyncCommandResult<"handoff">> {
-    this.assertAcceptingWork();
-    const running = this.handoffs.get(whiteboardRoomId);
-    if (running) return running;
-    if (this.purges.has(whiteboardRoomId)) return Promise.resolve({ ok: true, savedGeneration: null });
-    // Decided before the handoff fences the room, so a refusal leaves it as it was.
-    if (ifIdle && this.rooms.get(whiteboardRoomId)?.isEmpty() === false) {
-      return Promise.resolve(syncCommandFailure("busy", "Someone is using this whiteboard here"));
-    }
-    const handoff = (async (): Promise<SyncCommandResult<"handoff">> => {
-      await this.preparing.get(whiteboardRoomId)?.promise;
-      // Whatever this node was told about the board as new goes with it.
-      this.newBoardGenerations.delete(whiteboardRoomId);
-      const room = this.rooms.get(whiteboardRoomId);
-      if (room && room.document.whiteboardId !== null && room.document.whiteboardId !== whiteboardId) {
-        return syncCommandFailure("conflict", "This room hosts a different whiteboard");
-      }
-      const held = room?.document.generation ?? roomGenerationOnDisk(this.dataDir, whiteboardRoomId);
-      if (held === null) {
-        forgetRoomCopy(this.dataDir, whiteboardRoomId);
-        if (generation !== undefined) this.fenceHandedOff(whiteboardRoomId, generation);
-        return { ok: true, savedGeneration: null };
-      }
-      if (generation !== undefined && held > generation) {
-        return syncCommandFailure("conflict", "This node holds a newer generation of the whiteboard");
-      }
-      if (room) await this.closeResidentRoom(room, TLSyncErrorCloseEventReason.NOT_AUTHENTICATED);
-      this.assertAcceptingWork();
-      let savedGeneration: number | null;
-      try {
-        savedGeneration = await this.saveRoom(whiteboardRoomId, { fresh: true });
-      } catch (error) {
-        // The copy stays here, and the board with it: the Worker moves it
-        // only once a handoff succeeds.
-        logError(`[RoomManager] ${whiteboardRoomId}: could not save before handing off`, error);
-        return syncCommandFailure("unavailable", "Whiteboard state could not be saved");
-      }
-      this.assertAcceptingWork();
-      this.pendingSaveRooms.delete(whiteboardRoomId);
-      removeRoomFiles(this.dataDir, whiteboardRoomId);
-      forgetRoomCopy(this.dataDir, whiteboardRoomId);
-      this.fenceHandedOff(whiteboardRoomId, generation ?? held);
-      return { ok: true, savedGeneration };
-    })().finally(() => this.handoffs.delete(whiteboardRoomId));
-    this.handoffs.set(whiteboardRoomId, handoff);
-    return handoff;
-  }
-
-  /**
    * Save the room's database to R2 if it changed since its last copy.
    *
    * A room is saved by one save at a time. With `fresh: false` (the periodic
    * round) a save already running is the answer: it began moments ago, and
-   * what changed since is the next round's. With `fresh: true` (a handoff, a
-   * shutdown) the save starts after any running one, so it holds everything
-   * written before it was asked for.
+   * what changed since is the next round's. With `fresh: true` (a shutdown)
+   * the save starts after any running one, so it holds everything written
+   * before it was asked for.
    */
   private saveRoom(whiteboardRoomId: WhiteboardRoomId, { fresh }: { fresh: boolean }): Promise<number | null> {
     const running = this.saves.get(whiteboardRoomId);
@@ -592,7 +474,6 @@ export class RoomManager {
   private async purgeNow(whiteboardRoomId: WhiteboardRoomId, whiteboardId: string): Promise<SyncCommandResult<"purge">> {
     await Promise.allSettled([
       this.preparing.get(whiteboardRoomId)?.promise,
-      this.handoffs.get(whiteboardRoomId),
       this.saves.get(whiteboardRoomId),
     ]);
     this.assertAcceptingWork();
@@ -621,7 +502,6 @@ export class RoomManager {
     removeRoomFiles(this.dataDir, whiteboardRoomId);
     forgetRoomCopy(this.dataDir, whiteboardRoomId);
     this.newBoardGenerations.delete(whiteboardRoomId);
-    this.handedOff.delete(whiteboardRoomId);
     await deleteRoomCopies(this.options.objects, whiteboardRoomId);
     return { ok: true, status: "purged" };
   }
@@ -784,7 +664,6 @@ export class RoomManager {
     // done, so the next process never shares the directory with this one.
     await Promise.allSettled([
       ...this.saves.values(),
-      ...this.handoffs.values(),
       ...this.purges.values(),
       ...Array.from(this.preparing.values(), (entry) => entry.promise),
     ]);

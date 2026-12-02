@@ -89,7 +89,7 @@ async function openRoom() {
     kind: "join",
     join: {
       subject: hostSubject, admissionId: null, clientAttemptId: "c1", displayName: "host",
-      captionLanguage: "en-US", unreachableMediaUrl: null, nodeLatencies: {}, replacesAttemptId: null, newGuestSecretHash: null, guestNetworkKey: null,
+      captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null, newGuestSecretHash: null, guestNetworkKey: null,
     },
   });
   if (reply.kind !== "admitted") throw new Error(reply.kind);

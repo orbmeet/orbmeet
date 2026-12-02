@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   mediaNodeHosts,
   mediaNodeKey,
-  mediaNodeProbes,
   mediaNodes,
   nodeHosts,
   whiteboardCallbackKeyring,
@@ -79,16 +78,5 @@ describe("node views", () => {
       sg1: { media: { url: "wss://sg1.example.com", capacity: 1, keys: { "sg1-key": "s" } } },
     }))).toEqual(["localhost:7880", "sg1.example.com"]);
     expect(mediaNodeHosts(env("{"))).toEqual([]);
-  });
-
-  it("points a browser's latency probe at each media node's signalling origin", () => {
-    expect(mediaNodeProbes(env({
-      dev: { media: { url: "ws://localhost:7880", capacity: 1, keys: { devkey: "secret" } } },
-      sg1: { region: "sin", media: { url: "wss://sg1.example.com", capacity: 1, keys: { "sg1-key": "s" } } },
-    }))).toEqual([
-      { id: "dev", url: "http://localhost:7880/" },
-      { id: "sg1", url: "https://sg1.example.com/" },
-    ]);
-    expect(mediaNodeProbes(env("{"))).toEqual([]);
   });
 });

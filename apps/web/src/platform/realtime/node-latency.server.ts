@@ -2,18 +2,12 @@ import "@tanstack/react-start/server-only";
 import { getRequest } from "@tanstack/react-start/server";
 import type { NodeLatencies } from "@orbmeet/nodes";
 import { logWarn } from "@/lib/logger";
-import { mediaNodes, nodeHosts } from "./nodes";
+import { nodeHosts } from "./nodes";
 
 /**
- * How far each node is from the person a request is for, in milliseconds,
- * when their browser did not say (see `browserNodeLatencies`).
- *
- * Cloudflare's anycast routing brings everyone to the data centre their
- * network reaches best, a few milliseconds away, and this Worker runs there.
- * The nodes are not on Cloudflare: from here, each is reached over the public
- * internet, so the time to open a connection to it from this data centre is,
- * near enough, the time from the person to it. That ranks nodes by the
- * network as it is, which no map can.
+ * How far each node is from the Cloudflare data centre serving the request,
+ * measured via TCP connect and cached per colo. With a single node configured,
+ * returns `{}` immediately without opening any sockets.
  */
 
 /** Long enough that few requests measure; short enough that a moved or new node is seen soon. */
@@ -70,6 +64,7 @@ export async function measureNodeLatencies(
   } catch {
     return {};
   }
+  if (hosts.size <= 1) return {};
   // A changed node list is a new key, so a replaced node is measured at once.
   const nodes = [...hosts].map(([id, host]) => `${id}=${host}`).sort().join(",");
   const key = new Request(`https://node-latency.internal/${encodeURIComponent(colo)}?${encodeURIComponent(nodes)}`);
@@ -84,27 +79,6 @@ export async function measureNodeLatencies(
     headers: { "Cache-Control": `max-age=${CACHE_SECONDS}` },
   })).catch(() => {});
   return latencies;
-}
-
-/**
- * The latencies a browser measured to the media nodes, kept only for nodes
- * NODES lists; null when none remain. A browser could claim anything here, but
- * the claim only steers where its own meeting starts, among healthy nodes with
- * room.
- */
-export function browserNodeLatencies(
-  env: Pick<Env, "NODES">,
-  reported: NodeLatencies | undefined,
-): NodeLatencies | null {
-  if (!reported) return null;
-  let known: ReadonlyMap<string, unknown>;
-  try {
-    known = mediaNodes(env);
-  } catch {
-    return null;
-  }
-  const kept = Object.entries(reported).filter(([id]) => known.has(id));
-  return kept.length > 0 ? Object.fromEntries(kept) : null;
 }
 
 /** `measureNodeLatencies` from the data centre serving the current request; none outside one. */

@@ -29,7 +29,6 @@ const COMMAND_TIMEOUT_MS: Record<SyncCommandName, number> = {
   reopen: LONG_TIMEOUT_MS,
   restore: LONG_TIMEOUT_MS,
   seed: LONG_TIMEOUT_MS,
-  handoff: LONG_TIMEOUT_MS,
   purge: LONG_TIMEOUT_MS,
   copySnapshot: LONG_TIMEOUT_MS,
   readSnapshot: LONG_TIMEOUT_MS,
@@ -42,21 +41,6 @@ const COMMAND_TIMEOUT_MS: Record<SyncCommandName, number> = {
   navigationControllerSet: SHORT_TIMEOUT_MS,
   navigationControllerRelease: SHORT_TIMEOUT_MS,
 };
-
-/**
- * A command that never reached the node, or that its sync server could not
- * take: not something the node decided. A command that reached the node but
- * ran out of time is not one: the node may still be carrying it out (a
- * handoff mid-save), so nothing may be decided as if it never arrived.
- */
-export function isUnreachable(result: SyncCommandResult<SyncCommandName>): boolean {
-  return !result.ok && result.details?.unreachable === true;
-}
-
-/** Whether the command timed out after being sent (the node may already have completed it). */
-export function isTimedOut(result: SyncCommandResult<SyncCommandName>): boolean {
-  return !result.ok && result.details?.timedOut === true;
-}
 
 function unreachable(): SyncCommandFailure {
   return syncCommandFailure("unavailable", "Whiteboard service unavailable", { unreachable: true });

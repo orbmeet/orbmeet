@@ -7,7 +7,6 @@ import { seedPersonalSpace } from "@/test/fixtures";
 const mocks = vi.hoisted(() => ({
   callCoordinator: vi.fn(),
   currentNodeLatencies: vi.fn(async () => ({})),
-  browserNodeLatencies: vi.fn(() => null),
 }));
 
 vi.mock("../runtime/client.server", async (original) => {
@@ -20,7 +19,6 @@ vi.mock("../runtime/client.server", async (original) => {
 
 vi.mock("@/platform/realtime/node-latency.server", () => ({
   currentNodeLatencies: mocks.currentNodeLatencies,
-  browserNodeLatencies: mocks.browserNodeLatencies,
 }));
 
 const { joinMeetingImpl } = await import("./join.server");

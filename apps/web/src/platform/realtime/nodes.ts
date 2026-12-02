@@ -113,29 +113,6 @@ export function whiteboardCallbackNodeId(env: Pick<Env, "NODES">, keyId: string)
   return views(env).config.whiteboardCallbackNodes.get(keyId)?.id ?? null;
 }
 
-/** Where a browser measures its latency to a media node: what answers at the root of its signalling origin. */
-export interface MediaNodeProbe {
-  id: string;
-  url: string;
-}
-
-/**
- * Each media node's probe URL: LiveKit answers `GET /` itself, on the origin
- * the meet-route CSP already admits. Empty when the configuration is unusable,
- * and the Worker then measures from its data centre instead.
- */
-export function mediaNodeProbes(env: Pick<Env, "NODES">): MediaNodeProbe[] {
-  try {
-    return [...mediaNodes(env).values()].map((node) => {
-      const url = new URL(node.url);
-      url.protocol = url.protocol === "wss:" ? "https:" : "http:";
-      return { id: node.id, url: url.origin + "/" };
-    });
-  } catch {
-    return [];
-  }
-}
-
 /**
  * Hosts of every media node, for the meet-route CSP. Empty when the
  * configuration is unusable: the pages still render, and joining reports the

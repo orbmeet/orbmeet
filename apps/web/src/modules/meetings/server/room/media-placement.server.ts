@@ -1,8 +1,8 @@
 import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
-import { meetingConnections, meetings } from "@orbmeet/db/schema";
+import { meetings } from "@orbmeet/db/schema";
 import { placeNode, type NodeLatencies } from "@orbmeet/nodes";
-import { and, count, countDistinct, eq, inArray, isNotNull, ne } from "drizzle-orm";
+import { and, inArray, isNotNull } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { logError, logWarn } from "@/lib/logger";
 import { boundedStatements } from "@/platform/database/db-batching";
@@ -16,51 +16,19 @@ import {
   recordNodeProbe,
   type NodeHealthRow,
 } from "@/platform/realtime/node-health.server";
-import { connectionIsPresent } from "../connection/state";
 import { isLiveKitMissingError } from "../media/livekit-removal";
 import { meetingIdFromLiveKitRoom } from "@/modules/meetings/contract/livekit-room";
 
-/**
- * The node a new or displaced Meeting should go to, of those whose LiveKit
- * answered its latest probe: see @orbmeet/nodes' `placeNode`. Load is open
- * Meetings plus live participants, against each node's capacity, so a full
- * region's next Meeting goes to the next-nearest region.
- */
 function chooseMediaNode(
   nodes: readonly MediaNode[],
   health: ReadonlyMap<string, NodeHealthRow>,
-  load: ReadonlyMap<string, number>,
   latencies: NodeLatencies,
 ): MediaNode | null {
   return placeNode(nodes.filter((node) => isServiceHealthy(health.get(node.id))), {
     latency: (node) => latencies[node.id],
-    load: (node) => load.get(node.id) ?? 0,
-    capacity: (node) => node.capacity,
   });
 }
 
-/** Open Meetings plus live participants per node. */
-async function readMediaNodeLoad(db: Database): Promise<ReadonlyMap<string, number>> {
-  const rows = await db
-    .select({
-      nodeId: meetings.mediaNodeId,
-      meetings: countDistinct(meetings.id),
-      participants: count(meetingConnections.id),
-    })
-    .from(meetings)
-    .leftJoin(
-      meetingConnections,
-      and(
-        eq(meetingConnections.meetingId, meetings.id),
-        connectionIsPresent(),
-      ),
-    )
-    .where(and(eq(meetings.status, "open"), isNotNull(meetings.mediaNodeId)))
-    .groupBy(meetings.mediaNodeId);
-  return new Map(rows.map((row) => [row.nodeId!, row.meetings + row.participants]));
-}
-
-/** Probe nodes now, record the outcomes, and return the health they leave. */
 async function probeNow(
   db: Database,
   nodes: readonly MediaNode[],
@@ -74,152 +42,38 @@ async function probeNow(
 }
 
 /**
- * The node an open Meeting should use, given the node it is on now (if any),
- * the signalling URL a rejoining client just failed to reach (if any), and
- * where the joiner is (if known), which places a Meeting that needs a node.
+ * The node a Meeting uses (pinned-while-up).
  *
- * A Meeting stays on its node unless the node is down (its probes failed
- * repeatedly) or has left NODES. A client that cannot reach the node
- * says so when it rejoins, and the node is probed on the spot; if the probe
- * fails too, the Meeting moves with that rejoin rather than waiting for the
- * minutely probe. Only probe outcomes are written here: moving the Meeting is
- * its coordinator's decision, recorded in its own state.
+ * A Meeting stays pinned to its node while that node is configured and not
+ * marked down by health probes. Only when a Meeting has no node yet, its node
+ * was removed from NODES, or health probes marked it down do we choose another
+ * healthy node.
  */
 export async function choosePlacement(
   db: Database,
   env: Pick<Env, "NODES">,
   currentNodeId: string | null,
-  unreachableMediaUrl: string | null,
   latencies: NodeLatencies,
   now = new Date(),
 ): Promise<MediaNode> {
   const nodes = [...mediaNodes(env).values()];
   let health = await readNodeHealth(db, "media");
   const current = currentNodeId ? mediaNodes(env).get(currentNodeId) : undefined;
-  let confirmedUnreachable = false;
-  if (current) {
-    if (unreachableMediaUrl === current.url && !isServiceDown(health.get(current.id))) {
-      health = await probeNow(db, [current], health, now);
-      // The client and the Worker both failed to reach the node: two
-      // observers agree, so move now rather than wait for another probe.
-      confirmedUnreachable = !isServiceHealthy(health.get(current.id));
-    }
-    if (!confirmedUnreachable && !isServiceDown(health.get(current.id))) return current;
-  }
+  if (current && !isServiceDown(health.get(current.id))) return current;
 
-  const load = await readMediaNodeLoad(db);
-  let target = chooseMediaNode(nodes, health, load, latencies);
+  let target = chooseMediaNode(nodes, health, latencies);
   if (!target) {
-    // No node is known to be healthy: before the first probe, or after an
-    // outage the minutely probe has not yet seen end. Ask them now rather
-    // than refuse the join: every node a meeting may be placed on, and the
-    // meeting's own, which may stay where it is even while it takes no new
-    // meetings, unless a client just failed to reach it.
-    const askable = nodes.filter((node) =>
-      node.weight > 0 || (node.id === current?.id && !confirmedUnreachable));
+    const askable = nodes.filter((node) => node.weight > 0 || node.id === current?.id);
     health = await probeNow(db, askable, health, now);
-    target = chooseMediaNode(nodes, health, load, latencies);
+    target = chooseMediaNode(nodes, health, latencies);
   }
-  // Its own node answered after all. Unless a client just failed to reach it,
-  // an answer outweighs the failures that marked it down: its participants
-  // may never have lost it.
-  if (current && !confirmedUnreachable && isServiceHealthy(health.get(current.id))) return current;
+  if (current && isServiceHealthy(health.get(current.id))) return current;
   if (!target) throw Errors.MEDIA_UNAVAILABLE();
   return target;
 }
 
 /**
- * Rooms the node still hosts for open Meetings placed on another node: the
- * node was taken for down and its Meetings moved, but it kept running. Rooms
- * of ended Meetings are left to teardown.
- */
-async function abandonedRooms(db: Database, node: MediaNode, rooms: readonly string[]): Promise<string[]> {
-  const byMeeting = new Map<string, string>();
-  for (const room of rooms) {
-    const meetingId = meetingIdFromLiveKitRoom(room);
-    if (meetingId) byMeeting.set(meetingId, room);
-  }
-  const abandoned: string[] = [];
-  // A node hosts any number of rooms.
-  const lookups = boundedStatements([...byMeeting.keys()], (ids) =>
-    db
-      .select({ id: meetings.id })
-      .from(meetings)
-      .where(and(
-        inArray(meetings.id, ids),
-        eq(meetings.status, "open"),
-        ne(meetings.mediaNodeId, node.id),
-      )));
-  for (const lookup of lookups) {
-    abandoned.push(...(await lookup).map(({ id }) => byMeeting.get(id)!));
-  }
-  return abandoned;
-}
-
-const MAX_ABANDONED_ROOM_DRAIN_PASSES = 3;
-
-async function isRoomStillAbandoned(db: Database, meetingId: string, nodeId: string): Promise<boolean> {
-  const row = await db.query.meetings.findFirst({
-    where: { id: meetingId },
-    columns: { status: true, mediaNodeId: true },
-  });
-  return Boolean(row && row.status === "open" && row.mediaNodeId !== nodeId);
-}
-
-/**
- * Close a room its Meeting has left. Re-checks D1 placement before kicking and
- * before deleting so a Meeting that returned to this node is never torn down,
- * ignores participants who already left mid-cleanup, and drains reconnecting
- * participants across bounded passes before deleting the room.
- *
- * Returns `false` if the Meeting returned to this node (or ended) before deletion.
- */
-async function closeAbandonedRoom(db: Database, node: MediaNode, room: string): Promise<boolean> {
-  const meetingId = meetingIdFromLiveKitRoom(room);
-  if (!meetingId) return false;
-  const roomService = createRoomServiceClient(node);
-
-  for (let pass = 0; pass < MAX_ABANDONED_ROOM_DRAIN_PASSES; pass++) {
-    if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
-    let participants;
-    try {
-      participants = await roomService.listParticipants(room);
-    } catch (error) {
-      if (isLiveKitMissingError(error)) return true;
-      throw error;
-    }
-    if (participants.length === 0) break;
-    // Re-check placement after listParticipants resolves so a meeting that
-    // returned to this node while the RPC was in flight never loses live users.
-    if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
-    const removals = await Promise.allSettled(
-      participants.map((p) => roomService.removeParticipant(room, p.identity)),
-    );
-    const unexpected = removals.find(
-      (result): result is PromiseRejectedResult =>
-        result.status === "rejected" && !isLiveKitMissingError(result.reason),
-    );
-    if (unexpected) throw unexpected.reason;
-  }
-
-  if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
-  try {
-    await roomService.deleteRoom(room);
-  } catch (error) {
-    if (!isLiveKitMissingError(error)) throw error;
-  }
-  return true;
-}
-
-/**
- * Rooms a node holds for Meetings that are over and drained. Nothing tears
- * these down: a drained Meeting's coordinator has let its state go and
- * answers every report about it with "ended". Yet LiveKit creates a room for
- * any participant presenting a token that has not expired, so a participant
- * reconnecting with a cached token recreates the room after its Meeting is
- * gone, and others can join them there. Only Meetings this deployment knows
- * are drained are judged: a room it has no row for may be another
- * deployment's on a shared node.
+ * Rooms a node holds for Meetings that are over and drained.
  */
 async function drainedMeetingRooms(db: Database, rooms: readonly string[]): Promise<string[]> {
   const byMeeting = new Map<string, string>();
@@ -239,10 +93,7 @@ async function drainedMeetingRooms(db: Database, rooms: readonly string[]): Prom
   return drained;
 }
 
-/**
- * Close whichever of `rooms` on `node` belong to drained Meetings. Deleting
- * the room disconnects everyone in it, as the Meeting's end did.
- */
+/** Close whichever of `rooms` on `node` belong to drained Meetings. */
 export async function closeDrainedMeetingRooms(
   db: Database,
   node: MediaNode,
@@ -265,12 +116,7 @@ export async function closeDrainedMeetingRooms(
   }
 }
 
-/**
- * The minutely check: probe every configured node, record the outcome, and
- * close the rooms a node still holds for Meetings that moved away or are
- * over. Throws while any node is down, so the cron alerts even when nobody
- * is joining; one failed probe is often a blip, and only its warning is logged.
- */
+/** Minutely check: probe every configured media node and close rooms of drained Meetings. */
 export async function checkMediaNodes(
   db: Database,
   env: Pick<Env, "NODES">,
@@ -284,21 +130,8 @@ export async function checkMediaNodes(
       if (isServiceDown(health)) down.push(node.id);
       return;
     }
-    // Webhooks are not delivered reliably, so this is what finally closes a
-    // room recreated after its Meeting ended.
     await closeDrainedMeetingRooms(db, node, rooms).catch((error: unknown) => {
       logError("[media-nodes] Could not close rooms of drained Meetings", { node: node.id }, error);
-    });
-    const abandoned = await abandonedRooms(db, node, rooms);
-    const results = await Promise.allSettled(abandoned.map((room) => closeAbandonedRoom(db, node, room)));
-    results.forEach((result, index) => {
-      if (result.status === "fulfilled") {
-        if (result.value) {
-          logWarn("[media-nodes] Closed a room whose Meeting moved to another node", { room: abandoned[index], node: node.id });
-        }
-      } else {
-        logError("[media-nodes] Could not close a room whose Meeting moved", { room: abandoned[index], node: node.id }, result.reason);
-      }
     });
   }));
   if (down.length > 0) {

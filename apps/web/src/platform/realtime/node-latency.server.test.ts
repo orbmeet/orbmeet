@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { TEST_MEDIA_ENV } from "@/test/nodes";
-import { browserNodeLatencies, measureNodeLatencies } from "./node-latency.server";
+import { measureNodeLatencies } from "./node-latency.server";
 
 const NODES = {
   NODES: JSON.stringify({
@@ -9,7 +9,13 @@ const NODES = {
   }),
 };
 
-/** A data centre's cache, as the Cache API keeps it. */
+const OTHER_NODES = {
+  NODES: JSON.stringify({
+    sg1: { media: { url: "wss://sg1.rtc.example.com", capacity: 60, keys: { "sg1-key": "s" } } },
+    fra1: { media: { url: "wss://fra1.rtc.example.com", capacity: 60, keys: { "fra1-key": "s" } } },
+  }),
+};
+
 function memoryCache() {
   const entries = new Map<string, Response>();
   return {
@@ -20,6 +26,12 @@ function memoryCache() {
 }
 
 describe("measureNodeLatencies", () => {
+  it("skips probing entirely when only a single node is configured", async () => {
+    const probe = vi.fn();
+    await expect(measureNodeLatencies(TEST_MEDIA_ENV, "DAC", { probe, cache: null })).resolves.toEqual({});
+    expect(probe).not.toHaveBeenCalled();
+  });
+
   it("times a connection to each node, leaving out one that does not answer", async () => {
     const probe = vi.fn(async (host: string) => (host.startsWith("sg1") ? 38 : undefined));
     await expect(measureNodeLatencies(NODES, "DAC", { probe, cache: null })).resolves.toEqual({ sg1: 38 });
@@ -34,13 +46,11 @@ describe("measureNodeLatencies", () => {
     await expect(measureNodeLatencies(NODES, "DAC", { probe, cache })).resolves.toEqual({ sg1: 38, ams1: 160 });
     expect(probe).toHaveBeenCalledTimes(2);
 
-    // Another data centre has its own numbers.
     await measureNodeLatencies(NODES, "LHR", { probe, cache });
     expect(probe).toHaveBeenCalledTimes(4);
 
-    // A replaced node is measured at once, not after the cache expires.
-    await measureNodeLatencies(TEST_MEDIA_ENV, "DAC", { probe, cache });
-    expect(probe).toHaveBeenCalledTimes(5);
+    await measureNodeLatencies(OTHER_NODES, "DAC", { probe, cache });
+    expect(probe).toHaveBeenCalledTimes(6);
     expect([...cache.entries.values()][0].headers.get("Cache-Control")).toBe("max-age=600");
   });
 
@@ -48,18 +58,5 @@ describe("measureNodeLatencies", () => {
     const probe = vi.fn();
     await expect(measureNodeLatencies({ NODES: "" }, "DAC", { probe, cache: null })).resolves.toEqual({});
     expect(probe).not.toHaveBeenCalled();
-  });
-});
-
-describe("browserNodeLatencies", () => {
-  it("keeps what the browser measured to nodes NODES lists", () => {
-    expect(browserNodeLatencies(NODES, { sg1: 41, ams1: 170, gone1: 5 })).toEqual({ sg1: 41, ams1: 170 });
-  });
-
-  it("gives nothing to place by when the browser measured no node NODES lists", () => {
-    expect(browserNodeLatencies(NODES, undefined)).toBeNull();
-    expect(browserNodeLatencies(NODES, {})).toBeNull();
-    expect(browserNodeLatencies(NODES, { gone1: 5 })).toBeNull();
-    expect(browserNodeLatencies({ NODES: "" }, { sg1: 41 })).toBeNull();
   });
 });
