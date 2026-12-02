@@ -232,7 +232,7 @@ describe("WhiteboardPageRail thumbnails", () => {
         {...baseProps}
         pages={pages}
         thumbnails={{
-          byPageId: new Map([[String(pages[1].id), { url, width: 176, height: 248, stale: false }]]),
+          byPageId: new Map([[String(pages[1].id), { url, width: 176, height: 248 }]]),
           observe: () => () => {},
         }}
       />,

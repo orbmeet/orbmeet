@@ -158,6 +158,75 @@ function getTrackProcessors() {
 }
 
 /**
+ * Shared processor transition for both live-room and pre-join video tracks:
+ * removes, switches in place, or creates and attaches a MediaPipe processor.
+ * Returns the active processor (or `null` when cleared / aborted).
+ */
+async function applyProcessorToTrack(options: {
+  track: LocalVideoTrack;
+  mode: BackgroundMode;
+  imagePath: string | null;
+  currentProcessor: BackgroundProcessorWrapper | null;
+  isAborted?: () => boolean;
+  onUnsupported?: () => void;
+}): Promise<BackgroundProcessorWrapper | null> {
+  const { track, mode, imagePath, currentProcessor, isAborted, onUnsupported } = options;
+
+  if (mode === "none") {
+    if (currentProcessor || track.getProcessor()) {
+      await track.stopProcessor();
+    }
+    return null;
+  }
+
+  if (mode === "image" && !imagePath) {
+    throw new Error("Choose an image before enabling a virtual background.");
+  }
+
+  const mod = await getTrackProcessors();
+  if (isAborted?.()) return currentProcessor;
+  if (
+    typeof mod.supportsBackgroundProcessors === "function" &&
+    !mod.supportsBackgroundProcessors()
+  ) {
+    onUnsupported?.();
+    throw new Error("Background effects are not supported in this browser.");
+  }
+
+  const processorOptions = mode === "blur"
+    ? { mode: "background-blur" as const, blurRadius: 12 }
+    : { mode: "virtual-background" as const, imagePath: imagePath as string };
+
+  if (currentProcessor) {
+    await currentProcessor.switchTo(processorOptions);
+    return currentProcessor;
+  }
+
+  const processor = mod.BackgroundProcessor({
+    ...processorOptions,
+    assetPaths: {
+      tasksVisionFileSet: MEDIAPIPE_FILESET_PATH,
+      modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH,
+    },
+  });
+  try {
+    await track.setProcessor(processor);
+  } catch (err) {
+    if (track.getProcessor() === processor) {
+      await track.stopProcessor().catch(() => undefined);
+    } else {
+      await destroyBackgroundProcessor(processor);
+    }
+    throw err;
+  }
+  if (isAborted?.()) {
+    await track.stopProcessor().catch(() => undefined);
+    return null;
+  }
+  return processor;
+}
+
+/**
  * Hook to manage background blur / virtual background on the local camera track.
  *
  * Uses a single `BackgroundProcessor` instance and calls `switchTo()` to avoid
@@ -263,57 +332,24 @@ export function useBackgroundEffect(
    */
   const applyToTrack = useCallback(
     async (cameraTrack: LocalVideoTrack, newMode: BackgroundMode, newImagePath: string | null): Promise<void> => {
-      if (newMode === "none") {
-        if (processorRef.current || cameraTrack.getProcessor()) {
-          logInfo("[BackgroundEffect] Removing processor");
-          await cameraTrack.stopProcessor();
-          dropProcessor();
-        }
-        return;
-      }
-      const mod = await getTrackProcessors();
-      if (unmountedRef.current) return;
-      if (
-        typeof mod.supportsBackgroundProcessors === "function" &&
-        !mod.supportsBackgroundProcessors()
-      ) {
-        setIsSupported(false);
-        throw new Error("Background effects are not supported in this browser.");
-      }
-
-      const processorOptions = newMode === "blur"
-        ? { mode: "background-blur" as const, blurRadius: 12 }
-        : { mode: "virtual-background" as const, imagePath: newImagePath as string };
-
-      if (processorRef.current) {
-        logInfo(`[BackgroundEffect] Switching to: ${newMode}`);
-        await processorRef.current.switchTo(processorOptions);
-        return;
-      }
-
-      logInfo(`[BackgroundEffect] Creating processor: ${newMode}`);
-      const processor = mod.BackgroundProcessor({
-        ...processorOptions,
-        assetPaths: { tasksVisionFileSet: MEDIAPIPE_FILESET_PATH, modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH },
+      const previous = processorRef.current;
+      logInfo(`[BackgroundEffect] ${newMode === "none" ? "Removing processor" : previous ? `Switching to: ${newMode}` : `Creating processor: ${newMode}`}`);
+      const next = await applyProcessorToTrack({
+        track: cameraTrack,
+        mode: newMode,
+        imagePath: newImagePath,
+        currentProcessor: previous,
+        isAborted: () => unmountedRef.current,
+        onUnsupported: () => setIsSupported(false),
       });
-      try {
-        await cameraTrack.setProcessor(processor);
-      } catch (err) {
-        if (cameraTrack.getProcessor() === processor) {
-          await cameraTrack.stopProcessor().catch(() => undefined);
-        } else {
-          await destroyBackgroundProcessor(processor);
-        }
-        throw err;
-      }
-      // Unmounted meanwhile: nothing will ever take it off the track.
-      if (unmountedRef.current) {
-        await cameraTrack.stopProcessor().catch(() => undefined);
+      if (newMode === "none") {
+        dropProcessor();
         return;
       }
-      processorRef.current = processor;
-      stopWatchingContextRef.current = onContextLost(cameraTrack, processor, () => {
-        void recoverFromContextLossRef.current?.(cameraTrack, processor);
+      if (!next || next === previous) return;
+      processorRef.current = next;
+      stopWatchingContextRef.current = onContextLost(cameraTrack, next, () => {
+        void recoverFromContextLossRef.current?.(cameraTrack, next);
       });
     },
     [dropProcessor],
@@ -589,43 +625,11 @@ export async function applyBackgroundToTrack(
   imagePath: string | null,
   processorRef: React.MutableRefObject<BackgroundProcessorWrapper | null>,
 ) {
-  if (mode === "none") {
-    if (processorRef.current || track.getProcessor()) {
-      await track.stopProcessor();
-      processorRef.current = null;
-    }
-    saveBackgroundPreference(mode, imagePath);
-    return;
-  }
-
-  if (mode === "image" && !imagePath) {
-    throw new Error("Choose an image before enabling a virtual background.");
-  }
-
-  const mod = await getTrackProcessors();
-  const opts = mode === "blur"
-    ? { mode: "background-blur" as const, blurRadius: 12 }
-    : { mode: "virtual-background" as const, imagePath: imagePath as string };
-
-  if (processorRef.current) {
-    await processorRef.current.switchTo(opts);
-  } else {
-    const processor = mod.BackgroundProcessor({
-      ...opts,
-      assetPaths: { tasksVisionFileSet: MEDIAPIPE_FILESET_PATH, modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH },
-    });
-    processorRef.current = processor;
-    try {
-      await track.setProcessor(processor);
-    } catch (error) {
-      if (processorRef.current === processor) processorRef.current = null;
-      if (track.getProcessor() === processor) {
-        await track.stopProcessor().catch(() => undefined);
-      } else {
-        await destroyBackgroundProcessor(processor);
-      }
-      throw error;
-    }
-  }
+  processorRef.current = await applyProcessorToTrack({
+    track,
+    mode,
+    imagePath,
+    currentProcessor: processorRef.current,
+  });
   saveBackgroundPreference(mode, imagePath);
 }

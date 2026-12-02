@@ -4,7 +4,6 @@ import { useQuery } from "@tanstack/react-query";
 import * as React from "react";
 import { RoomAudioRenderer } from "@livekit/components-react";
 
-import { LiveMeeting } from "@/pages/meeting/live-meeting";
 import { useDocumentTitle } from "@/app/shell/use-document-title";
 import { MeetingConnection } from "@/modules/meetings/client/components/meeting-connection";
 import { sendLeaveKeepalive } from "@/modules/meetings/client/leave-keepalive";
@@ -38,27 +37,27 @@ import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { fonts, leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
 import { preloadWhiteboard } from "@/modules/whiteboards/client/meeting/whiteboard-runtime";
-import {
-  ESSENTIAL_MEETING_UI,
-  SECONDARY_MEETING_UI,
-  preloadMeetingUi,
-} from "@/modules/meetings/client/components/meeting-ui-modules";
 import { logWarn } from "@/lib/logger";
 import { glass } from "@orbmeet/ui/tokens/wash.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 
 const routeApi = getRouteApi("/$code");
 
+const loadLiveMeeting = () => import("@/pages/meeting/live-meeting");
+const LazyLiveMeeting = React.lazy(() =>
+  loadLiveMeeting().then((m) => ({ default: m.LiveMeeting })),
+);
+
 /**
- * Load the meeting's own UI while the participant is at the door: the parts
- * the call opens with first, then the rest when the page is idle. A part that
- * fails here is loaded again when it renders.
+ * Load the live meeting bundle while the participant is still on the pre-join
+ * screen, then preload the whiteboard bundle when the page is idle. Preloading
+ * `LiveMeeting` as one unit avoids mid-call chunk misses after a deploy.
  */
 function scheduleMeetingUiPreload() {
   const report = (error: unknown) => logWarn("[meeting] Could not preload the meeting UI:", error);
-  preloadMeetingUi(ESSENTIAL_MEETING_UI).catch(report);
+  loadLiveMeeting().catch(report);
   const preload = () => {
-    Promise.all([preloadMeetingUi(SECONDARY_MEETING_UI), preloadWhiteboard()]).catch(report);
+    preloadWhiteboard().catch(report);
   };
 
   if ("requestIdleCallback" in window) {
@@ -541,13 +540,15 @@ function LiveMeetingRoute() {
       <MeetingViewBoundary>
         <ToastProvider liftAboveBottomControls>
           <TooltipProvider>
-            <LiveMeeting
-              code={code}
-              joinResult={access}
-              entry={session}
-              meetingClock={clock}
-              isAuthenticated={isSignedIn}
-            />
+            <React.Suspense fallback={<ConnectingCard message={waitingMessage} />}>
+              <LazyLiveMeeting
+                code={code}
+                joinResult={access}
+                entry={session}
+                meetingClock={clock}
+                isAuthenticated={isSignedIn}
+              />
+            </React.Suspense>
           </TooltipProvider>
         </ToastProvider>
       </MeetingViewBoundary>

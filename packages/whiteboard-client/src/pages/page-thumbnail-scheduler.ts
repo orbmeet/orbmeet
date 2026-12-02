@@ -6,14 +6,6 @@ import {
   getDrawableShapeEntries,
   getFrameExportContent,
 } from "./export-page-membership";
-import { hashPageContent } from "./page-thumbnail-signature";
-import {
-  deleteCachedThumbnails,
-  pruneCachedThumbnails,
-  readCachedThumbnails,
-  touchCachedThumbnail,
-  writeCachedThumbnail,
-} from "./page-thumbnail-cache";
 import {
   WHITEBOARD_PAGE_RAIL_CARD_MAX_HEIGHT_PX,
   WHITEBOARD_PAGE_RAIL_CARD_WIDTH_PX,
@@ -127,14 +119,10 @@ export interface PageThumbnail {
   url: string;
   width: number;
   height: number;
-  /** True while this is a picture restored from a previous session. */
-  stale: boolean;
 }
 
 interface Entry {
   thumbnail: PageThumbnail | null;
-  /** The content hash this thumbnail was rendered from, or null if unknown. */
-  hash: string | null;
   /** When a cooled-off page may be attempted again. */
   failedUntil: number;
   attempts: number;
@@ -243,10 +231,6 @@ export class PageThumbnailScheduler {
   private boardKey: string | null = null;
   private resolveAssetUrl: ((src: string) => string) | undefined;
 
-  private loadedCacheBoardKey: string | null = null;
-  private cacheLoadToken = 0;
-  private prunedBoardKey: string | null = null;
-
   private stopStoreListener: (() => void) | null = null;
   private stopLoop: (() => void) | null = null;
   private wakeLoop: () => void = () => {};
@@ -294,24 +278,6 @@ export class PageThumbnailScheduler {
       this.evictDeletedPages();
     }
 
-    const canHydrateCache = this.enabled && Boolean(this.boardKey) && this.pages.length > 0;
-    const cacheKeyChanged = prevBoardKey !== this.boardKey || prevEnabled !== this.enabled ||
-      (prevPages.length === 0 && this.pages.length > 0);
-    if (!canHydrateCache) {
-      // Cancels a read in flight, so it must be allowed to run again.
-      this.cacheLoadToken += 1;
-      this.loadedCacheBoardKey = null;
-    } else if (cacheKeyChanged && this.loadedCacheBoardKey !== this.boardKey) {
-      this.hydrateCache(this.boardKey!);
-    }
-
-    // Housekeeping for the persistent store, once per board once its page list
-    // has settled: switching boards without remounting prunes the new one too.
-    if (this.enabled && this.boardKey && this.pages.length > 0 && this.prunedBoardKey !== this.boardKey) {
-      this.prunedBoardKey = this.boardKey;
-      void pruneCachedThumbnails(this.boardKey, new Set(this.pages.map((page) => String(page.id))));
-    }
-
     // A page turn or a new page changes what the loop should be working on, but
     // must not rebuild the loop. Waking it is the whole notification.
     if (prevPages !== this.pages || prevCurrentPage !== this.currentPage) {
@@ -350,7 +316,6 @@ export class PageThumbnailScheduler {
    * board opened and closed twenty times would leak twenty sets.
    */
   dispose(): void {
-    this.cacheLoadToken += 1;
     this.stopStoreListener?.();
     this.stopStoreListener = null;
     this.stopLoop?.();
@@ -368,8 +333,6 @@ export class PageThumbnailScheduler {
     this.pages = [];
     this.enabled = false;
     this.boardKey = null;
-    this.loadedCacheBoardKey = null;
-    this.prunedBoardKey = null;
   }
 
   private publish(): void {
@@ -411,69 +374,20 @@ export class PageThumbnailScheduler {
     for (const node of this.nodes.values()) observer.observe(node);
   }
 
-  // Restored rasters are shown immediately and marked stale. The loop still
-  // checks each one's hash against the live document, so a page that really
-  // did change is replaced — but the rail is never a column of empty cards
-  // while that happens.
-  private hydrateCache(boardKey: string): void {
-    this.loadedCacheBoardKey = boardKey;
-    const token = ++this.cacheLoadToken;
-
-    void (async () => {
-      const cached = await readCachedThumbnails(boardKey);
-      if (token !== this.cacheLoadToken || cached.size === 0) return;
-
-      // Only pages the document still has: this read resolves after the page
-      // list may have changed, and a raster adopted for a deleted page would
-      // sit in the map with nothing left to evict it.
-      const live = new Set(this.pages.map((page) => String(page.id)));
-      let restored = false;
-      for (const [pageId, row] of cached) {
-        if (!live.has(pageId)) continue;
-        // A failed render leaves an entry with no thumbnail. Cached content is
-        // still a better immediate fallback and must not be masked by that
-        // bookkeeping-only entry.
-        if (this.entries.get(pageId)?.thumbnail) continue;
-        this.entries.set(pageId, {
-          thumbnail: {
-            url: URL.createObjectURL(row.blob),
-            width: row.width,
-            height: row.height,
-            stale: true,
-          },
-          hash: row.hash,
-          failedUntil: 0,
-          attempts: 0,
-        });
-        restored = true;
-      }
-      if (!restored) return;
-      this.publish();
-      this.wakeLoop();
-    })();
-  }
-
   /** Drop thumbnails for pages that no longer exist, and release their rasters. */
   private evictDeletedPages(): void {
-    // No pages means the list is not known yet (the navigator is being
-    // replaced along with the editor), not that every page was deleted:
-    // evicting here would wipe the board's persistent cache.
     if (this.pages.length === 0) return;
     const live = new Set(this.pages.map((page) => String(page.id)));
-    const removed: string[] = [];
+    let removed = false;
     for (const [pageId, entry] of this.entries) {
       if (live.has(pageId)) continue;
       if (entry.thumbnail) URL.revokeObjectURL(entry.thumbnail.url);
       this.entries.delete(pageId);
       this.dirty.delete(pageId);
       this.refCallbacks.delete(pageId);
-      removed.push(pageId);
+      removed = true;
     }
-    if (removed.length === 0) return;
-    if (this.boardKey) {
-      void deleteCachedThumbnails(this.boardKey, removed);
-    }
-    this.publish();
+    if (removed) this.publish();
   }
 
   // Every committed change to the document arrives here — remote strokes as
@@ -724,7 +638,6 @@ export class PageThumbnailScheduler {
       return {
         bounds,
         shapeIds: content.shapeIds,
-        hash: hashPageContent(editor, page.id, content.shapeIds),
       };
     };
 
@@ -751,8 +664,8 @@ export class PageThumbnailScheduler {
       if (!inRange) return null;
 
       const blank = !entry?.thumbnail;
-      const outdated = this.dirty.has(key) || entry?.thumbnail?.stale === true;
-      if (!blank && !outdated && entry?.hash != null) return null;
+      const outdated = this.dirty.has(key);
+      if (!blank && !outdated) return null;
 
       if (isCurrent && (blank || outdated)) return 0;
       if (blank) return 100 + distance;
@@ -789,10 +702,6 @@ export class PageThumbnailScheduler {
       const attempts = (previous?.attempts ?? 0) + 1;
       this.entries.set(key, {
         thumbnail: keepThumbnail ? (previous?.thumbnail ?? null) : null,
-        hash: previous?.hash ?? null,
-        // Backed off, so a page that is failing for a structural reason — a
-        // font that will not load, a shape type that throws — stops competing
-        // with pages that could still succeed.
         failedUntil: Date.now() + RETRY_MS * attempts,
         attempts,
       });
@@ -805,22 +714,6 @@ export class PageThumbnailScheduler {
       const content = contentOf(page);
       if (!content) {
         markFailed(key, true);
-        return;
-      }
-
-      // A restored raster whose page has not moved on is already the answer.
-      const existing = this.entries.get(key);
-      if (existing?.thumbnail && existing.hash === content.hash) {
-        if (existing.thumbnail.stale) {
-          this.entries.set(key, {
-            ...existing,
-            thumbnail: { ...existing.thumbnail, stale: false },
-            attempts: 0,
-            failedUntil: 0,
-          });
-          this.publish();
-          if (this.boardKey) void touchCachedThumbnail(this.boardKey, key);
-        }
         return;
       }
 
@@ -867,29 +760,12 @@ export class PageThumbnailScheduler {
           url: URL.createObjectURL(image.blob),
           width: image.width,
           height: image.height,
-          stale: false,
         },
-        hash: content.hash,
         failedUntil: 0,
         attempts: 0,
       });
       if (previous) URL.revokeObjectURL(previous.url);
       this.publish();
-
-      // Reused as it was stored, so the store hears of the use here.
-      const boardId = this.boardKey;
-      if (boardId) {
-        void writeCachedThumbnail(boardId, key, {
-          blob: image.blob,
-          width: image.width,
-          height: image.height,
-          hash: content.hash,
-        }).then(() => {
-          if (!this.pages.some((candidate) => String(candidate.id) === key)) {
-            return deleteCachedThumbnails(boardId, [key]);
-          }
-        });
-      }
     };
 
     const pump = () => {

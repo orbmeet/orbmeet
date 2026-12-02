@@ -64,7 +64,10 @@ beforeEach(async () => {
   });
 });
 
-function soloClaim(userId: string, connectionId = "solo"): AuthorityClaim {
+function soloClaim(
+  userId: string,
+  connectionId = "solo_11111111-1111-4111-8111-111111111111",
+): AuthorityClaim {
   return {
     sub: userId,
     role: "participant",

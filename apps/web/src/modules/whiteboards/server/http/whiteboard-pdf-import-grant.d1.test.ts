@@ -123,23 +123,13 @@ describe("resolveStoredPdfSource", () => {
 });
 
 describe("resolvePdfImportParticipantAccess", () => {
+  const soloConnectionId = "solo_11111111-1111-4111-8111-111111111111";
+
   it("authorizes a solo Space editor without a Meeting connection", async () => {
     await expect(resolvePdfImportParticipantAccess(db, {
       whiteboardId: "whiteboard_1",
       syncRoomId: "whiteboard_1",
-      connectionId: "solo",
-      participantIdentity: "owner",
-    })).resolves.toEqual({
-      userId: "owner",
-      admissionId: null,
-      participantIdentity: "owner",
-      canEditWhiteboard: true,
-    });
-
-    await expect(resolvePdfImportParticipantAccess(db, {
-      whiteboardId: "whiteboard_1",
-      syncRoomId: "whiteboard_1",
-      connectionId: "solo_11111111-1111-4111-8111-111111111111",
+      connectionId: soloConnectionId,
       participantIdentity: "owner",
     })).resolves.toEqual({
       userId: "owner",
@@ -149,11 +139,20 @@ describe("resolvePdfImportParticipantAccess", () => {
     });
   });
 
+  it("rejects the removed legacy bare 'solo' connection id", async () => {
+    await expect(resolvePdfImportParticipantAccess(db, {
+      whiteboardId: "whiteboard_1",
+      syncRoomId: "whiteboard_1",
+      connectionId: "solo",
+      participantIdentity: "owner",
+    })).resolves.toBeNull();
+  });
+
   it("does not let a solo identity cross into another document", async () => {
     await expect(resolvePdfImportParticipantAccess(db, {
       whiteboardId: "whiteboard_other",
       syncRoomId: "whiteboard_1",
-      connectionId: "solo",
+      connectionId: soloConnectionId,
       participantIdentity: "owner",
     })).resolves.toBeNull();
   });
@@ -168,7 +167,7 @@ describe("handlePdfImportGrant", () => {
   async function grant(body: Record<string, unknown>, participantIdentity = "owner") {
     const text = JSON.stringify({
       meetingId: "meet-whiteboard_1",
-      connectionId: "solo",
+      connectionId: "solo_11111111-1111-4111-8111-111111111111",
       participantIdentity,
       importId,
       ...body,

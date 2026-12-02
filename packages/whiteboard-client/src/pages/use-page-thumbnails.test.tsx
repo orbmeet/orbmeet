@@ -7,20 +7,6 @@ import { WHITEBOARD_PAGE_SHAPE_TYPE } from "@orbmeet/whiteboard-core/page-shape-
 import { useWhiteboardPageThumbnails } from "./use-page-thumbnails";
 import type { WhiteboardPage } from "./page-manager";
 
-const thumbnailCache = vi.hoisted(() => ({
-  read: vi.fn(async () => new Map()),
-  write: vi.fn(async () => {}),
-  remove: vi.fn(async () => {}),
-  prune: vi.fn(async () => {}),
-}));
-
-vi.mock("./page-thumbnail-cache", () => ({
-  readCachedThumbnails: thumbnailCache.read,
-  writeCachedThumbnail: thumbnailCache.write,
-  deleteCachedThumbnails: thumbnailCache.remove,
-  pruneCachedThumbnails: thumbnailCache.prune,
-}));
-
 /**
  * The reported failures, as tests.
  *
@@ -185,10 +171,6 @@ async function settle(times = 12) {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  thumbnailCache.read.mockReset().mockResolvedValue(new Map());
-  thumbnailCache.write.mockReset().mockResolvedValue(undefined);
-  thumbnailCache.remove.mockReset().mockResolvedValue(undefined);
-  thumbnailCache.prune.mockReset().mockResolvedValue(undefined);
   // Every observed card counts as on screen. The scheduling policy is what is
   // under test, not the rail's scroll position.
   vi.stubGlobal(
@@ -463,42 +445,6 @@ describe("useWhiteboardPageThumbnails", () => {
     expect(drawn).toHaveLength(6);
   });
 
-  it("loads cached thumbnails when pages arrive after the cache effect starts", async () => {
-    const pages = makePages(1);
-    const { editor } = createFakeEditor(pages);
-    thumbnailCache.read.mockResolvedValue(new Map([
-      [
-        String(pages[0].id),
-        { blob: new Blob(["cached"]), width: 88, height: 117, hash: "cached-hash" },
-      ],
-    ]));
-    const { rerender } = render(
-      <Probe
-        editor={editor}
-        pages={[]}
-        currentPage={1}
-        whiteboardUrl="https://board.test/one"
-        documentId="doc-one"
-      />,
-    );
-    await settle(2);
-    expect(thumbnailCache.read).not.toHaveBeenCalled();
-
-    rerender(
-      <Probe
-        editor={editor}
-        pages={pages}
-        currentPage={1}
-        whiteboardUrl="https://board.test/one"
-        documentId="doc-one"
-      />,
-    );
-    await settle(2);
-
-    expect(thumbnailCache.read).toHaveBeenCalledOnce();
-    expect(URL.createObjectURL).toHaveBeenCalled();
-  });
-
   it("starts a new render scheduler when re-enabled during an obsolete render", async () => {
     const pages = makePages(2);
     const { editor, toImage } = createFakeEditor(pages);
@@ -541,28 +487,6 @@ describe("useWhiteboardPageThumbnails", () => {
     await settle(2);
 
     expect(URL.createObjectURL).not.toHaveBeenCalled();
-    expect(thumbnailCache.write).not.toHaveBeenCalled();
-  });
-
-  it("keeps the board's cache, and restores from it, across a momentarily empty page list", async () => {
-    // The navigator is replaced along with the editor, and until the new one
-    // reads the document the page list is empty: that is not a deletion.
-    const pages = makePages(3);
-    const { editor } = createFakeEditor(pages);
-    thumbnailCache.read.mockResolvedValue(new Map(pages.map((page) => [
-      String(page.id),
-      { blob: new Blob(["cached"]), width: 88, height: 117, hash: "cached-hash" },
-    ])));
-    const board = { whiteboardUrl: "https://board.test/one", documentId: "doc-one" };
-    const { rerender } = render(<Probe editor={editor} pages={pages} currentPage={1} {...board} />);
-    await settle(2);
-    rerender(<Probe editor={editor} pages={[]} currentPage={1} {...board} />);
-    await settle(2);
-    rerender(<Probe editor={editor} pages={[...pages]} currentPage={1} {...board} />);
-    await settle(2);
-
-    expect(thumbnailCache.remove).not.toHaveBeenCalled();
-    expect(thumbnailCache.read).toHaveBeenCalledTimes(2);
   });
 
   it("keeps observing every card when effects re-run without a re-render", () => {

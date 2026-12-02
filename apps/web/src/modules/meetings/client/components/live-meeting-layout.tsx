@@ -36,14 +36,23 @@ import { mediaControlsAvailability } from "@/modules/meetings/client/media-contr
 import { useDelayedFlag } from "@/lib/hooks/use-delayed-flag";
 import type { MeetingCommandInput } from "@/modules/meetings/client/meeting-commands";
 import { useParticipantTileActions, type ParticipantManagement } from "./participant-actions";
-import { ESSENTIAL_MEETING_UI, SECONDARY_MEETING_UI } from "./meeting-ui-modules";
+import { CaptionLanguagePicker } from "./caption-language-picker";
+import { EndMeetingDialog } from "./end-meeting-dialog";
+import { ConversationPeek, LiveCaption } from "./live-caption";
+import { MeetingCommandPalette } from "./meeting-command-palette";
+import { MeetingControlDock, MeetingRoomActions, MeetingStageSwitch } from "./meeting-control-dock";
+import { MeetingIdentity } from "./meeting-identity";
+import { MeetingSideColumn } from "./meeting-side-column";
+import { MeetingTimeline } from "./meeting-timeline";
+import { ParticipantsPanel } from "./participants-panel";
+import { PhoneDock } from "./phone-dock";
+import { VideoGrid } from "./video-layout";
 import { CATCH_UP_QUESTION, ORB_NAME, recentConversation, type MeetingAssistant } from "@/modules/meetings/client/orb";
 import { useTimelineThreads } from "@/modules/meetings/client/use-timeline-threads";
 import { useSpaceTranscriptionDefault } from "@/modules/spaces/client/use-space-transcription";
 import { useOpenOnRoomQuestion } from "@/modules/meetings/client/use-open-on-room-question";
 
 const styles = stylex.create({
-  fillBox: { width: "100%", height: "100%" },
   notice: {
     position: "absolute",
     insetInline: 0,
@@ -151,49 +160,6 @@ const INACTIVE_COUNTDOWN: SharedCountdownState = {
   start: () => false,
   stop: () => false,
 };
-
-const LazyControlDock = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.controlDock().then((m) => ({ default: m.MeetingControlDock })),
-);
-const LazyStageSwitch = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.controlDock().then((m) => ({ default: m.MeetingStageSwitch })),
-);
-const LazyRoomActions = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.controlDock().then((m) => ({ default: m.MeetingRoomActions })),
-);
-const LazyMeetingIdentity = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.identity().then((m) => ({ default: m.MeetingIdentity })),
-);
-const LazyVideoGrid = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.videoLayout().then((m) => ({ default: m.VideoGrid })),
-);
-const LazyPhoneDock = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.phoneDock().then((m) => ({ default: m.PhoneDock })),
-);
-const LazyCaptionLanguagePicker = React.lazy(() =>
-  SECONDARY_MEETING_UI.captionLanguagePicker().then((m) => ({ default: m.CaptionLanguagePicker })),
-);
-const LazyCommandPalette = React.lazy(() =>
-  SECONDARY_MEETING_UI.commandPalette().then((m) => ({ default: m.MeetingCommandPalette })),
-);
-const LazyEndMeetingDialog = React.lazy(() =>
-  SECONDARY_MEETING_UI.endMeetingDialog().then((m) => ({ default: m.EndMeetingDialog })),
-);
-const LazyLiveCaption = React.lazy(() =>
-  SECONDARY_MEETING_UI.liveCaption().then((m) => ({ default: m.LiveCaption })),
-);
-const LazyConversationPeek = React.lazy(() =>
-  SECONDARY_MEETING_UI.liveCaption().then((m) => ({ default: m.ConversationPeek })),
-);
-const LazyParticipantsPanel = React.lazy(() =>
-  SECONDARY_MEETING_UI.participantsPanel().then((m) => ({ default: m.ParticipantsPanel })),
-);
-const LazySideColumn = React.lazy(() =>
-  SECONDARY_MEETING_UI.sideColumn().then((m) => ({ default: m.MeetingSideColumn })),
-);
-const LazyMeetingTimeline = React.lazy(() =>
-  SECONDARY_MEETING_UI.timeline().then((m) => ({ default: m.MeetingTimeline })),
-);
 
 export interface MeetingExtensions {
   surface?: {
@@ -450,7 +416,7 @@ export function LiveMeetingLayout({
     embeddedInSheet?: boolean;
     sx?: stylex.StyleXStyles;
   }) => (
-    <LazyMeetingTimeline
+    <MeetingTimeline
       messages={meeting.chatMessages}
       self={meeting.participantKey}
       onSendMessage={meeting.sendChatMessage}
@@ -512,7 +478,7 @@ export function LiveMeetingLayout({
     });
 
   const peoplePanel = (options: { onClose?: () => void; hideHeader?: boolean; sx?: stylex.StyleXStyles }) => (
-    <LazyParticipantsPanel
+    <ParticipantsPanel
       participants={meeting.connectedParticipants}
       {...participantManagement}
       onInvite={() => void copyMeetingLink()}
@@ -542,36 +508,30 @@ export function LiveMeetingLayout({
 
   const renderPanel = (placement: "side" | "below", facesColumn?: React.ReactNode) =>
     (roomLayout.active || (placement === "side" && facesColumn)) && (
-      <React.Suspense fallback={null}>
-        <LazySideColumn
-          width={SIDE_PANEL_WIDTH}
-          placement={placement}
-          tabs={roomLayout.tabs.map((tab) => sideColumnTabSpec(tab))}
-          active={roomLayout.active}
-          onClose={meeting.ui.closePanel}
-          speech={{ shown: meeting.captions.showSpeech, arriving: speechArriving, onToggle: meeting.captions.toggleSpeech }}
-          top={placement === "side" ? facesColumn : undefined}
-        >
-          {roomLayout.active === null ? null : roomLayout.active === "timeline" ? (
-            timelinePanel({ embedded: true, sx: sidePanel.docked })
-          ) : placement === "side" ? (
-            <React.Suspense fallback={<div {...stylex.props(styles.fillBox)} />}>
-              {peoplePanel({ hideHeader: true, sx: sidePanel.docked })}
-            </React.Suspense>
-          ) : (
-            <React.Suspense fallback={<div {...stylex.props(styles.fillBox)} />}>
-              <LazyVideoGrid
-                connections={meeting.connectedParticipants}
-                videoDevices={meeting.camera.videoDevices}
-                currentVideoDeviceId={meeting.camera.currentVideoDeviceId}
-                onSelectVideoDevice={tileCameraSwitch}
-                onRefreshVideoDevices={refreshVideoDevices}
-                embedded
-              />
-            </React.Suspense>
-          )}
-        </LazySideColumn>
-      </React.Suspense>
+      <MeetingSideColumn
+        width={SIDE_PANEL_WIDTH}
+        placement={placement}
+        tabs={roomLayout.tabs.map((tab) => sideColumnTabSpec(tab))}
+        active={roomLayout.active}
+        onClose={meeting.ui.closePanel}
+        speech={{ shown: meeting.captions.showSpeech, arriving: speechArriving, onToggle: meeting.captions.toggleSpeech }}
+        top={placement === "side" ? facesColumn : undefined}
+      >
+        {roomLayout.active === null ? null : roomLayout.active === "timeline" ? (
+          timelinePanel({ embedded: true, sx: sidePanel.docked })
+        ) : placement === "side" ? (
+          peoplePanel({ hideHeader: true, sx: sidePanel.docked })
+        ) : (
+          <VideoGrid
+            connections={meeting.connectedParticipants}
+            videoDevices={meeting.camera.videoDevices}
+            currentVideoDeviceId={meeting.camera.currentVideoDeviceId}
+            onSelectVideoDevice={tileCameraSwitch}
+            onRefreshVideoDevices={refreshVideoDevices}
+            embedded
+          />
+        )}
+      </MeetingSideColumn>
     );
 
   // Talk | Board | Screen, under the phone's header, while there is a board or shared screen.
@@ -609,42 +569,40 @@ export function LiveMeetingLayout({
   ) : undefined;
 
   const phoneControls = (rail?: { onLeave: () => void; modes?: typeof phoneModes }) => (
-    <React.Suspense fallback={null}>
-      <LazyPhoneDock
-        rail={rail}
-        isHost={meeting.canManageMeeting}
-        isMicOn={meeting.isMicOn}
-        onToggleMic={meeting.handleToggleMic}
-        isCameraOn={meeting.isCameraOn}
-        onToggleCamera={() => {
-          void meeting.camera.handleToggleCamera();
-        }}
-        panels={meeting.ui}
-        handRaise={handRaise}
-        surface={surfaceToolbar}
-        isScreenSharing={meeting.isScreenSharing}
-        onToggleScreenShare={toggleScreenShare}
-        audio={meeting.audioDevice}
-        background={meeting.bgEffect}
-        captions={{
-          ...meeting.captions,
-          onOpenLanguagePicker: () => meeting.captions.setShowCaptionLanguagePicker(true),
-        }}
-        recording={{
-          isRecording: meeting.recording.isRecording,
-          disabled: recordingDisabled,
-          disabledReason: recordingDisabledReason,
-          onToggle: meeting.canManageMeeting ? toggleRecording : undefined,
-        }}
-        streaming={{
-          isStreaming: meeting.streaming.isStreaming,
-          disabled: streamingDisabled,
-          onGoLive: meeting.canManageMeeting ? meeting.streaming.handleStartStreaming : undefined,
-          onStop: meeting.canManageMeeting ? meeting.streaming.handleStopStreaming : undefined,
-        }}
-        countdown={meeting.countdown ?? INACTIVE_COUNTDOWN}
-      />
-    </React.Suspense>
+    <PhoneDock
+      rail={rail}
+      isHost={meeting.canManageMeeting}
+      isMicOn={meeting.isMicOn}
+      onToggleMic={meeting.handleToggleMic}
+      isCameraOn={meeting.isCameraOn}
+      onToggleCamera={() => {
+        void meeting.camera.handleToggleCamera();
+      }}
+      panels={meeting.ui}
+      handRaise={handRaise}
+      surface={surfaceToolbar}
+      isScreenSharing={meeting.isScreenSharing}
+      onToggleScreenShare={toggleScreenShare}
+      audio={meeting.audioDevice}
+      background={meeting.bgEffect}
+      captions={{
+        ...meeting.captions,
+        onOpenLanguagePicker: () => meeting.captions.setShowCaptionLanguagePicker(true),
+      }}
+      recording={{
+        isRecording: meeting.recording.isRecording,
+        disabled: recordingDisabled,
+        disabledReason: recordingDisabledReason,
+        onToggle: meeting.canManageMeeting ? toggleRecording : undefined,
+      }}
+      streaming={{
+        isStreaming: meeting.streaming.isStreaming,
+        disabled: streamingDisabled,
+        onGoLive: meeting.canManageMeeting ? meeting.streaming.handleStartStreaming : undefined,
+        onStop: meeting.canManageMeeting ? meeting.streaming.handleStopStreaming : undefined,
+      }}
+      countdown={meeting.countdown ?? INACTIVE_COUNTDOWN}
+    />
   );
   const phoneDock = meeting.isPhone && !phoneLandscape ? phoneControls() : undefined;
   const phoneRail = phoneLandscape ? phoneControls({ onLeave: leaveMeeting, modes: phoneModes }) : undefined;
@@ -668,53 +626,47 @@ export function LiveMeetingLayout({
   const latestRoomMessage = meeting.chatMessages.filter((message) => !message.to).at(-1);
   const caption = (variant: "stage" | "board" | "card") =>
     showCaption ? (
-      <React.Suspense fallback={null}>
-        <LazyLiveCaption
-          variant={variant}
-          entries={meeting.captions.captions}
-          newCount={meeting.ui.timelineUnreadCount}
-          onOpen={openConversation}
-        />
-      </React.Suspense>
+      <LiveCaption
+        variant={variant}
+        entries={meeting.captions.captions}
+        newCount={meeting.ui.timelineUnreadCount}
+        onOpen={openConversation}
+      />
     ) : undefined;
 
   const desktopTopBar = !meeting.isPhone ? (
     <MeetingTopBar
       identity={
         <div {...stylex.props(styles.identityRow)}>
-          <React.Suspense fallback={null}>
-            <LazyMeetingIdentity
-              code={meeting.code}
-              meetingTitle={meeting.meetingTitle}
-              spaceName={meeting.spaceName}
-              meetingClock={meeting.meetingClock}
-              isRecording={meeting.recording.isRecording}
-              isStreaming={meeting.streaming.isStreaming}
-              isLocked={meeting.joinPolicy === "approval_required"}
-              isTranscribing={meeting.transcription.on}
-              isScreenSharing={meeting.isScreenSharing}
-              surfaceActive={surfaceToolbar?.active}
-              surfaceLabel={surfaceToolbar?.label}
-              onCopyLink={copyMeetingLink}
-            />
-          </React.Suspense>
+          <MeetingIdentity
+            code={meeting.code}
+            meetingTitle={meeting.meetingTitle}
+            spaceName={meeting.spaceName}
+            meetingClock={meeting.meetingClock}
+            isRecording={meeting.recording.isRecording}
+            isStreaming={meeting.streaming.isStreaming}
+            isLocked={meeting.joinPolicy === "approval_required"}
+            isTranscribing={meeting.transcription.on}
+            isScreenSharing={meeting.isScreenSharing}
+            surfaceActive={surfaceToolbar?.active}
+            surfaceLabel={surfaceToolbar?.label}
+            onCopyLink={copyMeetingLink}
+          />
           {meeting.countdown && <SharedTimerChip countdown={meeting.countdown} />}
         </div>
       }
       controls={
-        <React.Suspense fallback={null}>
-          <LazyStageSwitch
-            isScreenSharing={meeting.isScreenSharing}
-            onToggleScreenShare={toggleScreenShare}
-            surface={deskSurface}
-            sharedScreen={sharedScreen}
-            compact={meeting.isTablet && !meeting.isLandscape}
-          />
-        </React.Suspense>
+        <MeetingStageSwitch
+          isScreenSharing={meeting.isScreenSharing}
+          onToggleScreenShare={toggleScreenShare}
+          surface={deskSurface}
+          sharedScreen={sharedScreen}
+          compact={meeting.isTablet && !meeting.isLandscape}
+        />
       }
       actions={
-        <React.Suspense fallback={null}>
-          <LazyControlDock
+        <>
+          <MeetingControlDock
             self={{
               isMicOn: meeting.isMicOn,
               micPending: meeting.isMicPending,
@@ -738,7 +690,7 @@ export function LiveMeetingLayout({
               },
             }}
           />
-          <LazyRoomActions
+          <MeetingRoomActions
             countdown={meeting.countdown ?? INACTIVE_COUNTDOWN}
             recording={meeting.canManageMeeting ? {
               isRecording: meeting.recording.isRecording,
@@ -766,7 +718,7 @@ export function LiveMeetingLayout({
             onLeave={leaveMeetingNow}
             onEndForEveryone={meeting.canManageMeeting ? endMeetingForEveryone : undefined}
           />
-        </React.Suspense>
+        </>
       }
     />
   ) : undefined;
@@ -868,35 +820,31 @@ export function LiveMeetingLayout({
               endInset={phoneRail ? PHONE_SHEET_BESIDE_RAIL : undefined}
               passThrough={phoneDock || phoneRail ? MEETING_DOCK_SELECTOR : undefined}
             >
-              <React.Suspense fallback={null}>
-                {openPanel === "people"
-                  ? peoplePanel({ hideHeader: true, sx: styles.sheetPanel })
-                  : timelinePanel({ hideHeader: true, embeddedInSheet: true, sx: styles.sheetPanel })}
-              </React.Suspense>
+              {openPanel === "people"
+                ? peoplePanel({ hideHeader: true, sx: styles.sheetPanel })
+                : timelinePanel({ hideHeader: true, embeddedInSheet: true, sx: styles.sheetPanel })}
             </BottomSheet>
             <BottomSheet
               open={meeting.captions.showCaptionLanguagePicker}
               onClose={() => meeting.captions.setShowCaptionLanguagePicker(false)}
               title="My spoken language"
             >
-              <React.Suspense fallback={null}>
-                <div {...stylex.props(stack.x3, styles.captionSheet)}>
-                  <p {...stylex.props(styles.captionHelp)}>
-                    While the meeting is transcribing, your microphone is sent to Deepgram in
-                    this language for captions, the transcript and the summary.
-                  </p>
-                  <LazyCaptionLanguagePicker
-                    country={meeting.captions.captionCountry}
-                    selectedLanguage={meeting.captions.captionLanguage}
-                    onSelectLanguage={(language: string) => {
-                      meeting.captions.setCaptionLanguage(language);
-                      meeting.captions.setShowCaptionLanguagePicker(false);
-                    }}
-                    sx={styles.grow}
-                    autoFocusSearch
-                  />
-                </div>
-              </React.Suspense>
+              <div {...stylex.props(stack.x3, styles.captionSheet)}>
+                <p {...stylex.props(styles.captionHelp)}>
+                  While the meeting is transcribing, your microphone is sent to Deepgram in
+                  this language for captions, the transcript and the summary.
+                </p>
+                <CaptionLanguagePicker
+                  country={meeting.captions.captionCountry}
+                  selectedLanguage={meeting.captions.captionLanguage}
+                  onSelectLanguage={(language: string) => {
+                    meeting.captions.setCaptionLanguage(language);
+                    meeting.captions.setShowCaptionLanguagePicker(false);
+                  }}
+                  sx={styles.grow}
+                  autoFocusSearch
+                />
+              </div>
             </BottomSheet>
           </>
         ) : (
@@ -907,7 +855,7 @@ export function LiveMeetingLayout({
       stageCaption={!meeting.isPhone ? caption("stage") : undefined}
       phoneContentFootExtra={
         meeting.isPhone ? (
-          <LazyConversationPeek
+          <ConversationPeek
             entries={meeting.captions.captions}
             latestMessage={latestRoomMessage}
             newCount={meeting.ui.timelineUnreadCount}
@@ -933,33 +881,29 @@ export function LiveMeetingLayout({
         </div>
       )}
 
-      <React.Suspense fallback={null}>
-        <LazyEndMeetingDialog
-          show={meeting.leaveEnd.showEndConfirm}
-          pending={meeting.leaveEnd.actionPending}
-          onCancel={() => {
-            setEndOnly(false);
-            meeting.leaveEnd.setShowEndConfirm(false);
-          }}
-          onLeave={meeting.canManageMeeting && !endOnly ? meeting.leaveEnd.confirmLeave : undefined}
-          onConfirm={meeting.leaveEnd.confirmEnd}
-          peopleCount={meeting.connectedParticipants.length}
-        />
-      </React.Suspense>
+      <EndMeetingDialog
+        show={meeting.leaveEnd.showEndConfirm}
+        pending={meeting.leaveEnd.actionPending}
+        onCancel={() => {
+          setEndOnly(false);
+          meeting.leaveEnd.setShowEndConfirm(false);
+        }}
+        onLeave={meeting.canManageMeeting && !endOnly ? meeting.leaveEnd.confirmLeave : undefined}
+        onConfirm={meeting.leaveEnd.confirmEnd}
+        peopleCount={meeting.connectedParticipants.length}
+      />
 
       {tileActions.dialog}
 
       {extensions?.leaveOverlay}
 
       {hasCommandPalette && commands.mounted && (
-        <React.Suspense fallback={null}>
-          <LazyCommandPalette
-            open={commands.open}
-            onOpenChange={commands.setOpen}
-            commands={commandInput}
-            onAskOrb={askOrbInRoom}
-          />
-        </React.Suspense>
+        <MeetingCommandPalette
+          open={commands.open}
+          onOpenChange={commands.setOpen}
+          commands={commandInput}
+          onAskOrb={askOrbInRoom}
+        />
       )}
 
       {/* On its side, a phone has no header: the room's name rides on the stage. */}

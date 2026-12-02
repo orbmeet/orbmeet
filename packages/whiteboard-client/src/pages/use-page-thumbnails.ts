@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Editor } from "tldraw";
 import type { WhiteboardPage } from "./page-manager";
-import { boardCacheKey } from "./page-thumbnail-signature";
 import {
   PageThumbnailScheduler,
   type PageThumbnail,
@@ -47,7 +46,7 @@ export function useWhiteboardPageThumbnails({
   // re-rendering, so cleanup stops the scheduler rather than replacing it.
   const [scheduler] = useState(() => new PageThumbnailScheduler(setByPageId));
 
-  const boardKey = boardCacheKey(whiteboardUrl, documentId);
+  const boardKey = documentId || whiteboardUrl ? `${whiteboardUrl ?? ""}::${documentId ?? ""}` : null;
 
   useEffect(() => {
     scheduler.sync({

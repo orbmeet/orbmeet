@@ -17,14 +17,15 @@ import { selectRoomLayout } from "@/modules/meetings/client/room-layout";
 import { selectComposition } from "@/modules/meetings/client/select-composition";
 import type { ParticipantConnection } from "@/modules/meetings/client/use-livekit-connections";
 import type { MeetingSidePanel } from "@/modules/meetings/client/use-meeting-ui";
+import { MeetingIdentity } from "./meeting-identity";
 import { MeetingShell } from "./meeting-shell";
+import { MeetingSideColumn } from "./meeting-side-column";
 import { MeetingTopBar } from "./meeting-top-bar";
-import { ESSENTIAL_MEETING_UI, SECONDARY_MEETING_UI } from "./meeting-ui-modules";
 import { SurfaceUnavailableOverlay } from "./surface-unavailable-overlay";
+import { RoomFaces, ScreenShareStage, SpeakerStage, VideoGrid } from "./video-layout";
 
 const styles = stylex.create({
   room: { backgroundColor: surface.canvas },
-  fillBox: { width: "100%", height: "100%" },
   connectingOverlay: {
     display: "flex",
     alignItems: "center",
@@ -135,25 +136,6 @@ const styles = stylex.create({
   /** Keeps a mounted surface (e.g. whiteboard) alive without unmounting or collapsing to 0×0. */
   hiddenLayer: { visibility: "hidden", pointerEvents: "none" },
 });
-
-const LazyMeetingIdentity = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.identity().then((m) => ({ default: m.MeetingIdentity })),
-);
-const LazyVideoGrid = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.videoLayout().then((m) => ({ default: m.VideoGrid })),
-);
-const LazySpeakerStage = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.videoLayout().then((m) => ({ default: m.SpeakerStage })),
-);
-const LazyScreenShareStage = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.videoLayout().then((m) => ({ default: m.ScreenShareStage })),
-);
-const LazyRoomFaces = React.lazy(() =>
-  ESSENTIAL_MEETING_UI.videoLayout().then((m) => ({ default: m.RoomFaces })),
-);
-const LazySideColumn = React.lazy(() =>
-  SECONDARY_MEETING_UI.sideColumn().then((m) => ({ default: m.MeetingSideColumn })),
-);
 
 const NOOP = () => {};
 const EMPTY_HANDS: readonly { userId: string; userName: string }[] = [];
@@ -337,81 +319,72 @@ export function MeetingStageLayout({
   const defaultPanelWidth = sideColumnShown ? `calc(${SIDE_PANEL_WIDTH} + ${space.s3})` : "0px";
 
   const facesColumn = facesInColumn && (
-    <React.Suspense fallback={null}>
-      <LazyRoomFaces
-        variant="column"
-        roomy={roomLayout.active === null}
-        readOnly={readOnly}
-        raisedHands={raisedHands}
-        onShowEveryone={onShowEveryone}
-        onCallOn={onCallOn}
-      />
-    </React.Suspense>
+    <RoomFaces
+      variant="column"
+      roomy={roomLayout.active === null}
+      readOnly={readOnly}
+      raisedHands={raisedHands}
+      onShowEveryone={onShowEveryone}
+      onCallOn={onCallOn}
+    />
   );
 
-  const mainVideoArea = (
-    <React.Suspense fallback={<div {...stylex.props(styles.fillBox)} />}>
-      {composition === "spotlight" ? (
-        <LazySpeakerStage
-          connections={connectedParticipants}
-          excludeLocalParticipant={readOnly}
-          railOrientation={railOrientation}
-          videoDevices={videoDevices}
-          currentVideoDeviceId={currentVideoDeviceId}
-          onSelectVideoDevice={onSelectVideoDevice}
-          onRefreshVideoDevices={onRefreshVideoDevices}
-        />
-      ) : (
-        <LazyVideoGrid
-          connections={connectedParticipants}
-          excludeLocalParticipant={readOnly}
-          videoDevices={videoDevices}
-          currentVideoDeviceId={currentVideoDeviceId}
-          onSelectVideoDevice={onSelectVideoDevice}
-          onRefreshVideoDevices={onRefreshVideoDevices}
-          renderTileActions={renderTileActions}
-          meetingCode={code}
-        />
-      )}
-    </React.Suspense>
-  );
+  const mainVideoArea =
+    composition === "spotlight" ? (
+      <SpeakerStage
+        connections={connectedParticipants}
+        excludeLocalParticipant={readOnly}
+        railOrientation={railOrientation}
+        videoDevices={videoDevices}
+        currentVideoDeviceId={currentVideoDeviceId}
+        onSelectVideoDevice={onSelectVideoDevice}
+        onRefreshVideoDevices={onRefreshVideoDevices}
+      />
+    ) : (
+      <VideoGrid
+        connections={connectedParticipants}
+        excludeLocalParticipant={readOnly}
+        videoDevices={videoDevices}
+        currentVideoDeviceId={currentVideoDeviceId}
+        onSelectVideoDevice={onSelectVideoDevice}
+        onRefreshVideoDevices={onRefreshVideoDevices}
+        renderTileActions={renderTileActions}
+        meetingCode={code}
+      />
+    );
 
   const defaultReadOnlyHeader = !isPhone ? (
     <MeetingTopBar
       identity={
-        <React.Suspense fallback={null}>
-          <LazyMeetingIdentity
-            code={code}
-            meetingTitle={meetingTitle}
-            spaceName={spaceName}
-            meetingClock={meetingClock}
-            isRecording={isRecording}
-            isStreaming={isStreaming}
-            isScreenSharing={isScreenSharing}
-            surfaceActive={surfaceRequested}
-            surfaceLabel={surfaceLabel}
-            readOnly
-            peopleCount={connectedParticipants.length}
-          />
-        </React.Suspense>
+        <MeetingIdentity
+          code={code}
+          meetingTitle={meetingTitle}
+          spaceName={spaceName}
+          meetingClock={meetingClock}
+          isRecording={isRecording}
+          isStreaming={isStreaming}
+          isScreenSharing={isScreenSharing}
+          surfaceActive={surfaceRequested}
+          surfaceLabel={surfaceLabel}
+          readOnly
+          peopleCount={connectedParticipants.length}
+        />
       }
     />
   ) : undefined;
 
   const defaultSideColumn =
     !useBottomSheet && sideColumnShown && facesColumn ? (
-      <React.Suspense fallback={null}>
-        <LazySideColumn
-          width={SIDE_PANEL_WIDTH}
-          placement="side"
-          tabs={[]}
-          active={null}
-          onClose={NOOP}
-          top={facesColumn}
-        >
-          {null}
-        </LazySideColumn>
-      </React.Suspense>
+      <MeetingSideColumn
+        width={SIDE_PANEL_WIDTH}
+        placement="side"
+        tabs={[]}
+        active={null}
+        onClose={NOOP}
+        top={facesColumn}
+      >
+        {null}
+      </MeetingSideColumn>
     ) : null;
 
   return (
@@ -486,23 +459,19 @@ export function MeetingStageLayout({
                   )}
                   {showScreenShareStage && (
                     <div {...stylex.props(layout.fill)}>
-                      <React.Suspense fallback={<div {...stylex.props(styles.fillBox)} />}>
-                        <LazyScreenShareStage onStopPresenting={onStopPresenting} />
-                      </React.Suspense>
+                      <ScreenShareStage onStopPresenting={onStopPresenting} />
                     </div>
                   )}
                   {hasContent && boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
                   {hasContent && !readOnly && roomLayout.faces === "strip" && (
                     <div {...stylex.props(styles.boardFacesStrip)}>
-                      <React.Suspense fallback={null}>
-                        <LazyRoomFaces
-                          variant="strip"
-                          roomy={!isNarrow}
-                          readOnly={false}
-                          raisedHands={raisedHands}
-                          onShowEveryone={onShowEveryone}
-                        />
-                      </React.Suspense>
+                      <RoomFaces
+                        variant="strip"
+                        roomy={!isNarrow}
+                        readOnly={false}
+                        raisedHands={raisedHands}
+                        onShowEveryone={onShowEveryone}
+                      />
                     </div>
                   )}
                 </div>
@@ -516,16 +485,14 @@ export function MeetingStageLayout({
                   isPhone ? styles.contentFootPhone : styles.contentFootCard,
                 )}
               >
-                <React.Suspense fallback={null}>
-                  <LazyRoomFaces
-                    variant="row"
-                    roomy={!isPhone}
-                    readOnly={readOnly}
-                    raisedHands={raisedHands}
-                    onShowEveryone={onShowEveryone}
-                  />
-                  {phoneContentFootExtra}
-                </React.Suspense>
+                <RoomFaces
+                  variant="row"
+                  roomy={!isPhone}
+                  readOnly={readOnly}
+                  raisedHands={raisedHands}
+                  onShowEveryone={onShowEveryone}
+                />
+                {phoneContentFootExtra}
               </div>
             )}
 

@@ -86,13 +86,6 @@ const styles = stylex.create({
     objectFit: "contain",
     backgroundColor: surface.raised,
   },
-  /**
-   * A picture restored from the last session, shown while the live one renders.
-   *
-   * Held back a touch rather than hidden: a slightly dimmed picture of the page
-   * as it was answers "which one is the one I want", and a blank card does not.
-   */
-  thumbStale: { opacity: 0.72 },
   /** What a card shows until any picture at all exists. */
   thumbPending: { height: "100%", width: "100%", backgroundColor: neutral.n50 },
 
@@ -319,8 +312,7 @@ export function PageCard({
           src={thumbnail.url}
           alt=""
           draggable={false}
-          data-stale-thumbnail={thumbnail.stale || undefined}
-          {...stylex.props(styles.thumb, thumbnail.stale && styles.thumbStale)}
+          {...stylex.props(styles.thumb)}
         />
       ) : (
         <span aria-hidden {...stylex.props(styles.thumbPending)} />

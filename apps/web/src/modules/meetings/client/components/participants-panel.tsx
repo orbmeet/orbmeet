@@ -221,7 +221,7 @@ const styles = stylex.create({
   lockNote: { margin: 0, fontSize: text.xs, color: ink.muted },
 });
 
-export interface PanelTranscriptionControls {
+interface PanelTranscriptionControls {
   on: boolean;
   pending: boolean;
   /** Host or co-host: the switch is theirs. */

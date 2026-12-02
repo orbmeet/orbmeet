@@ -5,19 +5,17 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MeetingStageLayout, type MeetingStageSurface } from "./meeting-stage-layout";
 
-vi.mock("./meeting-ui-modules", () => ({
-  ESSENTIAL_MEETING_UI: {
-    identity: () => Promise.resolve({ MeetingIdentity: () => null }),
-    videoLayout: () => Promise.resolve({
-      VideoGrid: () => <div data-testid="talk-grid">Talk</div>,
-      SpeakerStage: () => <div data-testid="talk-spotlight">Talk</div>,
-      ScreenShareStage: () => <div data-testid="screen-share-stage">Screen Share</div>,
-      RoomFaces: () => null,
-    }),
-  },
-  SECONDARY_MEETING_UI: {
-    sideColumn: () => Promise.resolve({ MeetingSideColumn: () => null }),
-  },
+vi.mock("./meeting-identity", () => ({
+  MeetingIdentity: () => null,
+}));
+vi.mock("./video-layout", () => ({
+  VideoGrid: () => <div data-testid="talk-grid">Talk</div>,
+  SpeakerStage: () => <div data-testid="talk-spotlight">Talk</div>,
+  ScreenShareStage: () => <div data-testid="screen-share-stage">Screen Share</div>,
+  RoomFaces: () => null,
+}));
+vi.mock("./meeting-side-column", () => ({
+  MeetingSideColumn: () => null,
 }));
 
 let root: Root | null = null;

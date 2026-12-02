@@ -48,7 +48,7 @@ beforeEach(async () => {
 });
 
 describe("verifyActiveWhiteboardBearer solo access", () => {
-  it("authorizes a current Space editor without requiring a Meeting", async () => {
+  it("rejects the removed legacy bare 'solo' connectionId", async () => {
     const token = await createWhiteboardJWT(TEST_JWT_KEYRING, {
       sub: "owner",
       name: "Owner",
@@ -73,16 +73,8 @@ describe("verifyActiveWhiteboardBearer solo access", () => {
       db,
     );
 
-    expect(result).not.toBeInstanceOf(Response);
-    expect(result).toMatchObject({
-      meetingId: null,
-      syncRoomId: "whiteboard_1",
-      access: {
-        userId: "owner",
-        participantIdentity: "owner",
-        canEditWhiteboard: true,
-      },
-    });
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(403);
   });
 
   it("authorizes per-tab solo_<uuid> tokens and keeps distinct connectionIds (n#1.3)", async () => {
