@@ -7,7 +7,6 @@ import {
   detectOS,
   hasUnreliableCoalescedPointerEvents,
   hasVoiceProcessingPlaybackBug,
-  installsViaShareSheet,
   isAppleTouchDevice,
   isHandset,
   prefersLowRasterMemory,
@@ -187,14 +186,6 @@ describe("WebKit behavioural quirks", () => {
   it("disables coalesced pointer events on Apple touch devices, iPad included", () => {
     expect(hasUnreliableCoalescedPointerEvents(ENV.safariIPadDesktop)).toBe(true);
     expect(hasUnreliableCoalescedPointerEvents(ENV.safariMac)).toBe(false);
-  });
-});
-
-describe("installsViaShareSheet", () => {
-  it("includes the iPad, which previously never saw the install hint", () => {
-    expect(installsViaShareSheet(ENV.safariIPadDesktop)).toBe(true);
-    expect(installsViaShareSheet(ENV.safariIPhone)).toBe(true);
-    expect(installsViaShareSheet(ENV.chromeMac)).toBe(false);
   });
 });
 

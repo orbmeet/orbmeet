@@ -176,8 +176,6 @@ const styles = stylex.create({
 });
 
 interface SidebarProps {
-  /** Rendered above the account controls — the install offer, when there is one. */
-  offer?: ReactNode;
   /** The page is a full-bleed canvas: keep the rail only on a wide screen. */
   besideCanvas?: boolean;
   user: { name: string; email: string; image?: string | null };
@@ -203,7 +201,7 @@ function useSearchShortcutLabel(): string {
  * The desktop rail: where to go, and nothing to do. Home, Calendar and the
  * Library, then each of your Spaces by name, then you.
  */
-export function Sidebar({ user, onLogout, offer, besideCanvas = false }: SidebarProps) {
+export function Sidebar({ user, onLogout, besideCanvas = false }: SidebarProps) {
   const [creatingSpace, setCreatingSpace] = useState(false);
   // The rail must never hold a page up, so it reads Spaces without suspending
   // and simply shows none until they arrive.
@@ -297,7 +295,6 @@ export function Sidebar({ user, onLogout, offer, besideCanvas = false }: Sidebar
       </nav>
 
       <div {...stylex.props(styles.bottom)}>
-        {offer}
         <div {...stylex.props(styles.you, motion.tint, settingsActive ? styles.active : styles.youIdle)}>
           <UserMenu compact user={user} onLogout={onLogout} />
           {/* Settings is said, not only drawn: the row under your name is the way in. */}

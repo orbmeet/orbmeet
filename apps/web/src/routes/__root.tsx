@@ -19,7 +19,7 @@ import { fonts, leading, text, weight } from "@orbmeet/ui/tokens/typography.styl
 import * as stylex from "@stylexjs/stylex";
 import "@/styles.css";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { PwaStatus } from "@/app/shell/pwa-status";
+import { NetworkStatus } from "@/app/shell/network-status";
 import { DeadEnd } from "@/app/shell/dead-end";
 import { DOCUMENT_PATHNAME, crossesDocumentBoundary } from "@/app/shell/document-boundary";
 import { BillingCheckoutSync } from "@/app/shell/billing-checkout-sync";
@@ -377,7 +377,7 @@ function RootComponent() {
     <>
       <Outlet />
       <DevStyleXRuntime />
-      <PwaStatus />
+      <NetworkStatus />
       <BillingCheckoutSync />
       {showDevtools && ReactQueryDevtools && (
         <Suspense fallback={null}>

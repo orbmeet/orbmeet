@@ -33,7 +33,6 @@ try {
   }
 
   runCommand(process.execPath, [vite, "build"], { cwd: web });
-  runCommand(process.execPath, ["scripts/build-service-worker.mjs"], { cwd: web });
   runCommand(process.execPath, ["scripts/check-web-build.mjs"], { cwd: web });
 } catch (error) {
   exitForError("web", error);

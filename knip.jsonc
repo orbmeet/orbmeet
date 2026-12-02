@@ -3,7 +3,7 @@
   "workspaces": {
     "apps/web": {
       // public/open-in-browser.js is loaded by its page, not imported.
-      "entry": ["src/worker-entry.ts", "scripts/*.mjs", "e2e/*.ts", "service-worker/sw.ts", "public/open-in-browser.js"],
+      "entry": ["src/worker-entry.ts", "scripts/*.mjs", "e2e/*.ts", "public/open-in-browser.js", "public/sw.js"],
       // Installed globally (Homebrew `cf`), not from npm.
       "ignoreBinaries": ["cf"]
     },

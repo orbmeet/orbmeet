@@ -218,21 +218,6 @@ export function getWhiteboardClientCapabilities(
   };
 }
 
-/** Apple withholds `beforeinstallprompt`; installing means Share → Add to Home Screen. */
-export function installsViaShareSheet(env: PlatformEnvironment): boolean {
-  return isAppleTouchDevice(env);
-}
-
-/** True when the page is running as an installed app rather than a browser tab. */
-export function isStandaloneDisplayMode(): boolean {
-  if (typeof window === "undefined") return false;
-  const legacyStandalone = (navigator as Navigator & { standalone?: boolean }).standalone;
-  return (
-    window.matchMedia("(display-mode: standalone)").matches ||
-    legacyStandalone === true
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Presentation
 // ---------------------------------------------------------------------------

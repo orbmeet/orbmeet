@@ -13,7 +13,6 @@ import { reportBoundaryError } from "@/lib/telemetry/client-errors";
 import { Sidebar } from "@/app/shell/sidebar";
 import { MobileNav } from "@/app/shell/mobile-nav";
 import { UserMenu } from "@/app/shell/user-menu";
-import { InstallOffer } from "@/app/shell/install-offer";
 import { isCanvasPath } from "@/app/shell/canvas-path";
 import { MAIN_CONTENT_ID, SkipLink } from "@/app/shell/skip-link";
 import { applyAppearance, readAppearance } from "@/app/appearance/appearance";
@@ -265,11 +264,7 @@ function AuthedLayoutContent() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [navigate, onCanvasPage]);
 
-  // A canvas page is all canvas: no offer competes with the board for room.
   const onCanvas = onCanvasPage;
-  // On a small screen the offer takes a row off the top of the page, so it
-  // asks once, on Home, rather than above everything.
-  const offersInstallStrip = pathname === "/home" || pathname === "/home/";
 
   const user = {
     name: session.user.name,
@@ -286,7 +281,6 @@ function AuthedLayoutContent() {
         onLogout={() => {
           void handleLogout();
         }}
-        offer={onCanvas ? null : <InstallOffer variant="card" />}
         besideCanvas={onCanvas}
       />
 
@@ -316,7 +310,6 @@ function AuthedLayoutContent() {
         )}
 
         <main id={MAIN_CONTENT_ID} {...stylex.props(styles.main, onCanvas && styles.mainCanvas)}>
-          {offersInstallStrip ? <InstallOffer variant="strip" /> : null}
           <div {...stylex.props(enter.fade)}>
             <Outlet />
           </div>
