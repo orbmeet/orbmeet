@@ -1,5 +1,5 @@
 import { isKey } from "@orbmeet/ui/keyboard";
-import { boardZIndex } from "@orbmeet/ui/tokens/layers.stylex";
+import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { ink, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
@@ -16,22 +16,25 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 
 const styles = stylex.create({
   backdrop: {
     pointerEvents: "auto",
-    position: "absolute",
+    position: "fixed",
     inset: 0,
-    zIndex: boardZIndex.modal,
+    zIndex: zIndex.modal,
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
+    paddingInline: space.s4,
+    paddingBlock: space.s4,
     backgroundColor: scrim.wash,
   },
   dialog: {
-    marginInline: space.s4,
     // `max-w-sm`: the dialog is a confirmation, not a form.
     maxWidth: "24rem",
+    maxHeight: "calc(100dvh - 2rem)",
     borderRadius: radii.card,
     backgroundColor: surface.raised,
     padding: space.s6,
@@ -160,7 +163,7 @@ export function WhiteboardModal({
     if (event.target === event.currentTarget) onDismiss();
   };
 
-  return (
+  const modal = (
     <div {...stylex.props(styles.backdrop)} onPointerDown={handleBackdropPointerDown}>
       <div
         ref={dialogRef}
@@ -184,4 +187,6 @@ export function WhiteboardModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 }

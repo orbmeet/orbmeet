@@ -26,7 +26,6 @@ import { useWhiteboardToast } from "../chrome/use-whiteboard-toast";
 import { isAbortError } from "../editor/abort-signals";
 import { useAbortableImport } from "./use-abortable-import";
 import { WhiteboardPdfImport } from "./whiteboard-pdf-import";
-import { WhiteboardMathaticImport } from "../mathatic/whiteboard-mathatic-import";
 
 const styles = stylex.create({
   /** The screenshot tool's per-frame brush rectangle. */
@@ -160,7 +159,6 @@ export function WhiteboardCanvasOverlays() {
       <WhiteboardClipboardPaste />
       <WhiteboardImageImport />
       <WhiteboardPdfImport />
-      <WhiteboardMathaticImport />
     </>
   );
 }

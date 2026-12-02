@@ -11,66 +11,110 @@ import type {
 import { MathaticPickerModal } from "./mathatic-picker-modal";
 import type { MathaticProblemSource } from "./mathatic-source";
 
-const samplePaper: MathaticPaper = {
-  id: "2024/regional-bogura/junior",
-  year: 2024,
+const primaryDhakaPaper: MathaticPaper = {
+  id: "2026/regional-dhaka/primary",
+  year: 2026,
   round: "regional",
-  variant: "bogura",
-  category: "junior",
+  variant: "dhaka",
+  category: "primary",
   title: {
-    en: "BDMO 2024 · Regional · Bogura",
-    bn: "BDMO ২০২৪ · আঞ্চলিক · বগুড়া",
+    en: "BDMO 2026 · Regional · Dhaka",
+    bn: "BDMO ২০২৬ · আঞ্চলিক · ঢাকা",
   },
   sitting: {
-    en: "Regional · Bogura",
-    bn: "আঞ্চলিক · বগুড়া",
+    en: "Regional · Dhaka",
+    bn: "আঞ্চলিক · ঢাকা",
   },
 };
 
-const sampleSummary: MathaticProblemSummary = {
-  problemId: "bdmo/2024/regional-bogura/junior/5",
-  paper: samplePaper,
-  number: 5,
+const juniorDhakaPaper: MathaticPaper = {
+  id: "2026/regional-dhaka/junior",
+  year: 2026,
+  round: "regional",
+  variant: "dhaka",
+  category: "junior",
+  title: {
+    en: "BDMO 2026 · Regional · Dhaka",
+    bn: "BDMO ২০২৬ · আঞ্চলিক · ঢাকা",
+  },
+  sitting: {
+    en: "Regional · Dhaka",
+    bn: "আঞ্চলিক · ঢাকা",
+  },
+};
+
+const problem1: MathaticProblemSummary = {
+  problemId: "bdmo/2026/regional-dhaka/primary/1",
+  paper: primaryDhakaPaper,
+  number: 1,
   others: 0,
-  statementHtml: "<p>Find the sum of all positive integers $n$.</p>",
+  statementHtml: "<p>Find the sum of four consecutive even numbers.</p>",
+  lang: "en",
+  topics: ["arithmetic"],
+  hasAnswer: true,
+  hasSolution: true,
+  figureMissing: false,
+  url: "https://mathatic.com/en/bdmo/2026/regional-dhaka/primary/1",
+};
+
+const problem2: MathaticProblemSummary = {
+  problemId: "bdmo/2026/regional-dhaka/primary/2",
+  paper: primaryDhakaPaper,
+  number: 2,
+  others: 0,
+  statementHtml: "<p>A rectangle has perimeter 36 cm.</p>",
+  lang: "en",
+  topics: ["geometry"],
+  hasAnswer: true,
+  hasSolution: true,
+  figureMissing: false,
+  url: "https://mathatic.com/en/bdmo/2026/regional-dhaka/primary/2",
+};
+
+const juniorProblem1: MathaticProblemSummary = {
+  problemId: "bdmo/2026/regional-dhaka/junior/1",
+  paper: juniorDhakaPaper,
+  number: 1,
+  others: 0,
+  statementHtml: "<p>Find the sum of all positive integers.</p>",
   lang: "en",
   topics: ["number_theory"],
   hasAnswer: true,
   hasSolution: true,
   figureMissing: false,
-  url: "https://mathatic.com/en/bdmo/2024/regional-bogura/junior/5",
+  url: "https://mathatic.com/en/bdmo/2026/regional-dhaka/junior/1",
 };
 
 function sampleDetail(overrides: Partial<MathaticProblemDetail> = {}): MathaticProblemDetail {
   return {
-    problemId: sampleSummary.problemId,
-    paper: samplePaper,
-    number: 5,
+    problemId: problem1.problemId,
+    paper: primaryDhakaPaper,
+    number: 1,
     lang: "en",
     requestedLang: "en",
     fallback: false,
     languages: ["en", "bn"],
-    topics: ["number_theory"],
+    topics: ["arithmetic"],
     hasFigure: false,
     figureMissing: false,
     hasAnswer: true,
     hasSolution: true,
-    statementHtml: "<p>Find the sum of all positive integers.</p>",
-    statementText: "Find the sum of all positive integers.",
+    statementHtml: problem1.statementHtml,
+    statementText: "Find the sum of four consecutive even numbers.",
     noteHtml: null,
     answerHtml: null,
     solutionHtml: null,
     solutionLang: null,
     figures: [],
     solutionFigures: [],
-    url: sampleSummary.url,
+    url: problem1.url,
     ...overrides,
   };
 }
 
 function createMockSource(): MathaticProblemSource {
   const meta: MathaticMetaResponse = {
-    years: [2024, 2023],
+    years: [2026, 2025],
     categories: ["primary", "junior", "secondary", "higher_secondary"],
     rounds: ["selection", "preliminary", "regional", "divisional", "national"],
     topics: ["algebra", "number_theory", "combinatorics", "geometry", "arithmetic", "logic"],
@@ -79,7 +123,7 @@ function createMockSource(): MathaticProblemSource {
     total: 1,
     page: 1,
     totalPages: 1,
-    results: [sampleSummary],
+    results: [juniorProblem1],
   };
 
   return {
@@ -88,40 +132,101 @@ function createMockSource(): MathaticProblemSource {
       year,
       sittings: [
         {
-          key: "regional-bogura",
+          key: "regional-dhaka",
           round: "regional" as const,
-          variant: "bogura",
-          label: samplePaper.sitting,
-          papers: [samplePaper],
+          variant: "dhaka",
+          label: primaryDhakaPaper.sitting,
+          papers: [primaryDhakaPaper, juniorDhakaPaper],
         },
       ],
     })),
-    getPaper: vi.fn(async () => ({ paper: samplePaper, problems: [sampleSummary] })),
+    getPaper: vi.fn(async (paperId: string) =>
+      paperId === juniorDhakaPaper.id
+        ? { paper: juniorDhakaPaper, problems: [juniorProblem1] }
+        : { paper: primaryDhakaPaper, problems: [problem1, problem2] },
+    ),
     search: vi.fn(async () => searchResponse),
     getRandom: vi.fn(async () =>
       sampleDetail({
-        problemId: "bdmo/2023/national/junior/1",
+        problemId: "bdmo/2025/national/junior/1",
+        paper: juniorDhakaPaper,
         number: 1,
         statementHtml: "<p>Random problem statement.</p>",
       }),
     ),
-    getProblem: vi.fn(async ({ includeAnswer, includeSolution }) =>
+    getProblem: vi.fn(async ({ id, includeAnswer, includeSolution }) =>
       sampleDetail({
+        problemId: id ?? problem1.problemId,
+        statementHtml:
+          id === juniorProblem1.problemId ? juniorProblem1.statementHtml : problem1.statementHtml,
         answerHtml: includeAnswer ? "<p>42</p>" : null,
         solutionHtml: includeSolution ? "<p>By induction, the answer is 42.</p>" : null,
         solutionLang: includeSolution ? "en" : null,
       }),
     ),
-    fetchFigureFile: vi.fn(async () => new File([new Uint8Array([1, 2, 3])], "fig.png", { type: "image/png" })),
+    fetchFigureFile: vi.fn(
+      async () => new File([new Uint8Array([1, 2, 3])], "fig.png", { type: "image/png" }),
+    ),
   };
 }
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
 });
 
 describe("MathaticPickerModal", () => {
-  it("loads search results, peeks answer on demand, and inserts onto current or new page", async () => {
+  it("opens paper-first (Category -> Year -> Paper), peeks answer, and supports whole-paper import", async () => {
+    const source = createMockSource();
+    const onInsert = vi.fn();
+    const onInsertPaper = vi.fn();
+
+    render(
+      <MathaticPickerModal
+        source={source}
+        currentPage={1}
+        canAddPage
+        reconnecting={false}
+        isInserting={false}
+        onDismiss={vi.fn()}
+        onInsert={onInsert}
+        onInsertPaper={onInsertPaper}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Find the sum of four consecutive even numbers.")).toBeTruthy();
+    });
+
+    // Portal renders inside document.body
+    expect(screen.getByRole("dialog").closest("body")).toBe(document.body);
+
+    // Peek answer on demand
+    expect(screen.queryByText("42")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Peek answer" }));
+    await waitFor(() => {
+      expect(screen.getByText("42")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Insert answer on page 1" }));
+    expect(onInsert).toHaveBeenCalledWith(
+      expect.objectContaining({ answerHtml: "<p>42</p>" }),
+      { locale: "en", placement: "current", part: "answer" },
+    );
+
+    // Whole-paper import
+    fireEvent.click(screen.getByRole("button", { name: "Import all (2 pages)" }));
+    expect(onInsertPaper).toHaveBeenCalledWith(primaryDhakaPaper, [problem1, problem2], "en");
+
+    // Place current question on new page
+    fireEvent.click(screen.getByRole("button", { name: "Add on new page" }));
+    expect(onInsert).toHaveBeenCalledWith(
+      expect.objectContaining({ problemId: problem1.problemId }),
+      { locale: "en", placement: "new-page", part: "statement" },
+    );
+  });
+
+  it("supports Search and Random tabs", async () => {
     const source = createMockSource();
     const onInsert = vi.fn();
 
@@ -129,46 +234,6 @@ describe("MathaticPickerModal", () => {
       <MathaticPickerModal
         source={source}
         currentPage={2}
-        canAddPage
-        reconnecting={false}
-        isInserting={false}
-        onDismiss={vi.fn()}
-        onInsert={onInsert}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText("Find the sum of all positive integers.")).toBeTruthy();
-    });
-
-    expect(screen.queryByText("42")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Peek answer" }));
-
-    await waitFor(() => {
-      expect(screen.getByText("42")).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Insert answer on page 2" }));
-    expect(onInsert).toHaveBeenCalledWith(
-      expect.objectContaining({ answerHtml: "<p>42</p>" }),
-      { locale: "en", placement: "current", part: "answer" },
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Add on new page" }));
-    expect(onInsert).toHaveBeenCalledWith(
-      expect.objectContaining({ problemId: sampleSummary.problemId }),
-      { locale: "en", placement: "new-page", part: "statement" },
-    );
-  });
-
-  it("picks a random problem and lets the user place it on the current page", async () => {
-    const source = createMockSource();
-    const onInsert = vi.fn();
-
-    render(
-      <MathaticPickerModal
-        source={source}
-        currentPage={1}
         canAddPage={false}
         reconnecting={false}
         isInserting={false}
@@ -177,15 +242,19 @@ describe("MathaticPickerModal", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Random" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Search" }));
+    await waitFor(() => {
+      expect(screen.getAllByText("Find the sum of all positive integers.").length).toBeGreaterThan(0);
+    });
 
+    fireEvent.click(screen.getByRole("tab", { name: "Random" }));
     await waitFor(() => {
       expect(screen.getByText("Random problem statement.")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Place on page 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Place #1 on page 2" }));
     expect(onInsert).toHaveBeenCalledWith(
-      expect.objectContaining({ problemId: "bdmo/2023/national/junior/1" }),
+      expect.objectContaining({ problemId: "bdmo/2025/national/junior/1" }),
       { locale: "en", placement: "current", part: "statement" },
     );
   });

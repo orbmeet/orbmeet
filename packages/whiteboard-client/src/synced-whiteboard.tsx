@@ -103,6 +103,7 @@ import { buildWhiteboardConnectUrl, WHITEBOARD_EVENTS } from "@orbmeet/whiteboar
 import { readPageTarget } from "@orbmeet/whiteboard-core/sync-commands";
 import { useBoardAssistant } from "./assistant/use-board-assistant";
 import type { MathaticProblemSource } from "./mathatic/mathatic-source";
+import { useWhiteboardMathatic } from "./mathatic/use-whiteboard-mathatic";
 import { createRoomChannel } from "./sync/room-channel";
 import type { RoomMessage } from "@orbmeet/whiteboard-core/room-messages";
 
@@ -706,6 +707,24 @@ export function SyncedWhiteboard({
     [canManagePages, onAddPage, onPagesChanged, pageManager, syncReady],
   );
 
+  const { mathaticPill, mathaticOverlays } = useWhiteboardMathatic({
+    editor,
+    pageManager,
+    pages: wb.pages,
+    currentPage: wb.currentPage,
+    onPagesChanged,
+    onPageChange: turnPage,
+    canEditWhiteboard: canMutateWhiteboard,
+    editAccess: canEdit,
+    canAddPages,
+    addPageAfter: canAddPages ? addPageAfter : undefined,
+    uploadFile,
+    mathaticSource,
+    overlayActionsRef,
+    onToast,
+    isCompactChrome,
+  });
+
   const toolbarContextValue = useMemo(
     () => ({
       pageManager,
@@ -1089,6 +1108,7 @@ export function SyncedWhiteboard({
             />
           ) : undefined
         }
+        mathaticPill={mathaticPill}
         pageRailOpen={canvasChrome.pageRailVisible}
         onTogglePageRail={togglePageRail}
         ai={
@@ -1101,6 +1121,7 @@ export function SyncedWhiteboard({
         }
       />
 
+      {mathaticOverlays}
       {surfaceOverlay}
     </div>
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -9,6 +9,7 @@ import {
   EyeOff,
   FilePlus2,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Search,
   Shuffle,
@@ -47,16 +48,62 @@ import { MathaticHtmlPreview } from "./mathatic-html-preview";
 import type { MathaticProblemSource } from "./mathatic-source";
 import type { MathaticInsertPart, MathaticPlacementMode } from "./place-mathatic-problem";
 
-type PickerMode = "search" | "browse";
+type PickerMode = "papers" | "search" | "random";
 
 const NARROW = "@media (max-width: 760px)" as const;
+const CATEGORY_STORAGE_KEY = "orbmeet.mathatic.category";
+const LOCALE_STORAGE_KEY = "orbmeet.mathatic.locale";
+const QUICK_YEAR_COUNT = 5;
+
+function readStoredCategory(fallback: MathaticCategory): MathaticCategory {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CATEGORY_STORAGE_KEY) : null;
+    if (raw && (MATHATIC_CATEGORIES as readonly string[]).includes(raw)) {
+      return raw as MathaticCategory;
+    }
+  } catch {
+    // Ignore storage access errors (private mode / sandboxed iframes).
+  }
+  return fallback;
+}
+
+function writeStoredCategory(category: MathaticCategory): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(CATEGORY_STORAGE_KEY, category);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+function readStoredLocale(fallback: MathaticLocale): MathaticLocale {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(LOCALE_STORAGE_KEY) : null;
+    if (raw === "en" || raw === "bn") return raw;
+  } catch {
+    // Ignore storage access errors.
+  }
+  return fallback;
+}
+
+function writeStoredLocale(locale: MathaticLocale): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
 
 const styles = stylex.create({
   modal: {
     pointerEvents: "auto",
-    width: "min(58rem, calc(100vw - 2rem))",
-    maxWidth: "58rem",
-    height: "min(44rem, 86vh)",
+    width: "min(60rem, calc(100vw - 2rem))",
+    maxWidth: "60rem",
+    height: "min(44rem, calc(100dvh - 2rem))",
+    maxHeight: "calc(100dvh - 2rem)",
     display: "flex",
     flexDirection: "column",
     padding: 0,
@@ -80,6 +127,7 @@ const styles = stylex.create({
     alignItems: "center",
     gap: space.s3,
     minWidth: 0,
+    flexWrap: "wrap",
   },
   titleGroup: {
     display: "flex",
@@ -103,6 +151,9 @@ const styles = stylex.create({
     gap: 2,
   },
   segmentBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: space.s1,
     borderWidth: 0,
     borderRadius: radii.field,
     paddingInline: space.s2_5,
@@ -127,25 +178,6 @@ const styles = stylex.create({
     alignItems: "center",
     gap: space.s2,
   },
-  randomBtn: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: space.s1_5,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: neutral.n200,
-    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n50 } },
-    paddingInline: space.s2_5,
-    paddingBlock: space.s1_5,
-    fontFamily: "inherit",
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    fontWeight: weight.medium,
-    color: neutral.n700,
-    cursor: { default: "pointer", ":disabled": "not-allowed" },
-    opacity: { default: 1, ":disabled": 0.5 },
-  },
   closeBtn: {
     display: "flex",
     alignItems: "center",
@@ -160,7 +192,7 @@ const styles = stylex.create({
   },
   body: {
     display: "grid",
-    gridTemplateColumns: { default: "minmax(0, 1fr) minmax(0, 1.15fr)", [NARROW]: "1fr" },
+    gridTemplateColumns: { default: "minmax(0, 0.92fr) minmax(0, 1.25fr)", [NARROW]: "1fr" },
     minHeight: 0,
     flexGrow: 1,
     flexShrink: 1,
@@ -182,13 +214,78 @@ const styles = stylex.create({
   controlsArea: {
     display: "flex",
     flexDirection: "column",
-    gap: space.s2,
+    gap: space.s2_5,
     paddingInline: space.s4,
     paddingBlock: space.s3,
     borderBottomWidth: 1,
     borderBottomStyle: "solid",
     borderBottomColor: neutral.n100,
     flexShrink: 0,
+  },
+  stepBlock: {
+    display: "flex",
+    flexDirection: "column",
+    gap: space.s1_5,
+  },
+  stepLabelRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.s2,
+  },
+  stepLabel: {
+    fontSize: "11px",
+    lineHeight: leading.xs,
+    fontWeight: weight.semibold,
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+    color: neutral.n500,
+  },
+  stepHint: {
+    fontSize: "11px",
+    lineHeight: leading.xs,
+    color: neutral.n400,
+  },
+  chipRow: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: space.s1,
+    alignItems: "center",
+  },
+  chip: {
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n200,
+    borderRadius: radii.pill,
+    paddingInline: space.s2_5,
+    paddingBlock: space.s1,
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    lineHeight: leading.xs,
+    fontWeight: weight.medium,
+    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n50 } },
+    color: neutral.n700,
+    cursor: "pointer",
+    transitionProperty: "border-color, background-color, color",
+    transitionDuration: { default: duration.instant, [env.reducedMotion]: "0s" },
+  },
+  chipActive: {
+    borderColor: accent.a500,
+    backgroundColor: accent.a50,
+    color: accent.a700,
+  },
+  yearSelect: {
+    height: 26,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n200,
+    backgroundColor: surface.raised,
+    paddingInline: space.s2,
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    color: neutral.n700,
+    cursor: "pointer",
   },
   searchBox: {
     display: "flex",
@@ -235,30 +332,25 @@ const styles = stylex.create({
     color: neutral.n800,
     cursor: "pointer",
   },
-  categoryChips: {
-    display: "flex",
-    flexWrap: "wrap",
-    gap: space.s1,
-  },
-  chip: {
+  randomActionBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: space.s2,
+    width: "100%",
+    height: 38,
+    borderRadius: radii.control,
     borderWidth: 1,
     borderStyle: "solid",
-    borderColor: neutral.n200,
-    borderRadius: radii.pill,
-    paddingInline: space.s2_5,
-    paddingBlock: space.s1,
+    borderColor: accent.a400,
+    backgroundColor: { default: accent.a50, [env.hoverable]: { default: accent.a50, ":hover": accent.a100 } },
+    paddingInline: space.s3,
     fontFamily: "inherit",
-    fontSize: text.xs,
-    lineHeight: leading.xs,
+    fontSize: text.sm,
     fontWeight: weight.medium,
-    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n50 } },
-    color: neutral.n700,
-    cursor: "pointer",
-  },
-  chipActive: {
-    borderColor: accent.a500,
-    backgroundColor: accent.a50,
     color: accent.a700,
+    cursor: { default: "pointer", ":disabled": "not-allowed" },
+    opacity: { default: 1, ":disabled": 0.5 },
   },
   listScroll: {
     minHeight: 0,
@@ -266,10 +358,46 @@ const styles = stylex.create({
     flexShrink: 1,
     flexBasis: "0%",
     overflowY: "auto",
-    padding: space.s2,
+    padding: space.s2_5,
     display: "flex",
     flexDirection: "column",
     gap: space.s1_5,
+  },
+  paperRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.s2,
+    width: "100%",
+    textAlign: "left",
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n150,
+    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n50 } },
+    paddingInline: space.s3,
+    paddingBlock: space.s2_5,
+    fontFamily: "inherit",
+    cursor: "pointer",
+    transitionProperty: "border-color, background-color",
+    transitionDuration: { default: duration.instant, [env.reducedMotion]: "0s" },
+  },
+  paperRowSelected: {
+    borderColor: accent.a500,
+    backgroundColor: accent.a50,
+  },
+  paperRowTitle: {
+    fontSize: text.sm,
+    lineHeight: leading.sm,
+    fontWeight: weight.medium,
+    color: ink.strong,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  paperRowChevron: {
+    color: neutral.n400,
+    flexShrink: 0,
   },
   resultCard: {
     display: "flex",
@@ -326,6 +454,11 @@ const styles = stylex.create({
     lineHeight: leading.xs,
     color: neutral.n600,
   },
+  badgePlaced: {
+    backgroundColor: accent.a100,
+    color: accent.a700,
+    fontWeight: weight.medium,
+  },
   badgeWarning: {
     backgroundColor: warning.w50,
     color: warning.w700,
@@ -376,15 +509,15 @@ const styles = stylex.create({
     flexShrink: 1,
     flexBasis: "0%",
     overflowY: "auto",
-    padding: space.s5,
+    padding: space.s4,
     display: "flex",
     flexDirection: "column",
-    gap: space.s4,
+    gap: space.s3,
   },
   previewHeader: {
     display: "flex",
     flexDirection: "column",
-    gap: space.s1_5,
+    gap: space.s1,
   },
   previewHeaderTop: {
     display: "flex",
@@ -399,6 +532,12 @@ const styles = stylex.create({
     fontWeight: weight.semibold,
     color: ink.strong,
   },
+  previewSub: {
+    margin: 0,
+    fontSize: text.xs,
+    lineHeight: leading.xs,
+    color: neutral.n500,
+  },
   extLink: {
     display: "inline-flex",
     alignItems: "center",
@@ -407,6 +546,65 @@ const styles = stylex.create({
     color: accent.a600,
     textDecoration: "none",
     flexShrink: 0,
+  },
+  paperProblemCard: {
+    borderRadius: radii.card,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n200,
+    backgroundColor: surface.raised,
+    overflow: "hidden",
+    transitionProperty: "border-color",
+    transitionDuration: { default: duration.instant, [env.reducedMotion]: "0s" },
+  },
+  paperProblemCardSelected: {
+    borderColor: accent.a500,
+  },
+  paperProblemHeaderBtn: {
+    display: "flex",
+    flexDirection: "column",
+    gap: space.s1_5,
+    width: "100%",
+    textAlign: "left",
+    borderWidth: 0,
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n50 } },
+    paddingInline: space.s3_5,
+    paddingBlock: space.s3,
+    fontFamily: "inherit",
+    cursor: "pointer",
+  },
+  paperProblemHeaderTop: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.s2,
+  },
+  problemNumChip: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: radii.field,
+    backgroundColor: neutral.n100,
+    color: ink.strong,
+    paddingInline: space.s2,
+    paddingBlock: 2,
+    fontSize: text.xs,
+    fontWeight: weight.semibold,
+  },
+  problemNumChipSelected: {
+    backgroundColor: accent.a600,
+    color: surface.raised,
+  },
+  paperProblemExpanded: {
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: neutral.n100,
+    paddingInline: space.s3_5,
+    paddingBlock: space.s3,
+    display: "flex",
+    flexDirection: "column",
+    gap: space.s3,
+    backgroundColor: neutral.n50,
   },
   statementCard: {
     borderRadius: radii.card,
@@ -521,6 +719,7 @@ const styles = stylex.create({
     alignItems: "center",
     gap: space.s2,
     marginLeft: "auto",
+    flexWrap: "wrap",
   },
   actionInline: {
     display: "inline-flex",
@@ -546,17 +745,36 @@ const styles = stylex.create({
   },
 });
 
+export interface MathaticInitialPaper {
+  category: MathaticCategory;
+  year: number;
+  paperId: string;
+  locale: MathaticLocale;
+}
+
 export interface MathaticPickerModalProps {
   source: MathaticProblemSource;
   currentPage: number;
   canAddPage: boolean;
   reconnecting: boolean;
   isInserting: boolean;
+  placedProblemIds?: ReadonlySet<string>;
+  initialPaper?: MathaticInitialPaper | null;
   onDismiss: () => void;
   onInsert: (
     problem: MathaticProblemDetail,
     options: { locale: MathaticLocale; placement: MathaticPlacementMode; part: MathaticInsertPart },
   ) => void;
+  onInsertPaper?: (
+    paper: MathaticPaper,
+    problems: MathaticProblemSummary[],
+    locale: MathaticLocale,
+  ) => void;
+}
+
+interface FilteredPaperEntry {
+  paper: MathaticPaper;
+  sittingLabel: Record<MathaticLocale, string>;
 }
 
 export function MathaticPickerModal({
@@ -565,20 +783,38 @@ export function MathaticPickerModal({
   canAddPage,
   reconnecting,
   isInserting,
+  placedProblemIds,
+  initialPaper,
   onDismiss,
   onInsert,
+  onInsertPaper,
 }: MathaticPickerModalProps) {
-  const [mode, setMode] = useState<PickerMode>("search");
-  const [locale, setLocale] = useState<MathaticLocale>("en");
+  const [mode, setMode] = useState<PickerMode>("papers");
+  const [locale, setLocale] = useState<MathaticLocale>(() =>
+    initialPaper?.locale ?? readStoredLocale("en"),
+  );
   const [meta, setMeta] = useState<MathaticMetaResponse | null>(null);
   const [metaError, setMetaError] = useState<string | null>(null);
 
+  // Paper-first browse state (Category -> Year -> Paper -> Questions)
+  const [paperCategory, setPaperCategory] = useState<MathaticCategory>(() =>
+    initialPaper?.category ?? readStoredCategory("primary"),
+  );
+  const [paperYear, setPaperYear] = useState<number | null>(() => initialPaper?.year ?? null);
+  const [sittings, setSittings] = useState<MathaticSitting[]>([]);
+  const [sittingsLoading, setSittingsLoading] = useState(false);
+  const [selectedPaperId, setSelectedPaperId] = useState<string>(() => initialPaper?.paperId ?? "");
+  const [paperProblems, setPaperProblems] = useState<MathaticProblemSummary[]>([]);
+  const [paperLoading, setPaperLoading] = useState(false);
+  const [paperError, setPaperError] = useState<string | null>(null);
+
+  // Search & Random filter state
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [category, setCategory] = useState<MathaticCategory | "">("");
+  const [searchCategory, setSearchCategory] = useState<MathaticCategory | "">("");
   const [topic, setTopic] = useState<MathaticTopic | "">("");
   const [round, setRound] = useState<MathaticRound | "">("");
-  const [year, setYear] = useState<number | "">("");
+  const [searchYear, setSearchYear] = useState<number | "">("");
   const [page, setPage] = useState(1);
   const [searchResults, setSearchResults] = useState<MathaticProblemSummary[]>([]);
   const [searchTotal, setSearchTotal] = useState(0);
@@ -586,15 +822,7 @@ export function MathaticPickerModal({
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
 
-  const [browseYear, setBrowseYear] = useState<number | null>(null);
-  const [sittings, setSittings] = useState<MathaticSitting[]>([]);
-  const [sittingsLoading, setSittingsLoading] = useState(false);
-  const [selectedSittingKey, setSelectedSittingKey] = useState<string>("");
-  const [selectedPaperId, setSelectedPaperId] = useState<string>("");
-  const [paperProblems, setPaperProblems] = useState<MathaticProblemSummary[]>([]);
-  const [paperLoading, setPaperLoading] = useState(false);
-  const [paperError, setPaperError] = useState<string | null>(null);
-
+  // Selected problem detail & private peek state
   const [selectedKey, setSelectedKey] = useState<{
     problemId: string;
     paperId?: string;
@@ -611,6 +839,7 @@ export function MathaticPickerModal({
   const preloadedDetailKeyRef = useRef<string | null>(null);
   useEffect(() => () => randomAbortRef.current?.abort(), []);
 
+  // Load metadata (years, categories, rounds, topics)
   useEffect(() => {
     const controller = new AbortController();
     setMetaError(null);
@@ -618,7 +847,7 @@ export function MathaticPickerModal({
       .getMeta(controller.signal)
       .then((data) => {
         setMeta(data);
-        setBrowseYear((prev) => prev ?? data.years[0] ?? null);
+        setPaperYear((prev) => prev ?? data.years[0] ?? null);
       })
       .catch((error: unknown) => {
         if (isAbortError(error)) return;
@@ -627,6 +856,7 @@ export function MathaticPickerModal({
     return () => controller.abort();
   }, [source]);
 
+  // Debounce search text
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedQuery(query.trim());
@@ -636,8 +866,100 @@ export function MathaticPickerModal({
 
   useEffect(() => {
     setPage(1);
-  }, [debouncedQuery, category, topic, round, year, locale]);
+  }, [debouncedQuery, searchCategory, topic, round, searchYear, locale]);
 
+  // Load sittings for selected year (Papers tab)
+  useEffect(() => {
+    if (mode !== "papers" || !paperYear) return;
+    const controller = new AbortController();
+    setSittingsLoading(true);
+    setPaperError(null);
+    void source
+      .getSittings(paperYear, controller.signal)
+      .then((data) => {
+        setSittings(data.sittings);
+      })
+      .catch((error: unknown) => {
+        if (isAbortError(error)) return;
+        setPaperError(error instanceof Error ? error.message : "Could not load papers");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setSittingsLoading(false);
+      });
+    return () => controller.abort();
+  }, [mode, source, paperYear]);
+
+  // Flatten papers matching (paperCategory, paperYear)
+  const matchingPapers = useMemo<FilteredPaperEntry[]>(() => {
+    const entries: FilteredPaperEntry[] = [];
+    for (const sitting of sittings) {
+      for (const paper of sitting.papers) {
+        if (paper.category === paperCategory) {
+          entries.push({ paper, sittingLabel: sitting.label });
+        }
+      }
+    }
+    return entries;
+  }, [sittings, paperCategory]);
+
+  // Keep selectedPaperId in sync with available papers for (category, year)
+  useEffect(() => {
+    if (mode !== "papers") return;
+    if (matchingPapers.length === 0) {
+      if (!sittingsLoading) {
+        setSelectedPaperId("");
+        setPaperProblems([]);
+      }
+      return;
+    }
+    setSelectedPaperId((prev) =>
+      matchingPapers.some((entry) => entry.paper.id === prev) ? prev : matchingPapers[0].paper.id,
+    );
+  }, [mode, matchingPapers, sittingsLoading]);
+
+  const activePaperEntry = useMemo(
+    () => matchingPapers.find((entry) => entry.paper.id === selectedPaperId) ?? null,
+    [matchingPapers, selectedPaperId],
+  );
+
+  // Load problems for selected paper
+  useEffect(() => {
+    if (mode !== "papers" || !selectedPaperId) return;
+    const controller = new AbortController();
+    setPaperLoading(true);
+    setPaperError(null);
+    void source
+      .getPaper(selectedPaperId, locale, controller.signal)
+      .then((data) => {
+        setPaperProblems(data.problems);
+        // Prefer first unplaced problem, or fallback to #1
+        const nextUnplaced = placedProblemIds
+          ? data.problems.find((item) => !placedProblemIds.has(item.problemId))
+          : undefined;
+        const target = nextUnplaced ?? data.problems[0];
+        if (target) {
+          setSelectedKey({
+            problemId: target.problemId,
+            paperId: target.paper.id,
+            number: target.number,
+          });
+          setShowAnswer(false);
+          setShowSolution(false);
+        } else {
+          setSelectedKey(null);
+        }
+      })
+      .catch((error: unknown) => {
+        if (isAbortError(error)) return;
+        setPaperError(error instanceof Error ? error.message : "Could not load paper");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPaperLoading(false);
+      });
+    return () => controller.abort();
+  }, [mode, source, selectedPaperId, locale, placedProblemIds]);
+
+  // Search tab effect
   useEffect(() => {
     if (mode !== "search") return;
     const controller = new AbortController();
@@ -647,10 +969,10 @@ export function MathaticPickerModal({
       .search(
         {
           q: debouncedQuery || undefined,
-          level: category || "all",
+          level: searchCategory || "all",
           topics: topic ? [topic] : [],
           round: round || null,
-          year: year === "" ? null : year,
+          year: searchYear === "" ? null : searchYear,
           lang: locale,
           page,
           limit: 15,
@@ -662,7 +984,7 @@ export function MathaticPickerModal({
         setSearchTotal(data.total);
         setSearchTotalPages(data.totalPages);
         setSelectedKey((prev) => {
-          if (prev) return prev;
+          if (prev && data.results.some((item) => item.problemId === prev.problemId)) return prev;
           const first = data.results[0];
           return first
             ? { problemId: first.problemId, paperId: first.paper.id, number: first.number }
@@ -677,65 +999,9 @@ export function MathaticPickerModal({
         if (!controller.signal.aborted) setSearchLoading(false);
       });
     return () => controller.abort();
-  }, [mode, source, debouncedQuery, category, topic, round, year, locale, page]);
+  }, [mode, source, debouncedQuery, searchCategory, topic, round, searchYear, locale, page]);
 
-  useEffect(() => {
-    if (mode !== "browse" || !browseYear) return;
-    const controller = new AbortController();
-    setSittingsLoading(true);
-    setPaperError(null);
-    void source
-      .getSittings(browseYear, controller.signal)
-      .then((data) => {
-        setSittings(data.sittings);
-        const firstSitting = data.sittings[0];
-        setSelectedSittingKey(firstSitting?.key ?? "");
-        const firstPaper = firstSitting?.papers[0];
-        setSelectedPaperId(firstPaper?.id ?? "");
-      })
-      .catch((error: unknown) => {
-        if (isAbortError(error)) return;
-        setPaperError(error instanceof Error ? error.message : "Could not load papers");
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setSittingsLoading(false);
-      });
-    return () => controller.abort();
-  }, [mode, source, browseYear]);
-
-  const activeSitting = sittings.find((s) => s.key === selectedSittingKey) ?? sittings[0] ?? null;
-  const sittingPapers: MathaticPaper[] = activeSitting?.papers ?? [];
-
-  useEffect(() => {
-    if (mode !== "browse" || !selectedPaperId) return;
-    const controller = new AbortController();
-    setPaperLoading(true);
-    setPaperError(null);
-    void source
-      .getPaper(selectedPaperId, locale, controller.signal)
-      .then((data) => {
-        setPaperProblems(data.problems);
-        const first = data.problems[0];
-        if (first) {
-          setSelectedKey({
-            problemId: first.problemId,
-            paperId: first.paper.id,
-            number: first.number,
-          });
-          setShowAnswer(false);
-          setShowSolution(false);
-        }
-      })
-      .catch((error: unknown) => {
-        if (isAbortError(error)) return;
-        setPaperError(error instanceof Error ? error.message : "Could not load paper");
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setPaperLoading(false);
-      });
-    return () => controller.abort();
-  }, [mode, source, selectedPaperId, locale]);
-
+  // Fetch full problem detail for selected problem (used by Papers expanded view, Search, and Random)
   useEffect(() => {
     if (!selectedKey) {
       setDetail(null);
@@ -784,6 +1050,16 @@ export function MathaticPickerModal({
     setShowSolution(false);
   }, []);
 
+  const handleSelectCategory = useCallback((cat: MathaticCategory) => {
+    setPaperCategory(cat);
+    writeStoredCategory(cat);
+  }, []);
+
+  const handleSelectLocale = useCallback((next: MathaticLocale) => {
+    setLocale(next);
+    writeStoredLocale(next);
+  }, []);
+
   const handlePickRandom = useCallback(() => {
     randomAbortRef.current?.abort();
     const controller = new AbortController();
@@ -795,11 +1071,10 @@ export function MathaticPickerModal({
     void source
       .getRandom(
         {
-          q: mode === "search" ? debouncedQuery || undefined : undefined,
-          level: category || "all",
+          level: searchCategory || "all",
           topics: topic ? [topic] : [],
           round: round || null,
-          year: mode === "browse" ? browseYear : year === "" ? null : year,
+          year: searchYear === "" ? null : searchYear,
           lang: locale,
         },
         controller.signal,
@@ -816,61 +1091,250 @@ export function MathaticPickerModal({
       })
       .catch((error: unknown) => {
         if (isAbortError(error)) return;
-        setDetailError(
-          error instanceof Error ? error.message : "No matching problem found",
-        );
+        setDetailError(error instanceof Error ? error.message : "No matching problem found");
       })
       .finally(() => {
         if (!controller.signal.aborted) setRandomLoading(false);
       });
-  }, [source, mode, debouncedQuery, category, topic, round, year, browseYear, locale]);
+  }, [source, searchCategory, topic, round, searchYear, locale]);
 
-  const activeList = mode === "search" ? searchResults : paperProblems;
-  const listLoading = mode === "search" ? searchLoading : sittingsLoading || paperLoading;
-  const listError = metaError ?? (mode === "search" ? searchError : paperError);
-  const canPlace = !!detail && !detailLoading && !isInserting && !reconnecting;
+  const handleSwitchMode = useCallback(
+    (nextMode: PickerMode) => {
+      setMode(nextMode);
+      if (nextMode === "random") {
+        handlePickRandom();
+      }
+    },
+    [handlePickRandom],
+  );
+
+  const canPlace = Boolean(detail && !detailLoading && !isInserting && !reconnecting);
+  const canImportWholePaper = Boolean(
+    mode === "papers" &&
+      activePaperEntry &&
+      paperProblems.length > 1 &&
+      canAddPage &&
+      onInsertPaper &&
+      !paperLoading &&
+      !isInserting &&
+      !reconnecting,
+  );
+  const years = meta?.years ?? [];
+  const quickYears = years.slice(0, QUICK_YEAR_COUNT);
+  const olderYears = years.slice(QUICK_YEAR_COUNT);
+  const categories = meta?.categories ?? [...MATHATIC_CATEGORIES];
+  const rounds = meta?.rounds ?? [...MATHATIC_ROUNDS];
+  const topics = meta?.topics ?? [...MATHATIC_TOPICS];
+
+  const placeCurrentLabel =
+    detail?.number != null
+      ? `Place #${detail.number} on page ${currentPage}`
+      : `Place on page ${currentPage}`;
+
+  const renderPeekControls = (targetDetail: MathaticProblemDetail) => (
+    <div {...stylex.props(styles.peekSection)}>
+      <div {...stylex.props(styles.peekBar)}>
+        {targetDetail.hasAnswer && (
+          <button
+            type="button"
+            disabled={detailLoading}
+            onClick={() => setShowAnswer((v) => !v)}
+            {...stylex.props(styles.peekToggle)}
+          >
+            {showAnswer ? <EyeOff size={13} /> : <Eye size={13} />}
+            <span>{showAnswer ? "Hide answer" : "Peek answer"}</span>
+          </button>
+        )}
+        {targetDetail.hasSolution && (
+          <button
+            type="button"
+            disabled={detailLoading}
+            onClick={() => setShowSolution((v) => !v)}
+            {...stylex.props(styles.peekToggle)}
+          >
+            {showSolution ? <EyeOff size={13} /> : <Eye size={13} />}
+            <span>{showSolution ? "Hide solution" : "Peek solution"}</span>
+          </button>
+        )}
+      </div>
+
+      {showAnswer && targetDetail.answerHtml && (
+        <div {...stylex.props(styles.peekCard)}>
+          <div {...stylex.props(styles.peekCardHeader)}>
+            <span {...stylex.props(styles.peekLabel)}>Answer</span>
+            <button
+              type="button"
+              disabled={!canPlace}
+              onClick={() => onInsert(targetDetail, { locale, placement: "current", part: "answer" })}
+              {...stylex.props(styles.miniInsertBtn)}
+            >
+              Insert answer on page {currentPage}
+            </button>
+          </div>
+          <MathaticHtmlPreview html={targetDetail.answerHtml} />
+        </div>
+      )}
+
+      {showSolution && targetDetail.solutionHtml && (
+        <div {...stylex.props(styles.peekCard)}>
+          <div {...stylex.props(styles.peekCardHeader)}>
+            <span {...stylex.props(styles.peekLabel)}>Solution</span>
+            <button
+              type="button"
+              disabled={!canPlace}
+              onClick={() =>
+                onInsert(targetDetail, {
+                  locale,
+                  placement: canAddPage ? "new-page" : "current",
+                  part: "solution",
+                })
+              }
+              {...stylex.props(styles.miniInsertBtn)}
+            >
+              {canAddPage ? "Insert solution on new page" : `Insert solution on page ${currentPage}`}
+            </button>
+          </div>
+          <MathaticHtmlPreview html={targetDetail.solutionHtml} />
+        </div>
+      )}
+    </div>
+  );
+
+  const renderDetailPane = () => {
+    if (detailError) {
+      return (
+        <div {...stylex.props(styles.centerState)}>
+          <p {...stylex.props(styles.errorText)}>{detailError}</p>
+        </div>
+      );
+    }
+    if ((detailLoading || randomLoading) && !detail) {
+      return (
+        <div {...stylex.props(styles.centerState)}>
+          <Loader2 size={20} {...stylex.props(progress.spin)} />
+          <span>Loading problem…</span>
+        </div>
+      );
+    }
+    if (!detail) {
+      return (
+        <div {...stylex.props(styles.centerState)}>
+          <BookOpen size={24} />
+          <span>Select a problem to preview it before placing on the board.</span>
+        </div>
+      );
+    }
+
+    return (
+      <div {...stylex.props(styles.previewScroll)}>
+        <div {...stylex.props(styles.previewHeader)}>
+          <div {...stylex.props(styles.previewHeaderTop)}>
+            <h4 {...stylex.props(styles.previewTitle)}>
+              {formatMathaticProblemHeader(detail.paper, detail.number, detail.lang)}
+            </h4>
+            {detail.url && (
+              <a
+                href={detail.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                {...stylex.props(styles.extLink)}
+              >
+                <span>Mathatic</span>
+                <ExternalLink size={12} />
+              </a>
+            )}
+          </div>
+          <div {...stylex.props(styles.badgeRow)}>
+            {detail.topics.map((t) => (
+              <span key={t} {...stylex.props(styles.badge)}>
+                {MATHATIC_TOPIC_LABELS[locale][t as MathaticTopic] ?? t}
+              </span>
+            ))}
+            {detail.figures.length > 0 && (
+              <span {...stylex.props(styles.badge)}>
+                <ImageIcon size={11} />
+                {detail.figures.length} {detail.figures.length === 1 ? "diagram" : "diagrams"}
+              </span>
+            )}
+            {detail.figureMissing && (
+              <span {...stylex.props(styles.badge, styles.badgeWarning)}>
+                Diagram missing in archive
+              </span>
+            )}
+            {detail.fallback && (
+              <span {...stylex.props(styles.badge)}>
+                Shown in {detail.lang === "bn" ? "বাংলা" : "English"}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div {...stylex.props(styles.statementCard)}>
+          <MathaticHtmlPreview html={detail.statementHtml} />
+          {detail.noteHtml && (
+            <div {...stylex.props(styles.noteBox)}>
+              <MathaticHtmlPreview html={detail.noteHtml} compact />
+            </div>
+          )}
+        </div>
+
+        {(detail.hasAnswer || detail.hasSolution) && renderPeekControls(detail)}
+      </div>
+    );
+  };
 
   return (
     <WhiteboardModal
-      title="Mathatic"
+      title="From Mathatic"
       hideTitle
       onDismiss={onDismiss}
       sx={styles.modal}
     >
+      {/* Header */}
       <div {...stylex.props(styles.header)}>
         <div {...stylex.props(styles.headerLeft)}>
           <span {...stylex.props(styles.titleGroup)}>
-            <BookOpen size={16} {...stylex.props(styles.titleIcon)} />
-            <span>Mathatic</span>
+            <BookOpen size={17} {...stylex.props(styles.titleIcon)} />
+            <span>From Mathatic</span>
           </span>
-          <div {...stylex.props(styles.segmented)} role="tablist" aria-label="Browse mode">
+          <div role="tablist" aria-label="Picker mode" {...stylex.props(styles.segmented)}>
             <button
               type="button"
               role="tab"
-              aria-selected={mode === "search"}
-              onClick={() => setMode("search")}
-              {...stylex.props(styles.segmentBtn, mode === "search" && styles.segmentActive)}
+              aria-selected={mode === "papers"}
+              onClick={() => handleSwitchMode("papers")}
+              {...stylex.props(styles.segmentBtn, mode === "papers" && styles.segmentActive)}
             >
-              Search
+              <span>Papers</span>
             </button>
             <button
               type="button"
               role="tab"
-              aria-selected={mode === "browse"}
-              onClick={() => setMode("browse")}
-              {...stylex.props(styles.segmentBtn, mode === "browse" && styles.segmentActive)}
+              aria-selected={mode === "search"}
+              onClick={() => handleSwitchMode("search")}
+              {...stylex.props(styles.segmentBtn, mode === "search" && styles.segmentActive)}
             >
-              Browse papers
+              <span>Search</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "random"}
+              onClick={() => handleSwitchMode("random")}
+              {...stylex.props(styles.segmentBtn, mode === "random" && styles.segmentActive)}
+            >
+              <Shuffle size={12} />
+              <span>Random</span>
             </button>
           </div>
         </div>
 
         <div {...stylex.props(styles.headerRight)}>
-          <div {...stylex.props(styles.segmented)} role="group" aria-label="Problem language">
+          <div role="group" aria-label="Problem language" {...stylex.props(styles.segmented)}>
             <button
               type="button"
               aria-pressed={locale === "en"}
-              onClick={() => setLocale("en")}
+              onClick={() => handleSelectLocale("en")}
               {...stylex.props(styles.segmentBtn, locale === "en" && styles.segmentActive)}
             >
               EN
@@ -878,28 +1342,12 @@ export function MathaticPickerModal({
             <button
               type="button"
               aria-pressed={locale === "bn"}
-              onClick={() => setLocale("bn")}
+              onClick={() => handleSelectLocale("bn")}
               {...stylex.props(styles.segmentBtn, locale === "bn" && styles.segmentActive)}
             >
               বাং
             </button>
           </div>
-
-          <button
-            type="button"
-            onClick={handlePickRandom}
-            disabled={randomLoading}
-            {...stylex.props(styles.randomBtn)}
-            title="Pick a random matching problem"
-          >
-            {randomLoading ? (
-              <Loader2 size={14} {...stylex.props(progress.spin)} />
-            ) : (
-              <Shuffle size={14} />
-            )}
-            <span>Random</span>
-          </button>
-
           <button
             type="button"
             onClick={onDismiss}
@@ -911,22 +1359,121 @@ export function MathaticPickerModal({
         </div>
       </div>
 
+      {/* Body */}
       <div {...stylex.props(styles.body)}>
+        {/* Left Pane */}
         <div {...stylex.props(styles.leftPane)}>
-          <div {...stylex.props(styles.controlsArea)}>
-            {mode === "search" ? (
-              <>
+          {mode === "papers" ? (
+            <>
+              <div {...stylex.props(styles.controlsArea)}>
+                {/* 1. Category */}
+                <div {...stylex.props(styles.stepBlock)}>
+                  <div {...stylex.props(styles.stepLabelRow)}>
+                    <span {...stylex.props(styles.stepLabel)}>1. Category</span>
+                    <span {...stylex.props(styles.stepHint)}>Remembered</span>
+                  </div>
+                  <div {...stylex.props(styles.chipRow)} role="group" aria-label="Category">
+                    {categories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        aria-pressed={paperCategory === cat}
+                        onClick={() => handleSelectCategory(cat)}
+                        {...stylex.props(styles.chip, paperCategory === cat && styles.chipActive)}
+                      >
+                        {MATHATIC_CATEGORY_LABELS[locale][cat]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 2. Year */}
+                <div {...stylex.props(styles.stepBlock)}>
+                  <span {...stylex.props(styles.stepLabel)}>2. Year</span>
+                  <div {...stylex.props(styles.chipRow)} role="group" aria-label="Year">
+                    {quickYears.map((y) => (
+                      <button
+                        key={y}
+                        type="button"
+                        aria-pressed={paperYear === y}
+                        onClick={() => setPaperYear(y)}
+                        {...stylex.props(styles.chip, paperYear === y && styles.chipActive)}
+                      >
+                        {y}
+                      </button>
+                    ))}
+                    {olderYears.length > 0 && (
+                      <select
+                        aria-label="Older year"
+                        value={paperYear && olderYears.includes(paperYear) ? String(paperYear) : ""}
+                        onChange={(e) => {
+                          if (e.target.value) setPaperYear(Number(e.target.value));
+                        }}
+                        {...stylex.props(styles.yearSelect)}
+                      >
+                        <option value="">Older…</option>
+                        {olderYears.map((y) => (
+                          <option key={y} value={y}>
+                            {y}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                </div>
+
+                <span {...stylex.props(styles.stepLabel)}>3. Paper</span>
+                {metaError && <p {...stylex.props(styles.errorText)}>{metaError}</p>}
+              </div>
+
+              {/* Filtered Papers List */}
+              <div {...stylex.props(styles.listScroll)}>
+                {sittingsLoading ? (
+                  <div {...stylex.props(styles.centerState)}>
+                    <Loader2 size={18} {...stylex.props(progress.spin)} />
+                    <span>Loading papers…</span>
+                  </div>
+                ) : paperError && matchingPapers.length === 0 ? (
+                  <div {...stylex.props(styles.centerState)}>
+                    <p {...stylex.props(styles.errorText)}>{paperError}</p>
+                  </div>
+                ) : matchingPapers.length === 0 ? (
+                  <div {...stylex.props(styles.centerState)}>
+                    <span>
+                      No {MATHATIC_CATEGORY_LABELS[locale][paperCategory]} papers found for{" "}
+                      {paperYear ?? "this year"}. Try another year or category.
+                    </span>
+                  </div>
+                ) : (
+                  matchingPapers.map(({ paper, sittingLabel }) => {
+                    const isSelected = paper.id === selectedPaperId;
+                    return (
+                      <button
+                        key={paper.id}
+                        type="button"
+                        onClick={() => setSelectedPaperId(paper.id)}
+                        {...stylex.props(styles.paperRow, isSelected && styles.paperRowSelected)}
+                      >
+                        <span {...stylex.props(styles.paperRowTitle)}>
+                          {sittingLabel[locale] || sittingLabel.en}
+                        </span>
+                        <ChevronRight size={14} {...stylex.props(styles.paperRowChevron)} />
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          ) : mode === "search" ? (
+            <>
+              <div {...stylex.props(styles.controlsArea)}>
                 <div {...stylex.props(styles.searchBox)}>
-                  <Search size={15} />
+                  <Search size={14} />
                   <input
-                    type="text"
+                    type="search"
                     value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    placeholder={
-                      locale === "bn"
-                        ? "প্রশ্ন খুঁজুন (যেমন: ২০২৪ জুনিয়র জ্যামিতি)…"
-                        : 'Search Mathatic problems (e.g. "2024 junior geometry")…'
-                    }
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder='Search Mathatic problems (e.g. "2024 junior geometry")'
                     aria-label="Search Mathatic problems"
                     {...stylex.props(styles.searchInput)}
                   />
@@ -934,12 +1481,12 @@ export function MathaticPickerModal({
                 <div {...stylex.props(styles.filterGrid)}>
                   <select
                     aria-label="Category"
-                    value={category}
-                    onChange={(event) => setCategory(event.target.value as MathaticCategory | "")}
+                    value={searchCategory}
+                    onChange={(e) => setSearchCategory(e.target.value as MathaticCategory | "")}
                     {...stylex.props(styles.select)}
                   >
                     <option value="">All categories</option>
-                    {MATHATIC_CATEGORIES.map((c) => (
+                    {categories.map((c) => (
                       <option key={c} value={c}>
                         {MATHATIC_CATEGORY_LABELS[locale][c]}
                       </option>
@@ -948,11 +1495,11 @@ export function MathaticPickerModal({
                   <select
                     aria-label="Topic"
                     value={topic}
-                    onChange={(event) => setTopic(event.target.value as MathaticTopic | "")}
+                    onChange={(e) => setTopic(e.target.value as MathaticTopic | "")}
                     {...stylex.props(styles.select)}
                   >
                     <option value="">All topics</option>
-                    {MATHATIC_TOPICS.map((t) => (
+                    {topics.map((t) => (
                       <option key={t} value={t}>
                         {MATHATIC_TOPIC_LABELS[locale][t]}
                       </option>
@@ -961,11 +1508,11 @@ export function MathaticPickerModal({
                   <select
                     aria-label="Round"
                     value={round}
-                    onChange={(event) => setRound(event.target.value as MathaticRound | "")}
+                    onChange={(e) => setRound(e.target.value as MathaticRound | "")}
                     {...stylex.props(styles.select)}
                   >
                     <option value="">All rounds</option>
-                    {MATHATIC_ROUNDS.map((r) => (
+                    {rounds.map((r) => (
                       <option key={r} value={r}>
                         {MATHATIC_ROUND_LABELS[locale][r]}
                       </option>
@@ -973,319 +1520,356 @@ export function MathaticPickerModal({
                   </select>
                   <select
                     aria-label="Year"
-                    value={year}
-                    onChange={(event) =>
-                      setYear(event.target.value ? Number(event.target.value) : "")
+                    value={searchYear === "" ? "" : String(searchYear)}
+                    onChange={(e) =>
+                      setSearchYear(e.target.value === "" ? "" : Number(e.target.value))
                     }
                     {...stylex.props(styles.select)}
                   >
                     <option value="">All years</option>
-                    {(meta?.years ?? []).map((y) => (
+                    {years.map((y) => (
                       <option key={y} value={y}>
                         {y}
                       </option>
                     ))}
                   </select>
                 </div>
-              </>
-            ) : (
-              <>
+                {metaError && <p {...stylex.props(styles.errorText)}>{metaError}</p>}
+              </div>
+
+              <div {...stylex.props(styles.listScroll)}>
+                {searchLoading ? (
+                  <div {...stylex.props(styles.centerState)}>
+                    <Loader2 size={18} {...stylex.props(progress.spin)} />
+                    <span>Searching…</span>
+                  </div>
+                ) : searchError ? (
+                  <div {...stylex.props(styles.centerState)}>
+                    <p {...stylex.props(styles.errorText)}>{searchError}</p>
+                  </div>
+                ) : searchResults.length === 0 ? (
+                  <div {...stylex.props(styles.centerState)}>
+                    <span>No problems matched those filters.</span>
+                  </div>
+                ) : (
+                  searchResults.map((item) => {
+                    const isSelected = selectedKey?.problemId === item.problemId;
+                    const isPlaced = placedProblemIds?.has(item.problemId) ?? false;
+                    return (
+                      <button
+                        key={`${item.paper.id}:${item.problemId}`}
+                        type="button"
+                        onClick={() => selectSummary(item)}
+                        {...stylex.props(
+                          styles.resultCard,
+                          isSelected && styles.resultCardSelected,
+                        )}
+                      >
+                        <div {...stylex.props(styles.resultMeta)}>
+                          <span {...stylex.props(styles.resultTitle)}>
+                            {formatMathaticProblemHeader(item.paper, item.number, locale)}
+                          </span>
+                          {isSelected && <Check size={13} />}
+                        </div>
+                        <MathaticHtmlPreview html={item.statementHtml} compact />
+                        <div {...stylex.props(styles.badgeRow)}>
+                          {isPlaced && (
+                            <span {...stylex.props(styles.badge, styles.badgePlaced)}>
+                              <Check size={10} />
+                              Placed
+                            </span>
+                          )}
+                          {item.topics.slice(0, 2).map((t) => (
+                            <span key={t} {...stylex.props(styles.badge)}>
+                              {MATHATIC_TOPIC_LABELS[locale][t as MathaticTopic] ?? t}
+                            </span>
+                          ))}
+                          {item.hasAnswer && <span {...stylex.props(styles.badge)}>Answer</span>}
+                          {item.hasSolution && <span {...stylex.props(styles.badge)}>Solution</span>}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {searchTotal > 0 && (
+                <div {...stylex.props(styles.pagination)}>
+                  <span>
+                    {searchTotal} {searchTotal === 1 ? "problem" : "problems"} · Page {page}/
+                    {searchTotalPages}
+                  </span>
+                  <div {...stylex.props(styles.pageButtons)}>
+                    <button
+                      type="button"
+                      disabled={page <= 1 || searchLoading}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      aria-label="Previous results page"
+                      {...stylex.props(styles.pageBtn)}
+                    >
+                      <ChevronLeft size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={page >= searchTotalPages || searchLoading}
+                      onClick={() => setPage((p) => Math.min(searchTotalPages, p + 1))}
+                      aria-label="Next results page"
+                      {...stylex.props(styles.pageBtn)}
+                    >
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            /* Random tab left column */
+            <div {...stylex.props(styles.controlsArea)}>
+              <div {...stylex.props(styles.stepBlock)}>
+                <span {...stylex.props(styles.stepLabel)}>Filter random pick</span>
                 <div {...stylex.props(styles.filterGrid)}>
                   <select
-                    aria-label="Paper year"
-                    value={browseYear ?? ""}
-                    onChange={(event) =>
-                      setBrowseYear(event.target.value ? Number(event.target.value) : null)
+                    aria-label="Category"
+                    value={searchCategory}
+                    onChange={(e) => setSearchCategory(e.target.value as MathaticCategory | "")}
+                    {...stylex.props(styles.select)}
+                  >
+                    <option value="">All categories</option>
+                    {categories.map((c) => (
+                      <option key={c} value={c}>
+                        {MATHATIC_CATEGORY_LABELS[locale][c]}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Topic"
+                    value={topic}
+                    onChange={(e) => setTopic(e.target.value as MathaticTopic | "")}
+                    {...stylex.props(styles.select)}
+                  >
+                    <option value="">All topics</option>
+                    {topics.map((t) => (
+                      <option key={t} value={t}>
+                        {MATHATIC_TOPIC_LABELS[locale][t]}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Round"
+                    value={round}
+                    onChange={(e) => setRound(e.target.value as MathaticRound | "")}
+                    {...stylex.props(styles.select)}
+                  >
+                    <option value="">All rounds</option>
+                    {rounds.map((r) => (
+                      <option key={r} value={r}>
+                        {MATHATIC_ROUND_LABELS[locale][r]}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Year"
+                    value={searchYear === "" ? "" : String(searchYear)}
+                    onChange={(e) =>
+                      setSearchYear(e.target.value === "" ? "" : Number(e.target.value))
                     }
                     {...stylex.props(styles.select)}
                   >
-                    {(meta?.years ?? []).map((y) => (
+                    <option value="">All years</option>
+                    {years.map((y) => (
                       <option key={y} value={y}>
                         {y}
                       </option>
                     ))}
                   </select>
-                  <select
-                    aria-label="Sitting"
-                    value={activeSitting?.key ?? ""}
-                    onChange={(event) => {
-                      const nextKey = event.target.value;
-                      setSelectedSittingKey(nextKey);
-                      const nextSitting = sittings.find((s) => s.key === nextKey);
-                      setSelectedPaperId(nextSitting?.papers[0]?.id ?? "");
-                    }}
-                    {...stylex.props(styles.select)}
-                  >
-                    {sittings.map((s) => (
-                      <option key={s.key} value={s.key}>
-                        {s.label[locale] || s.label.en}
-                      </option>
-                    ))}
-                  </select>
                 </div>
-                {sittingPapers.length > 0 && (
-                  <div {...stylex.props(styles.categoryChips)}>
-                    {sittingPapers.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => setSelectedPaperId(p.id)}
-                        {...stylex.props(
-                          styles.chip,
-                          p.id === selectedPaperId && styles.chipActive,
-                        )}
-                      >
-                        {MATHATIC_CATEGORY_LABELS[locale][p.category]}
-                      </button>
-                    ))}
-                  </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={randomLoading || isInserting}
+                onClick={handlePickRandom}
+                {...stylex.props(styles.randomActionBtn)}
+              >
+                {randomLoading ? (
+                  <Loader2 size={14} {...stylex.props(progress.spin)} />
+                ) : (
+                  <Shuffle size={14} />
                 )}
-              </>
-            )}
-          </div>
+                <span>Pick another random problem</span>
+              </button>
 
-          <div {...stylex.props(styles.listScroll)}>
-            {listLoading ? (
-              <div {...stylex.props(styles.centerState)}>
-                <Loader2 size={18} {...stylex.props(progress.spin)} />
-                <span>Loading problems…</span>
-              </div>
-            ) : listError ? (
-              <div {...stylex.props(styles.centerState)}>
-                <p {...stylex.props(styles.errorText)}>{listError}</p>
-              </div>
-            ) : activeList.length === 0 ? (
-              <div {...stylex.props(styles.centerState)}>
-                <span>No problems matched these filters.</span>
-              </div>
-            ) : (
-              activeList.map((item) => {
-                const isSelected =
-                  selectedKey?.problemId === item.problemId &&
-                  (!selectedKey.paperId || selectedKey.paperId === item.paper.id);
-                const label = formatMathaticProblemHeader(item.paper, item.number, item.lang);
-                return (
-                  <button
-                    key={`${item.paper.id}:${item.number}:${item.problemId}`}
-                    type="button"
-                    onClick={() => selectSummary(item)}
-                    {...stylex.props(
-                      styles.resultCard,
-                      isSelected && styles.resultCardSelected,
-                    )}
-                  >
-                    <div {...stylex.props(styles.resultMeta)}>
-                      <span {...stylex.props(styles.resultTitle)}>{label}</span>
-                      {isSelected && <Check size={14} />}
-                    </div>
-                    <MathaticHtmlPreview html={item.statementHtml} compact />
-                    <div {...stylex.props(styles.badgeRow)}>
-                      {item.topics.slice(0, 2).map((t) => (
-                        <span key={t} {...stylex.props(styles.badge)}>
-                          {MATHATIC_TOPIC_LABELS[locale][t as MathaticTopic] ?? t}
-                        </span>
-                      ))}
-                      {item.hasAnswer && <span {...stylex.props(styles.badge)}>Answer</span>}
-                      {item.hasSolution && <span {...stylex.props(styles.badge)}>Solution</span>}
-                      {item.figureMissing && (
-                        <span {...stylex.props(styles.badge, styles.badgeWarning)}>
-                          Diagram pending
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-
-          {mode === "search" && searchTotal > 0 && (
-            <div {...stylex.props(styles.pagination)}>
-              <span>
-                {searchTotal} problem{searchTotal === 1 ? "" : "s"} · Page {page}/{searchTotalPages}
-              </span>
-              <div {...stylex.props(styles.pageButtons)}>
-                <button
-                  type="button"
-                  aria-label="Previous page"
-                  disabled={page <= 1 || searchLoading}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  {...stylex.props(styles.pageBtn)}
-                >
-                  <ChevronLeft size={14} />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Next page"
-                  disabled={page >= searchTotalPages || searchLoading}
-                  onClick={() => setPage((p) => Math.min(searchTotalPages, p + 1))}
-                  {...stylex.props(styles.pageBtn)}
-                >
-                  <ChevronRight size={14} />
-                </button>
-              </div>
+              {metaError && <p {...stylex.props(styles.errorText)}>{metaError}</p>}
             </div>
           )}
         </div>
 
+        {/* Right Pane */}
         <div {...stylex.props(styles.rightPane)}>
-          {detailLoading && !detail ? (
-            <div {...stylex.props(styles.centerState)}>
-              <Loader2 size={18} {...stylex.props(progress.spin)} />
-              <span>Loading problem…</span>
-            </div>
-          ) : detailError ? (
-            <div {...stylex.props(styles.centerState)}>
-              <p {...stylex.props(styles.errorText)}>{detailError}</p>
-            </div>
-          ) : !detail ? (
-            <div {...stylex.props(styles.centerState)}>
-              <span>Select a problem on the left, or press Random.</span>
-            </div>
-          ) : (
+          {mode === "papers" ? (
             <div {...stylex.props(styles.previewScroll)}>
-              <div {...stylex.props(styles.previewHeader)}>
-                <div {...stylex.props(styles.previewHeaderTop)}>
-                  <h4 {...stylex.props(styles.previewTitle)}>
-                    {formatMathaticProblemHeader(detail.paper, detail.number, detail.lang)}
-                  </h4>
-                  {detail.url && (
-                    <a
-                      href={detail.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      {...stylex.props(styles.extLink)}
-                    >
-                      <span>Mathatic</span>
-                      <ExternalLink size={12} />
-                    </a>
-                  )}
+              {paperLoading ? (
+                <div {...stylex.props(styles.centerState)}>
+                  <Loader2 size={20} {...stylex.props(progress.spin)} />
+                  <span>Loading questions…</span>
                 </div>
-
-                <div {...stylex.props(styles.badgeRow)}>
-                  {detail.topics.map((t) => (
-                    <span key={t} {...stylex.props(styles.badge)}>
-                      {MATHATIC_TOPIC_LABELS[locale][t as MathaticTopic] ?? t}
-                    </span>
-                  ))}
-                  {detail.fallback && (
-                    <span {...stylex.props(styles.badge, styles.badgeWarning)}>
-                      Shown in {detail.lang === "bn" ? "Bangla" : "English"} (translation unavailable)
-                    </span>
-                  )}
-                  {detail.figures.length > 0 && (
-                    <span {...stylex.props(styles.badge)}>
-                      <ImageIcon size={11} />
-                      <span>
-                        {detail.figures.length} diagram{detail.figures.length === 1 ? "" : "s"}
-                      </span>
-                    </span>
-                  )}
-                  {detail.figureMissing && (
-                    <span {...stylex.props(styles.badge, styles.badgeWarning)}>
-                      Original diagram not digitized yet
-                    </span>
-                  )}
+              ) : paperError ? (
+                <div {...stylex.props(styles.centerState)}>
+                  <p {...stylex.props(styles.errorText)}>{paperError}</p>
                 </div>
-              </div>
-
-              <div {...stylex.props(styles.statementCard)}>
-                <MathaticHtmlPreview html={detail.statementHtml} />
-                {detail.noteHtml && (
-                  <div {...stylex.props(styles.noteBox)}>
-                    <MathaticHtmlPreview html={detail.noteHtml} />
-                  </div>
-                )}
-              </div>
-
-              {(detail.hasAnswer || detail.hasSolution) && (
-                <div {...stylex.props(styles.peekSection)}>
-                  <div {...stylex.props(styles.peekBar)}>
-                    {detail.hasAnswer && (
-                      <button
-                        type="button"
-                        onClick={() => setShowAnswer((v) => !v)}
-                        {...stylex.props(styles.peekToggle)}
-                      >
-                        {showAnswer ? <EyeOff size={13} /> : <Eye size={13} />}
-                        <span>{showAnswer ? "Hide answer" : "Peek answer"}</span>
-                      </button>
-                    )}
-                    {detail.hasSolution && (
-                      <button
-                        type="button"
-                        onClick={() => setShowSolution((v) => !v)}
-                        {...stylex.props(styles.peekToggle)}
-                      >
-                        {showSolution ? <EyeOff size={13} /> : <Eye size={13} />}
-                        <span>{showSolution ? "Hide solution" : "Peek solution"}</span>
-                      </button>
-                    )}
-                    {detailLoading && <Loader2 size={13} {...stylex.props(progress.spin)} />}
+              ) : !activePaperEntry ? (
+                <div {...stylex.props(styles.centerState)}>
+                  <BookOpen size={24} />
+                  <span>Choose a category, year, and paper on the left.</span>
+                </div>
+              ) : (
+                <>
+                  <div {...stylex.props(styles.previewHeader)}>
+                    <div {...stylex.props(styles.previewHeaderTop)}>
+                      <div>
+                        <h4 {...stylex.props(styles.previewTitle)}>
+                          {formatMathaticProblemHeader(activePaperEntry.paper, null, locale)}
+                        </h4>
+                        <p {...stylex.props(styles.previewSub)}>
+                          {paperProblems.length}{" "}
+                          {paperProblems.length === 1 ? "question" : "questions"} · After placing
+                          one, new blank pages will suggest the next automatically.
+                        </p>
+                      </div>
+                      {detail?.url && (
+                        <a
+                          href={detail.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          {...stylex.props(styles.extLink)}
+                        >
+                          <span>Mathatic</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      )}
+                    </div>
                   </div>
 
-                  {showAnswer && detail.answerHtml && (
-                    <div {...stylex.props(styles.peekCard)}>
-                      <div {...stylex.props(styles.peekCardHeader)}>
-                        <span {...stylex.props(styles.peekLabel)}>Answer</span>
+                  {paperProblems.map((item) => {
+                    const isSelected = selectedKey?.problemId === item.problemId;
+                    const isPlaced = placedProblemIds?.has(item.problemId) ?? false;
+                    const activeDetail =
+                      isSelected && detail?.problemId === item.problemId ? detail : null;
+                    return (
+                      <div
+                        key={item.problemId}
+                        {...stylex.props(
+                          styles.paperProblemCard,
+                          isSelected && styles.paperProblemCardSelected,
+                        )}
+                      >
                         <button
                           type="button"
-                          disabled={!canPlace}
-                          onClick={() =>
-                            onInsert(detail, {
-                              locale,
-                              placement: "current",
-                              part: "answer",
-                            })
-                          }
-                          {...stylex.props(styles.miniInsertBtn)}
+                          onClick={() => selectSummary(item)}
+                          {...stylex.props(styles.paperProblemHeaderBtn)}
                         >
-                          Insert answer on page {currentPage}
+                          <div {...stylex.props(styles.paperProblemHeaderTop)}>
+                            <div {...stylex.props(styles.badgeRow)}>
+                              <span
+                                {...stylex.props(
+                                  styles.problemNumChip,
+                                  isSelected && styles.problemNumChipSelected,
+                                )}
+                              >
+                                #{item.number}
+                              </span>
+                              {isPlaced && (
+                                <span {...stylex.props(styles.badge, styles.badgePlaced)}>
+                                  <Check size={10} />
+                                  Placed
+                                </span>
+                              )}
+                              {item.topics.slice(0, 2).map((t) => (
+                                <span key={t} {...stylex.props(styles.badge)}>
+                                  {MATHATIC_TOPIC_LABELS[locale][t as MathaticTopic] ?? t}
+                                </span>
+                              ))}
+                            </div>
+                            <div {...stylex.props(styles.badgeRow)}>
+                              {item.hasAnswer && <span {...stylex.props(styles.badge)}>Answer</span>}
+                              {item.hasSolution && (
+                                <span {...stylex.props(styles.badge)}>Solution</span>
+                              )}
+                            </div>
+                          </div>
+                          {!isSelected && <MathaticHtmlPreview html={item.statementHtml} compact />}
                         </button>
-                      </div>
-                      <MathaticHtmlPreview html={detail.answerHtml} />
-                    </div>
-                  )}
 
-                  {showSolution && detail.solutionHtml && (
-                    <div {...stylex.props(styles.peekCard)}>
-                      <div {...stylex.props(styles.peekCardHeader)}>
-                        <span {...stylex.props(styles.peekLabel)}>Solution</span>
-                        <button
-                          type="button"
-                          disabled={!canPlace}
-                          onClick={() =>
-                            onInsert(detail, {
-                              locale,
-                              placement: "current",
-                              part: "solution",
-                            })
-                          }
-                          {...stylex.props(styles.miniInsertBtn)}
-                        >
-                          Insert solution on page {currentPage}
-                        </button>
+                        {isSelected && (
+                          <div {...stylex.props(styles.paperProblemExpanded)}>
+                            {detailError ? (
+                              <p {...stylex.props(styles.errorText)}>{detailError}</p>
+                            ) : !activeDetail ? (
+                              <div {...stylex.props(styles.actionInline)}>
+                                <Loader2 size={14} {...stylex.props(progress.spin)} />
+                                <span {...stylex.props(styles.previewSub)}>Loading preview…</span>
+                              </div>
+                            ) : (
+                              <>
+                                <MathaticHtmlPreview html={activeDetail.statementHtml} />
+                                {activeDetail.noteHtml && (
+                                  <div {...stylex.props(styles.noteBox)}>
+                                    <MathaticHtmlPreview html={activeDetail.noteHtml} compact />
+                                  </div>
+                                )}
+                                {(activeDetail.figures.length > 0 || activeDetail.figureMissing) && (
+                                  <div {...stylex.props(styles.badgeRow)}>
+                                    {activeDetail.figures.length > 0 && (
+                                      <span {...stylex.props(styles.badge)}>
+                                        <ImageIcon size={11} />
+                                        {activeDetail.figures.length}{" "}
+                                        {activeDetail.figures.length === 1
+                                          ? "diagram"
+                                          : "diagrams"}
+                                      </span>
+                                    )}
+                                    {activeDetail.figureMissing && (
+                                      <span {...stylex.props(styles.badge, styles.badgeWarning)}>
+                                        Diagram missing in archive
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {(activeDetail.hasAnswer || activeDetail.hasSolution) &&
+                                  renderPeekControls(activeDetail)}
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <MathaticHtmlPreview html={detail.solutionHtml} />
-                    </div>
-                  )}
-                </div>
+                    );
+                  })}
+                </>
               )}
             </div>
+          ) : (
+            renderDetailPane()
           )}
         </div>
       </div>
 
+      {/* Footer */}
       <div {...stylex.props(styles.footer)}>
-        <button
-          type="button"
-          onClick={onDismiss}
-          {...stylex.props(boardAction.base, boardAction.ghost)}
-        >
+        <button type="button" onClick={onDismiss} {...stylex.props(boardAction.base, boardAction.ghost)}>
           Cancel
         </button>
 
         <div {...stylex.props(styles.footerRight)}>
+          {canImportWholePaper && activePaperEntry && onInsertPaper && (
+            <button
+              type="button"
+              onClick={() => onInsertPaper(activePaperEntry.paper, paperProblems, locale)}
+              {...stylex.props(boardAction.base, boardAction.outline, styles.actionInline)}
+            >
+              <Layers size={14} />
+              <span>Import all ({paperProblems.length} pages)</span>
+            </button>
+          )}
           {canAddPage && (
             <button
               type="button"
@@ -1310,13 +1894,7 @@ export function MathaticPickerModal({
             {...stylex.props(boardAction.base, boardAction.confirm, styles.actionInline)}
           >
             {isInserting && <Loader2 size={14} {...stylex.props(progress.spin)} />}
-            <span>
-              {reconnecting
-                ? "Reconnecting…"
-                : isInserting
-                  ? "Placing…"
-                  : `Place on page ${currentPage}`}
-            </span>
+            <span>{reconnecting ? "Reconnecting…" : placeCurrentLabel}</span>
           </button>
         </div>
       </div>

@@ -8,7 +8,9 @@ import {
 import {
   formatMathaticProblemHeader,
   type MathaticLocale,
+  type MathaticPaper,
   type MathaticProblemDetail,
+  type MathaticProblemSummary,
 } from "@orbmeet/whiteboard-core/mathatic-contract";
 import { isPageFrameShape } from "@orbmeet/whiteboard-core/page-frame-model";
 import type { PageTarget } from "@orbmeet/whiteboard-core/sync-commands";
@@ -22,6 +24,7 @@ import {
   WHITEBOARD_MAX_IMAGE_BYTES,
 } from "../assets/whiteboard-image";
 import { maybeOptimizeImageForWhiteboard } from "../assets/import-image";
+import { buildMathaticShapeMeta, isPageFrameEmpty } from "./mathatic-board-state";
 import {
   buildMathaticHeaderRichText,
   buildMathaticRichText,
@@ -44,6 +47,8 @@ export interface PlaceMathaticProblemOptions {
   addPageAfter?: (afterPageNumber: number) => Promise<PageTarget | null>;
   onPagesChanged?: () => void;
   onPageChange?: (pageNumber: number) => void;
+  /** Keep the user's current drawing tool active instead of switching to Select. */
+  preserveTool?: boolean;
   signal?: AbortSignal;
 }
 
@@ -51,6 +56,29 @@ export interface PlaceMathaticProblemResult {
   pageNumber: number;
   shapeIds: TLShapeId[];
   figuresImported: number;
+  figuresFailed: number;
+}
+
+export interface PlaceMathaticPaperOptions {
+  editor: Editor;
+  pageManager: PageManager;
+  currentPage: number;
+  paper: MathaticPaper;
+  problems: MathaticProblemSummary[];
+  locale: MathaticLocale;
+  source: MathaticProblemSource;
+  uploadFile?: UploadFileFn;
+  addPageAfter?: (afterPageNumber: number) => Promise<PageTarget | null>;
+  onPagesChanged?: () => void;
+  onPageChange?: (pageNumber: number) => void;
+  onProgress?: (placed: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+export interface PlaceMathaticPaperResult {
+  firstPageNumber: number;
+  lastPageNumber: number;
+  problemsPlaced: number;
   figuresFailed: number;
 }
 
@@ -328,6 +356,7 @@ export async function placeMathaticProblemOnWhiteboard(
     addPageAfter,
     onPagesChanged,
     onPageChange,
+    preserveTool = false,
     signal,
   } = options;
 
@@ -357,6 +386,7 @@ export async function placeMathaticProblemOnWhiteboard(
   const baseHeader = formatMathaticProblemHeader(problem.paper, problem.number, displayLang);
   const label = sectionLabel(part, displayLang);
   const headerText = label ? `${baseHeader} · ${label}` : baseHeader;
+  const shapeMeta = buildMathaticShapeMeta(problem, part, displayLang);
 
   const targetHtml =
     part === "answer"
@@ -391,6 +421,7 @@ export async function placeMathaticProblemOnWhiteboard(
       parentId: frameId,
       x: marginX,
       y: cursorY,
+      meta: { mathatic: shapeMeta },
       props: {
         richText: buildMathaticHeaderRichText(headerText),
         color: "blue",
@@ -411,6 +442,7 @@ export async function placeMathaticProblemOnWhiteboard(
       parentId: frameId,
       x: marginX,
       y: cursorY,
+      meta: { mathatic: shapeMeta },
       props: {
         richText: bodyRichText,
         color: "black",
@@ -432,6 +464,7 @@ export async function placeMathaticProblemOnWhiteboard(
         parentId: frameId,
         x: marginX,
         y: cursorY,
+        meta: { mathatic: shapeMeta },
         props: {
           richText: noteRichText,
           color: "grey",
@@ -486,15 +519,110 @@ export async function placeMathaticProblemOnWhiteboard(
     onPageChange?.(pageNumber);
   }
 
-  editor.setCurrentTool("select");
-  if (createdIds.length > 0) {
-    editor.setSelectedShapes(createdIds);
+  if (!preserveTool) {
+    const activeTool = editor.getCurrentToolId();
+    if (activeTool !== "draw") {
+      editor.setCurrentTool("select");
+      if (createdIds.length > 0) {
+        editor.setSelectedShapes(createdIds);
+      }
+    }
   }
 
   return {
     pageNumber,
     shapeIds: createdIds,
     figuresImported,
+    figuresFailed,
+  };
+}
+
+/**
+ * Places every problem from a Mathatic paper sequentially (one question per page).
+ * Reuses the current page for the first question if it is completely empty;
+ * otherwise inserts new pages starting right after the current page.
+ */
+export async function placeMathaticPaperOnWhiteboard(
+  options: PlaceMathaticPaperOptions,
+): Promise<PlaceMathaticPaperResult> {
+  const {
+    editor,
+    pageManager,
+    currentPage,
+    paper,
+    problems,
+    locale,
+    source,
+    uploadFile,
+    addPageAfter,
+    onPagesChanged,
+    onPageChange,
+    onProgress,
+    signal,
+  } = options;
+
+  if (problems.length === 0) {
+    throw new Error("This paper has no problems to import");
+  }
+
+  const pages = pageManager.getPages();
+  const clampedCurrent = pages.length > 0 ? Math.min(Math.max(1, currentPage), pages.length) : 1;
+  const currentFrame = pages.length > 0 ? pages[clampedCurrent - 1] : null;
+  const reuseCurrentPage = currentFrame ? isPageFrameEmpty(editor, currentFrame.id) : true;
+
+  let cursorPage = clampedCurrent;
+  let firstPageNumber = clampedCurrent;
+  let figuresFailed = 0;
+  let problemsPlaced = 0;
+
+  for (let i = 0; i < problems.length; i += 1) {
+    signal?.throwIfAborted();
+    const summary = problems[i];
+    onProgress?.(i + 1, problems.length);
+
+    const detail = await source.getProblem(
+      {
+        id: summary.problemId,
+        paper: paper.id,
+        number: summary.number,
+        lang: locale,
+        includeAnswer: false,
+        includeSolution: false,
+      },
+      signal,
+    );
+    signal?.throwIfAborted();
+
+    const placement: MathaticPlacementMode = i === 0 && reuseCurrentPage ? "current" : "new-page";
+    const result = await placeMathaticProblemOnWhiteboard({
+      editor,
+      pageManager,
+      currentPage: cursorPage,
+      problem: detail,
+      placement,
+      part: "statement",
+      source,
+      uploadFile,
+      addPageAfter,
+      onPagesChanged,
+      preserveTool: true,
+      signal,
+    });
+
+    if (i === 0) {
+      firstPageNumber = result.pageNumber;
+    }
+    cursorPage = result.pageNumber;
+    figuresFailed += result.figuresFailed;
+    problemsPlaced += 1;
+  }
+
+  onPageChange?.(firstPageNumber);
+
+  return {
+    firstPageNumber,
+    lastPageNumber: cursorPage,
+    problemsPlaced,
     figuresFailed,
   };
 }

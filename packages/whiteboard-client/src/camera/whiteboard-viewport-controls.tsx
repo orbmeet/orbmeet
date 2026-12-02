@@ -208,6 +208,8 @@ interface WhiteboardViewportControlsProps {
   history?: { canUndo: boolean; canRedo: boolean; onUndo: () => void; onRedo: () => void };
   /** Regular boards: Page background picker trigger rendered inside the top page capsule. */
   background?: ReactNode;
+  /** Quiet Mathatic problem pill (Answer / Solution quick peek) for the current page. */
+  mathaticPill?: ReactNode;
   /**
    * The controls' height as rendered — the upright dock with the status pills
    * stacked over it, or the top band, wrapped or not — or null when they stand
@@ -249,6 +251,7 @@ export function WhiteboardViewportControls({
   sources,
   history,
   background,
+  mathaticPill,
   onControlsHeightChange,
 }: WhiteboardViewportControlsProps) {
   const compact = chrome.mode === "compact";
@@ -403,6 +406,7 @@ export function WhiteboardViewportControls({
             )}
           </div>
         </div>
+        {mathaticPill && <div {...stylex.props(styles.bandPart)}>{mathaticPill}</div>}
         {statusPills}
       </div>
     );
@@ -420,6 +424,7 @@ export function WhiteboardViewportControls({
       )}
     >
       {statusPills}
+      {mathaticPill}
 
       <div {...stylex.props(styles.bandCapsule)}>
         {zoomControls}
