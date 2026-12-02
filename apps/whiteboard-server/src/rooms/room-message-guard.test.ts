@@ -940,8 +940,6 @@ describe("RoomMessageGuard sparse-array diff protection (n#1.1)", () => {
       false,
       { ...editorMeta(), connectedReadonly: true },
       true,
-      undefined,
-      { getPresence: () => ({ selectedShapeIds: [] }) },
     );
 
     const decision = guard.evaluate(SESSION_ID, JSON.stringify({

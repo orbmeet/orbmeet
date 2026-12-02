@@ -5,7 +5,6 @@ export const WHITEBOARD_EVENTS = {
   ACCESS_DENIED: "whiteboard.access.denied",
   ROOM_SIZE_LIMIT: "whiteboard.room-size-limit",
   ROOM_SIZE_RECOVERED: "whiteboard.room-size-recovered",
-  PRESENCE_RESYNC: "whiteboard.presence.resync",
 } as const;
 
 /**

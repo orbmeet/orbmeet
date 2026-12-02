@@ -5,8 +5,8 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { meetingAdmissions, meetingConnections, meetings, meetingLinks, spaceDefaultMeetingLinks, spaces } from "@orbmeet/db/schema";
-import { and, asc, eq, gt, isNull, notExists, or } from "drizzle-orm";
+import { meetings, meetingLinks, spaceDefaultMeetingLinks, spaces } from "@orbmeet/db/schema";
+import { and, asc, eq, isNull, ne } from "drizzle-orm";
 import type * as v from "valibot";
 import { Errors, AppError } from "@/lib/app-errors";
 import { logError } from "@/lib/logger";
@@ -24,8 +24,6 @@ import { guestNetworkKey } from "../access/guest-network.server";
 import type { JoinReply, SubjectInput } from "../runtime/api";
 import { callCoordinator, userSubject } from "../runtime/client.server";
 import { egressFields } from "../runtime/live.server";
-import { ISSUE_GRACE_MS } from "../runtime/model";
-import { connectionIsUnfinished } from "../connection/state";
 import { acquireMeetingOccurrence } from "./meeting-occurrence";
 import { appErrorToJoinMeetingResult, endedOccurrenceJoinError, waitingForApproval } from "./join-results";
 import { participantKeyOf } from "@/modules/meetings/contract/live-state";
@@ -71,18 +69,17 @@ async function renewPermanentLink(
 
 /**
  * When a host hits their plan's concurrent meeting limit because an earlier
- * meeting is still open while waiting out its empty-room grace period, end one
- * empty meeting they have authority to end so the new one can start right away.
- * The coordinator re-checks emptiness atomically (`onlyIfEmpty`), so a meeting
- * someone just joined or that is still recording is never interrupted.
+ * meeting is still open while waiting out its empty-room grace period, ask the
+ * coordinator to end an older open meeting (never the link being joined now).
+ * The coordinator enforces `onlyIfEmpty` atomically as the single source of truth.
  */
 async function reclaimEmptyConcurrentMeeting(
   db: Database,
   env: Env,
   billingPrincipal: { type: "user" | "organization"; id: string },
   starterUserId: string,
+  excludeMeetingLinkId: string,
 ): Promise<boolean> {
-  const freshApprovalCutoff = new Date(Date.now() - ISSUE_GRACE_MS);
   const candidates = await db
     .select({ id: meetings.id })
     .from(meetings)
@@ -91,48 +88,10 @@ async function reclaimEmptyConcurrentMeeting(
         eq(meetings.billingPrincipalType, billingPrincipal.type),
         eq(meetings.billingPrincipalId, billingPrincipal.id),
         eq(meetings.status, "open"),
+        ne(meetings.meetingLinkId, excludeMeetingLinkId),
         isNull(meetings.closingAt),
         isNull(meetings.activeEgressId),
         isNull(meetings.activeStreamEgressId),
-        notExists(
-          db
-            .select({ id: meetingConnections.id })
-            .from(meetingConnections)
-            .where(
-              and(
-                eq(meetingConnections.meetingId, meetings.id),
-                connectionIsUnfinished(),
-              ),
-            ),
-        ),
-        notExists(
-          db
-            .select({ id: meetingAdmissions.id })
-            .from(meetingAdmissions)
-            .where(
-              and(
-                eq(meetingAdmissions.meetingId, meetings.id),
-                or(
-                  eq(meetingAdmissions.admissionStatus, "pending"),
-                  // Protect a freshly approved lobby attendee whose next poll has
-                  // not yet created a connection attempt (for up to ISSUE_GRACE_MS).
-                  and(
-                    eq(meetingAdmissions.admissionStatus, "approved"),
-                    or(
-                      gt(meetingAdmissions.decidedAt, freshApprovalCutoff),
-                      and(isNull(meetingAdmissions.decidedAt), gt(meetingAdmissions.updatedAt, freshApprovalCutoff)),
-                    ),
-                    notExists(
-                      db
-                        .select({ id: meetingConnections.id })
-                        .from(meetingConnections)
-                        .where(eq(meetingConnections.admissionId, meetingAdmissions.id)),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ),
       ),
     )
     .orderBy(asc(meetings.startedAt))
@@ -295,6 +254,7 @@ export async function joinMeetingImpl({
           env,
           entitlement.billingPrincipal,
           user.id,
+          meetingLink.id,
         );
         if (!reclaimed) throw error;
         return acquireMeetingOccurrence(db, acquireInput);

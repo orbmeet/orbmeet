@@ -102,13 +102,6 @@ describe("tldraw sync, as the room relies on it", () => {
     expect(push({ diff: {} })).toMatchObject({ action: "discard" });
   });
 
-  // RoomPresenceLane applies patches with sync-core's own function and the
-  // retained-presence guard reads its presence store, both @internal.
-  it("still provides the internals the room uses", () => {
-    expect(typeof (syncCore as { applyObjectDiff?: unknown }).applyObjectDiff).toBe("function");
-    expect(typeof (TLSocketRoom.prototype as { getPresenceRecords?: unknown }).getPresenceRecords).toBe("function");
-  });
-
   // Why RoomMessageGuard refuses any message carrying a prototype-polluting
   // key before tldraw sees it: the released sync-core applies a patch's
   // `__proto__` as the prototype, and its validator accepts the key inside a

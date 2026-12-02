@@ -362,8 +362,8 @@ describe("standalone whiteboard connection ids", () => {
     expect(isStandaloneWhiteboardConnectionId(first)).toBe(true);
   });
 
-  it("accepts per-tab solo_<uuid> and legacy 'solo' while rejecting invalid ids", () => {
-    expect(isStandaloneWhiteboardConnectionId("solo")).toBe(true);
+  it("accepts per-tab solo_<id> while rejecting legacy bare 'solo' and invalid ids", () => {
+    expect(isStandaloneWhiteboardConnectionId("solo")).toBe(false);
     expect(isScopedStandaloneWhiteboardConnectionId("solo")).toBe(false);
     expect(isStandaloneWhiteboardConnectionId("solo_")).toBe(false);
     expect(isStandaloneWhiteboardConnectionId("conn_123")).toBe(false);

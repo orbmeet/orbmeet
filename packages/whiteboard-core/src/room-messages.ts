@@ -45,13 +45,6 @@ export type RoomMessage =
   /** To the session whose write the room refused for size. */
   | { type: typeof WHITEBOARD_EVENTS.ROOM_SIZE_LIMIT; maxBytes: number }
   | { type: typeof WHITEBOARD_EVENTS.ROOM_SIZE_RECOVERED; maxBytes: number }
-  /**
-   * To one session: the room dropped a presence update of its, so what peers
-   * hold of its presence is no longer what it last sent. Its next presence
-   * update is forwarded whole, which puts them back in step; the session
-   * makes one now (see `presence-activity`).
-   */
-  | { type: typeof WHITEBOARD_EVENTS.PRESENCE_RESYNC }
   | AssistantEvent;
 
 export type RoomMessageType = RoomMessage["type"];

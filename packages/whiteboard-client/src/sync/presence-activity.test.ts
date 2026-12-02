@@ -25,7 +25,6 @@ import {
   createPresenceActivity,
   presenceWhileActive,
   PRESENCE_LINGER_MS,
-  PRESENCE_RESYNC_META_KEY,
 } from "./presence-activity";
 
 const store = {} as never;
@@ -124,28 +123,5 @@ describe("presence activity", () => {
     expect(typeof activity.active.get).toBe("function");
     activity.begin();
     expect(activity.active.get()).toBe(true);
-  });
-
-  it("carries nothing in meta until the room asks for a resync", () => {
-    const activity = createPresenceActivity();
-    activity.begin();
-
-    expect(presenceWhileActive(activity, store, user)?.meta).toEqual({});
-  });
-
-  it("changes its presence when the room asks for a resync, active or quiet", () => {
-    const activity = createPresenceActivity();
-    const quiet = presenceWhileActive(activity, store, user);
-
-    // The room dropped an update and answered it: only a change of this
-    // client's presence carries the whole record to its peers again.
-    activity.resync();
-    const resynced = presenceWhileActive(activity, store, user);
-    expect(resynced?.meta).toEqual({ [PRESENCE_RESYNC_META_KEY]: 1 });
-    expect(resynced).not.toEqual(quiet);
-
-    activity.resync();
-    activity.begin();
-    expect(presenceWhileActive(activity, store, user)?.meta).toEqual({ [PRESENCE_RESYNC_META_KEY]: 2 });
   });
 });

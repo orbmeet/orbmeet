@@ -28,20 +28,6 @@ export const WHITEBOARD_CONFIG = {
   // below the document-message ceiling so one cursor update cannot become a
   // room-wide memory and bandwidth amplifier.
   MAX_PRESENCE_MESSAGE_BYTES: 16 * 1024,
-  // The ceiling on what a session's presence record may RETAIN, not on what one
-  // message may carry. Patches merge into the per-session record until the
-  // session closes, so per-message limits alone let 40 in-cap patches retain
-  // hundreds of KiB and fan it out to every peer forever. The live room
-  // enforces this by measuring the merged record and evicting sessions that
-  // breach it (the client republishes fresh state, the same recovery a
-  // reconnect uses). Sized so a large-but-legitimate selection with a few
-  // strokes in flight still fits with room to spare.
-  MAX_RETAINED_PRESENCE_BYTES: 32 * 1024,
-  // Defense-in-depth on top of the per-session ceiling: the whole room's
-  // retained presence. A normal cursor-only record is a couple of KiB, so this
-  // holds every socket of a full room (500 connections) many times over while
-  // still bounding the worst case well below the document ceiling.
-  MAX_TOTAL_RETAINED_PRESENCE_BYTES: 2 * 1024 * 1024,
   // A page's label, whether it lives on a native tldraw page record or on a
   // page-frame shape. The live room and the snapshot validator have to agree:
   // a restore that plants names the room would refuse produces a document

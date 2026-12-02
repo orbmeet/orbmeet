@@ -99,7 +99,7 @@ import { useBoardHostNotifications } from "./sync/use-board-host-notifications";
 import { useBoardChrome } from "./chrome/use-board-chrome";
 import { useRoomNavigation } from "./camera/use-room-navigation";
 import { WHITEBOARD_RECORD_SCHEMAS } from "@orbmeet/whiteboard-core/room-schema";
-import { buildWhiteboardConnectUrl, WHITEBOARD_EVENTS } from "@orbmeet/whiteboard-core/protocol";
+import { buildWhiteboardConnectUrl } from "@orbmeet/whiteboard-core/protocol";
 import { readPageTarget } from "@orbmeet/whiteboard-core/sync-commands";
 import { useBoardAssistant } from "./assistant/use-board-assistant";
 import type { MathaticProblemSource } from "./mathatic/mathatic-source";
@@ -570,13 +570,6 @@ export function SyncedWhiteboard({
     onFollowStateChange,
   });
   const { turnPage, showOwnPage } = presenting;
-
-  // The room dropped a presence update of this client's: change its presence
-  // once, which the room forwards whole, so peers are back in step.
-  useEffect(
-    () => channel.on(WHITEBOARD_EVENTS.PRESENCE_RESYNC, () => presenceActivity.resync()),
-    [channel, presenceActivity],
-  );
 
   // Where `resolve` reads presence from, once sync has made the store.
   const syncStore = sync.status === "synced-remote" ? sync.store : null;

@@ -6,11 +6,9 @@ import {
 import type { TLRecord } from "@tldraw/tlschema";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { whiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
-import { LEGACY_STANDALONE_WHITEBOARD_CONNECTION_ID } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { RateLimiter } from "../lib/rate-limiter.ts";
 import { canEditWhiteboardForMeta } from "./room-authority.ts";
-import { RoomRetainedPresenceGuard } from "./room-retained-presence.ts";
 import { evictStaleUserSockets } from "./room-stale-sockets.ts";
 import type { RoomMessage } from "@orbmeet/whiteboard-core/room-messages";
 import type { SessionMeta, TldrawSocket, SocketSession } from "./room-types.ts";
@@ -75,11 +73,6 @@ const IDLE_CLOSE_DELAY_MS = 15 * 60 * 1000;
  * adapter's reconnect backoff, with room to spare.
  */
 export const REFRESH_RECONNECT_GRACE_MS = 15_000;
-const BROADCAST_WINDOW_MS = 1000;
-const MAX_PRESENCE_MESSAGES_PER_USER_PER_SECOND = 60;
-const MAX_PRESENCE_FANOUT_BYTES_PER_USER_PER_SECOND = 8 * 1024 * 1024;
-const MAX_PRESENCE_MESSAGES_PER_ROOM_PER_SECOND = 2_000;
-const MAX_PRESENCE_FANOUT_BYTES_PER_ROOM_PER_SECOND = 64 * 1024 * 1024;
 
 export type CloseReason = (typeof TLSyncErrorCloseEventReason)[keyof typeof TLSyncErrorCloseEventReason];
 
@@ -113,17 +106,6 @@ export class RoomConnections {
   private readonly ingressLimiter = new RateLimiter(300, 1000, {
     maxBytesPerSecond: WHITEBOARD_CONFIG.CLIENT_INGRESS_BYTES_PER_SECOND,
   });
-  private readonly presenceLimiter = new RateLimiter(
-    MAX_PRESENCE_MESSAGES_PER_USER_PER_SECOND,
-    BROADCAST_WINDOW_MS,
-    { maxBytesPerSecond: MAX_PRESENCE_FANOUT_BYTES_PER_USER_PER_SECOND },
-  );
-  private readonly presenceRoomLimiter = new RateLimiter(
-    MAX_PRESENCE_MESSAGES_PER_ROOM_PER_SECOND,
-    BROADCAST_WINDOW_MS,
-    { maxBytesPerSecond: MAX_PRESENCE_FANOUT_BYTES_PER_ROOM_PER_SECOND },
-  );
-  private readonly retainedPresence: RoomRetainedPresenceGuard;
   /**
    * Sessions the server closed so their client reconnects with fresh claims.
    * The close and the resulting `handleClose` land on separate event-loop
@@ -150,23 +132,6 @@ export class RoomConnections {
 
   constructor(host: RoomConnectionsHost) {
     this.host = host;
-    this.retainedPresence = new RoomRetainedPresenceGuard({
-      whiteboardRoomId: host.whiteboardRoomId,
-      room: host.sync,
-      presenceRateLimiter: this.presenceLimiter,
-      presenceRoomRateLimiter: this.presenceRoomLimiter,
-      getUserId: (tldrawSessionId) => this.metas.get(tldrawSessionId)?.userId,
-      liveConnectionCount: () => this.live().length,
-      closeSessionTransiently: (tldrawSessionId) => this.closeTransiently(tldrawSessionId),
-    });
-    // A room's lifetime is owned from the moment it exists, not from the
-    // moment a socket leaves it. Rooms are materialised by paths that never
-    // see a connection at all (a capture of a cold room, a command that then
-    // fails, an upgrade whose handshake never completed), and each holds a
-    // SQLite handle, rate-limiter timers and the whole document. Without a
-    // reaper from the start they accumulate until MAX_ROOMS is hit and every
-    // new whiteboard connection fails. A connection cancels it, so an
-    // arriving socket costs nothing.
     this.scheduleIdleClose();
   }
 
@@ -248,9 +213,7 @@ export class RoomConnections {
       },
       userId,
     });
-    if (connectionId !== LEGACY_STANDALONE_WHITEBOARD_CONNECTION_ID) {
-      this.evictSupersededConnectionSockets(userId, connectionId, tldrawSessionId);
-    }
+    this.evictSupersededConnectionSockets(userId, connectionId, tldrawSessionId);
 
     let liveRoomConnections = 0;
     for (const socket of this.sockets.values()) {
@@ -477,32 +440,6 @@ export class RoomConnections {
     return false;
   }
 
-  /** Charge a presence fanout to its user and the room; false when either is over budget. */
-  reservePresenceFanout(userId: string, presenceBytes: number): boolean {
-    const fanoutBytes = presenceBytes * Math.max(0, this.live().length - 1);
-    const userReservation = this.presenceLimiter.reserve(userId, fanoutBytes);
-    const roomReservation = this.presenceRoomLimiter.reserve("room", fanoutBytes);
-    if (!userReservation || !roomReservation) return false;
-    userReservation.commit();
-    roomReservation.commit();
-    return true;
-  }
-
-  /** Bound what a session retains once its presence has merged. */
-  enforcePresenceCeilings(tldrawSessionId: string, userId: string): void {
-    this.retainedPresence.enforceCeilings(tldrawSessionId, userId);
-  }
-
-  /** Evict a session whose presence, as its client believes it pushed it, is over the retained ceiling. */
-  evictOversizedPresence(tldrawSessionId: string, userId: string, bytes: number): void {
-    this.retainedPresence.evictRetainedPresence(
-      tldrawSessionId,
-      userId,
-      bytes,
-      "pushed a presence record over the retained presence ceiling",
-    );
-  }
-
   // ─── What holds the room open ──────────────────────────────────────────
 
   private scheduleIdleClose(): void {
@@ -562,8 +499,6 @@ export class RoomConnections {
     this.pendingDepartures.clear();
     this.sockets.clear();
     this.metas.clear();
-    this.presenceLimiter.destroy();
-    this.presenceRoomLimiter.destroy();
     this.ingressLimiter.destroy();
   }
 }

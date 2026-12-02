@@ -18,8 +18,7 @@ import {
   type ImportedPagesApplyResult,
   type ImportedPdfPageSpec,
 } from "./room-page-commands.ts";
-import { RoomMessageGuard } from "./room-message-guard.ts";
-import { RoomPresenceLane, type PresenceOp } from "./room-presence-lane.ts";
+import { RoomMessageGuard, type PresenceOp } from "./room-message-guard.ts";
 import { ROOM_NAVIGATION_ID, type RoomNavigationRecord } from "@orbmeet/whiteboard-core/room-navigation";
 import { roomRecordAuthorizers } from "./room-record-authorizers.ts";
 import { isValidRoomRecord } from "./record-rules.ts";
@@ -59,7 +58,6 @@ export class Room {
   readonly connections: RoomConnections;
   private readonly broadcaster: RoomBroadcaster;
   private readonly messageGuard: RoomMessageGuard;
-  private readonly presence: RoomPresenceLane;
   private readonly editRequests: RoomEditRequests;
   private readonly pageCommands: RoomPageCommands;
   /**
@@ -137,7 +135,6 @@ export class Room {
         whiteboardRoomId,
         getSnapshot: () => this.sync.getCurrentSnapshot(),
         getRecord: (id) => this.sync.getRecord(id),
-        getPresence: (tldrawSessionId) => this.presence?.getBelieved(tldrawSessionId) ?? null,
         getSessionMeta: (tldrawSessionId) => this.connections.meta(tldrawSessionId),
         canEditWhiteboardForMeta,
         canAcceptDocumentMutations: () => this.document.canAcceptMutations(),
@@ -184,20 +181,12 @@ export class Room {
     }
 
     // Nothing from here on reads persisted state.
-    this.presence = new RoomPresenceLane({
-      reserveFanout: (userId, bytes) => this.connections.reservePresenceFanout(userId, bytes),
-      requestResync: (tldrawSessionId) =>
-        this.connections.send(tldrawSessionId, { type: WHITEBOARD_EVENTS.PRESENCE_RESYNC }),
-      evictOversized: (tldrawSessionId, userId, bytes) =>
-        this.connections.evictOversizedPresence(tldrawSessionId, userId, bytes),
-    });
     this.connections = new RoomConnections({
       whiteboardRoomId,
       sync: this.sync,
       sessionAdded: (tldrawSessionId) => this.messageGuard.addSession(tldrawSessionId),
       sessionRemoved: (tldrawSessionId) => {
         this.messageGuard.deleteSession(tldrawSessionId);
-        this.presence.deleteSession(tldrawSessionId);
       },
       connectionEnded: (connectionId) => this.assistant.connectionEnded(connectionId),
       stateChanged: (connectionsChanged) => this.broadcastWhiteboardState(connectionsChanged),
@@ -348,25 +337,31 @@ export class Room {
     this.connections.connect(ws, data);
   }
 
-  /**
-   * Hand a push to TLSyncRoom, its presence as the presence lane decides —
-   * whole, as an operation, or not at all. Every push goes through here, a
-   * refused one too: the lane tracks what each client believes it has sent,
-   * so presence skipped once would leave it, and everyone else, out of step.
-   */
+  /** Forward a push to TLSyncRoom, enforcing the per-message presence byte ceiling. */
   private forwardPush(tldrawSessionId: string, message: Record<string, unknown>, presence: PresenceOp | null): void {
-    const userId = this.connections.meta(tldrawSessionId)?.userId ?? tldrawSessionId;
-    const forwardedPresence = presence && this.presence.forward(tldrawSessionId, userId, presence);
+    let forwardedPresence = presence;
+    if (forwardedPresence && Buffer.byteLength(JSON.stringify(forwardedPresence), "utf8") > WHITEBOARD_CONFIG.MAX_PRESENCE_MESSAGE_BYTES) {
+      // Trim large transient fields (e.g. Ctrl+A selection) on a full put before rejecting.
+      if (forwardedPresence[0] === "put") {
+        const trimmed: PresenceOp = [
+          "put",
+          { ...forwardedPresence[1], selectedShapeIds: [], scribbles: [], brush: null },
+        ];
+        if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= WHITEBOARD_CONFIG.MAX_PRESENCE_MESSAGE_BYTES) {
+          forwardedPresence = trimmed;
+        } else {
+          this.connections.closeOffending(tldrawSessionId, TLSyncErrorCloseEventReason.INVALID_RECORD);
+          return;
+        }
+      } else {
+        this.connections.closeOffending(tldrawSessionId, TLSyncErrorCloseEventReason.INVALID_RECORD);
+        return;
+      }
+    }
     this.sync.handleSocketMessage(
       tldrawSessionId,
       JSON.stringify(forwardedPresence ? { ...message, presence: forwardedPresence } : message),
     );
-    // The push has now merged: presence is already inside this session's
-    // retained record, so this is the earliest point the retained ceiling can
-    // be measured against reality.
-    if (forwardedPresence) {
-      this.connections.enforcePresenceCeilings(tldrawSessionId, userId);
-    }
   }
 
   handleMessage(tldrawSessionId: string, message: string | Uint8Array, ws?: TldrawSocket): void {
@@ -429,7 +424,6 @@ export class Room {
     logInfo(`[Room ${this.whiteboardRoomId}] Cleanup: closing room and database`);
     for (const [name, release] of [
       ["connections", () => this.connections.close()],
-      ["presence", () => this.presence.clear()],
       ["edit requests", () => this.editRequests.clear()],
       ["assistant", () => this.assistant.close()],
       ["message guard", () => this.messageGuard.clearSessions()],

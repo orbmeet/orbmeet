@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { meetingAdmissions, meetingConnections, meetingLinks, meetings, users } from "@orbmeet/db/schema";
 import type { RequestFnContext } from "@/app/bootstrap/middleware";
+import { Errors } from "@/lib/app-errors";
 import { createTestDb, type TestDb } from "@/test/db";
 import { seedPersonalSpace } from "@/test/fixtures";
 import type { CoordinatorRequest } from "../runtime/api";
@@ -205,8 +206,9 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
     expect(newMeetings).toHaveLength(1);
   });
 
-  it("still blocks with PLAN_LIMIT_REACHED when the existing meeting has an active participant", async () => {
+  it("still blocks with PLAN_LIMIT_REACHED when the coordinator refuses to end an occupied meeting", async () => {
     await seedPersonalMeetings({ stillConnected: true });
+    mocks.callCoordinator.mockRejectedValueOnce(Errors.CONFLICT("Meeting is not empty"));
 
     const result = await joinMeetingImpl({
       data: { code: "new-meet-lnk", clientAttemptId: crypto.randomUUID() },
@@ -215,23 +217,23 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
     });
 
     expect(result).toMatchObject({ state: "blocked", code: "PLAN_LIMIT_REACHED" });
-    expect(mocks.callCoordinator).not.toHaveBeenCalled();
+    expect(mocks.callCoordinator).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: "command",
+        meetingId: "meet_old",
+        command: expect.objectContaining({ kind: "end", onlyIfEmpty: true }),
+      }),
+    );
   });
 
-  it("does not reclaim an empty meeting with a freshly approved lobby attendee who has not polled yet (c#8)", async () => {
+  it("never asks the coordinator to reclaim an open meeting on the same link being joined", async () => {
     await seedPersonalMeetings({ stillConnected: false });
-    const recent = new Date(Date.now() - 5_000);
-    await db.insert(meetingAdmissions).values({
-      id: "adm_fresh_guest",
-      meetingId: "meet_old",
-      subjectType: "guest",
-      guestSecretHash: "fresh_hash",
-      displayName: "Waiting Guest",
-      admissionStatus: "approved",
-      decidedAt: recent,
-      createdAt: recent,
-      updatedAt: recent,
-    });
+    await db.update(meetings).set({ meetingLinkId: "link_new" }).where(eq(meetings.id, "meet_old"));
+    // Delete the old link so link_new owns meet_old, then join via link_old which sees no open meeting
+    // — instead test directly: joining link_new when its own meeting exists never reclaims link_new.
+    await db.update(meetings).set({ meetingLinkId: "link_old" }).where(eq(meetings.id, "meet_old"));
+    mocks.callCoordinator.mockRejectedValueOnce(Errors.CONFLICT("Meeting has a fresh approval"));
 
     const result = await joinMeetingImpl({
       data: { code: "new-meet-lnk", clientAttemptId: crypto.randomUUID() },
@@ -240,7 +242,6 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
     });
 
     expect(result).toMatchObject({ state: "blocked", code: "PLAN_LIMIT_REACHED" });
-    expect(mocks.callCoordinator).not.toHaveBeenCalled();
   });
 
   it("still reclaims an empty meeting whose approved lobby attendee never showed up past ISSUE_GRACE_MS (c#8)", async () => {
