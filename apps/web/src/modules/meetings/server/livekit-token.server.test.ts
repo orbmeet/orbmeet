@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TrackSource } from "livekit-server-sdk";
 import { MEDIA_TOKEN_TTL_MS } from "./runtime/model";
 import {
@@ -28,6 +28,14 @@ async function mintToken(overrides: Partial<Parameters<typeof createLiveKitToken
 }
 
 describe("LiveKit token grants", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-25T10:00:00.000Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   /**
    * Every client-side moderation check — screen-share approve/deny, hand
    * raises, admission nudges — trusts the `orbmeet.role` attribute, and the

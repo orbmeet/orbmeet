@@ -38,14 +38,22 @@ export function hasUnsafeUrl(value: unknown, key?: string): boolean {
 }
 
 /**
- * A media source in this board's own storage, read as the revision that pins
- * it and the viewer that loads it read it (`whiteboardAssetKeyOfSrc`).
+ * A media source in this board's own storage, or an inherited whiteboard asset
+ * key that already belongs to this room's document (from a board duplicate or
+ * cross-space copy). Read as the revision that pins it and the viewer that
+ * loads it read it (`whiteboardAssetKeyOfSrc`).
  */
-function isTrustedWhiteboardMediaSrc(value: unknown, documentId: string | undefined): boolean {
+function isTrustedWhiteboardMediaSrc(
+  value: unknown,
+  documentId: string | undefined,
+  allowedAssetKeys?: ReadonlySet<string>,
+): boolean {
   if (typeof value !== "string") return false;
   if (value === "") return true;
   const key = whiteboardAssetKeyOfSrc(value);
-  return key !== null && documentId !== undefined
+  if (key === null) return false;
+  if (allowedAssetKeys?.has(key)) return true;
+  return documentId !== undefined
     && extractWhiteboardDocumentAssetIdentity(key)?.whiteboardId === documentId;
 }
 
@@ -73,7 +81,11 @@ function isBoundedText(value: unknown, limit: number): boolean {
  * image and video schemas allow a null source while an upload is unresolved;
  * it loads nothing, and the source it later gets is judged then.
  */
-export function isAllowedAsset(record: { type?: unknown; props?: unknown }, documentId: string | undefined): boolean {
+export function isAllowedAsset(
+  record: { type?: unknown; props?: unknown },
+  documentId: string | undefined,
+  allowedAssetKeys?: ReadonlySet<string>,
+): boolean {
   const props = isRecord(record.props) ? record.props : {};
   if (record.type === "bookmark") {
     return (isEmptySource(props.src) || isSafeExternalBrowserUrl(props.src))
@@ -82,15 +94,21 @@ export function isAllowedAsset(record: { type?: unknown; props?: unknown }, docu
       && isBoundedText(props.title, WHITEBOARD_CONFIG.MAX_BOOKMARK_TITLE_LENGTH)
       && isBoundedText(props.description, WHITEBOARD_CONFIG.MAX_BOOKMARK_DESCRIPTION_LENGTH);
   }
-  return props.src === undefined || isEmptySource(props.src) || isTrustedWhiteboardMediaSrc(props.src, documentId);
+  return props.src === undefined
+    || isEmptySource(props.src)
+    || isTrustedWhiteboardMediaSrc(props.src, documentId, allowedAssetKeys);
 }
 
-function sourceKind(value: unknown, documentId: string | undefined): string {
+function sourceKind(
+  value: unknown,
+  documentId: string | undefined,
+  allowedAssetKeys?: ReadonlySet<string>,
+): string {
   if (value === null) return "null";
   if (value === undefined) return "missing";
   if (value === "") return "empty";
   if (typeof value !== "string") return `non-string:${typeof value}`;
-  if (isTrustedWhiteboardMediaSrc(value, documentId)) return "whiteboard-storage";
+  if (isTrustedWhiteboardMediaSrc(value, documentId, allowedAssetKeys)) return "whiteboard-storage";
   if (value.startsWith("data:")) return "data-url";
   if (value.startsWith("blob:")) return "blob-url";
   if (value.startsWith("http://") || value.startsWith("https://")) return "external-http";
@@ -102,11 +120,15 @@ function sourceKind(value: unknown, documentId: string | undefined): string {
  * What kinds of source an asset carries, for a log line: categories only,
  * never the URLs, filenames or query strings themselves.
  */
-export function describeAssetSources(record: { props?: unknown }, documentId: string | undefined): string {
+export function describeAssetSources(
+  record: { props?: unknown },
+  documentId: string | undefined,
+  allowedAssetKeys?: ReadonlySet<string>,
+): string {
   const props = isRecord(record.props) ? record.props : {};
   return (["src", "image", "favicon"] as const)
     .filter((key) => key in props)
-    .map((key) => `${key}:${sourceKind(props[key], documentId)}`)
+    .map((key) => `${key}:${sourceKind(props[key], documentId, allowedAssetKeys)}`)
     .join(",") || "none";
 }
 

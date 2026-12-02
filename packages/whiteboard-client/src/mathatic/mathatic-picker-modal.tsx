@@ -837,6 +837,10 @@ export function MathaticPickerModal({
 
   const randomAbortRef = useRef<AbortController | null>(null);
   const preloadedDetailKeyRef = useRef<string | null>(null);
+  const placedProblemIdsRef = useRef(placedProblemIds);
+  useEffect(() => {
+    placedProblemIdsRef.current = placedProblemIds;
+  }, [placedProblemIds]);
   useEffect(() => () => randomAbortRef.current?.abort(), []);
 
   // Load metadata (years, categories, rounds, topics)
@@ -846,6 +850,7 @@ export function MathaticPickerModal({
     void source
       .getMeta(controller.signal)
       .then((data) => {
+        if (controller.signal.aborted) return;
         setMeta(data);
         setPaperYear((prev) => prev ?? data.years[0] ?? null);
       })
@@ -877,6 +882,7 @@ export function MathaticPickerModal({
     void source
       .getSittings(paperYear, controller.signal)
       .then((data) => {
+        if (controller.signal.aborted) return;
         setSittings(data.sittings);
       })
       .catch((error: unknown) => {
@@ -931,10 +937,12 @@ export function MathaticPickerModal({
     void source
       .getPaper(selectedPaperId, locale, controller.signal)
       .then((data) => {
+        if (controller.signal.aborted) return;
         setPaperProblems(data.problems);
         // Prefer first unplaced problem, or fallback to #1
-        const nextUnplaced = placedProblemIds
-          ? data.problems.find((item) => !placedProblemIds.has(item.problemId))
+        const currentPlaced = placedProblemIdsRef.current;
+        const nextUnplaced = currentPlaced
+          ? data.problems.find((item) => !currentPlaced.has(item.problemId))
           : undefined;
         const target = nextUnplaced ?? data.problems[0];
         if (target) {
@@ -957,7 +965,7 @@ export function MathaticPickerModal({
         if (!controller.signal.aborted) setPaperLoading(false);
       });
     return () => controller.abort();
-  }, [mode, source, selectedPaperId, locale, placedProblemIds]);
+  }, [mode, source, selectedPaperId, locale]);
 
   // Search tab effect
   useEffect(() => {
@@ -980,6 +988,7 @@ export function MathaticPickerModal({
         controller.signal,
       )
       .then((data) => {
+        if (controller.signal.aborted) return;
         setSearchResults(data.results);
         setSearchTotal(data.total);
         setSearchTotalPages(data.totalPages);
@@ -1028,6 +1037,7 @@ export function MathaticPickerModal({
         controller.signal,
       )
       .then((data) => {
+        if (controller.signal.aborted) return;
         setDetail(data);
       })
       .catch((error: unknown) => {
@@ -1080,6 +1090,7 @@ export function MathaticPickerModal({
         controller.signal,
       )
       .then((picked) => {
+        if (controller.signal.aborted) return;
         const nextKey = {
           problemId: picked.problemId,
           paperId: picked.paper?.id,

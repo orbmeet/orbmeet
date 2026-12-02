@@ -264,6 +264,51 @@ describe("ScreenShareCapture", () => {
     expect(port.notify).not.toHaveBeenCalledWith("request-failed");
     capture.deactivate();
   });
+
+  it("unpublishes leaked screen share tracks when cancelled while publishHeld() is in flight (N3-1)", async () => {
+    let finishPublish!: () => void;
+    const { capture, port, track } = started({
+      publish: vi.fn(() => new Promise<void>((resolve) => {
+        finishPublish = resolve;
+      })),
+    });
+    await capture.toggle();
+    capture.setPermission(true);
+    expect(port.publish).toHaveBeenCalledTimes(1);
+
+    // Cancel while publish() is still in flight: tracks stop immediately.
+    capture.cancel();
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(port.withdraw).toHaveBeenCalledTimes(1);
+
+    // LiveKit's publishTrack still resolves for stopped tracks -> must tear down via stopSharing().
+    finishPublish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(port.stopSharing).toHaveBeenCalledTimes(1);
+    capture.deactivate();
+  });
+
+  it("withdraws and tears down leaked tracks when deactivated while publishHeld() is in flight (N3-1)", async () => {
+    let finishPublish!: () => void;
+    const { capture, port, track } = started({
+      publish: vi.fn(() => new Promise<void>((resolve) => {
+        finishPublish = resolve;
+      })),
+    });
+    await capture.toggle();
+    capture.setPermission(true);
+    expect(port.publish).toHaveBeenCalledTimes(1);
+
+    // Deactivate while flow.kind === "publishing": stops tracks AND withdraws the request/grant.
+    capture.deactivate();
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(port.withdraw).toHaveBeenCalledTimes(1);
+
+    // When the in-flight publish resolves late, stopSharing() tears down the leaked publication.
+    finishPublish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(port.stopSharing).toHaveBeenCalledTimes(1);
+  });
 });
 
 /**

@@ -564,6 +564,7 @@ export function SyncedWhiteboard({
     myUserId: identity.userId,
     myParticipant: identity.participant,
     isPresenter,
+    isExclusivePresenter: isNavigationController,
     presents,
     onPagePresented,
     onFollowStateChange,

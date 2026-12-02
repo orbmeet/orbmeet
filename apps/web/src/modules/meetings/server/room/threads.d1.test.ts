@@ -308,6 +308,35 @@ describe("selectMyThreads", () => {
     expect(threads[0].kind).toBe("meeting");
     expect(threads[0].code).toBe("ddd-dddd-ddd");
     expect(threads[0].openMeeting?.meetingId).toBe("m_adhoc");
+    expect(threads[0].openMeeting?.canEnd).toBe(false);
+  });
+
+  it("keeps an owner's open one-time meeting visible and endable even after they disconnect", async () => {
+    await insertUser("me", "free");
+    await insertOneTimeLink("link_mine", "me", "ggg-gggg-ggg");
+    await insertMeeting({
+      id: "m_empty_personal",
+      meetingLinkId: "link_mine",
+      ownerUserId: "me",
+      status: "open",
+      startedAt: hoursAgo(0.1),
+    });
+
+    const { threads } = await selectMyThreads(db, { id: "me", plan: "free" });
+
+    expect(threads).toHaveLength(1);
+    expect(threads[0].kind).toBe("meeting");
+    expect(threads[0].code).toBe("ggg-gggg-ggg");
+    expect(threads[0].openMeeting).toMatchObject({
+      meetingId: "m_empty_personal",
+      participantCount: 0,
+      canEnd: true,
+    });
+
+    // Once the meeting has begun closing, it is no longer shown as open.
+    await db.update(meetings).set({ closingAt: now }).where(eq(meetings.id, "m_empty_personal"));
+    const afterClose = await selectMyThreads(db, { id: "me", plan: "free" });
+    expect(afterClose.threads).toHaveLength(0);
   });
 
   it("does not expose a shared-space Meeting to its former starter after removal", async () => {

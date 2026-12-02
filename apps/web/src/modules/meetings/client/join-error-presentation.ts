@@ -72,7 +72,7 @@ export function selectJoinErrorPresentation(
           kind: "busy",
           title: "You already have a meeting running",
           detail:
-            "Your plan runs one meeting at a time. Rejoin or end the one that’s live — it’s at the top of Meetings — then start this one.",
+            "Your plan runs one meeting at a time. Rejoin or end the one that’s open on Home, then start this one.",
           canRetry: true,
           retryLabel: "Try again",
         };

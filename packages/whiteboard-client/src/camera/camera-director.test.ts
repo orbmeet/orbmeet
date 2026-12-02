@@ -2,7 +2,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { boardGeometryKey, isRestingZoom, nextZoomStep, stepTowards } from "./camera-director";
 import { WHITEBOARD_CONTROLS_BAND_PX } from "./viewport-insets";
-import { boardWithPages, settle } from "../pages/test-board";
+import { boardOptions, boardWithPages, makeBoard, settle } from "../pages/test-board";
+import { PageNavigator } from "../pages/page-navigator";
 import { DEFAULT_WHITEBOARD_CHROME } from "../chrome/whiteboard-chrome";
 
 describe("stepTowards", () => {
@@ -429,5 +430,41 @@ describe("CameraDirector", () => {
     editor.setCamera({ ...editor.getCamera(), z: fitted.z * 1.3 });
     await settle();
     expect(director.zoomChoice.get()).toBeCloseTo((fitted.z * 1.3) / cameraConstraints.getFitZoom(), 6);
+  });
+
+  it("ignores queued foreign camera microtasks after stop() or editor disposal", async () => {
+    // Case 1: stop() runs before the queued microtask flushes (editor still live).
+    {
+      const { editor } = makeBoard({ width: 1024, height: 587 });
+      const navigator = new PageNavigator(editor, boardOptions);
+      navigator.addPage();
+      navigator.addPage();
+      const stop = navigator.start();
+      navigator.setSyncReady(true);
+
+      const own = vi.fn();
+      navigator.director.onOwnMove(own);
+
+      const camera = editor.getCamera();
+      editor.setCamera({ ...camera, y: camera.y - 40 });
+      stop();
+
+      await settle();
+      expect(own).not.toHaveBeenCalled();
+    }
+
+    // Case 2: editor.dispose() runs before the queued microtask flushes.
+    {
+      const { editor, navigator } = boardWithPages(2);
+      const own = vi.fn();
+      navigator.director.onOwnMove(own);
+
+      const camera = editor.getCamera();
+      editor.setCamera({ ...camera, y: camera.y - 40 });
+      editor.dispose();
+
+      await settle();
+      expect(own).not.toHaveBeenCalled();
+    }
   });
 });

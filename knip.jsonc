@@ -3,7 +3,9 @@
   "workspaces": {
     "apps/web": {
       // public/open-in-browser.js is loaded by its page, not imported.
-      "entry": ["src/worker-entry.ts", "scripts/*.mjs", "e2e/*.ts", "service-worker/sw.ts", "public/open-in-browser.js"]
+      "entry": ["src/worker-entry.ts", "scripts/*.mjs", "e2e/*.ts", "service-worker/sw.ts", "public/open-in-browser.js"],
+      // Installed globally (Homebrew `cf`), not from npm.
+      "ignoreBinaries": ["cf"]
     },
     "apps/whiteboard-server": {
       // Installed in the image (mupdf-tools), not from npm.
@@ -24,7 +26,8 @@
       "entry": ["src/index.ts", "cloudflare.config.ts", "wrangler.config.ts"],
       // `cf dev` runs this Worker through the wrangler delegate (the only one
       // with Containers), and the generated worker types import from it.
-      "ignoreDependencies": ["wrangler"]
+      "ignoreDependencies": ["wrangler"],
+      "ignoreBinaries": ["cf"]
     }
   }
 }

@@ -1,7 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+  createStandaloneWhiteboardConnectionId,
   createWhiteboardJWT,
   decodeUnverifiedWhiteboardJwtPayload,
+  isScopedStandaloneWhiteboardConnectionId,
+  isStandaloneWhiteboardConnectionId,
   verifyWhiteboardJWT,
   type WhiteboardJWTClaims,
   type WhiteboardRole,
@@ -347,5 +350,23 @@ describe("decodeUnverifiedWhiteboardJwtPayload", () => {
     expect(decodeUnverifiedWhiteboardJwtPayload(`a.${enc("[1,2,3]")}.c`)).toBeNull();
     expect(decodeUnverifiedWhiteboardJwtPayload(`a.${enc("null")}.c`)).toBeNull();
     expect(decodeUnverifiedWhiteboardJwtPayload(`a.${enc('"str"')}.c`)).toBeNull();
+  });
+});
+
+describe("standalone whiteboard connection ids", () => {
+  it("mints distinct per-tab solo_<uuid> connection ids", () => {
+    const first = createStandaloneWhiteboardConnectionId();
+    const second = createStandaloneWhiteboardConnectionId();
+    expect(first).not.toBe(second);
+    expect(isScopedStandaloneWhiteboardConnectionId(first)).toBe(true);
+    expect(isStandaloneWhiteboardConnectionId(first)).toBe(true);
+  });
+
+  it("accepts per-tab solo_<uuid> and legacy 'solo' while rejecting invalid ids", () => {
+    expect(isStandaloneWhiteboardConnectionId("solo")).toBe(true);
+    expect(isScopedStandaloneWhiteboardConnectionId("solo")).toBe(false);
+    expect(isStandaloneWhiteboardConnectionId("solo_")).toBe(false);
+    expect(isStandaloneWhiteboardConnectionId("conn_123")).toBe(false);
+    expect(isStandaloneWhiteboardConnectionId("solo_../escape")).toBe(false);
   });
 });

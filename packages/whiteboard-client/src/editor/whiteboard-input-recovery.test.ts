@@ -92,15 +92,17 @@ describe("installWhiteboardInputRecovery", () => {
     let pointing = false;
     let listener: ((info: unknown) => void) | null = null;
     const complete = vi.fn();
+    const dispatch = vi.fn();
     const editor = {
+      isDisposed: false,
       getContainer: () => container,
       inputs: { getIsPointing: () => pointing },
       on: (_name: string, handler: (info: unknown) => void) => { listener = handler; },
       off: () => { listener = null; },
       complete,
-      dispatch: vi.fn(),
-    } as unknown as Editor;
-    installWhiteboardInputRecovery(editor);
+      dispatch,
+    } as unknown as Editor & { isDisposed: boolean };
+    const cleanup = installWhiteboardInputRecovery(editor);
     const domEvent = (type: string, pointerId: number) =>
       Object.assign(new Event(type), { pointerId, buttons: 1, pointerType: "touch" });
     const press = (pointerId: number) => {
@@ -109,7 +111,9 @@ describe("installWhiteboardInputRecovery", () => {
       listener?.({ ...POINTER, type: "pointer", name: "pointer_down", pointerId });
     };
     const cancel = (pointerId: number) => doc.dispatchEvent(domEvent("pointercancel", pointerId));
-    return { press, cancel, complete };
+    const loseCapture = (pointerId: number) =>
+      container.dispatchEvent(domEvent("lostpointercapture", pointerId));
+    return { press, cancel, loseCapture, cleanup, complete, dispatch, editor };
   }
 
   it("never completes a pen stroke because a palm touch was cancelled (REVIEW #2)", () => {
@@ -125,5 +129,25 @@ describe("installWhiteboardInputRecovery", () => {
     press(1);
     cancel(1);
     expect(complete).toHaveBeenCalledOnce();
+  });
+
+  it("skips queued lostpointercapture recovery microtask if cleaned up before it flushes", async () => {
+    const { press, loseCapture, cleanup, complete, dispatch } = setup();
+    press(1);
+    loseCapture(1);
+    cleanup();
+    await Promise.resolve();
+    expect(complete).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("skips queued lostpointercapture recovery microtask if the editor is disposed before it flushes", async () => {
+    const { press, loseCapture, complete, dispatch, editor } = setup();
+    press(1);
+    loseCapture(1);
+    editor.isDisposed = true;
+    await Promise.resolve();
+    expect(complete).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });

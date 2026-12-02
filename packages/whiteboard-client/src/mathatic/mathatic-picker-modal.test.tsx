@@ -258,4 +258,56 @@ describe("MathaticPickerModal", () => {
       { locale: "en", placement: "current", part: "statement" },
     );
   });
+
+  it("does not refetch getPaper, reset selectedKey, or close answer peek when placedProblemIds updates", async () => {
+    const source = createMockSource();
+    const onInsert = vi.fn();
+
+    const { rerender } = render(
+      <MathaticPickerModal
+        source={source}
+        currentPage={1}
+        canAddPage
+        reconnecting={false}
+        isInserting={false}
+        placedProblemIds={new Set()}
+        onDismiss={vi.fn()}
+        onInsert={onInsert}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Find the sum of four consecutive even numbers.")).toBeTruthy();
+    });
+    expect(source.getPaper).toHaveBeenCalledTimes(1);
+
+    // User selects problem #2 and peeks its answer.
+    fireEvent.click(screen.getByText("A rectangle has perimeter 36 cm."));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Peek answer" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Peek answer" }));
+    await waitFor(() => {
+      expect(screen.getByText("42")).toBeTruthy();
+    });
+
+    // Board updates emit a new placedProblemIds Set (both same contents and updated contents).
+    rerender(
+      <MathaticPickerModal
+        source={source}
+        currentPage={1}
+        canAddPage
+        reconnecting={false}
+        isInserting={false}
+        placedProblemIds={new Set([problem1.problemId])}
+        onDismiss={vi.fn()}
+        onInsert={onInsert}
+      />,
+    );
+
+    // Must not refetch getPaper, must keep #2 selected, and must keep answer peek open.
+    expect(source.getPaper).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("42")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide answer" })).toBeTruthy();
+  });
 });

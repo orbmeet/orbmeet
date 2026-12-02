@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { EventEmitter } from "events";
-import { Track, TrackEvent, type Room } from "livekit-client";
+import { RoomEvent, Track, TrackEvent, type Room } from "livekit-client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { useBackgroundEffect } from "./use-background-effect";
 
@@ -167,7 +167,7 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
     expect(processor.destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("stops the attached dead processor when choosing None after GPU context loss", async () => {
+  it("detaches the dead processor immediately on GPU context loss even if rebuilding fails (N3-2)", async () => {
     const track = new FakeCameraTrack();
     let effect: ReturnType<typeof useBackgroundEffect> | null = null;
     const room = fakeRoom(track);
@@ -183,14 +183,78 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
     const [first] = created;
     expect(track.processor).toBe(first);
 
-    // Make the context-loss rebuild fail so processorRef is null while `first` remains attached on track.
+    // GPU is not ready yet so creating/attaching the replacement fails:
+    // the dead processor MUST already be stopped via stopProcessor() so raw video streams cleanly.
     track.setProcessor.mockRejectedValueOnce(new Error("WebGL context still lost"));
     await act(async () => {
       loseContext(first);
     });
-    expect(track.processor).toBe(first);
 
-    // User chooses "None": must check cameraTrack.getProcessor() and call stopProcessor().
+    expect(track.stopProcessor).toHaveBeenCalledTimes(1);
+    expect(track.processor).toBeUndefined();
+    expect(first.destroy).toHaveBeenCalledTimes(1);
+    expect(effect!.mode).toBe("none");
+    expect(effect!.lastError).toBe("WebGL context still lost");
+  });
+
+  it("defers rebuilding after GPU context loss while camera is muted, then reapplies on unmute (N3-2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const track = new FakeCameraTrack();
+      let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+      const room = fakeRoom(track);
+      function Probe() {
+        effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+        return null;
+      }
+      root = createRoot(document.createElement("div"));
+      await act(async () => root!.render(<Probe />));
+      await act(async () => {
+        await effect!.setBlur();
+      });
+      const [first] = created;
+      expect(track.processor).toBe(first);
+      expect(track.setProcessor).toHaveBeenCalledTimes(1);
+
+      // Camera is muted when GPU context is lost: stop dead processor, do NOT call setProcessor() on stopped track.
+      track.isMuted = true;
+      await act(async () => {
+        loseContext(first);
+      });
+
+      expect(track.stopProcessor).toHaveBeenCalledTimes(1);
+      expect(track.processor).toBeUndefined();
+      expect(track.setProcessor).toHaveBeenCalledTimes(1);
+      expect(effect!.mode).toBe("blur");
+
+      // Camera unmutes: pending blur effect is rebuilt on the live capture.
+      track.isMuted = false;
+      await act(async () => {
+        room.emit(RoomEvent.TrackUnmuted, { source: Track.Source.Camera, track } as never, room.localParticipant);
+        await vi.advanceTimersByTimeAsync(350);
+      });
+
+      expect(created).toHaveLength(2);
+      expect(track.processor).toBe(created[1]);
+      expect(effect!.mode).toBe("blur");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops an attached processor on clearEffect even if processorRef was not tracking it (N1-10)", async () => {
+    const track = new FakeCameraTrack();
+    const externalProcessor = new FakeProcessor();
+    track.processor = externalProcessor;
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    const room = fakeRoom(track);
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+
     await act(async () => {
       await effect!.clearEffect();
     });

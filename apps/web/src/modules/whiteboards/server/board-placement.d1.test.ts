@@ -221,6 +221,24 @@ describe("placeBoard", () => {
     expect(await boardRow()).toEqual({ syncNodeId: "sg1", syncGeneration: 3 });
   });
 
+  it("confirms and commits the move when a handoff reply timed out after the node already finished (n#3.3)", async () => {
+    await insertBoard("sg1", 3);
+    let calls = 0;
+    handoff = () => {
+      calls += 1;
+      if (calls === 1) throw new DOMException("The operation timed out.", "TimeoutError");
+      // The node already finished handing off on attempt 1, so the idempotent
+      // confirmation succeeds immediately with savedGeneration: null.
+      return Response.json({ ok: true, savedGeneration: null });
+    };
+
+    const placement = await placeBoard(db, env(), "wb_1", { kind: "meeting", meetingId: "mtg_1", mediaNodeId: "ams1" });
+
+    expect(calls).toBe(2);
+    expect(placement).toMatchObject({ node: { id: "ams1" }, generation: 4 });
+    expect(await boardRow()).toEqual({ syncNodeId: "ams1", syncGeneration: 4 });
+  });
+
   it("moves a board off a node that is down without asking it, to the node nearest its editor", async () => {
     await insertBoard("ams1", 3);
     await recordFailures("ams1", "whiteboard", 5);

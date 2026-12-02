@@ -128,6 +128,35 @@ type PendingPdfSource =
   /** Being filed in the Space while the range is chosen; resolves to its id. */
   | { type: "saving"; file: File; fileId: Promise<string> };
 
+class PdfSaveError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : "Could not save the PDF", { cause });
+    this.name = "PdfSaveError";
+  }
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function WhiteboardPdfImport() {
   const addToast = useWhiteboardToast();
   const {
@@ -331,37 +360,32 @@ export function WhiteboardPdfImport() {
       setIsImporting(true);
       const importGeneration = libraryRequestGenerationRef.current;
 
-      let importSource:
-        | { file: File; sourceFileId?: never }
-        | { sourceFileId: string; file?: never };
-      if (source.type === "saving") {
-        setImportProgress("Adding to this Space's files…");
-        try {
-          importSource = { sourceFileId: await source.fileId };
-        } catch (error) {
-          setIsImporting(false);
-          setImportProgress("");
-          addToast({
-            variant: "error",
-            title: "Could not save the PDF",
-            description: error instanceof Error ? error.message : "Please try again.",
-          });
-          return;
-        }
-        if (importGeneration !== libraryRequestGenerationRef.current) {
-          setIsImporting(false);
-          setImportProgress("");
-          return;
-        }
-      } else {
-        importSource = source.type === "upload"
-          ? { file: source.file }
-          : { sourceFileId: source.fileId };
-      }
-      setImportProgress("Preparing PDF…");
-
       try {
         const result = await runImport(async (signal) => {
+          let importSource:
+            | { file: File; sourceFileId?: never }
+            | { sourceFileId: string; file?: never };
+          if (source.type === "saving") {
+            setImportProgress("Adding to this Space's files…");
+            try {
+              importSource = { sourceFileId: await awaitWithAbort(source.fileId, signal) };
+            } catch (error) {
+              if (isAbortError(error) || signal.aborted) {
+                throw new DOMException("Aborted", "AbortError");
+              }
+              throw new PdfSaveError(error);
+            }
+            if (importGeneration !== libraryRequestGenerationRef.current) {
+              throw new DOMException("Aborted", "AbortError");
+            }
+          } else {
+            importSource = source.type === "upload"
+              ? { file: source.file }
+              : { sourceFileId: source.fileId };
+          }
+          signal.throwIfAborted();
+          setImportProgress("Preparing PDF…");
+
           const { importPdfToWhiteboard } = await import("../assets/import-pdf");
           signal.throwIfAborted();
           return importPdfToWhiteboard({
@@ -395,6 +419,14 @@ export function WhiteboardPdfImport() {
         });
       } catch (err) {
         if (isAbortError(err)) return;
+        if (err instanceof PdfSaveError) {
+          addToast({
+            variant: "error",
+            title: "Could not save the PDF",
+            description: err.cause instanceof Error ? err.cause.message : "Please try again.",
+          });
+          return;
+        }
         if (err instanceof PdfImportPartialError) {
           onPagesChanged?.();
           // Cancelling keeps the pages already placed; say so without calling

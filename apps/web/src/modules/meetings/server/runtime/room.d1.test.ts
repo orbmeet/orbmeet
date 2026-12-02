@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { env as testEnv } from "cloudflare:workers";
+import { EgressStatus, TwirpError } from "livekit-server-sdk";
 import { meetingLinks, meetings, spaceMembers, users } from "@orbmeet/db/schema";
 import { eq } from "drizzle-orm";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -721,5 +722,118 @@ describe("MeetingRoomHost", () => {
 
     expect(maxInFlight).toBeLessThanOrEqual(6);
     expect(livekit.removeParticipant).toHaveBeenCalledTimes(15);
+  });
+
+  it("tracks every launched outbound effect with waitUntil (n#2.4)", async () => {
+    const tracked: Promise<unknown>[] = [];
+    const waitUntil = vi.fn((promise: Promise<unknown>) => {
+      tracked.push(promise);
+    });
+    const storage = new MemoryStorage();
+    const hostRoom = new MeetingRoomHost(env(), "meeting_1", storage, {
+      whiteboardEffects: noWhiteboardEffects,
+      waitUntil,
+    });
+    const send = (request: RoomRequest) => hostRoom.handle({ ...request, meetingId: "meeting_1" });
+
+    const hostJoin = await join(send, hostSubject);
+    await send(joined(hostJoin.participant.identity, "PA_h"));
+    await send({
+      kind: "command",
+      command: { kind: "setCountdown", subject: hostSubject, endsAt: Date.now() + 60_000 },
+    });
+
+    expect(waitUntil).toHaveBeenCalled();
+    expect(tracked.length).toBeGreaterThan(0);
+    await Promise.all(tracked);
+    await hostRoom.idle();
+  });
+
+  it("keeps egressId alive on EGRESS_ENDING FailedPrecondition and settles only when listEgress confirms completion (n#2.3)", async () => {
+    await db.update(meetings).set({ recordingEnabled: true, billingPlan: "pro" }).where(eq(meetings.id, "meeting_1"));
+    let clock = Date.now();
+    const storage = new MemoryStorage();
+    const hostRoom = new MeetingRoomHost(env(), "meeting_1", storage, {
+      now: () => clock,
+      whiteboardEffects: noWhiteboardEffects,
+    });
+    const send = (request: RoomRequest) => hostRoom.handle({ ...request, meetingId: "meeting_1" });
+
+    const hostJoin = await join(send, hostSubject);
+    await send(joined(hostJoin.participant.identity, "PA_h"));
+    await hostRoom.idle();
+
+    livekit.listEgress.mockResolvedValue([
+      { egressId: "EG_1", status: EgressStatus.EGRESS_ACTIVE, streamResults: [], error: "" },
+    ] as never);
+    await send({
+      kind: "command",
+      command: { kind: "setEgress", subject: hostSubject, mode: "recording", on: true, target: null },
+    });
+    await hostRoom.idle();
+    expect(storage.state!.egress).toMatchObject({ egressId: "EG_1", status: "active" });
+
+    // Host stops recording, and LiveKit answers FailedPrecondition(EGRESS_ENDING) because it is still uploading.
+    livekit.stopEgress.mockRejectedValueOnce(
+      new TwirpError("Precondition Failed", "egress with status EGRESS_ENDING cannot be stopped", 412, "failed_precondition"),
+    );
+    livekit.listEgress.mockResolvedValue([
+      { egressId: "EG_1", status: EgressStatus.EGRESS_ENDING, streamResults: [], error: "" },
+    ] as never);
+    await send({
+      kind: "command",
+      command: { kind: "setEgress", subject: hostSubject, mode: "recording", on: false, target: null },
+    });
+    await hostRoom.idle();
+
+    // Must NOT prematurely clear egressId while still EGRESS_ENDING!
+    expect(storage.state!.egress).toMatchObject({ egressId: "EG_1", status: "stopping" });
+
+    // Next 2s listEgress poll reports EGRESS_COMPLETE -> settles cleanly.
+    livekit.listEgress.mockResolvedValue([
+      { egressId: "EG_1", status: EgressStatus.EGRESS_COMPLETE, streamResults: [], error: "" },
+    ] as never);
+    clock += 2_000;
+    await hostRoom.alarm();
+    await hostRoom.idle();
+    expect(storage.state!.egress).toMatchObject({ egressId: null, status: null, transition: "stopped" });
+  });
+
+  it("updates caption language through the DO when pending without 500, and preserves it on token re-mint and join (n#4.8)", async () => {
+    const { host, send } = room();
+    const clientAttemptId = crypto.randomUUID();
+    const first = await join(send, ada, clientAttemptId);
+    // Attempt is pending (not joined in LiveKit yet): LiveKit would 404 if called directly.
+    livekit.updateParticipant.mockRejectedValue(
+      Object.assign(new Error("participant not found"), { status: 404, code: "not_found" }),
+    );
+
+    await expect(send({
+      kind: "command",
+      command: { kind: "setCaptionLanguage", subject: ada, attemptId: first.participant.attemptId, language: "fr" },
+    })).resolves.toEqual({ kind: "ok" });
+    await host.idle();
+    // Pending attempt never even hit LiveKit updateParticipant.
+    expect(livekit.updateParticipant).not.toHaveBeenCalled();
+
+    // Token re-mint for the same clientAttemptId carries the updated caption language.
+    const reminted = await join(send, ada, clientAttemptId);
+    const claims = JSON.parse(Buffer.from(reminted.token.split(".")[1], "base64url").toString("utf8")) as {
+      attributes?: Record<string, string>;
+    };
+    expect(reminted.participant.captionLanguage).toBe("fr");
+    expect(claims.attributes?.["orbmeet.caption_language"]).toBe("fr");
+
+    // Once joined, livekit.grant pushes the updated caption language to LiveKit.
+    livekit.updateParticipant.mockReset().mockResolvedValue({});
+    await send(joined(first.participant.identity, "PA_a"));
+    await host.idle();
+    expect(livekit.updateParticipant).toHaveBeenCalledWith(
+      "meet-meeting_1",
+      first.participant.identity,
+      expect.objectContaining({
+        attributes: expect.objectContaining({ "orbmeet.caption_language": "fr" }),
+      }),
+    );
   });
 });

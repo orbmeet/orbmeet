@@ -7,6 +7,7 @@ import {
   type AssistantAudienceRequest,
   type AssistantEntry,
   type AssistantEvent,
+  type AssistantPageContext,
   type AssistantRequest,
   type AssistantRun,
   type AssistantSnapshot,
@@ -229,17 +230,23 @@ export function useAssistant({
       const pages = pageManagerRef.current;
       if (!currentEditor || !pages) return "The whiteboard is not ready.";
       const following = followingRef?.current ?? null;
-      const pageCount = pages.getPages().length;
-      const pageNumber =
-        following && following.pageNumber <= pageCount ? following.pageNumber : pages.getCurrentPage();
-      const pageId = pages.getPageByNumber(pageNumber)?.id;
-      const captured = pageId && (await capturePromptContext(currentEditor, pageId, pageNumber, pageCount));
-      if (!captured) return "The whiteboard is not ready.";
-      const page = {
-        ...captured,
-        ...(following ? { following } : {}),
-        outline: capturePageOutline(currentEditor, pages.getPages().map((entry) => entry.id)),
-      };
+      let page: AssistantPageContext;
+      try {
+        const allPages = pages.getPages();
+        const pageCount = allPages.length;
+        const pageNumber =
+          following && following.pageNumber <= pageCount ? following.pageNumber : pages.getCurrentPage();
+        const pageId = pages.getPageByNumber(pageNumber)?.id;
+        const captured = pageId ? await capturePromptContext(currentEditor, pageId, pageNumber, pageCount) : null;
+        if (!captured) return "The whiteboard is not ready.";
+        page = {
+          ...captured,
+          ...(following ? { following } : {}),
+          outline: capturePageOutline(currentEditor, allPages.map((entry) => entry.id)),
+        };
+      } catch {
+        return "Could not capture the whiteboard page. Please try again.";
+      }
       try {
         const response = await send({ type: "prompt", text, page, audience: options.audience, said: options.said });
         if (response.ok) return null;

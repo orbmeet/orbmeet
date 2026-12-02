@@ -53,6 +53,11 @@ export function isUnreachable(result: SyncCommandResult<SyncCommandName>): boole
   return !result.ok && result.details?.unreachable === true;
 }
 
+/** Whether the command timed out after being sent (the node may already have completed it). */
+export function isTimedOut(result: SyncCommandResult<SyncCommandName>): boolean {
+  return !result.ok && result.details?.timedOut === true;
+}
+
 function unreachable(): SyncCommandFailure {
   return syncCommandFailure("unavailable", "Whiteboard service unavailable", { unreachable: true });
 }

@@ -1,5 +1,9 @@
 import { isRecord } from "@orbmeet/primitives";
-import { hasUnsafeObjectKeyDeep, isDocumentRecordId } from "@orbmeet/whiteboard-core/room-snapshot-validation";
+import {
+  hasUnsafeObjectKeyDeep,
+  isDocumentRecordId,
+  validateObjectDiff,
+} from "@orbmeet/whiteboard-core/room-snapshot-validation";
 import { isPageFrameRecord } from "./record-rules.ts";
 export { JsonMessageAssembler } from "@orbmeet/whiteboard-core/chunked-json";
 
@@ -38,6 +42,10 @@ export type IncomingDiffVerdict =
   // key other than its record's own id (sync-core stores a put under its key
   // as sent). Stored, it would fail every later capture and restore.
   | "invalid-record-id"
+  // A patch targeting an out-of-bounds array index on the live record (either
+  // a concurrent array shrink race or a sparse-array amplification attempt).
+  // Rolled back through discardPush before sync-core's applyObjectDiff runs.
+  | "invalid-patch"
   // The board would have more page frames than the server allows.
   | "page-limit-exceeded"
   // The board would be left without a page. Each client refuses to delete its
@@ -79,6 +87,30 @@ export function classifyIncomingDiffSizeEffect(message: unknown): IncomingDiffSi
 }
 
 /**
+ * Validate every op in a document diff against the live records it patches so
+ * malformed ops or sparse-array patches never reach sync-core's `applyObjectDiff`.
+ */
+export function validateDocumentDiff(
+  diff: Record<string, unknown>,
+  getRecord?: (id: string) => unknown,
+): "ok" | "forbidden" | "invalid-patch" {
+  if (hasUnsafeObjectKeyDeep(diff)) return "forbidden";
+  let sawOutOfBounds = false;
+  for (const [id, op] of Object.entries(diff)) {
+    if (!Array.isArray(op)) return "forbidden";
+    const [kind, payload] = op as [unknown, unknown];
+    if (kind !== "put" && kind !== "patch" && kind !== "remove") return "forbidden";
+    if (kind !== "remove" && !isRecord(payload)) return "forbidden";
+    if (kind === "patch") {
+      const check = validateObjectDiff(payload, getRecord?.(id));
+      if (check === "malformed") return "forbidden";
+      if (check === "out-of-bounds") sawOutOfBounds = true;
+    }
+  }
+  return sawOutOfBounds ? "invalid-patch" : "ok";
+}
+
+/**
  * Judge a client `push` against the room's page-frame ids. A push's effect on
  * how many pages a board has is a property of the whole push, so it is judged
  * here rather than record by record. An ordinary shape edit costs a Set lookup;
@@ -88,19 +120,18 @@ export function classifyIncomingDiff(
   message: unknown,
   pageFrameIds: ReadonlySet<string>,
   maxPageFrames = Number.POSITIVE_INFINITY,
+  getRecord?: (id: string) => unknown,
 ): IncomingDiffVerdict {
   if (!isRecord(message) || message.type !== "push") return "allow";
   const diff = message.diff;
   if (!isRecord(diff)) return "allow";
-  if (hasUnsafeObjectKeyDeep(diff)) return "forbidden";
+  const safety = validateDocumentDiff(diff, getRecord);
+  if (safety !== "ok") return safety;
 
   let touchesPageFrames = false;
   const projectedPageFrameIds = new Set(pageFrameIds);
   for (const [id, op] of Object.entries(diff)) {
-    if (!Array.isArray(op)) return "forbidden";
-    const [kind, payload] = op as [unknown, unknown];
-    if (kind !== "put" && kind !== "patch" && kind !== "remove") return "forbidden";
-    if (kind !== "remove" && !isRecord(payload)) return "forbidden";
+    const [kind, payload] = op as ["put" | "patch" | "remove", unknown];
     if (!isDocumentRecordId(id) || (kind === "put" && (payload as { id?: unknown }).id !== id)) {
       return "invalid-record-id";
     }

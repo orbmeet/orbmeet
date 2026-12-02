@@ -24,6 +24,10 @@ const styles = stylex.create({
     fontFamily: "inherit",
     textAlign: "start",
     cursor: "pointer",
+    // Overlay wrappers (`stageCaption`, `boardCaption`, `phoneCaption`) set
+    // `pointer-events: none` so empty space passes clicks to the stage/board;
+    // opt the interactive button itself back in so it remains clickable.
+    pointerEvents: "auto",
   },
   /** Talk: a dark band over the bottom of the stage, where subtitles are read. */
   stage: {

@@ -18,6 +18,11 @@ export interface RoomNavigationRole {
   /** This client drives the room's navigation: the navigation controller, else a manager. */
   isPresenter: boolean;
   /**
+   * True when this client is the room's sole designated navigation controller
+   * (e.g. via presenter handoff) rather than one of several co-hosts.
+   */
+  isExclusivePresenter?: boolean;
+  /**
    * The board follows a presenter at all. A Meeting's board does; a document
    * opened on its own is read by each person on their own, so nobody writes
    * the room's navigation and nobody follows it.
@@ -79,6 +84,8 @@ export class RoomNavigationSync {
   private lastRoam = false;
   /** The presenter has been put on the room's page once since presenting began. */
   private presenterPlaced = false;
+  /** This client just gained presenter authority via a live role transition (handoff). */
+  private handedOff = false;
   /** This follower has been put on the presenter's page once: that first time, at once rather than gliding. */
   private followerPlaced = false;
 
@@ -110,11 +117,17 @@ export class RoomNavigationSync {
       current.myUserId === role.myUserId &&
       current.myParticipant === role.myParticipant &&
       current.isPresenter === role.isPresenter &&
+      current.isExclusivePresenter === role.isExclusivePresenter &&
       current.presents === role.presents
     ) {
       return;
     }
-    if (!role.isPresenter) this.presenterPlaced = false;
+    if (!role.isPresenter) {
+      this.presenterPlaced = false;
+      this.handedOff = false;
+    } else if (!current.isPresenter) {
+      this.handedOff = true;
+    }
     this.role.set(role);
   }
 
@@ -215,10 +228,22 @@ export class RoomNavigationSync {
     }
     const page = this.viewedPage();
     if (!page) return;
-    // Skip no-op writes when the room already points at this page: a rejoining
-    // presenter or a second moderator joining must not clobber `roam` or
-    // steal `presenterId` before actually turning a page.
-    if (record && record.pageId === page.id) return;
+    const { myUserId, myParticipant, isExclusivePresenter } = this.role.get();
+    // Skip no-op writes when a second co-host mounts on the room's current page
+    // so they don't clobber `roam` or steal `presenterId` before turning a page,
+    // while always claiming `presenterId` on presenter reload (same participant,
+    // new attemptId) and on same-page presenter handoff.
+    if (record && record.pageId === page.id) {
+      const shouldClaim =
+        !record.presenterId ||
+        (myUserId !== null &&
+          record.presenterId !== myUserId &&
+          (this.handedOff ||
+            isExclusivePresenter === true ||
+            isSamePresenter(record.presenterId, myUserId, myParticipant)));
+      if (!shouldClaim) return;
+    }
+    this.handedOff = false;
     this.write({ pageId: page.id, pageNumber: page.number });
   }
 

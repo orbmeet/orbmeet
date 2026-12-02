@@ -12,7 +12,9 @@ export interface WhiteboardPointerSnapshot {
   accelKey: boolean;
 }
 
-type RecoverableEditor = Pick<Editor, "complete" | "dispatch" | "inputs">;
+type RecoverableEditor = Pick<Editor, "complete" | "dispatch" | "inputs"> & {
+  isDisposed?: boolean;
+};
 
 function snapshotWhiteboardPointer(
   info: TLPointerEventInfo,
@@ -45,7 +47,7 @@ export function recoverInterruptedWhiteboardInput(
   editor: RecoverableEditor,
   pointer: WhiteboardPointerSnapshot,
 ): boolean {
-  if (!editor.inputs.getIsPointing()) return false;
+  if (editor.isDisposed || !editor.inputs.getIsPointing()) return false;
 
   // `complete` is tldraw's public boundary for finishing the active tool state.
   // A synthetic pointer-up then clears InputsManager's pointing/dragging/button
@@ -64,6 +66,7 @@ export function installWhiteboardInputRecovery(editor: Editor): () => void {
   const container = editor.getContainer();
   const doc = container.ownerDocument;
   const win = doc.defaultView ?? window;
+  let disposed = false;
   let activePointer: WhiteboardPointerSnapshot | null = null;
   // Set by the capture-phase DOM pointerdown, which runs before tldraw: the
   // pointer whose press starts a gesture. A press while another pointer is
@@ -74,7 +77,7 @@ export function installWhiteboardInputRecovery(editor: Editor): () => void {
   const recover = () => {
     const pointer = activePointer;
     activePointer = null;
-    if (!pointer) return;
+    if (disposed || editor.isDisposed || !pointer) return;
     recoverInterruptedWhiteboardInput(editor, pointer);
   };
 
@@ -131,10 +134,11 @@ export function installWhiteboardInputRecovery(editor: Editor): () => void {
   };
 
   const handleLostPointerCapture = (event: PointerEvent) => {
-    if (activePointer?.pointerId !== event.pointerId) return;
+    if (disposed || activePointer?.pointerId !== event.pointerId) return;
     // Normal pointer-up releases capture before tldraw dispatches its pointer-up.
     // Defer so that path can clear activePointer first.
     queueMicrotask(() => {
+      if (disposed || editor.isDisposed) return;
       if (activePointer?.pointerId === event.pointerId) recover();
     });
   };
@@ -152,6 +156,9 @@ export function installWhiteboardInputRecovery(editor: Editor): () => void {
   win.addEventListener("blur", recover);
 
   return () => {
+    disposed = true;
+    activePointer = null;
+    gestureStartingPointerId = null;
     editor.off("event", handleEditorEvent);
     doc.removeEventListener("pointercancel", handlePointerCancel, true);
     doc.removeEventListener("pointerdown", handlePointerDown, true);

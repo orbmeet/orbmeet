@@ -18,6 +18,7 @@ import {
 import { shouldRestartCameraAfterRotation } from "./camera-rotation-recovery";
 import {
   getConcreteMediaDevices,
+  hasUnexposedMediaDevices,
   resolveRefreshedMediaDeviceSelection,
 } from "./device-selection";
 import { useCommittedRef } from "@orbmeet/ui/react";
@@ -93,6 +94,10 @@ export function useMeetingCamera({
   const onChoiceRef = useCommittedRef(onChoice);
   /** Off only because its device went away; nobody chose it. */
   const cameraLostRef = React.useRef(false);
+  /** Desired camera state across LiveKit full reconnects (`LocalTrackUnpublished` does not clear it). */
+  const cameraIntentOnRef = React.useRef(isCameraOn);
+  /** Suppresses the generic "Joined with camera off" toast while an explicit camera action owns its own error toast. */
+  const explicitCameraActionsRef = React.useRef(0);
   const initialMedia = React.useContext(InitialMeetingMediaContext);
 
   // Device capture mutations are serialized. A second click or selection is
@@ -115,6 +120,7 @@ export function useMeetingCamera({
         selectedDeviceId: currentVideoDeviceIdRef.current,
         activeDeviceId: roomInstance?.getActiveDevice("videoinput"),
         devices: uniqueDevices,
+        hasUnexposedDevices: hasUnexposedMediaDevices(devices, "videoinput"),
       });
       if (refreshedSelection.selectedDeviceId !== currentVideoDeviceIdRef.current) {
         currentVideoDeviceIdRef.current = refreshedSelection.selectedDeviceId;
@@ -166,12 +172,35 @@ export function useMeetingCamera({
   // LiveKit mutes a camera whose device ended and could not be replaced, and
   // that mute looks like anyone else's. Remember it as a loss, so the camera
   // comes back with a device, and say so now rather than leave a dark tile.
+  // Also track desired camera intent across full reconnects: `LocalTrackUnpublished`
+  // during `republishAllTracks` does not mean the user turned video off, so if
+  // republishing failed (e.g. while backgrounded), restore the camera once the
+  // page is visible on any platform.
   React.useEffect(() => {
     if (!roomInstance) return;
+    if (roomInstance.localParticipant.isCameraEnabled) {
+      cameraIntentOnRef.current = true;
+    }
     const deviceLoss = watchLocalDeviceLoss(roomInstance, Track.Source.Camera);
+    let cancelReconnectRestore = () => {};
+
+    const handleLocalTrackPublished = (publication: TrackPublication) => {
+      if (publication.source !== Track.Source.Camera) return;
+      if (!publication.isMuted) cameraIntentOnRef.current = true;
+    };
+
+    const handleTrackUnmuted = (publication: TrackPublication, participant: Participant) => {
+      if (participant !== roomInstance.localParticipant || publication.source !== Track.Source.Camera) return;
+      cameraIntentOnRef.current = true;
+    };
+
     const handleTrackMuted = (publication: TrackPublication, participant: Participant) => {
       if (participant !== roomInstance.localParticipant || publication.source !== Track.Source.Camera) return;
-      if (!deviceLoss.lost || cameraLostRef.current) return;
+      if (!deviceLoss.lost) {
+        cameraIntentOnRef.current = false;
+        return;
+      }
+      if (cameraLostRef.current) return;
       cameraLostRef.current = true;
       emitMeetingEntryDiagnostic("local_camera_device_lost");
       addToast({
@@ -180,12 +209,54 @@ export function useMeetingCamera({
         data: { variant: "error" },
       });
     };
-    roomInstance.on(RoomEvent.TrackMuted, handleTrackMuted);
+
+    const handleReconnected = () => {
+      if (!cameraIntentOnRef.current || roomInstance.localParticipant.isCameraEnabled) return;
+      cancelReconnectRestore();
+      cancelReconnectRestore = whenPageVisible(() => void enqueueUserAction(async () => {
+        if (!cameraIntentOnRef.current || roomInstance.localParticipant.isCameraEnabled) return;
+        explicitCameraActionsRef.current += 1;
+        try {
+          await roomInstance.localParticipant.setCameraEnabled(
+            true,
+            getCameraCaptureOptions(currentVideoDeviceIdRef.current),
+            getCameraPublishOptions(),
+          );
+          cameraLostRef.current = false;
+          emitMeetingEntryDiagnostic("local_camera_device_restored");
+        } catch (err) {
+          logError("[Meeting] Failed to restore camera after reconnect:", err);
+          cameraIntentOnRef.current = false;
+          emitMeetingEntryDiagnostic("local_camera_restart_failed", {
+            reason: "reconnect",
+            errorName: err instanceof Error ? err.name : undefined,
+          });
+          addToast({
+            title: "Camera stopped",
+            description: "Your camera could not be reopened. Turn it on to try again.",
+            data: { variant: "error" },
+          });
+        } finally {
+          explicitCameraActionsRef.current -= 1;
+        }
+      }));
+    };
+
+    roomInstance
+      .on(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
+      .on(RoomEvent.TrackUnmuted, handleTrackUnmuted)
+      .on(RoomEvent.TrackMuted, handleTrackMuted)
+      .on(RoomEvent.Reconnected, handleReconnected);
     return () => {
-      roomInstance.off(RoomEvent.TrackMuted, handleTrackMuted);
+      cancelReconnectRestore();
+      roomInstance
+        .off(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
+        .off(RoomEvent.TrackUnmuted, handleTrackUnmuted)
+        .off(RoomEvent.TrackMuted, handleTrackMuted)
+        .off(RoomEvent.Reconnected, handleReconnected);
       deviceLoss.dispose();
     };
-  }, [addToast, roomInstance]);
+  }, [addToast, enqueueUserAction, roomInstance]);
 
   /**
    * Re-opens the camera behind a track that is on. LiveKit stops the old
@@ -202,6 +273,7 @@ export function useMeetingCamera({
           reason,
           errorName: err instanceof Error ? err.name : undefined,
         });
+        cameraIntentOnRef.current = false;
         await roomInstance?.localParticipant.setCameraEnabled(false).catch(() => undefined);
         addToast({
           title: "Camera stopped",
@@ -267,7 +339,7 @@ export function useMeetingCamera({
     });
 
     const handleMediaDevicesError = (error: Error, kind?: MediaDeviceKind) => {
-      if (!initialSettled) return;
+      if (!initialSettled || explicitCameraActionsRef.current > 0) return;
       if (kind === "videoinput" || roomInstance.localParticipant.lastCameraError === error) {
         reportCameraFailure(error);
       }
@@ -334,7 +406,7 @@ export function useMeetingCamera({
 
       const viewportPortrait = window.innerHeight > window.innerWidth;
 
-      const { width, height } = track.mediaStreamTrack?.getSettings() ?? {};
+      const { width, height } = rawCameraTrack(track)?.getSettings() ?? {};
       const decision = shouldRestartCameraAfterRotation({
         lastViewportPortrait,
         viewportPortrait,
@@ -408,6 +480,7 @@ export function useMeetingCamera({
     (deviceId: string | undefined) => enqueueUserAction(async () => {
       if (!roomInstance) return;
       if (deviceId === currentVideoDeviceIdRef.current) return;
+      explicitCameraActionsRef.current += 1;
       try {
         if (!(await switchCamera(roomInstance, deviceId))) {
           throw new Error("The browser did not activate the requested camera.");
@@ -423,7 +496,10 @@ export function useMeetingCamera({
         // at the failed device. Point it back; if that fails too, the camera
         // is gone, and is shown off rather than as a frozen picture.
         const restored = await switchCamera(roomInstance, currentVideoDeviceIdRef.current).catch(() => false);
-        if (!restored) await roomInstance.localParticipant.setCameraEnabled(false).catch(() => undefined);
+        if (!restored) {
+          cameraIntentOnRef.current = false;
+          await roomInstance.localParticipant.setCameraEnabled(false).catch(() => undefined);
+        }
         addToast({
           title: "Camera switch failed",
           description: restored
@@ -431,6 +507,8 @@ export function useMeetingCamera({
             : "Could not switch to the selected camera, and the previous one stopped. Turn your camera on to try again.",
           data: { variant: "error" },
         });
+      } finally {
+        explicitCameraActionsRef.current -= 1;
       }
     }),
     [roomInstance, addToast, enqueueUserAction, onChoiceRef],
@@ -444,8 +522,12 @@ export function useMeetingCamera({
       // Turning it off is a choice: a camera plugged in later stays off. A
       // try to turn it on that fails changes nothing — the person still
       // wants video, so a camera plugged in later still brings it back.
-      if (!nextEnabled) cameraLostRef.current = false;
+      if (!nextEnabled) {
+        cameraLostRef.current = false;
+        cameraIntentOnRef.current = false;
+      }
 
+      explicitCameraActionsRef.current += 1;
       try {
         if (!nextEnabled) {
           await lp.setCameraEnabled(false);
@@ -456,6 +538,7 @@ export function useMeetingCamera({
             getCameraPublishOptions(),
           );
           cameraLostRef.current = false;
+          cameraIntentOnRef.current = true;
         }
         onChoiceRef.current?.({ videoEnabled: nextEnabled });
       } catch (err) {
@@ -465,6 +548,8 @@ export function useMeetingCamera({
           description: "Could not update your camera. Please try again.",
           data: { variant: "error" },
         });
+      } finally {
+        explicitCameraActionsRef.current -= 1;
       }
     }),
     [roomInstance, addToast, enqueueUserAction, onChoiceRef],

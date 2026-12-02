@@ -235,12 +235,6 @@ export function useMeetingWhiteboard({
     [addToast, joinResult.meetingId, joinResult.connectionId, whiteboardDocumentId],
   );
 
-  React.useEffect(() => {
-    if (!showWhiteboard) {
-      setWhiteboardRequests([]);
-    }
-  }, [showWhiteboard]);
-
   // The presenter's "bring everyone to my page": their page becomes the
   // room's navigation at once. It fails only for someone not presenting.
   const handleSyncWhiteboard = React.useCallback(() => {
@@ -264,12 +258,21 @@ export function useMeetingWhiteboard({
       session.webSocketUri(attempt, resolvedWhiteboardId),
     [resolvedWhiteboardId, session],
   );
+  // Stay mounted while the shared surface remains open (`whiteboardState.canMount`),
+  // even when locally hidden in Talk or temporarily behind a screen share, so
+  // unsynced local edits in TLSyncClient are preserved.
   const whiteboardCanMount =
-    showWhiteboard &&
+    whiteboardState.canMount &&
     whiteboardState.accessReady &&
     !!whiteboardToken &&
     !!whiteboardWsUrl &&
     !!resolvedWhiteboardId;
+
+  React.useEffect(() => {
+    if (!whiteboardCanMount) {
+      setWhiteboardRequests([]);
+    }
+  }, [whiteboardCanMount]);
   const whiteboardReady =
     whiteboardRequested && whiteboardState.view === "ready";
   const whiteboardLoading =

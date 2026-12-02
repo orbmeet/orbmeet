@@ -21,10 +21,11 @@ const HEARTBEAT_INTERVAL_MS = 60_000;
 
 /**
  * Outgoing bytes a socket may have queued before the server gives up on it.
- * A client this far behind is not catching up; it resyncs when it reconnects,
- * which is cheaper than holding an unbounded backlog for it.
+ * Sized above `MAX_SNAPSHOT_BYTES` with headroom so an initial connect reply
+ * for a legitimate 16–25 MiB board followed immediately in the same turn by
+ * `broadcastWhiteboardState` never trips the slow-consumer cutoff.
  */
-const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+const MAX_BUFFERED_BYTES = WHITEBOARD_CONFIG.MAX_SNAPSHOT_BYTES + 16 * 1024 * 1024;
 
 export interface WebSocketGatewayDeps {
   roomManager: RoomManager;

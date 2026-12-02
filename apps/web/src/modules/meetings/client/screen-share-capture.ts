@@ -117,9 +117,9 @@ export class ScreenShareCapture {
     if (!this.active) return;
     this.active = false;
     this.generation += 1;
-    const held = this.flow.kind === "held";
+    const ownsCapture = this.flow.kind === "held" || this.flow.kind === "publishing";
     this.releaseTracks();
-    if (held) this.withdraw();
+    if (ownsCapture) this.withdraw();
     this.flow = IDLE;
     this.setDeadline(null);
     this.publish();
@@ -243,6 +243,12 @@ export class ScreenShareCapture {
         return;
       }
       await this.port.publish(tracks);
+      if (generation !== this.generation) {
+        stopTracks(tracks);
+        void this.port.stopSharing().catch((error: unknown) => {
+          this.port.logError("[Meeting] Failed to clean up cancelled screen share:", error);
+        });
+      }
     } catch (error) {
       stopTracks(tracks);
       if (this.reportedRefusal(error)) return;
@@ -333,11 +339,18 @@ export class ScreenShareCapture {
     this.flow = flow;
     try {
       await this.port.publish(flow.tracks);
-      // The grant stays: it is what lets this participant keep sharing, until
-      // they stop or a moderator takes it back.
       if (this.flow === flow) {
+        // The grant stays: it is what lets this participant keep sharing, until
+        // they stop or a moderator takes it back.
         this.clearTrackListeners();
         this.flow = IDLE;
+      } else {
+        // Cancelled or deactivated while publish was in flight: LiveKit can
+        // still publish already-stopped tracks, leaving a dead/black share in
+        // the room unless we tear it down right away.
+        void this.port.stopSharing().catch((error: unknown) => {
+          this.port.logError("[Meeting] Failed to clean up cancelled screen share:", error);
+        });
       }
     } catch (error) {
       if (this.flow === flow) {

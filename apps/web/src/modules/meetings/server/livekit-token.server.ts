@@ -53,13 +53,35 @@ export async function createLiveKitToken({
   attributes,
   canPublishSources = [TrackSource.CAMERA, TrackSource.MICROPHONE],
 }: CreateTokenParams): Promise<string> {
+  return signLiveKitToken({
+    apiKey,
+    apiSecret,
+    identity,
+    name,
+    roomName,
+    ttlSeconds: ttlSecondsUntil(expiresAt),
+    attributes,
+    canPublishSources,
+  });
+}
+
+async function signLiveKitToken({
+  apiKey,
+  apiSecret,
+  identity,
+  name,
+  roomName,
+  ttlSeconds,
+  attributes,
+  canPublishSources = [TrackSource.CAMERA, TrackSource.MICROPHONE],
+}: Omit<CreateTokenParams, "expiresAt"> & { ttlSeconds: number }): Promise<string> {
   const at = new AccessToken(apiKey, apiSecret, {
     identity,
     name,
     // Never longer than TOKEN_TTL_SECONDS: a longer lifetime is the one knob
     // that can widen the unrevocable window this module's header exists to
     // keep narrow.
-    ttl: ttlSecondsUntil(expiresAt),
+    ttl: ttlSeconds,
     attributes,
   });
 
@@ -84,7 +106,7 @@ function ttlSecondsUntil(expiresAt: number): number {
 
 export async function createLiveKitAccess(params: CreateTokenParams): Promise<LiveKitAccessResult> {
   const expiresIn = ttlSecondsUntil(params.expiresAt);
-  const token = await createLiveKitToken(params);
+  const token = await signLiveKitToken({ ...params, ttlSeconds: expiresIn });
 
   return {
     token,

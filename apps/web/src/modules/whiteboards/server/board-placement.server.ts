@@ -13,7 +13,10 @@ import {
   recordNodeProbe,
 } from "@/platform/realtime/node-health.server";
 import { whiteboardNodes, type WhiteboardNode } from "./config.server";
-import { isUnreachable, postSyncCommand } from "./sync-command-transport.server";
+import { isTimedOut, isUnreachable, postSyncCommand } from "./sync-command-transport.server";
+
+/** Short confirmation budget when a handoff reply timed out and may already have landed. */
+const HANDOFF_CONFIRM_TIMEOUT_MS = 10_000;
 
 /**
  * Which node holds each board.
@@ -167,12 +170,20 @@ export async function placeBoard(
     if (target.id === holder?.id) return { node: holder, generation: board.syncGeneration };
 
     if (holder && up(holder)) {
-      const handoff = await postSyncCommand(holder, "handoff", {
+      const handoffBody = {
         whiteboardRoomId: toWhiteboardRoomId(syncRoomId),
         whiteboardId: board.id,
         generation: board.syncGeneration,
         ...(choice.ifIdle ? { ifIdle: true } : {}),
-      });
+      };
+      let handoff = await postSyncCommand(holder, "handoff", handoffBody);
+      // A handoff reply can time out right after the node finished saving and
+      // fenced this generation locally. Handoff is idempotent (and joins an
+      // in-flight one), so one short confirmation recovers a lost reply and
+      // lets D1 commit the move instead of stranding traffic against the fence.
+      if (isTimedOut(handoff)) {
+        handoff = await postSyncCommand(holder, "handoff", handoffBody, HANDOFF_CONFIRM_TIMEOUT_MS);
+      }
       // A move toward an editor happens only on a confirmed save of an idle
       // board: someone using it there (`busy`), or any failure, keeps it
       // where it is, which costs the editor only distance.

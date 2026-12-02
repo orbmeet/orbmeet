@@ -135,6 +135,18 @@ describe("resolvePdfImportParticipantAccess", () => {
       participantIdentity: "owner",
       canEditWhiteboard: true,
     });
+
+    await expect(resolvePdfImportParticipantAccess(db, {
+      whiteboardId: "whiteboard_1",
+      syncRoomId: "whiteboard_1",
+      connectionId: "solo_11111111-1111-4111-8111-111111111111",
+      participantIdentity: "owner",
+    })).resolves.toEqual({
+      userId: "owner",
+      admissionId: null,
+      participantIdentity: "owner",
+      canEditWhiteboard: true,
+    });
   });
 
   it("does not let a solo identity cross into another document", async () => {

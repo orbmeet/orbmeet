@@ -6,6 +6,15 @@ export const Route = createFileRoute("/api/auth/callback/google-link")({
   server: {
     handlers: {
       GET: async ({ request }: { request: Request }) => {
+        // See /api/auth/callback/google: never consume single-use OAuth state
+        // on a discarded Service Worker navigation preload request.
+        if (request.headers.has("Service-Worker-Navigation-Preload")) {
+          return new Response(null, {
+            status: 204,
+            headers: { "Cache-Control": "no-store" },
+          });
+        }
+
         const url = new URL(request.url);
         const code = url.searchParams.get("code");
         const state = url.searchParams.get("state");

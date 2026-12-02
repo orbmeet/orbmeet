@@ -42,11 +42,18 @@ export function useRoomNavigation({
   myUserId,
   myParticipant,
   isPresenter,
+  isExclusivePresenter,
   presents,
   onPagePresented,
   onFollowStateChange,
 }: RoomNavigationOptions): RoomNavigation {
-  const roleRef = useCommittedRef<RoomNavigationRole>({ myUserId, myParticipant, isPresenter, presents });
+  const roleRef = useCommittedRef<RoomNavigationRole>({
+    myUserId,
+    myParticipant,
+    isPresenter,
+    isExclusivePresenter,
+    presents,
+  });
   const onPagePresentedRef = useCommittedRef(onPagePresented);
   const [sync, setSync] = useState<RoomNavigationSync | null>(null);
 
@@ -64,8 +71,8 @@ export function useRoomNavigation({
   }, [editor, navigator, onPagePresentedRef, roleRef]);
 
   useEffect(() => {
-    sync?.setRole({ myUserId, myParticipant, isPresenter, presents });
-  }, [sync, myUserId, myParticipant, isPresenter, presents]);
+    sync?.setRole({ myUserId, myParticipant, isPresenter, isExclusivePresenter, presents });
+  }, [sync, myUserId, myParticipant, isPresenter, isExclusivePresenter, presents]);
 
   const following = useValue("whiteboard following", () => sync?.following.get() ?? true, [sync]);
   const presenter = useValue("whiteboard presenter", () => sync?.presenter.get() ?? null, [sync]);

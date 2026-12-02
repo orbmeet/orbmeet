@@ -5,6 +5,7 @@ import {
   EFFECT_RETRY_BASE_MS,
   EFFECT_RETRY_MAX_MS,
   EMPTY_MEETING_GRACE_MS,
+  ISSUE_GRACE_MS,
   MAX_PENDING_ADMISSIONS,
   PRUNED_ATTEMPT_MEMORY,
   SCREEN_SHARE_ASK_TTL_MS,
@@ -53,6 +54,7 @@ import {
   decide,
   endAttempt,
   keptOutBy,
+  newestAuthority,
   refuseBarred,
   revokeUser,
   strongestRole,
@@ -282,6 +284,24 @@ function pendingCount(state: MeetingState): number {
 }
 
 /**
+ * Whether an admission was approved recently (within `ISSUE_GRACE_MS`) and has
+ * not yet created an attempt — e.g. a lobby attendee waiting for their next
+ * poll to pick up a token. Protects live approvals from premature reclaim while
+ * still letting abandoned approvals expire after `ISSUE_GRACE_MS`.
+ */
+function hasFreshApprovedAdmission(state: MeetingState, now: number): boolean {
+  const withAttempt = new Set<string>();
+  for (const attempt of Object.values(state.attempts)) withAttempt.add(attempt.admissionId);
+  for (const pruned of Object.values(state.prunedAttempts)) withAttempt.add(pruned.admissionId);
+  return Object.values(state.admissions).some(
+    (admission) =>
+      admission.status === "approved" &&
+      !withAttempt.has(admission.id) &&
+      now - (admission.decidedAt ?? admission.updatedAt) < ISSUE_GRACE_MS,
+  );
+}
+
+/**
  * Forget what is over: attempts that ended and left the room, approval
  * requests that expired (a pending admission never has attempts), and
  * guests' admissions none of whose attempts is remembered. Their rows are
@@ -481,12 +501,30 @@ function command(
       if (roleOf(state, target) !== "attendee") {
         throw Errors.VALIDATION("Hosts and moderators can always share their screen.");
       }
+      // A decision stamped with a revision only applies to that exact state;
+      // a delayed click from an earlier request (e.g. before withdraw + re-ask)
+      // is stale and ignored.
+      if (input.revision !== undefined && target.screenShareRevision !== input.revision) {
+        return { kind: "ok" };
+      }
       // A decision answers a request that is still open. One that lands after
       // the attendee withdrew changes nothing; refusing a grant takes it back.
       if (target.screenShare === "requested") {
         setScreenShare(target, input.allow ? "granted" : "declined", now);
       } else if (target.screenShare === "granted" && !input.allow) {
         setScreenShare(target, "none", now);
+      }
+      return { kind: "ok" };
+    }
+    case "setCaptionLanguage": {
+      if (!isOpen(state)) throw Errors.MEETING_ENDED();
+      const attempt = ownAttempt(state, input.subject, input.attemptId);
+      const admission = state.admissions[attempt.admissionId];
+      if (attempt.endedAt !== null || !admission || admission.status !== "approved") {
+        throw Errors.MEETING_CONNECTION_CLOSED();
+      }
+      if (attempt.captionLanguage !== input.language) {
+        attempt.captionLanguage = input.language;
       }
       return { kind: "ok" };
     }
@@ -584,6 +622,16 @@ function command(
       // Ended already, by this request's retry or anyone: what was asked is done.
       if (!isOpen(state)) return { kind: "ok" };
       if (input.subject.kind !== "system") requireHost(state, input.subject, { fromOutside: true });
+      if (input.onlyIfEmpty) {
+        const occupied =
+          Object.values(state.attempts).some((attempt) => attempt.endedAt === null) ||
+          Object.values(state.admissions).some((admission) => admission.status === "pending") ||
+          hasFreshApprovedAdmission(state, now);
+        const egressBusy = Boolean(state.egress.egressId || state.egress.op || state.egress.desired);
+        if (occupied || egressBusy) {
+          throw Errors.CONFLICT("Meeting is still active.");
+        }
+      }
       endMeeting(state, input.reason, now);
       return { kind: "ok" };
     }
@@ -605,7 +653,17 @@ function join(
 ): Outcome["reply"] {
   if (!isOpen(state)) throw Errors.MEETING_ENDED();
   const { meta } = state;
-  const subject = input.subject;
+  const rawSubject = input.subject;
+  // Enforce the coordinator's recorded authority watermark inside the core so a
+  // stale or same-millisecond tied join read can never admit or elevate a user
+  // past a newer/stricter authority already applied.
+  const subject: typeof rawSubject = rawSubject.kind === "user"
+    ? (() => {
+        const readAt = Math.min(rawSubject.spaceRoleReadAt ?? now, now);
+        const newest = newestAuthority(state, rawSubject.userId, { spaceRole: rawSubject.spaceRole, readAt });
+        return { ...rawSubject, spaceRole: newest.spaceRole, spaceRoleReadAt: newest.readAt };
+      })()
+    : rawSubject;
   if (subject.kind === "system") throw Errors.FORBIDDEN();
   if (subject.kind === "guest" && !meta.allowGuests) throw Errors.UNAUTHORIZED();
   if (subject.kind === "user" && meta.spaceKind === "shared" && subject.spaceRole === "visitor") {

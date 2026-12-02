@@ -38,7 +38,7 @@ type InsertSpec = Parameters<ImportRoom["insertImportedPages"]>[1];
 function fakeRoom(options: {
   canAdd?: (principalKey: string) => boolean;
   canReplace?: (principalKey: string) => boolean;
-  activeUserIdForPrincipal?: (principalKey: string) => string | null;
+  activeUserIdForPrincipal?: (principalKey: string, opts?: { requireManager?: boolean }) => string | null;
   insert?: (spec: InsertSpec, userId: string) => ReturnType<ImportRoom["insertImportedPages"]>;
 } = {}) {
   const inserts: InsertSpec[] = [];
@@ -539,5 +539,23 @@ describe("PDF import cleanup", () => {
 
     expect(await finished(body.id)).toMatchObject({ state: "failed", placedCount: 0 });
     expect(inserts).toEqual([]);
+  });
+
+  it("requests a manager userId from activeUserIdForPrincipal when importing with reuseFrameId (n#3.5)", async () => {
+    installMutoolDouble({ pageCount: 1 });
+    installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    const activeCalls: Array<{ principalKey: string; requireManager?: boolean }> = [];
+    const { room, insertUsers } = fakeRoom({
+      activeUserIdForPrincipal: (principalKey, opts) => {
+        activeCalls.push({ principalKey, requireManager: opts?.requireManager });
+        return opts?.requireManager ? "meeting-manager-1" : "standalone-user-1";
+      },
+    });
+
+    const { reply, body } = await start(uploadRequest("insertIndex=0&reuseFrameId=shape:page-1"), room);
+    expect(reply.status).toBe(200);
+    expect(await finished(body.id)).toMatchObject({ state: "done", placedCount: 1 });
+    expect(activeCalls).toEqual([{ principalKey: "user:user-1", requireManager: true }]);
+    expect(insertUsers).toEqual(["meeting-manager-1"]);
   });
 });

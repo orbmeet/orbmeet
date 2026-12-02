@@ -22,6 +22,7 @@ const livekit = vi.hoisted(() => ({
   deleted: [] as string[],
   listParticipants: null as ((node: MediaNode, room: string) => Promise<Array<{ identity: string }>>) | null,
   removeParticipant: null as ((node: MediaNode, room: string, identity: string) => Promise<void>) | null,
+  deleteRoom: null as ((node: MediaNode, room: string) => Promise<void>) | null,
 }));
 
 vi.mock("@/platform/realtime/livekit-clients.server", () => ({
@@ -41,12 +42,13 @@ vi.mock("@/platform/realtime/livekit-clients.server", () => ({
       livekit.removed.push(`${node.id}/${room}/${identity}`);
     },
     deleteRoom: async (room: string) => {
+      if (livekit.deleteRoom) return livekit.deleteRoom(node, room);
       livekit.deleted.push(`${node.id}/${room}`);
     },
   }),
 }));
 
-const { checkMediaNodes, choosePlacement } = await import("./media-placement.server");
+const { checkMediaNodes, choosePlacement, closeDrainedMeetingRooms } = await import("./media-placement.server");
 
 /** The node placement chooses for a Meeting as it stands in D1. */
 async function placeMeeting(
@@ -89,6 +91,7 @@ beforeEach(async () => {
   livekit.deleted = [];
   livekit.listParticipants = null;
   livekit.removeParticipant = null;
+  livekit.deleteRoom = null;
   db = await createTestDb();
   linkCount = 0;
   await db.insert(users).values({
@@ -499,8 +502,37 @@ describe("checkMediaNodes", () => {
 
     await checkMediaNodes(db, env, NOW);
 
-    // The first pass removed the participant listed before the return, then re-checked D1 and aborted before deleteRoom!
+    // Re-checked placement after listParticipants resolved, so neither active participants nor the room were touched (c#1).
+    expect(livekit.removed).toEqual([]);
     expect(livekit.deleted).toEqual([]);
+  });
+
+  it("treats LiveKit 404/not_found as already closed in closeDrainedMeetingRooms instead of throwing 500 (n#4.4)", async () => {
+    await insertMeeting("mtg_drained_404", { mediaNodeId: "sg1" });
+    await db.update(meetings)
+      .set({ status: "ended", endedAt: NOW, drainedAt: NOW })
+      .where(eq(meetings.id, "mtg_drained_404"));
+
+    const sg1Node: MediaNode = {
+      id: "sg1",
+      url: "wss://sg1.rtc.example.com",
+      apiKey: "sg1-key",
+      apiSecret: "sg1-secret",
+      weight: 2,
+      capacity: 100,
+      region: "sin",
+    };
+
+    livekit.deleteRoom = async () => {
+      throw Object.assign(new Error("requested room does not exist"), { status: 404, code: "not_found" });
+    };
+    await expect(closeDrainedMeetingRooms(db, sg1Node, ["meet-mtg_drained_404"])).resolves.toBeUndefined();
+
+    // Non-404 errors still surface as AggregateError.
+    livekit.deleteRoom = async () => {
+      throw new Error("livekit 500");
+    };
+    await expect(closeDrainedMeetingRooms(db, sg1Node, ["meet-mtg_drained_404"])).rejects.toBeInstanceOf(AggregateError);
   });
 
   it("ignores 404/not_found when a participant leaves mid-cleanup and still deletes the room (N1-21)", async () => {

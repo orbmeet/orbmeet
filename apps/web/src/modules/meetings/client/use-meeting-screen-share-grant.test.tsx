@@ -8,10 +8,11 @@ import { PARTICIPANT_ATTRIBUTE, formatScreenShareAsk } from "@/modules/meetings/
 
 const stopScreenShare = vi.fn(async () => ({ kind: "ok" }));
 const requestScreenShare = vi.fn(async () => ({ kind: "ok" }));
+const decideScreenShare = vi.fn(async () => ({ kind: "ok" }));
 vi.mock("@/modules/meetings/server/runtime/live.functions", () => ({
   stopScreenShare,
   requestScreenShare,
-  decideScreenShare: vi.fn(),
+  decideScreenShare,
 }));
 vi.mock("@/lib/browser-capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/browser-capabilities")>()),
@@ -103,5 +104,58 @@ describe("an approved attendee's screen share", () => {
     expect(localParticipant.publishTrack).toHaveBeenCalledTimes(1);
     // Publishing must not give back the grant it depends on.
     expect(stopScreenShare).not.toHaveBeenCalled();
+  });
+
+  it("passes the requester's screen-share ask revision when approving or denying (C9)", async () => {
+    const { room } = attendeeRoom();
+    const requester = Object.assign(new EventEmitter(), {
+      identity: "guest_conn_2",
+      name: "Guest",
+      attributes: {
+        [PARTICIPANT_ATTRIBUTE.participant]: "adm_guest_2",
+        [PARTICIPANT_ATTRIBUTE.screenShare]: formatScreenShareAsk("requested", 7),
+      },
+    });
+    (room.remoteParticipants as unknown as Map<string, unknown>).set("guest_conn_2", requester);
+
+    let latest: ReturnType<typeof useMeetingScreenShare> | null = null;
+    function Probe() {
+      latest = useMeetingScreenShare({
+        roomInstance: room,
+        canModerate: true,
+        meetingId: "meeting_1",
+        connectionId: "mod_conn_1",
+        addToast: vi.fn(),
+      });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    act(() => root!.render(<Probe />));
+
+    await act(async () => {
+      await latest!.handleApproveScreenShare("guest_conn_2");
+    });
+    expect(decideScreenShare).toHaveBeenLastCalledWith({
+      data: {
+        meetingId: "meeting_1",
+        connectionId: "mod_conn_1",
+        admissionId: "adm_guest_2",
+        allow: true,
+        revision: 7,
+      },
+    });
+
+    await act(async () => {
+      await latest!.handleDenyScreenShare("guest_conn_2");
+    });
+    expect(decideScreenShare).toHaveBeenLastCalledWith({
+      data: {
+        meetingId: "meeting_1",
+        connectionId: "mod_conn_1",
+        admissionId: "adm_guest_2",
+        allow: false,
+        revision: 7,
+      },
+    });
   });
 });

@@ -91,7 +91,7 @@ describe("RoomNavigationSync, presenting", () => {
     expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({ roam: true, pageNumber: 2 });
   });
 
-  it("preserves roam across presenter rejoin on a new connection attempt", () => {
+  it("claims presenterId and preserves roam across presenter rejoin on a new connection attempt", () => {
     const { editor, navigator, pages } = boardWithPages(3);
     receive(editor, {
       pageId: pages[1].id,
@@ -108,21 +108,167 @@ describe("RoomNavigationSync, presenting", () => {
       presents: true,
     });
 
-    // Mounting lands on the room's page without clobbering roam.
+    // Mounting lands on the room's page, updates presenterId to the live
+    // session, and preserves roam.
     expect(navigator.director.view.get()?.pageId).toBe(pages[1].id);
     expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
       pageId: pages[1].id,
-      presenterId: "usr_host_attempt1",
+      presenterId: "usr_host_attempt2",
       roam: true,
     });
 
-    // Turning a page after rejoin claims presenterId while preserving roam.
+    // Turning a page after rejoin keeps presenterId and roam.
     navigator.changePage(3);
     expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
       pageId: pages[2].id,
       pageNumber: 3,
       presenterId: "usr_host_attempt2",
       roam: true,
+    });
+  });
+
+  it("keeps viewers and late joiners following the presenter after a presenter reload", () => {
+    const presenterBoard = boardWithPages(3);
+    receive(presenterBoard.editor, {
+      pageId: presenterBoard.pages[1].id,
+      pageNumber: 2,
+      presenterId: "usr_host_attempt1",
+      roam: false,
+    });
+
+    // Presenter reloads with a new attemptId on the same principal.
+    start(presenterBoard.editor, presenterBoard.navigator, {
+      myUserId: "usr_host_attempt2",
+      myParticipant: "user:usr_host",
+      isPresenter: true,
+      presents: true,
+    });
+
+    const updatedRecord = presenterBoard.editor.store.get(ROOM_NAVIGATION_ID)!;
+    expect(updatedRecord).toMatchObject({
+      pageId: presenterBoard.pages[1].id,
+      pageNumber: 2,
+      presenterId: "usr_host_attempt2",
+      roam: false,
+    });
+
+    // A viewer/recorder only sees presence for the live attempt2 session.
+    const viewerBoard = boardWithPages(3);
+    present(viewerBoard.editor, "usr_host_attempt2", "Host");
+    receive(viewerBoard.editor, {
+      pageId: viewerBoard.pages[1].id,
+      pageNumber: updatedRecord.pageNumber,
+      presenterId: updatedRecord.presenterId,
+      roam: updatedRecord.roam,
+    });
+    const { sync: viewerSync } = start(viewerBoard.editor, viewerBoard.navigator, FOLLOWER);
+
+    expect(viewerSync.presenter.get()).toEqual({ userId: "usr_host_attempt2", userName: "Host" });
+    expect(viewerSync.followingLive.get()).toBe(true);
+    expect(viewerBoard.navigator.director.view.get()).toEqual({
+      kind: "follow",
+      pageId: viewerBoard.pages[1].id,
+    });
+  });
+
+  it("updates presenterId immediately on live same-page presenter handoff while previous presenter stays connected", () => {
+    const { editor, navigator, pages } = boardWithPages(3);
+    present(editor, "userA", "Alice");
+    receive(editor, {
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "userA",
+      roam: false,
+    });
+
+    // userB starts as a follower on page 2 while userA is presenting.
+    const { sync } = start(editor, navigator, {
+      myUserId: "userB",
+      myParticipant: "user:userB",
+      isPresenter: false,
+      presents: true,
+    });
+    expect(navigator.director.view.get()?.pageId).toBe(pages[1].id);
+    expect(sync.presenter.get()).toEqual({ userId: "userA", userName: "Alice" });
+
+    // Live handoff while userA is still connected on the exact same page:
+    // userB becomes presenter without changing pages.
+    sync.setRole({
+      myUserId: "userB",
+      myParticipant: "user:userB",
+      isPresenter: true,
+      isExclusivePresenter: true,
+      presents: true,
+    });
+
+    expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "userB",
+      roam: false,
+    });
+  });
+
+  it("resets roam and updates presenterId on live same-page handoff when room was roaming", () => {
+    const { editor, navigator, pages } = boardWithPages(3);
+    present(editor, "userA", "Alice");
+    receive(editor, {
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "userA",
+      roam: true,
+    });
+
+    const { sync } = start(editor, navigator, {
+      myUserId: "userB",
+      myParticipant: "user:userB",
+      isPresenter: false,
+      presents: true,
+    });
+    // userB roams to page 2 (same page as userA).
+    navigator.changePage(2);
+    expect(navigator.director.view.get()?.pageId).toBe(pages[1].id);
+
+    // Live handoff to userB while userA stays connected.
+    sync.setRole({
+      myUserId: "userB",
+      myParticipant: "user:userB",
+      isPresenter: true,
+      presents: true,
+    });
+
+    expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "userB",
+      roam: false,
+    });
+  });
+
+  it("claims presenterId on mount when joining as the exclusive navigation controller on the same page", () => {
+    const { editor, navigator, pages } = boardWithPages(3);
+    present(editor, "userA", "Alice");
+    receive(editor, {
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "userA",
+      roam: false,
+    });
+
+    start(editor, navigator, {
+      myUserId: "userB",
+      myParticipant: "user:userB",
+      isPresenter: true,
+      isExclusivePresenter: true,
+      presents: true,
+    });
+
+    expect(navigator.director.view.get()?.pageId).toBe(pages[1].id);
+    expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "userB",
+      roam: false,
     });
   });
 

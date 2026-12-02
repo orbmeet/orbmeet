@@ -18,46 +18,7 @@ import {
 } from "@/platform/realtime/node-health.server";
 import { connectionIsPresent } from "../connection/state";
 import { isLiveKitMissingError } from "../media/livekit-removal";
-import {
-  liveKitMeetingRoomName,
-  meetingIdFromLiveKitRoom,
-  type LiveKitMeetingRoomName,
-} from "@/modules/meetings/contract/livekit-room";
-
-/** A placed Meeting's LiveKit room: the node that hosts it and the room's name. */
-export interface MeetingMediaRoom {
-  meetingId: string;
-  roomName: LiveKitMeetingRoomName;
-  node: MediaNode;
-}
-
-/**
- * The room of a Meeting row that carries its placement. Null when the Meeting
- * was never placed (no participant was ever admitted, so no room exists) or
- * when its node has left NODES, taking its rooms with it.
- */
-function meetingMediaRoom(
-  env: Pick<Env, "NODES">,
-  meeting: { id: string; mediaNodeId: string | null },
-): MeetingMediaRoom | null {
-  const node = meeting.mediaNodeId ? mediaNodes(env).get(meeting.mediaNodeId) : undefined;
-  return node
-    ? { meetingId: meeting.id, roomName: liveKitMeetingRoomName(meeting.id), node }
-    : null;
-}
-
-/** `meetingMediaRoom` for a Meeting known only by id. */
-export async function findMeetingMediaRoom(
-  db: Database,
-  env: Pick<Env, "NODES">,
-  meetingId: string,
-): Promise<MeetingMediaRoom | null> {
-  const meeting = await db.query.meetings.findFirst({
-    where: { id: meetingId },
-    columns: { id: true, mediaNodeId: true },
-  });
-  return meeting ? meetingMediaRoom(env, meeting) : null;
-}
+import { meetingIdFromLiveKitRoom } from "@/modules/meetings/contract/livekit-room";
 
 /**
  * The node a new or displaced Meeting should go to, of those whose LiveKit
@@ -228,6 +189,9 @@ async function closeAbandonedRoom(db: Database, node: MediaNode, room: string): 
       throw error;
     }
     if (participants.length === 0) break;
+    // Re-check placement after listParticipants resolves so a meeting that
+    // returned to this node while the RPC was in flight never loses live users.
+    if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
     const removals = await Promise.allSettled(
       participants.map((p) => roomService.removeParticipant(room, p.identity)),
     );
@@ -292,7 +256,7 @@ export async function closeDrainedMeetingRooms(
   results.forEach((result, index) => {
     if (result.status === "fulfilled") {
       logWarn("[media-nodes] Closed a room whose Meeting is over", { room: drained[index], node: node.id });
-    } else {
+    } else if (!isLiveKitMissingError(result.reason)) {
       failures.push(result.reason);
     }
   });

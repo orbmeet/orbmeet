@@ -10,6 +10,7 @@ import { RoomManager } from "./room-manager.ts";
 import type { TldrawSocket, SocketSession } from "./room-types.ts";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { whiteboardRevisionKey } from "@orbmeet/whiteboard-core/document-keys";
+import { WHITEBOARD_EVENTS } from "@orbmeet/whiteboard-core/protocol";
 import { createMemoryObjectStore, type ObjectStore } from "../persistence/r2.ts";
 import { SnapshotStore } from "../persistence/snapshot-store.ts";
 import { commandStatus, createTestRoom, fakeAuthority } from "./room-test-support.ts";
@@ -510,6 +511,45 @@ describe("restore", () => {
     ).resolves.toMatchObject({ ok: false, reason: "not_found" });
     room.close();
   });
+
+  it("recaptures intervening edits in the undo snapshot when retrying a failed restore (c#4)", async () => {
+    const { room, objects, sourceKey } = await roomWithRevision();
+    const restorePointKey = whiteboardRevisionKey(BOARD, "rev_undo_retry");
+    expect(pageFrameCount(liveSnapshot(room))).toBe(2);
+
+    // Attempt 1 writes the 2-page undo snapshot, then fails before replacing the board.
+    const loadSpy = vi.spyOn(TLSocketRoom.prototype, "loadSnapshot").mockImplementationOnce(() => {
+      throw new Error("transient loadSnapshot failure");
+    });
+    const failed = await room.document.restore("cmd-restore-retry", BOARD, sourceKey, restorePointKey);
+    expect(failed).toMatchObject({ ok: false, reason: "unavailable" });
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(objects.objects.has(restorePointKey)).toBe(true);
+    expect(pageFrameCount(liveSnapshot(room))).toBe(2);
+
+    // Intervening edit lands on the live board: a 3rd page is added.
+    expect(commandStatus(room.addPage("user-1"))).toBe(200);
+    expect(pageFrameCount(liveSnapshot(room))).toBe(3);
+
+    // Retrying with the same commandId and restorePointKey must overwrite the
+    // stale 2-page undo snapshot with the 3-page state before restoring to 1 page.
+    const retried = await room.document.restore("cmd-restore-retry", BOARD, sourceKey, restorePointKey);
+    expect(retried).toMatchObject({ ok: true, restorePoint: { key: restorePointKey } });
+    expect(pageFrameCount(liveSnapshot(room))).toBe(1);
+
+    const savedUndo = await new SnapshotStore(objects).load(restorePointKey);
+    expect(savedUndo).not.toBeNull();
+    expect(pageFrameCount(savedUndo!.snapshot)).toBe(3);
+
+    // A replay after the restore has already committed must never overwrite the undo snapshot.
+    expect(commandStatus(room.addPage("user-1"))).toBe(200);
+    expect(pageFrameCount(liveSnapshot(room))).toBe(2);
+    const replayed = await room.document.restore("cmd-restore-retry", BOARD, sourceKey, restorePointKey);
+    expect(replayed).toEqual(retried);
+    const stillUndo = await new SnapshotStore(objects).load(restorePointKey);
+    expect(pageFrameCount(stillUndo!.snapshot)).toBe(3);
+    room.close();
+  });
 });
 
 describe("room storage failures", () => {
@@ -636,6 +676,43 @@ describe("stale socket eviction", () => {
     expect(second.closed).toHaveLength(0);
     expect(room.connections.isCurrentSocket(data.tldrawSessionId, second)).toBe(true);
     expect(room.connections.isCurrentSocket(data.tldrawSessionId, first)).toBe(false);
+    room.close();
+  });
+
+  it("evicts half-open sockets for the same (userId, connectionId) so reconnects never hit the user cap (o#4)", () => {
+    const whiteboardRoomId = "meet-half-open-reconnect" as WhiteboardRoomId;
+    const room = createTestRoom(whiteboardRoomId, makeDataDir(), () => {});
+    const sockets: Array<ReturnType<typeof makeSocket>> = [];
+
+    // 4 rapid reconnects from the same tab while prior sockets still appear OPEN (readyState=1).
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const ws = makeSocket(1);
+      sockets.push(ws);
+      room.handleConnect(ws, makeWsData(whiteboardRoomId, {
+        tldrawSessionId: `user-1:sess-${attempt}`,
+        connectionId: "conn-tab-1",
+      }));
+    }
+
+    // The 4th socket succeeds; all 3 prior half-open sockets were cleanly closed & evicted.
+    expect(sockets[3].closed).toEqual([]);
+    for (let i = 0; i < 3; i++) {
+      expect(sockets[i].closed[0]).toEqual([1001, "Superseded by newer connection"]);
+    }
+    expect(room.connections.liveCount("user-1")).toBe(1);
+
+    // Distinct tabs (different connectionIds) still enforce MAX_CONNECTIONS_PER_USER = 3.
+    const tab2 = makeSocket(1);
+    const tab3 = makeSocket(1);
+    const tab4 = makeSocket(1);
+    room.handleConnect(tab2, makeWsData(whiteboardRoomId, { tldrawSessionId: "user-1:tab2", connectionId: "conn-tab-2" }));
+    room.handleConnect(tab3, makeWsData(whiteboardRoomId, { tldrawSessionId: "user-1:tab3", connectionId: "conn-tab-3" }));
+    room.handleConnect(tab4, makeWsData(whiteboardRoomId, { tldrawSessionId: "user-1:tab4", connectionId: "conn-tab-4" }));
+
+    expect(tab2.closed).toEqual([]);
+    expect(tab3.closed).toEqual([]);
+    expect(tab4.closed).toEqual([[1008, "Too many connections"]]);
+    expect(room.connections.liveCount("user-1")).toBe(3);
     room.close();
   });
 });
@@ -999,5 +1076,96 @@ describe("manager lookup fencing", () => {
     await vi.waitFor(() => expect(manager.roomCount).toBe(0));
 
     await manager.closeAll();
+  });
+});
+
+describe("principal manager selection and edit-approval state (n#3.5, n#4.6)", () => {
+  it("picks a manager socket over an earlier non-manager standalone socket when requireManager is true (n#3.5)", () => {
+    const whiteboardRoomId = "meet-pdf-manager-pick" as WhiteboardRoomId;
+    const room = createTestRoom(whiteboardRoomId, makeDataDir(), () => {});
+
+    // Standalone non-manager tab connects first.
+    room.handleConnect(makeSocket(), makeWsData(whiteboardRoomId, {
+      tldrawSessionId: "solo-user:s1",
+      userId: "solo-user",
+      capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+      grantPrincipal: { type: "user", id: "user-1" },
+      connectionId: "solo_11111111-1111-4111-8111-111111111111",
+      service: "solo",
+    }));
+    // Meeting manager tab for the same principal connects second with a distinct participant userId.
+    room.handleConnect(makeSocket(), makeWsData(whiteboardRoomId, {
+      tldrawSessionId: "meeting-manager:s2",
+      userId: "meeting-manager",
+      capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+      grantPrincipal: { type: "user", id: "user-1" },
+      connectionId: "conn-meeting-1",
+    }));
+
+    expect(room.activeUserIdForPrincipal("user:user-1")).toBe("solo-user");
+    expect(room.activeUserIdForPrincipal("user:user-1", { requireManager: true })).toBe("meeting-manager");
+    expect(room.canUserReplaceExistingPage("meeting-manager")).toBe(true);
+    expect(room.canUserReplaceExistingPage("solo-user")).toBe(false);
+    room.close();
+  });
+
+  it("does not flicker an approved edit requester back to read-only before authority refresh lands (n#4.6)", async () => {
+    const whiteboardRoomId = "meet-edit-approve-no-flicker" as WhiteboardRoomId;
+    const seenClaims: Array<Array<{ sub: string; capabilities: { canEditWhiteboard: boolean } }>> = [];
+    let resolveVerdicts!: (verdicts: Array<"active" | "refresh" | "denied">) => void;
+    const authority = {
+      verdicts: (_sid: WhiteboardRoomId, claims: Array<{ sub: string; capabilities: { canEditWhiteboard: boolean } }>) => {
+        seenClaims.push(claims);
+        return new Promise<Array<"active" | "refresh" | "denied">>((resolve) => {
+          resolveVerdicts = resolve;
+        });
+      },
+    };
+    const room = createTestRoom(whiteboardRoomId, makeDataDir(), () => {}, { authority });
+    const sentBySession = new Map<string, Array<{ type?: string; canEditWhiteboard?: boolean }>>();
+    vi.spyOn(TLSocketRoom.prototype, "sendCustomMessage").mockImplementation(((sessionId: string, data: unknown) => {
+      const list = sentBySession.get(sessionId) ?? [];
+      list.push(data as { type?: string; canEditWhiteboard?: boolean });
+      sentBySession.set(sessionId, list);
+    }) as never);
+
+    room.handleConnect(makeSocket(), makeWsData(whiteboardRoomId, {
+      tldrawSessionId: "manager:s1",
+      userId: "manager",
+      grantPrincipal: { type: "user", id: "manager" },
+      connectionId: "conn-manager",
+    }));
+    const guestSocket = makeSocket();
+    room.handleConnect(guestSocket, makeWsData(whiteboardRoomId, {
+      tldrawSessionId: "guest:s1",
+      userId: "guest",
+      role: "guest",
+      capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+      grantPrincipal: { type: "guest_admission", id: "guest-1" },
+      connectionId: "conn-guest",
+    }));
+
+    expect(room.editRequest("guest_admission:guest-1", "guest", "Guest")).toMatchObject({ ok: true, status: "pending" });
+    sentBySession.clear();
+
+    expect(room.editResolve("guest_admission:guest-1", "manager", "approved")).toMatchObject({
+      ok: true,
+      status: "approved",
+    });
+
+    const guestMessages = sentBySession.get("guest:s1") ?? [];
+    expect(guestMessages[0]).toMatchObject({ type: WHITEBOARD_EVENTS.ACCESS_GRANTED });
+    const stateAfterGrant = guestMessages.find((msg) => msg.type === WHITEBOARD_EVENTS.STATE);
+    expect(stateAfterGrant?.canEditWhiteboard).toBe(true);
+
+    // Authority revalidation must still send the socket's original readonly
+    // claim so D1 returns "refresh" and reconnects it as a writable session.
+    const guestClaim = seenClaims.at(-1)?.find((claim) => claim.sub === "guest");
+    expect(guestClaim?.capabilities.canEditWhiteboard).toBe(false);
+
+    resolveVerdicts(["active", "refresh"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(guestSocket.closed.at(-1)?.[1]).toBe(TLSyncErrorCloseEventReason.NOT_AUTHENTICATED);
+    room.close();
   });
 });

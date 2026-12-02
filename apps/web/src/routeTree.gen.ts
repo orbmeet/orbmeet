@@ -43,6 +43,7 @@ import { Route as ApiDiagnosticsClientEventRouteImport } from './routes/api/diag
 import { Route as ApiEmailUnsubscribeRouteImport } from './routes/api/email/unsubscribe'
 import { Route as ApiInternalTranscriptsRouteImport } from './routes/api/internal/transcripts'
 import { Route as ApiLivekitWebhookRouteImport } from './routes/api/livekit/webhook'
+import { Route as ApiMeetingsLeaveRouteImport } from './routes/api/meetings/leave'
 import { Route as ApiV1MeRouteImport } from './routes/api/v1/me'
 import { Route as ApiV1TargetsRouteImport } from './routes/api/v1/targets'
 import { Route as ApiAuthCallbackGoogleRouteImport } from './routes/api/auth/callback/google'
@@ -223,6 +224,11 @@ const ApiLivekitWebhookRoute = ApiLivekitWebhookRouteImport.update({
   path: '/api/livekit/webhook',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiMeetingsLeaveRoute = ApiMeetingsLeaveRouteImport.update({
+  id: '/api/meetings/leave',
+  path: '/api/meetings/leave',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiV1MeRoute = ApiV1MeRouteImport.update({
   id: '/api/v1/me',
   path: '/api/v1/me',
@@ -288,6 +294,7 @@ export interface FileRoutesByFullPath {
   '/api/email/unsubscribe': typeof ApiEmailUnsubscribeRoute
   '/api/internal/transcripts': typeof ApiInternalTranscriptsRoute
   '/api/livekit/webhook': typeof ApiLivekitWebhookRoute
+  '/api/meetings/leave': typeof ApiMeetingsLeaveRoute
   '/api/v1/me': typeof ApiV1MeRoute
   '/api/v1/targets': typeof ApiV1TargetsRoute
   '/calendar/': typeof AuthedCalendarIndexRoute
@@ -330,6 +337,7 @@ export interface FileRoutesByTo {
   '/api/email/unsubscribe': typeof ApiEmailUnsubscribeRoute
   '/api/internal/transcripts': typeof ApiInternalTranscriptsRoute
   '/api/livekit/webhook': typeof ApiLivekitWebhookRoute
+  '/api/meetings/leave': typeof ApiMeetingsLeaveRoute
   '/api/v1/me': typeof ApiV1MeRoute
   '/api/v1/targets': typeof ApiV1TargetsRoute
   '/calendar': typeof AuthedCalendarIndexRoute
@@ -374,6 +382,7 @@ export interface FileRoutesById {
   '/api/email/unsubscribe': typeof ApiEmailUnsubscribeRoute
   '/api/internal/transcripts': typeof ApiInternalTranscriptsRoute
   '/api/livekit/webhook': typeof ApiLivekitWebhookRoute
+  '/api/meetings/leave': typeof ApiMeetingsLeaveRoute
   '/api/v1/me': typeof ApiV1MeRoute
   '/api/v1/targets': typeof ApiV1TargetsRoute
   '/_authed/calendar/': typeof AuthedCalendarIndexRoute
@@ -418,6 +427,7 @@ export interface FileRouteTypes {
     | '/api/email/unsubscribe'
     | '/api/internal/transcripts'
     | '/api/livekit/webhook'
+    | '/api/meetings/leave'
     | '/api/v1/me'
     | '/api/v1/targets'
     | '/calendar/'
@@ -460,6 +470,7 @@ export interface FileRouteTypes {
     | '/api/email/unsubscribe'
     | '/api/internal/transcripts'
     | '/api/livekit/webhook'
+    | '/api/meetings/leave'
     | '/api/v1/me'
     | '/api/v1/targets'
     | '/calendar'
@@ -503,6 +514,7 @@ export interface FileRouteTypes {
     | '/api/email/unsubscribe'
     | '/api/internal/transcripts'
     | '/api/livekit/webhook'
+    | '/api/meetings/leave'
     | '/api/v1/me'
     | '/api/v1/targets'
     | '/_authed/calendar/'
@@ -544,6 +556,7 @@ export interface RootRouteChildren {
   ApiEmailUnsubscribeRoute: typeof ApiEmailUnsubscribeRoute
   ApiInternalTranscriptsRoute: typeof ApiInternalTranscriptsRoute
   ApiLivekitWebhookRoute: typeof ApiLivekitWebhookRoute
+  ApiMeetingsLeaveRoute: typeof ApiMeetingsLeaveRoute
   ApiV1MeRoute: typeof ApiV1MeRoute
   ApiV1TargetsRoute: typeof ApiV1TargetsRoute
   ApiAuthCallbackGoogleRoute: typeof ApiAuthCallbackGoogleRoute
@@ -793,6 +806,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiLivekitWebhookRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/meetings/leave': {
+      id: '/api/meetings/leave'
+      path: '/api/meetings/leave'
+      fullPath: '/api/meetings/leave'
+      preLoaderRoute: typeof ApiMeetingsLeaveRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/v1/me': {
       id: '/api/v1/me'
       path: '/api/v1/me'
@@ -899,6 +919,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiEmailUnsubscribeRoute: ApiEmailUnsubscribeRoute,
   ApiInternalTranscriptsRoute: ApiInternalTranscriptsRoute,
   ApiLivekitWebhookRoute: ApiLivekitWebhookRoute,
+  ApiMeetingsLeaveRoute: ApiMeetingsLeaveRoute,
   ApiV1MeRoute: ApiV1MeRoute,
   ApiV1TargetsRoute: ApiV1TargetsRoute,
   ApiAuthCallbackGoogleRoute: ApiAuthCallbackGoogleRoute,

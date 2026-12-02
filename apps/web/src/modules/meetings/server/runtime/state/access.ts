@@ -138,7 +138,7 @@ export function view(state: MeetingState, admission: Admission, attempt: Attempt
     nodeId: attempt.nodeId,
     captionLanguage: attempt.captionLanguage,
     tokenExpiresAt: tokenExpiresAt(attempt),
-    grant: grantFor(state, admission),
+    grant: grantFor(state, admission, attempt.captionLanguage),
     room: roomMetadataFor(state),
     recordingEnabled: state.meta.recordingEnabled,
     egress: egressView(state, canModerate(state, admission)),

@@ -64,7 +64,7 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
       if (attempt.endedAt !== null || attempt.joinedAt === null) continue;
       const admission = state.admissions[attempt.admissionId];
       if (!admission) continue;
-      const grant = grantFor(state, admission);
+      const grant = grantFor(state, admission, attempt.captionLanguage);
       const hash = grantHash(grant);
       if (hash !== attempt.appliedGrant) {
         add({
@@ -194,7 +194,9 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
         }
       }
     }
-    if (placement && !room.deleted && egressIdle) add({ key: "room.delete", kind: "livekit.deleteRoom", placement });
+    if (placement && !room.deleted && egressIdle && !noticePending) {
+      add({ key: "room.delete", kind: "livekit.deleteRoom", placement });
+    }
     if (readyToDrain(state, now)) add({ key: "drain", kind: "meeting.drain" });
   }
   return [...effects.values()];

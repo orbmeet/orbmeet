@@ -3,7 +3,11 @@ import { serverInput } from "@/lib/validation";
 import * as v from "valibot";
 import { idSchema, integerSchema } from "@orbmeet/public-api-contract/fields";
 import { Errors } from "@/lib/app-errors";
-import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import {
+  createStandaloneWhiteboardConnectionId,
+  createWhiteboardJWT,
+  isScopedStandaloneWhiteboardConnectionId,
+} from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { authMiddleware } from "@/app/bootstrap/middleware";
 import {
@@ -20,14 +24,24 @@ import { currentNodeLatencies } from "@/platform/realtime/node-latency.server";
  * This is clause 1 of whiteboard authorization on its own — durable Space
  * membership — which is what makes preparing a board before class possible.
  * The `solo` service marks the token as carrying no Meeting binding, so the
- * sync server's access check knows not to look for one.
+ * sync server's access check knows not to look for one, while each tab gets
+ * its own `solo_<uuid>` connectionId so collaborators and tabs never collide.
  */
-const STANDALONE_WHITEBOARD_CONNECTION_ID = "solo";
 const STANDALONE_TOKEN_TTL_SECONDS = 60 * 60;
+
+const standaloneWhiteboardAccessSchema = v.object({
+  whiteboardId: idSchema,
+  connectionId: v.optional(
+    v.custom<string>(
+      (value) => typeof value === "string" && isScopedStandaloneWhiteboardConnectionId(value),
+      "Invalid standalone connection id",
+    ),
+  ),
+});
 
 export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(serverInput(v.object({ whiteboardId: idSchema })))
+  .validator(serverInput(standaloneWhiteboardAccessSchema))
   .handler(async ({ data, context: { user, db, env } }) => {
     if (!isWhiteboardConfigured(env)) {
       throw Errors.CONFLICT("The Whiteboard service is not configured");
@@ -58,6 +72,7 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
     if (!stillActive) throw Errors.NOT_FOUND("Whiteboard");
 
     const whiteboardRoomId = toWhiteboardRoomId(board.syncRoomId);
+    const connectionId = data.connectionId ?? createStandaloneWhiteboardConnectionId();
     const token = await createWhiteboardJWT(
       placement.node.jwtKeyring,
       {
@@ -72,7 +87,7 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
           canManageWhiteboard: false,
         },
         sid: whiteboardRoomId,
-        connectionId: STANDALONE_WHITEBOARD_CONNECTION_ID,
+        connectionId,
         grantPrincipal: { type: "user", id: user.id },
         service: "solo",
         documentId: board.id,
@@ -91,6 +106,7 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
 
     return {
       token,
+      connectionId,
       whiteboardUrl: placement.node.whiteboardUrl,
       documentId: board.id,
       documentTitle: board.title,

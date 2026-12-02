@@ -178,6 +178,7 @@ export function SelectionAsk({
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** The question in flight or answered: what it was about, and after which entry time its answer comes. */
   const [asked, setAsked] = useState<{ bounds: Rect; since: number; shapeIds: string[] } | null>(null);
@@ -235,19 +236,26 @@ export function SelectionAsk({
     : undefined;
 
   const ask = async (question: string) => {
-    if (!selection || !question.trim()) return;
+    if (!selection || !question.trim() || sending) return;
+    setSending(true);
     setError(null);
-    // The answer is the first of Orb's entries after everything here now: the
-    // server stamps them, so this needs no clock of this browser's.
-    const since = entries.reduce((newest, entry) => Math.max(newest, entry.at), 0) + 1;
-    const result = await prompt(question.trim(), { audience: { kind: "private" } });
-    if (result) {
-      setError(result);
-      return;
+    try {
+      // The answer is the first of Orb's entries after everything here now: the
+      // server stamps them, so this needs no clock of this browser's.
+      const since = entries.reduce((newest, entry) => Math.max(newest, entry.at), 0) + 1;
+      const result = await prompt(question.trim(), { audience: { kind: "private" } });
+      if (result) {
+        setError(result);
+        return;
+      }
+      setAsked({ bounds: selection.bounds, since, shapeIds: selection.ids.split(",") });
+      setDraft("");
+      setOpen(false);
+    } catch {
+      setError("The request could not be sent.");
+    } finally {
+      setSending(false);
     }
-    setAsked({ bounds: selection.bounds, since, shapeIds: selection.ids.split(",") });
-    setDraft("");
-    setOpen(false);
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -285,12 +293,12 @@ export function SelectionAsk({
             />
             <div {...stylex.props(styles.row)}>
               {QUICK_ASKS.map((quick) => (
-                <button key={quick.label} type="button" onClick={() => void ask(quick.question)} disabled={working} {...stylex.props(styles.chip)}>
+                <button key={quick.label} type="button" onClick={() => void ask(quick.question)} disabled={working || sending} {...stylex.props(styles.chip)}>
                   {quick.label}
                 </button>
               ))}
               <span {...stylex.props(styles.grow)} />
-              <button type="submit" aria-label="Ask" disabled={!draft.trim() || working} {...stylex.props(styles.send)}>
+              <button type="submit" aria-label="Ask" disabled={!draft.trim() || working || sending} {...stylex.props(styles.send)}>
                 <ArrowUp size={16} />
               </button>
             </div>

@@ -220,6 +220,30 @@ describe("MicrophoneController", () => {
     expect(port.isMicrophoneEnabled).toBe(false);
   });
 
+  it("does not report a stale heal failure when the user muted or controller was disposed in flight (N4-7)", async () => {
+    const { port } = createPort();
+    const onFailure = vi.fn();
+    let rejectRecover!: (error: Error) => void;
+    const recover = vi.fn(
+      () => new Promise<MicrophoneRecoveryResult>((_resolve, reject) => {
+        rejectRecover = reject;
+      }),
+    );
+    const controller = new MicrophoneController(port, "off", { recover, onFailure });
+
+    controller.setIntent("on");
+    await vi.waitFor(() => expect(rejectRecover).toBeDefined());
+
+    // User mutes while recover() is still running, then recover() throws.
+    controller.setIntent("off");
+    rejectRecover(new Error("aborted by mute"));
+
+    await vi.waitFor(() => expect(controller.pending).toBe(false));
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(controller.intentOn).toBe(false);
+    expect(port.isMicrophoneEnabled).toBe(false);
+  });
+
   it("re-runs the repair ladder when health is invalidated, without touching intent", async () => {
     const { port } = createPort({ startOn: true });
     const recover = vi.fn(healthy);

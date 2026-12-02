@@ -5,6 +5,7 @@ import {
   computeWhiteboardDocumentContentHash,
   computeWhiteboardSnapshotHash,
   createEmptyWhiteboardRoomSnapshot,
+  validateObjectDiff,
   validateWhiteboardRoomSnapshot,
   validateWhiteboardSnapshotBody,
 } from "./room-snapshot-validation.ts";
@@ -235,5 +236,54 @@ describe("computeWhiteboardDocumentContentHash", () => {
       schema: {},
       documents: [],
     })).resolves.toBeNull();
+  });
+});
+
+describe("validateObjectDiff", () => {
+  it("allows valid in-bounds array patches and appends", () => {
+    const target = {
+      props: { segments: [{ type: "free", points: "abc" }] },
+      meta: { tags: ["a", "b"] },
+    };
+    expect(validateObjectDiff({
+      props: ["patch", {
+        segments: ["patch", {
+          "0": ["patch", { points: ["append", "def", 3] }],
+        }],
+      }],
+      meta: ["patch", {
+        tags: ["append", ["c"], 2],
+      }],
+    }, target)).toBe("ok");
+  });
+
+  it("rejects out-of-bounds sparse array indices on both top-level and nested arrays", () => {
+    const target = {
+      props: { segments: [{ type: "free", points: "abc" }] },
+      meta: { nested: [[]] },
+    };
+    expect(validateObjectDiff({
+      props: ["patch", {
+        segments: ["patch", { "2000000": ["put", { type: "free", points: "x" }] }],
+      }],
+    }, target)).toBe("out-of-bounds");
+    expect(validateObjectDiff({
+      meta: ["patch", {
+        nested: ["patch", { "0": ["patch", { "100000000": ["put", 1] }] }],
+      }],
+    }, target)).toBe("out-of-bounds");
+  });
+
+  it("rejects non-canonical array keys, array deletes, malformed op tuples, and prototype-polluting keys", () => {
+    const target = { items: ["a", "b"] };
+    for (const key of ["-1", "01", "1.5", "1e7", "length", "foo"]) {
+      expect(validateObjectDiff({ items: ["patch", { [key]: ["put", "x"] }] }, target)).toBe("malformed");
+    }
+    expect(validateObjectDiff({ items: ["patch", { "0": ["delete"] }] }, target)).toBe("malformed");
+    expect(validateObjectDiff({ items: "not-a-tuple" }, target)).toBe("malformed");
+    expect(validateObjectDiff({ items: ["patch", null] }, target)).toBe("malformed");
+    expect(validateObjectDiff({ items: ["append", 123, 0] }, target)).toBe("malformed");
+    expect(validateObjectDiff({ items: ["append", ["x"], -1] }, target)).toBe("malformed");
+    expect(validateObjectDiff(JSON.parse('{"__proto__":["put",{}]}'), target)).toBe("malformed");
   });
 });

@@ -47,7 +47,7 @@ import { logError } from "../lib/log.ts";
 export interface ImportRoom {
   canPrincipalAddPages(principalKey: string): boolean;
   canPrincipalReplaceExistingPage(principalKey: string): boolean;
-  activeUserIdForPrincipal?(principalKey: string): string | null;
+  activeUserIdForPrincipal?(principalKey: string, options?: { requireManager?: boolean }): string | null;
   insertImportedPages(
     userId: string,
     spec: {
@@ -443,7 +443,8 @@ export class PdfImportService {
         // Only the first batch is positioned by number. Every later one follows
         // the page this import placed last, which the room finds wherever it now
         // is, so pages inserted by someone else meanwhile cannot split the import.
-        const actorUserId = room.activeUserIdForPrincipal?.(job.principalKey) ?? job.userId;
+        const needsManager = lastPlaced === null && Boolean(placement.reuseFrameId);
+        const actorUserId = room.activeUserIdForPrincipal?.(job.principalKey, { requireManager: needsManager }) ?? job.userId;
         const result = room.insertImportedPages(actorUserId, {
           importId: job.id,
           insertIndex: placement.insertIndex,

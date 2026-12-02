@@ -28,6 +28,7 @@ import {
 } from "@/modules/whiteboards/server/assets";
 import { loadSpaceEntitlement } from "@/modules/billing/server/entitlements.server";
 import { assertSpaceCapability } from "@/modules/spaces/server/helpers";
+import { isStandaloneWhiteboardConnectionId } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import {
   estimatePdfImportReserveBytes,
   isPdfSourceFileId,
@@ -115,7 +116,7 @@ export async function resolvePdfImportParticipantAccess(
     participantIdentity: string;
   },
 ): Promise<PdfImportParticipantAccess | null> {
-  if (input.connectionId === "solo") {
+  if (isStandaloneWhiteboardConnectionId(input.connectionId)) {
     const board = await resolveSoloWhiteboardEditor(
       db,
       input.syncRoomId,

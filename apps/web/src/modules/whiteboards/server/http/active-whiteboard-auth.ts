@@ -1,5 +1,8 @@
 import type { Database } from "@orbmeet/db";
-import { verifyWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import {
+  isStandaloneWhiteboardConnectionId,
+  verifyWhiteboardJWT,
+} from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { whiteboardJwtKeyring } from "@/platform/realtime/nodes";
 import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { resolveMeetingIdForWhiteboardConnection } from "@/modules/whiteboards/server/documents";
@@ -48,7 +51,7 @@ export async function verifyActiveWhiteboardBearer(
     return new Response("Forbidden", { status: 403 });
   }
   if (claims.service === "solo") {
-    const isValidSoloClaim = claims.connectionId === "solo"
+    const isValidSoloClaim = isStandaloneWhiteboardConnectionId(claims.connectionId)
       && claims.sub === claims.grantPrincipal.id
       && claims.grantPrincipal.type === "user"
       && claims.role === "participant"

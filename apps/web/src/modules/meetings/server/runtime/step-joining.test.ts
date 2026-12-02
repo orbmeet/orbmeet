@@ -393,6 +393,65 @@ describe("presence", () => {
     m.apply({ kind: "effectSucceeded", key: "remove:intruder", result: { kind: "removed", placement: m.here(), identity: "intruder" } });
     expect(removals()).toEqual([]);
   });
+
+  it("evaluates absence grace against requestedAt rather than now so a slow listing cannot prematurely end an attempt (n#2.1)", () => {
+    const m = new Meeting();
+    const a = m.admitted(ada);
+    m.joined(a.identity);
+    m.apply({ kind: "participantLeft", identity: a.identity, sid: `sid-${a.identity}`, at: m.now });
+    const absentSince = m.state.attempts[a.attemptId].absentSince!;
+
+    // Listing requested at t=18s (only 18s after departure) resolves late at t=31s.
+    const slowRequestedAt = absentSince + 18_000;
+    m.now = absentSince + ABSENT_GRACE_MS + 1_000;
+    m.listed([], slowRequestedAt);
+    expect(m.state.attempts[a.attemptId].endedAt).toBeNull();
+
+    // A listing requested once ABSENT_GRACE_MS has actually elapsed ends the attempt.
+    m.listed([], absentSince + ABSENT_GRACE_MS);
+    expect(m.state.attempts[a.attemptId].endReason).toBe("participant_left");
+  });
+
+  it("skips absence updates for a stale listing requested before the attempt joined or reconnected (n#2.1)", () => {
+    const m = new Meeting();
+    const a = m.admitted(ada);
+    const beforeJoinAt = m.now;
+    m.now += 22_000;
+    m.apply({ kind: "participantJoined", identity: a.identity, sid: "PA_1", joinedAt: m.now, at: m.now });
+
+    // Slow listing requested before the initial join resolves later showing empty room.
+    m.now += 10_000;
+    m.listed([], beforeJoinAt);
+    expect(m.state.attempts[a.attemptId].absentSince).toBeNull();
+    expect(m.state.attempts[a.attemptId].endedAt).toBeNull();
+
+    // Now participant leaves at t=32s, listing requested at t=50s, participant reconnects at t=54s.
+    m.apply({ kind: "participantLeft", identity: a.identity, sid: "PA_1", at: m.now });
+    const listingDuringGapAt = m.now + 18_000;
+    m.now += 22_000;
+    m.apply({ kind: "participantJoined", identity: a.identity, sid: "PA_2", joinedAt: m.now, at: m.now });
+    expect(m.state.attempts[a.attemptId].absentSince).toBeNull();
+
+    // Slow listing from t=50s arrives at t=63s (31s after departure): must not mark absent or end PA_2.
+    m.now += 9_000;
+    m.listed([], listingDuringGapAt);
+    expect(m.state.attempts[a.attemptId].absentSince).toBeNull();
+    expect(m.state.attempts[a.attemptId].endedAt).toBeNull();
+  });
+
+  it("does not set absentSince on participantLeft when the attempt never joined (n#4.5)", () => {
+    const m = new Meeting();
+    const a = m.admitted(ada);
+    expect(m.state.attempts[a.attemptId].joinedAt).toBeNull();
+
+    m.apply({ kind: "participantLeft", identity: a.identity, sid: null, at: m.now });
+    expect(m.state.attempts[a.attemptId].absentSince).toBeNull();
+
+    // One presence check runs immediately, then it falls back to normal cadence (not 2s polling storm).
+    m.listed([]);
+    m.now += 5_000;
+    expect(kinds(m.plan())).not.toContain("livekit.listParticipants");
+  });
 });
 
 describe("LiveKit sessions", () => {

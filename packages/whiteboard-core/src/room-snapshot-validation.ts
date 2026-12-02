@@ -23,8 +23,18 @@ function isClock(value: unknown): value is number {
 
 const MAX_SNAPSHOT_TOMBSTONES = 100_000;
 const MAX_TLDRAW_RECORD_ID_LENGTH = 512;
+const MAX_OBJECT_DIFF_DEPTH = 64;
 
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const CANONICAL_ARRAY_INDEX = /^(?:0|[1-9]\d*)$/;
+
+export type ObjectDiffValidationResult = "ok" | "malformed" | "out-of-bounds";
+
+function parseCanonicalArrayIndex(key: string): number | null {
+  if (!CANONICAL_ARRAY_INDEX.test(key)) return null;
+  const index = Number(key);
+  return Number.isSafeInteger(index) ? index : null;
+}
 
 /**
  * Whether a value carries a prototype-polluting key (`__proto__`,
@@ -45,6 +55,85 @@ export function hasUnsafeObjectKeyDeep(value: unknown): boolean {
     if (UNSAFE_OBJECT_KEYS.has(key) || hasUnsafeObjectKeyDeep(child)) return true;
   }
   return false;
+}
+
+/**
+ * Validate a sync-core `ObjectDiff` against the current `target` value before
+ * `applyObjectDiff` runs.
+ *
+ * `applyObjectDiff` writes `newObject[Number(k)] = v` on arrays with no bounds
+ * check, and `diffArray` materializes `nextArray.slice(prevArray.length)`
+ * before schema validation runs — letting a tiny patch targeting index
+ * `2_000_000` amplify into multi-megabyte sparse arrays on both the presence
+ * and document lanes. `diffArray` only emits `["patch", subDiff]` for
+ * same-length arrays with canonical integer keys strictly `< target.length`
+ * (and never emits `"delete"` on an array), so anything else is either a
+ * malformed client payload or a stale concurrent edit against a shortened array.
+ */
+export function validateObjectDiff(
+  diff: unknown,
+  target: unknown,
+  depth = 0,
+): ObjectDiffValidationResult {
+  if (depth > MAX_OBJECT_DIFF_DEPTH || !isRecord(diff)) return "malformed";
+  const targetIsArray = Array.isArray(target);
+  const targetIsRecord = isRecord(target);
+  let sawOutOfBounds = false;
+
+  for (const [key, op] of Object.entries(diff)) {
+    if (UNSAFE_OBJECT_KEYS.has(key)) return "malformed";
+    if (!Array.isArray(op) || op.length === 0) return "malformed";
+
+    let currentChild: unknown = undefined;
+    if (targetIsArray) {
+      const index = parseCanonicalArrayIndex(key);
+      if (index === null) return "malformed";
+      if (index >= target.length) {
+        sawOutOfBounds = true;
+      } else {
+        currentChild = target[index];
+      }
+    } else if (targetIsRecord) {
+      currentChild = Object.hasOwn(target, key) ? target[key] : undefined;
+    }
+
+    const kind = op[0];
+    switch (kind) {
+      case "put": {
+        if (op.length !== 2 || hasUnsafeObjectKeyDeep(op[1])) return "malformed";
+        break;
+      }
+      case "delete": {
+        if (op.length !== 1 || targetIsArray) return "malformed";
+        break;
+      }
+      case "append": {
+        if (op.length !== 3) return "malformed";
+        const value = op[1];
+        const offset = op[2];
+        if (
+          (!Array.isArray(value) && typeof value !== "string")
+          || !Number.isSafeInteger(offset)
+          || (offset as number) < 0
+          || (Array.isArray(value) && hasUnsafeObjectKeyDeep(value))
+        ) {
+          return "malformed";
+        }
+        break;
+      }
+      case "patch": {
+        if (op.length !== 2 || !isRecord(op[1])) return "malformed";
+        const nested = validateObjectDiff(op[1], currentChild, depth + 1);
+        if (nested === "malformed") return "malformed";
+        if (nested === "out-of-bounds") sawOutOfBounds = true;
+        break;
+      }
+      default:
+        return "malformed";
+    }
+  }
+
+  return sawOutOfBounds ? "out-of-bounds" : "ok";
 }
 
 /**

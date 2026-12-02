@@ -344,9 +344,11 @@ export class RoomDocument {
       // A board already showing the target's content has nothing new to undo.
       // But this command may be what put it there, before its record was
       // written: the restore point it stored then is still its answer.
+      // Otherwise, overwrite any restore point left behind by an earlier
+      // failed attempt so edits that landed in between are never lost.
       const restorePoint = currentContent === targetContent
         ? (await this.snapshots.load(restorePointKey))?.meta ?? null
-        : await this.snapshots.writeAt(restorePointKey, current);
+        : await this.snapshots.writeAt(restorePointKey, current, { overwrite: true });
       if (this.closed) return syncCommandFailure("unavailable", "Whiteboard room is closing");
       this.sync.loadSnapshot(source.snapshot);
       this.host.documentReplaced();

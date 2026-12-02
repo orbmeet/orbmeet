@@ -119,6 +119,7 @@ export async function insertMeetingForLinkWithinLimit(
         where ${meetings.billingPrincipalType} = ${billingPrincipal.type}
           and ${meetings.billingPrincipalId} = ${billingPrincipal.id}
           and ${meetings.status} = 'open'
+          and ${meetings.closingAt} is null
       ) < ${input.maxConcurrentMeetings}`;
   const activeLinkCondition = sql`exists (
     select 1 from ${meetingLinks}

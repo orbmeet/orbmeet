@@ -5,6 +5,7 @@ import {
   type AuthorityVerdict,
 } from "@orbmeet/whiteboard-core/sync-commands";
 import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
+import { isStandaloneWhiteboardConnectionId } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import {
   parseWhiteboardGrantPrincipalKey,
   whiteboardGrantPrincipalKey,
@@ -109,7 +110,7 @@ async function serviceVerdict(
       && capabilities.canManageWhiteboard === false
       && capabilities.canEditWhiteboard === true
       && claim.role === "participant"
-      && claim.connectionId === "solo"
+      && isStandaloneWhiteboardConnectionId(claim.connectionId)
       && principal.type === "user"
       && principal.id === claim.sub
       && Boolean(board)

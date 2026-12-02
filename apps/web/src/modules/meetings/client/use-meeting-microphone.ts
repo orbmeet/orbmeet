@@ -243,7 +243,14 @@ export function useMeetingMicrophone({
       handleTrackMuteChanged(publication, roomInstance.localParticipant);
     };
 
-    const handleReconnected = () => controller.driveToIntent();
+    // A browser refuses capture to a hidden page (e.g. backgrounded mobile tab
+    // completing a full reconnect): defer driving back to intent until the page
+    // is visible so a background reconnect never forces the user's mic intent off.
+    let cancelReconnectDrive = () => {};
+    const handleReconnected = () => {
+      cancelReconnectDrive();
+      cancelReconnectDrive = whenPageVisible(() => controller.driveToIntent());
+    };
 
     roomInstance
       .on(RoomEvent.TrackMuted, handleTrackMuteChanged)
@@ -253,6 +260,7 @@ export function useMeetingMicrophone({
     // A publish that landed between seeding and subscribing.
     controller.syncFromPort();
     return () => {
+      cancelReconnectDrive();
       roomInstance
         .off(RoomEvent.TrackMuted, handleTrackMuteChanged)
         .off(RoomEvent.TrackUnmuted, handleTrackMuteChanged)

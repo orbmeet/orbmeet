@@ -70,8 +70,13 @@ export class RoomManager {
   private static readonly SAVE_CONCURRENCY = 2;
   /** Higher save concurrency once live traffic has stopped, so shutdown drains well within the 110s budget. */
   private static readonly SHUTDOWN_SAVE_CONCURRENCY = 8;
-  /** How long a handoff refuses its generation: far longer than the Worker takes to record the move. */
-  private static readonly HANDOFF_FENCE_MS = 2 * 60_000;
+  /**
+   * How long a handoff refuses its generation locally before D1's own move
+   * takes over: long enough to outlast the Worker's single D1 UPDATE and any
+   * request already in flight, short enough that an uncommitted move (lost
+   * reply or Worker crash) recovers in seconds instead of a 2-minute blackout.
+   */
+  private static readonly HANDOFF_FENCE_MS = 5_000;
   private readonly rooms = new Map<WhiteboardRoomId, Room>();
   /** Boards being deleted: their rooms take no new work and are never reopened. */
   private readonly purges = new Map<WhiteboardRoomId, Promise<SyncCommandResult<"purge">>>();

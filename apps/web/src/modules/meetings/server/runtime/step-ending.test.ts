@@ -4,6 +4,7 @@ import {
   EGRESS_START_RESULT_TIMEOUT_MS,
   EMPTY_MEETING_GRACE_MS,
   END_NOTICE_GRACE_MS,
+  ISSUE_GRACE_MS,
   MEDIA_NODE_UNREACHABLE_GRACE_MS,
   MEDIA_TOKEN_TTL_MS,
   PRESENCE_CHECK_MS,
@@ -160,15 +161,19 @@ describe("ending", () => {
     const write = effects.find((effect) => effect.kind === "livekit.roomMetadata");
     expect(write?.kind === "livekit.roomMetadata" && write.metadata.ended).toBe(true);
     // A participant removed first would take it for a kick and ask to join again.
+    // Room deletion must wait for the end notice too so it does not race updateRoomMetadata.
     expect(kinds(effects)).not.toContain("livekit.remove");
+    expect(kinds(effects)).not.toContain("livekit.deleteRoom");
     expect(nextWakeAt(m.state, m.now)).toBeLessThanOrEqual(m.now + END_NOTICE_GRACE_MS);
 
     if (write?.kind !== "livekit.roomMetadata") throw new Error("no metadata write");
     m.apply({ kind: "metadataApplied", placement: write.placement, room: write.room, version: write.version });
-    expect(m.plan().filter((effect) => effect.kind === "livekit.remove")).toHaveLength(2);
+    const afterNotice = m.plan();
+    expect(afterNotice.filter((effect) => effect.kind === "livekit.remove")).toHaveLength(2);
+    expect(kinds(afterNotice)).toContain("livekit.deleteRoom");
   });
 
-  it("removes everyone anyway once the end notice's grace runs out", () => {
+  it("removes everyone and deletes the room once the end notice's grace runs out", () => {
     const m = new Meeting();
     const a = m.admitted(ada);
     m.joined(a.identity);
@@ -176,9 +181,11 @@ describe("ending", () => {
     // The write keeps failing.
     m.apply({ kind: "effectFailed", key: "metadata", error: "timeout", placement: m.here() });
     expect(kinds(m.plan())).not.toContain("livekit.remove");
+    expect(kinds(m.plan())).not.toContain("livekit.deleteRoom");
 
     m.advance(END_NOTICE_GRACE_MS);
     expect(kinds(m.plan())).toContain("livekit.remove");
+    expect(kinds(m.plan())).toContain("livekit.deleteRoom");
     expect(kinds(m.plan())).not.toContain("livekit.roomMetadata");
   });
 
@@ -188,6 +195,50 @@ describe("ending", () => {
     m.joined(a.identity);
     m.advance(60 * 60_000);
     expect(m.state.meta.endReason).toBe("system");
+  });
+
+  it("ends an empty room on onlyIfEmpty, and refuses while occupied, waiting, or recording", () => {
+    const m = new Meeting({ joinPolicy: "approval_required" });
+    const h = m.admitted(host);
+    m.joined(h.identity);
+
+    // Occupied by the host: refused.
+    expect(m.refuse({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).code).toBe("CONFLICT");
+
+    // Non-host cannot reclaim even if empty.
+    m.apply({ kind: "leave", subject: host, attemptId: h.attemptId });
+    expect(m.refuse({ kind: "end", subject: ada, reason: "natural", onlyIfEmpty: true }).code).toBe("FORBIDDEN");
+
+    // Someone waiting in the lobby: refused.
+    const waiter = m.join(bob);
+    expect(waiter.kind).toBe("waiting");
+    expect(m.refuse({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).code).toBe("CONFLICT");
+
+    // Once nobody is present or waiting, the host can reclaim it immediately.
+    m.advance(ADMISSION_PENDING_TTL_MS);
+    expect(m.apply({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).reply).toEqual({ kind: "ok" });
+    expect(m.state.meta).toMatchObject({ phase: "ended", endReason: "natural" });
+    // Repeating on an already-ended room is a no-op.
+    expect(m.apply({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).reply).toEqual({ kind: "ok" });
+  });
+
+  it("refuses onlyIfEmpty while a freshly approved lobby attendee has not yet polled, then allows reclaim after ISSUE_GRACE_MS (c#8)", () => {
+    const m = new Meeting({ joinPolicy: "approval_required" });
+    const h = m.admitted(host);
+    m.joined(h.identity);
+
+    const waiter = m.join(bob);
+    if (waiter.kind !== "waiting") throw new Error("expected waiter");
+    m.apply({ kind: "decideAdmission", subject: host, admissionId: waiter.admissionId, approve: true });
+    m.apply({ kind: "leave", subject: host, attemptId: h.attemptId });
+
+    // Bob is approved with no attempt yet: protect him during ISSUE_GRACE_MS.
+    expect(m.refuse({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).code).toBe("CONFLICT");
+
+    // Once ISSUE_GRACE_MS passes with Bob never showing up, the empty meeting can be reclaimed.
+    m.now += ISSUE_GRACE_MS;
+    expect(m.apply({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).reply).toEqual({ kind: "ok" });
+    expect(m.state.meta).toMatchObject({ phase: "ended", endReason: "natural" });
   });
 });
 
@@ -427,6 +478,9 @@ describe("every command, repeated", () => {
     },
     decideScreenShare: {
       "a grant": ({ a }) => ({ kind: "decideScreenShare", subject: host, admissionId: a.admissionId, allow: true }),
+    },
+    setCaptionLanguage: {
+      "a language change": ({ a }) => ({ kind: "setCaptionLanguage", subject: ada, attemptId: a.attemptId, language: "fr" }),
     },
     grantBoardEdit: {
       "a grant": () => ({ kind: "grantBoardEdit", subject: host, principal: { type: "user", id: "ada" } }),

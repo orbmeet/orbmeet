@@ -1,4 +1,5 @@
 import { whiteboardTLSchema } from "@orbmeet/whiteboard-core/room-schema";
+import { createEmptyWhiteboardRoomSnapshot } from "@orbmeet/whiteboard-core/room-snapshot-validation";
 import * as syncCore from "@tldraw/sync-core";
 const { getTlsyncProtocolVersion } = syncCore as unknown as { getTlsyncProtocolVersion(): number };
 import { mkdtempSync, rmSync } from "node:fs";
@@ -36,17 +37,17 @@ function session(whiteboardRoomId: WhiteboardRoomId, userId: string, manager: bo
     capabilities: { canEditWhiteboard: true, canControlSurface: manager, canManageWhiteboard: manager },
     grantPrincipal: { type: "user", id: userId },
     whiteboardRoomId,
-    connectionId: `conn-${userId}`,
+    connectionId: `conn-${userId}-${tab}`,
     documentId: BOARD,
   };
 }
 
 /** A room with a connected manager and a connected editor, and a way to push as each. */
-function board() {
+function board(initialSnapshot?: ReturnType<typeof createEmptyWhiteboardRoomSnapshot>) {
   const whiteboardRoomId = `meet-rules-${tempDirs.length}` as WhiteboardRoomId;
   const dir = mkdtempSync(join(tmpdir(), "orbmeet-room-rules-"));
   tempDirs.push(dir);
-  const room: Room = createTestRoom(whiteboardRoomId, dir, vi.fn(), { whiteboardId: BOARD });
+  const room: Room = createTestRoom(whiteboardRoomId, dir, vi.fn(), { whiteboardId: BOARD, initialSnapshot });
   const clocks = new Map<string, number>();
   const connect = (data: SocketSession) => {
     room.handleConnect({ readyState: 1, send: () => {}, close: () => {} } satisfies TldrawSocket, data);
@@ -133,6 +134,74 @@ describe("the room's record rules, as a client's pushes meet them", () => {
     asEditor({ "asset:pending": ["put", imageAsset("asset:pending", null)] });
     asEditor({ "asset:pending": ["patch", { props: ["patch", { src: ["put", OWN_ASSET] }] }] });
     expect(propsOf("asset:pending").src).toBe(OWN_ASSET);
+  });
+
+  it("allows updating, deleting, and undo-recreating inherited assets on a copied board while refusing arbitrary foreign boards (n#4.3)", () => {
+    const inheritedSrc = "/api/wb-assets/whiteboards/wb_source/assets/whiteboard_asset_inherited.png";
+    const foreignSrc = "/api/wb-assets/whiteboards/wb_foreign/assets/whiteboard_asset_secret.png";
+    const snapshot = createEmptyWhiteboardRoomSnapshot();
+    snapshot.documents.push({
+      lastChangedClock: 1,
+      state: imageAsset("asset:inherited", inheritedSrc) as never,
+    });
+
+    const { asEditor, stored, propsOf } = board(snapshot);
+    expect(propsOf("asset:inherited").src).toBe(inheritedSrc);
+
+    // Updating the inherited asset record succeeds.
+    asEditor({ "asset:inherited": ["patch", { props: ["patch", { w: ["put", 640] }] }] });
+    expect(propsOf("asset:inherited").w).toBe(640);
+
+    // Deleting and then re-creating (Undo) the inherited asset succeeds.
+    asEditor({ "asset:inherited": ["remove"] });
+    expect(stored("asset:inherited")).toBeUndefined();
+    asEditor({ "asset:inherited": ["put", imageAsset("asset:inherited", inheritedSrc)] });
+    expect(propsOf("asset:inherited").src).toBe(inheritedSrc);
+
+    // Arbitrary foreign board asset URLs are still strictly refused.
+    asEditor({ "asset:foreign": ["put", imageAsset("asset:foreign", foreignSrc)] });
+    expect(stored("asset:foreign")).toBeUndefined();
+  });
+
+  it("fast-rejects an editor's sparse-array patch on draw segments and meta arrays with zero amplification (n#1.1)", () => {
+    const { asEditor, stored } = board();
+    asEditor({
+      "shape:draw": ["put", shape("shape:draw", "draw", {
+        color: "black",
+        fill: "none",
+        dash: "draw",
+        size: "m",
+        segments: [{ type: "free", path: "AAAAAAAA" }],
+        isComplete: true,
+        isClosed: false,
+        isPen: false,
+        scale: 1,
+        scaleX: 1,
+        scaleY: 1,
+      }, { arr: ["ok"] })],
+    });
+    expect(stored("shape:draw")).toBeDefined();
+
+    const start = performance.now();
+    asEditor({
+      "shape:draw": ["patch", {
+        props: ["patch", {
+          segments: ["patch", { "2000000": ["put", { type: "free", path: "AAAAAAAA" }] }],
+        }],
+      }],
+    });
+    asEditor({
+      "shape:draw": ["patch", {
+        meta: ["patch", { arr: ["patch", { "100000000": ["put", "boom"] }] }],
+      }],
+    });
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs).toBeLessThan(100);
+    const drawShape = stored("shape:draw");
+    expect(drawShape).toBeDefined();
+    expect((drawShape?.props as { segments: unknown[] } | undefined)?.segments).toHaveLength(1);
+    expect((drawShape?.meta as { arr: unknown[] } | undefined)?.arr).toEqual(["ok"]);
   });
 
   it("refuses an unsafe url on any shape, written whole or patched in", () => {

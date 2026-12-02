@@ -1,5 +1,6 @@
 import * as syncCore from "@tldraw/sync-core";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
+import { validateObjectDiff } from "@orbmeet/whiteboard-core/room-snapshot-validation";
 
 /** A diff of one record, as sync-core applies it. */
 type ObjectDiff = Record<string, unknown>;
@@ -44,6 +45,16 @@ interface SessionPresence {
 const RESYNC_DELAY_MS = 1_000;
 
 const { MAX_PRESENCE_MESSAGE_BYTES, MAX_RETAINED_PRESENCE_BYTES } = WHITEBOARD_CONFIG;
+/**
+ * Hard memory ceiling on a single session's untrimmed `believed` presence
+ * (including `selectedShapeIds`, `scribbles`, and `brush`). Large legitimate
+ * selections (e.g. Ctrl+A across thousands of shapes) exceed
+ * `MAX_RETAINED_PRESENCE_BYTES` (32 KiB) and are trimmed before forwarding to
+ * peers, so they must not evict the user — while non-trimmable bloat still
+ * trips `MAX_RETAINED_PRESENCE_BYTES` and unbounded selection/scribble growth
+ * is still capped here.
+ */
+const MAX_BELIEVED_PRESENCE_BYTES = 512 * 1024;
 
 /**
  * The room's presence traffic, kept in step with what each client believes
@@ -70,6 +81,11 @@ export class RoomPresenceLane {
     this.host = host;
   }
 
+  /** The presence this session believes it has pushed, or null before its first put. */
+  getBelieved(tldrawSessionId: string): Record<string, unknown> | null {
+    return this.sessions.get(tldrawSessionId)?.believed ?? null;
+  }
+
   /**
    * The presence operation to forward for `op`, which `tldrawSessionId` (as
    * `userId`) just pushed, or null to forward none. `op` carries the identity
@@ -77,28 +93,43 @@ export class RoomPresenceLane {
    */
   forward(tldrawSessionId: string, userId: string, op: PresenceOp): PresenceOp | null {
     const session = this.session(tldrawSessionId);
-    session.believed = op[0] === "put"
+    if (op[0] === "patch" && validateObjectDiff(op[1], session.believed ?? undefined) !== "ok") {
+      return null;
+    }
+    const nextBelieved = op[0] === "put"
       ? op[1]
       : session.believed && applyObjectDiff(session.believed, op[1]);
-    // What the client believes it pushed is held here whether or not any of
-    // it is forwarded, so it is bounded here too, by the same ceiling as the
-    // record the room retains: past it the session is evicted, and its client
-    // starts again from fresh presence when it reconnects.
-    const believedBytes = session.believed ? byteLength(["put", session.believed]) : 0;
-    if (believedBytes > MAX_RETAINED_PRESENCE_BYTES) {
+    // Bound what the lane holds per session: non-trimmable fields (e.g. `meta`)
+    // stay within `MAX_RETAINED_PRESENCE_BYTES`, while trimmable fields
+    // (`selectedShapeIds`, `scribbles`, `brush`) may grow up to
+    // `MAX_BELIEVED_PRESENCE_BYTES` because what is forwarded to peers and
+    // retained in sync-core is trimmed to `<= MAX_PRESENCE_MESSAGE_BYTES`.
+    const believedBytes = nextBelieved ? byteLength(["put", nextBelieved]) : 0;
+    const trimmedBelievedBytes = nextBelieved ? byteLength(["put", trim(nextBelieved)]) : 0;
+    if (trimmedBelievedBytes > MAX_RETAINED_PRESENCE_BYTES) {
+      this.deleteSession(tldrawSessionId);
+      this.host.evictOversized(tldrawSessionId, userId, trimmedBelievedBytes);
+      return null;
+    }
+    if (believedBytes > MAX_BELIEVED_PRESENCE_BYTES) {
       this.deleteSession(tldrawSessionId);
       this.host.evictOversized(tldrawSessionId, userId, believedBytes);
       return null;
     }
+    session.believed = nextBelieved;
 
     // In step, the operation itself; out of step, the whole record. Without a
     // record to send (a patch before any put), only an in-step patch can go.
     let forwarded: PresenceOp | null = session.inStep ? op : session.believed && ["put", session.believed];
     let exact = true;
-    if (forwarded && byteLength(forwarded) > MAX_PRESENCE_MESSAGE_BYTES) {
-      // Too large to send as it is: send the record without what makes it
-      // large — a selection of thousands, a long scribble — and stay out of
-      // step, so the next update tries the whole record again.
+    if (
+      forwarded
+      && (byteLength(forwarded) > MAX_PRESENCE_MESSAGE_BYTES || believedBytes > MAX_RETAINED_PRESENCE_BYTES)
+    ) {
+      // Too large to send or retain in sync-core as it is: send the record
+      // without what makes it large — a selection of thousands, a long
+      // scribble — and stay out of step, so the next update tries the whole
+      // record again once the selection/scribble shrinks.
       forwarded = session.believed && ["put", trim(session.believed)];
       exact = false;
       if (forwarded && byteLength(forwarded) > MAX_PRESENCE_MESSAGE_BYTES) forwarded = null;

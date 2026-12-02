@@ -4,6 +4,7 @@ import { logError } from "@/lib/logger";
 import { useCommittedRef, type useToast } from "@orbmeet/ui/react";
 import {
   getConcreteMediaDevices,
+  hasUnexposedMediaDevices,
   resolveRefreshedMediaDeviceSelection,
 } from "@/modules/meetings/client/device-selection";
 import { emitMeetingEntryDiagnostic } from "@/modules/meetings/client/entry/diagnostics";
@@ -76,6 +77,7 @@ export function useMeetingAudioDevice({
         selectedDeviceId: currentAudioDeviceIdRef.current,
         activeDeviceId: roomInstance?.getActiveDevice("audioinput"),
         devices: uniqueDevices,
+        hasUnexposedDevices: hasUnexposedMediaDevices(devices, "audioinput"),
       });
       if (refreshedSelection.selectedDeviceId !== currentAudioDeviceIdRef.current) {
         currentAudioDeviceIdRef.current = refreshedSelection.selectedDeviceId;
@@ -166,16 +168,18 @@ export function useMeetingAudioDevice({
           deviceIdPresent: deviceId.length > 0,
         });
         if (!currentAudioDeviceIdRef.current) return;
-        if (deviceId === currentAudioDeviceIdRef.current) return;
-        currentAudioDeviceIdRef.current = deviceId;
-        setCurrentAudioDeviceId(deviceId);
+        const nextDeviceId = deviceId === "default" || deviceId === "" ? undefined : deviceId;
+        if (nextDeviceId === currentAudioDeviceIdRef.current) return;
+        currentAudioDeviceIdRef.current = nextDeviceId;
+        setCurrentAudioDeviceId(nextDeviceId);
         return;
       }
       if (kind === "audiooutput") {
         if (!currentAudioOutputDeviceIdRef.current) return;
-        if (deviceId === currentAudioOutputDeviceIdRef.current) return;
-        currentAudioOutputDeviceIdRef.current = deviceId;
-        setCurrentAudioOutputDeviceId(deviceId);
+        const nextDeviceId = deviceId === "default" || deviceId === "" ? undefined : deviceId;
+        if (nextDeviceId === currentAudioOutputDeviceIdRef.current) return;
+        currentAudioOutputDeviceIdRef.current = nextDeviceId;
+        setCurrentAudioOutputDeviceId(nextDeviceId);
       }
     };
     roomInstance.on(RoomEvent.ActiveDeviceChanged, handleActiveDeviceChanged);

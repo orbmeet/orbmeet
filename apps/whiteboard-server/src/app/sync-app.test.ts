@@ -480,6 +480,69 @@ describe("WhiteboardSyncApp sync sockets", () => {
     expect(shutdownFinished).toBe(true);
     expect(app.server.listening).toBe(false);
   });
+
+  it("completes initial sync + immediate state broadcast for an 18 MiB board without disconnecting (c#3)", async () => {
+    const app = makeApp();
+    // Seed an ~18 MiB board (above the old 16 MiB MAX_BUFFERED_BYTES cutoff,
+    // within MAX_ROOM_WRITE_BYTES = 20 MiB and MAX_SNAPSHOT_BYTES = 25 MiB).
+    const room = app.roomManager.openRoomForSocket(ROOM, "wb_app")!;
+    room.document.sync.storage.transaction((txn) => {
+      txn.set("shape:large-board", {
+        id: "shape:large-board",
+        typeName: "shape",
+        type: "geo",
+        x: 0,
+        y: 0,
+        rotation: 0,
+        index: "a2",
+        parentId: "page:page",
+        isLocked: false,
+        opacity: 1,
+        props: {
+          w: 100,
+          h: 100,
+          geo: "rectangle",
+          dash: "draw",
+          growY: 0,
+          url: "",
+          scale: 1,
+          color: "black",
+          labelColor: "black",
+          fill: "none",
+          size: "m",
+          font: "draw",
+          align: "middle",
+          verticalAlign: "middle",
+          richText: { type: "doc", content: [] },
+        },
+        meta: { payload: "x".repeat(18 * 1024 * 1024) },
+      } as never);
+    });
+
+    const { ws, outcome, closed } = await connect(app, await mintToken({ documentId: "wb_app" }));
+    expect(outcome).toBe("open");
+
+    const receivedTypes: string[] = [];
+    ws.on("message", (data) => {
+      const parsed = JSON.parse(String(data)) as { type: string } | Array<{ type: string }>;
+      for (const msg of Array.isArray(parsed) ? parsed : [parsed]) receivedTypes.push(msg.type);
+    });
+    ws.send(JSON.stringify({
+      type: "connect",
+      protocolVersion: getTlsyncProtocolVersion(),
+      schema: whiteboardTLSchema.serialize(),
+      connectRequestId: "large-sync",
+      lastServerClock: -1,
+    }));
+
+    await vi.waitFor(() => {
+      expect(receivedTypes).toEqual(expect.arrayContaining(["connect", "custom"]));
+    }, { timeout: 10_000 });
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+
+    ws.close(1000);
+    await closed;
+  });
 });
 
 async function mintToken(claims: { documentId?: string } = {}): Promise<string> {

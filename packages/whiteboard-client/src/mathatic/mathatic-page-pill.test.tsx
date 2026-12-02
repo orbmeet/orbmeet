@@ -139,6 +139,81 @@ describe("MathaticPagePill", () => {
       part: "solution",
     });
   });
+
+  it("does not abort or restart an in-flight getProblem fetch when activeMeta gets a new object reference", async () => {
+    let resolveProblem!: (detail: MathaticProblemDetail) => void;
+    let observedSignal: AbortSignal | undefined;
+    const source: MathaticProblemSource = {
+      ...createSource(),
+      getProblem: vi.fn((_params, signal) => {
+        observedSignal = signal;
+        return new Promise<MathaticProblemDetail>((resolve, reject) => {
+          resolveProblem = resolve;
+          signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }),
+    };
+
+    const makeMeta = (): MathaticShapeMeta => ({
+      v: 1,
+      problemId: summary1.problemId,
+      paperId: paper.id,
+      paperTitleEn: paper.title.en,
+      paperTitleBn: paper.title.bn,
+      sittingEn: paper.sitting.en,
+      sittingBn: paper.sitting.bn,
+      year: 2026,
+      round: "regional",
+      category: "primary",
+      number: 1,
+      lang: "en",
+      part: "statement",
+      hasAnswer: true,
+      hasSolution: true,
+      url: summary1.url,
+    });
+
+    const { rerender } = render(
+      <MathaticPagePill
+        problems={[makeMeta()]}
+        source={source}
+        currentPage={1}
+        canAddPage
+        canEdit
+        isInserting={false}
+        onPlace={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+    expect(source.getProblem).toHaveBeenCalledTimes(1);
+    expect(observedSignal?.aborted).toBe(false);
+
+    // Re-render with a fresh MathaticShapeMeta object representing the same problem.
+    rerender(
+      <MathaticPagePill
+        problems={[makeMeta()]}
+        source={source}
+        currentPage={1}
+        canAddPage
+        canEdit
+        isInserting={false}
+        onPlace={vi.fn()}
+      />,
+    );
+
+    expect(observedSignal?.aborted).toBe(false);
+    expect(source.getProblem).toHaveBeenCalledTimes(1);
+
+    resolveProblem(detail1);
+    await waitFor(() => {
+      expect(screen.getByText("24")).toBeTruthy();
+    });
+  });
 });
 
 describe("MathaticEmptyPageSuggest", () => {

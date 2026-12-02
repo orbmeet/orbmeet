@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { TwirpError } from "livekit-server-sdk";
-import { isLiveKitEgressOverError, isLiveKitMissingError, zeroPermissionsAndRemoveParticipant } from "./livekit-removal";
+import {
+  isLiveKitEgressOverError,
+  isLiveKitFailedPreconditionError,
+  isLiveKitMissingError,
+  zeroPermissionsAndRemoveParticipant,
+} from "./livekit-removal";
 
 describe("zeroPermissionsAndRemoveParticipant", () => {
   it("removes the participant but reports a failed permission revocation for retry", async () => {
@@ -27,7 +32,16 @@ describe("LiveKit stop errors", () => {
 
   it("reads a refusal to stop an egress that already ended as nothing left to stop", () => {
     expect(isLiveKitEgressOverError(over)).toBe(true);
+    expect(isLiveKitEgressOverError(new TwirpError("Precondition Failed", "egress with status EGRESS_FAILED cannot be stopped", 412, "failed_precondition"))).toBe(true);
+    expect(isLiveKitEgressOverError(new TwirpError("Precondition Failed", "egress with status EGRESS_ABORTED cannot be stopped", 412, "failed_precondition"))).toBe(true);
     expect(isLiveKitMissingError(over)).toBe(false);
+  });
+
+  it("does not treat EGRESS_ENDING FailedPrecondition as terminal (n#2.3)", () => {
+    const ending = new TwirpError("Precondition Failed", "egress with status EGRESS_ENDING cannot be stopped", 412, "failed_precondition");
+    expect(isLiveKitEgressOverError(ending)).toBe(false);
+    expect(isLiveKitFailedPreconditionError(ending)).toBe(true);
+    expect(isLiveKitMissingError(ending)).toBe(false);
   });
 
   it("does not take other failures for it", () => {

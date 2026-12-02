@@ -7,6 +7,7 @@ import { RoomAudioRenderer } from "@livekit/components-react";
 import { LiveMeeting } from "@/pages/meeting/live-meeting";
 import { useDocumentTitle } from "@/app/shell/use-document-title";
 import { MeetingConnection } from "@/modules/meetings/client/components/meeting-connection";
+import { sendLeaveKeepalive } from "@/modules/meetings/client/leave-keepalive";
 import { MeetingViewBoundary } from "@/modules/meetings/client/components/meeting-view-boundary";
 import { useLiveCallPage } from "@/modules/meetings/client/use-live-call-page";
 import { PlaybackBlockedBanner } from "@/modules/meetings/client/components/playback-blocked-banner";
@@ -521,7 +522,16 @@ function LiveMeetingRoute() {
       // settled, so LiveKit owns the microphone before the warmup stops.
       onInitialMediaSettled={stopWarmupAudio}
       onDisconnected={(reason) => session.linkDisconnected(link.id, reason)}
-      onPageUnload={() => session.beginLeave()}
+      onPageUnload={() => {
+        const snapshot = session.getSnapshot();
+        if (
+          (snapshot.phase === "connected" || snapshot.phase === "connecting") &&
+          snapshot.access
+        ) {
+          sendLeaveKeepalive(snapshot.access.meetingId, snapshot.access.connectionId);
+        }
+        session.beginLeave();
+      }}
       onError={(error) => session.linkError(link.id, error)}
       onMediaDeviceFailure={(failure, kind) => reportMeetingMediaDeviceFailure(code, failure, kind)}
     >

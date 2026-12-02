@@ -11,11 +11,15 @@ import {
   classifyIncomingDiffSizeEffect,
   getPageFrameIdsFromSnapshot,
   JsonMessageAssembler,
+  validateDocumentDiff,
   type IncomingDiffSizeEffect,
 } from "./page-frame-guard.ts";
 import type { PresenceOp } from "./room-presence-lane.ts";
 import { ROOM_NAVIGATION_ID } from "@orbmeet/whiteboard-core/room-navigation";
-import { hasUnsafeObjectKeyDeep } from "@orbmeet/whiteboard-core/room-snapshot-validation";
+import {
+  hasUnsafeObjectKeyDeep,
+  validateObjectDiff,
+} from "@orbmeet/whiteboard-core/room-snapshot-validation";
 import { isRecord } from "@orbmeet/primitives";
 import { SHAPE_AUTHOR_META_KEY, shapeAuthorOf } from "@orbmeet/whiteboard-core/shape-author";
 import { isPageFrameRecord } from "./record-rules.ts";
@@ -70,6 +74,7 @@ interface RoomMessageGuardOptions {
   whiteboardRoomId: WhiteboardRoomId;
   getSnapshot: () => unknown;
   getRecord?: (id: string) => unknown;
+  getPresence?: (tldrawSessionId: string) => unknown;
   getSessionMeta: (tldrawSessionId: string) => SessionMeta | undefined;
   canEditWhiteboardForMeta: (meta: SessionMeta) => boolean;
   canAcceptDocumentMutations?: () => boolean;
@@ -136,13 +141,18 @@ function getPushClientClock(message: unknown): number | null {
  * tldraw's validator. So an operation carrying one is refused here, as a
  * document diff is.
  */
-function stampPresence(presence: unknown, meta: SessionMeta): PresenceOp | null {
+function stampPresence(
+  presence: unknown,
+  meta: SessionMeta,
+  currentPresence?: unknown,
+): PresenceOp | null {
   if (!Array.isArray(presence) || presence.length !== 2) return null;
   const [operation, value] = presence as [unknown, unknown];
   if (!isRecord(value) || hasUnsafeObjectKeyDeep(value)) return null;
   const userId = createUserId(meta.userId);
   if (operation === "put") return ["put", { ...value, userId, userName: meta.userName }];
   if (operation === "patch") {
+    if (validateObjectDiff(value, currentPresence) !== "ok") return null;
     return ["patch", { ...value, userId: ["put", userId], userName: ["put", meta.userName] }];
   }
   return null;
@@ -354,7 +364,8 @@ export class RoomMessageGuard {
 
     let presence: PresenceOp | null = null;
     if (data.type === "push" && data.presence !== undefined) {
-      presence = clientClock === null ? null : stampPresence(data.presence, meta);
+      const currentPresence = this.options.getPresence?.(tldrawSessionId);
+      presence = clientClock === null ? null : stampPresence(data.presence, meta, currentPresence);
       if (presence === null) {
         this.options.closeSession(tldrawSessionId, TLSyncErrorCloseEventReason.INVALID_RECORD);
         return forwardNothing();
@@ -402,12 +413,39 @@ export class RoomMessageGuard {
       this.connectedSessions.add(tldrawSessionId);
     }
 
-    if (!canWrite) return decide({ accept: true, hasPageFrameMutation: false });
+    if (!canWrite) {
+      // A session whose authority is narrowing or a room refusing writes can
+      // still be writable inside TLSyncRoom (`connectedReadonly === false`),
+      // where sync-core runs `applyObjectDiff` before the record authorizers.
+      // Reject malformed or sparse-array diffs before they reach it.
+      if (!meta.connectedReadonly && data.type === "push" && diff) {
+        const safety = validateDocumentDiff(diff, this.options.getRecord);
+        if (safety === "forbidden") {
+          logWarn(`[Room ${this.options.whiteboardRoomId}] Rejected a malformed document mutation from ${meta.userId}`);
+          this.options.closeSession(tldrawSessionId, TLSyncErrorCloseEventReason.FORBIDDEN);
+          return decide({ accept: false, hasPageFrameMutation: false });
+        }
+        if (safety === "invalid-patch") {
+          logWarn(`[Room ${this.options.whiteboardRoomId}] Rejected an out-of-bounds array patch from ${meta.userId}`);
+          if (clientClock === null) this.options.closeSessionTransiently(tldrawSessionId);
+          else this.options.discardPush(tldrawSessionId, clientClock, presence);
+          return decide({ accept: false, hasPageFrameMutation: false });
+        }
+      }
+      return decide({ accept: true, hasPageFrameMutation: false });
+    }
 
-    const verdict = classifyIncomingDiff(data, this.pageFrameIds, MAX_PAGES);
+    const verdict = classifyIncomingDiff(data, this.pageFrameIds, MAX_PAGES, this.options.getRecord);
     if (verdict === "forbidden") {
       logWarn(`[Room ${this.options.whiteboardRoomId}] Rejected a malformed document mutation from ${meta.userId}`);
       this.options.closeSession(tldrawSessionId, TLSyncErrorCloseEventReason.FORBIDDEN);
+      return decide({ accept: false, hasPageFrameMutation: false });
+    }
+
+    if (verdict === "invalid-patch") {
+      logWarn(`[Room ${this.options.whiteboardRoomId}] Rejected an out-of-bounds array patch from ${meta.userId}`);
+      if (clientClock === null) this.options.closeSessionTransiently(tldrawSessionId);
+      else this.options.discardPush(tldrawSessionId, clientClock, presence);
       return decide({ accept: false, hasPageFrameMutation: false });
     }
 

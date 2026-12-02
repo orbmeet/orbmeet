@@ -17,6 +17,7 @@ export interface RoomBroadcasterHost {
   authority: {
     isBaseManager(meta: Pick<SessionMeta, "capabilities" | "writesSuspended">): boolean;
     canEditWhiteboardForMeta(meta: SessionMeta): boolean;
+    canEditWhiteboardForState?(meta: SessionMeta): boolean;
   };
   /** Everything the whiteboard-state frame needs, read at broadcast time. */
   collectStateInputs(): {
@@ -72,7 +73,9 @@ export class RoomBroadcaster {
       navigationControllerUserId: inputs.navigationControllerUserId,
       navigationControllerName: inputs.navigationControllerName,
       isBaseManager: (meta) => this.host.authority.isBaseManager(meta),
-      canEditWhiteboardForMeta: (meta) => this.host.authority.canEditWhiteboardForMeta(meta),
+      canEditWhiteboardForMeta: (meta) =>
+        this.host.authority.canEditWhiteboardForState?.(meta)
+        ?? this.host.authority.canEditWhiteboardForMeta(meta),
       includeConnectedUsersForSession: (tldrawSessionId, meta) => {
         if (!this.host.authority.isBaseManager(meta)) {
           this.managerSessionsWithRoster.delete(tldrawSessionId);

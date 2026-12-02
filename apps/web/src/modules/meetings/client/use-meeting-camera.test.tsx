@@ -297,3 +297,95 @@ describe("a first camera the browser refused to a hidden page", () => {
     expect(addToast).not.toHaveBeenCalled();
   });
 });
+
+describe("camera lifecycle fixes (N2-7, N3-7, N4-7)", () => {
+  let visibility: DocumentVisibilityState = "visible";
+  beforeAll(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+  });
+  afterEach(() => {
+    visibility = "visible";
+    Reflect.deleteProperty(navigator, "userAgent");
+    Reflect.deleteProperty(navigator, "maxTouchPoints");
+    vi.useRealTimers();
+  });
+
+  it("restores a dropped camera after a background full reconnect once visible on any platform (N2-7)", async () => {
+    const { room, setCameraEnabled } = mount();
+    setCameraEnabled.mockResolvedValue(undefined);
+    publishFakeCamera(room, { readyState: "live" });
+
+    // Background full reconnect drops the camera publication (`isCameraEnabled` is false).
+    visibility = "hidden";
+    act(() => {
+      room.emit(RoomEvent.Reconnected);
+    });
+    expect(setCameraEnabled).not.toHaveBeenCalled();
+
+    // Returning to foreground restores the camera cleanly.
+    visibility = "visible";
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await vi.waitFor(() => expect(setCameraEnabled).toHaveBeenCalledWith(true, expect.anything(), expect.anything()));
+  });
+
+  it("does not turn the camera back on after reconnect when the user explicitly turned it off (N2-7)", async () => {
+    const { room, setCameraEnabled } = mount();
+    setCameraEnabled.mockResolvedValue(undefined);
+    const published = publishFakeCamera(room, { readyState: "live" });
+
+    act(() => published.mutedByChoice());
+    act(() => {
+      room.emit(RoomEvent.Reconnected);
+    });
+    await act(async () => {});
+    expect(setCameraEnabled).not.toHaveBeenCalled();
+  });
+
+  it("reads raw camera track settings for iOS rotation recovery when a background processor is attached (N3-7)", async () => {
+    vi.useFakeTimers();
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      get: () => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    });
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 390 });
+
+    const { room } = mount();
+    const published = publishFakeCamera(room, { readyState: "live", rawReadyState: "live" });
+    // Processor output canvas looks portrait (matching rotated viewport), while the raw camera is stuck landscape.
+    Object.assign(published.track.mediaStreamTrack, {
+      getSettings: () => ({ width: 720, height: 1280 }),
+    });
+    Object.assign((published.track as unknown as { _mediaStreamTrack: Record<string, unknown> })._mediaStreamTrack, {
+      getSettings: () => ({ width: 1280, height: 720 }),
+    });
+
+    // Rotate viewport from landscape to portrait.
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 });
+    await act(async () => {
+      window.dispatchEvent(new Event("orientationchange"));
+      await vi.advanceTimersByTimeAsync(1_600);
+    });
+
+    expect(published.track.restartTrack).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fire the spurious 'Joined with camera off' toast when an explicit mid-meeting toggle fails (N4-7)", async () => {
+    const { room, setCameraEnabled, camera: cameraHook, addToast } = mount();
+    const error = new DOMException("Camera busy", "NotReadableError");
+    setCameraEnabled.mockImplementationOnce(async () => {
+      room.emit(RoomEvent.MediaDevicesError, error, "videoinput");
+      throw error;
+    });
+
+    await act(async () => {
+      await cameraHook().handleToggleCamera();
+    });
+
+    expect(addToast).toHaveBeenCalledTimes(1);
+    expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Camera toggle failed" }));
+  });
+});

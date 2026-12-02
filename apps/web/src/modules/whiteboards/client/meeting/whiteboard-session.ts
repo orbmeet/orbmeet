@@ -12,6 +12,8 @@ import {
 const CANVAS_READY_TIMEOUT_MS = 15_000;
 /** Without a usable credential for this long, the board is shown as failed (minting continues). */
 const ACCESS_FAILED_AFTER_MS = 8_000;
+/** How long an open RPC (`writeSurface(true)`) may stall before failing cleanly. */
+export const OPEN_TIMEOUT_MS = 10_000;
 const MINT_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const TEMPORARILY_DISABLED_REASON = "Whiteboard service is unavailable or being updated.";
 
@@ -24,6 +26,12 @@ export interface WhiteboardSessionSnapshot {
   sharedSurfaceOpen: boolean;
   /** This participant is showing the surface. */
   locallyVisible: boolean;
+  /**
+   * The canvas should stay mounted. Remains true when the participant switches
+   * to Talk or a screen share while the shared board stays open, preserving
+   * unsynced local edits until the surface closes or switches documents.
+   */
+  canMount: boolean;
   view: WhiteboardViewState;
   canAttemptOpen: boolean;
   disabledReason: string | null;
@@ -101,6 +109,12 @@ export class WhiteboardSession {
   private hiddenAtOpenRevision: number | null = null;
   /** This participant asked to open it; shown before the room confirms. */
   private opening = false;
+  /** When the current `openShared()` call began, for timing out stalled opens. */
+  private openingSince: number | null = null;
+  /** True when a stalled `openShared()` passed its deadline without confirmation. */
+  private openFailed = false;
+  /** Monotonic sequence for `openShared()` calls so stale completions never clobber retries. */
+  private openSeq = 0;
   private canvas: WhiteboardCanvasStatus = "loading";
   /** Since when the canvas has been connecting with a usable credential. */
   private canvasLoadingSince: number | null = null;
@@ -188,7 +202,11 @@ export class WhiteboardSession {
   setSurface(surface: MeetingSurfaceState | null): void {
     if (!surface || surface.revision <= this.surface.revision) return;
     this.surface = surface;
-    if (surface.open) this.opening = false;
+    if (surface.open) {
+      this.opening = false;
+      this.openingSince = null;
+      this.openFailed = false;
+    }
     this.changed();
   }
 
@@ -198,7 +216,10 @@ export class WhiteboardSession {
   async openShared(): Promise<void> {
     if (!this.canAttemptOpen || !this.canModerate) return;
     // Immediate feedback, and the canvas download overlaps the room's write.
+    const attempt = ++this.openSeq;
     this.opening = true;
+    this.openingSince = this.now();
+    this.openFailed = false;
     this.hiddenAtOpenRevision = null;
     this.options.onOpening?.();
     this.changed();
@@ -214,8 +235,11 @@ export class WhiteboardSession {
       throw error;
     } finally {
       // The room answered: from here its surface decides what shows.
-      this.opening = false;
-      this.changed();
+      if (attempt === this.openSeq) {
+        this.opening = false;
+        this.openingSince = null;
+        this.changed();
+      }
     }
   }
 
@@ -279,6 +303,10 @@ export class WhiteboardSession {
    * is local, so it never closes the board for everyone else.
    */
   dismiss(): void {
+    // Dismissing a failed board tears down its canvas so reopening starts fresh.
+    this.canvas = "loading";
+    this.canvasLoadingSince = null;
+    this.canvasDocumentId = null;
     this.hideLocally();
   }
 
@@ -304,8 +332,24 @@ export class WhiteboardSession {
   // ─── Convergence ───────────────────────────────────────────────────────
 
   private get locallyVisible(): boolean {
-    if (this.opening) return true;
+    if (this.opening || this.openFailed) return true;
     return this.surface.open && this.hiddenAtOpenRevision !== this.surface.openRevision;
+  }
+
+  /**
+   * Keep a mounted canvas alive in the background while the shared surface
+   * stays open for the same board (e.g. participant switched to Talk or a
+   * screen share), so unsynced local edits are preserved and returning to Board
+   * is instant. Unmounts cleanly on close, board switch, or fatal error.
+   */
+  private get keepMounted(): boolean {
+    return (
+      this.surface.open &&
+      this.canAttemptOpen &&
+      this.surface.whiteboardId !== null &&
+      this.canvasDocumentId !== null &&
+      this.canvas !== "fatal"
+    );
   }
 
   private get available(): boolean {
@@ -332,7 +376,10 @@ export class WhiteboardSession {
   }
 
   private hideLocally(): void {
+    this.openSeq += 1;
     this.opening = false;
+    this.openingSince = null;
+    this.openFailed = false;
     this.hiddenAtOpenRevision = this.surface.openRevision;
     this.changed();
   }
@@ -373,10 +420,48 @@ export class WhiteboardSession {
 
   private converge(): void {
     const now = this.now();
+
+    if (this.opening) {
+      if (this.openingSince !== null && now - this.openingSince >= OPEN_TIMEOUT_MS) {
+        this.opening = false;
+        this.openingSince = null;
+        this.openFailed = true;
+      } else {
+        const deadline = (this.openingSince ?? now) + OPEN_TIMEOUT_MS;
+        this.scheduleWake(deadline > now ? deadline : null);
+        return;
+      }
+    }
+
+    if (this.openFailed) {
+      this.waitingSince = null;
+      this.canvas = "loading";
+      this.canvasLoadingSince = null;
+      this.canvasDocumentId = null;
+      this.scheduleWake(null);
+      return;
+    }
+
     const wanted = this.locallyVisible && this.canAttemptOpen && this.surface.whiteboardId !== null;
     if (!wanted) {
-      // Hidden, the canvas unmounts; shown again, it starts over.
       this.waitingSince = null;
+      if (this.keepMounted && this.accessReady) {
+        // The canvas stays mounted in the background while the shared board is
+        // still open; keep proactive token refreshes running so it stays warm.
+        const wakes: number[] = [];
+        const refreshAt = this.credentials.refreshAt;
+        if (refreshAt !== null) {
+          if (now >= refreshAt) {
+            if (this.livekitConnected) this.mintWhenDue(now, wakes);
+          } else {
+            wakes.push(refreshAt);
+          }
+        }
+        const ahead = wakes.filter((at) => at > now);
+        this.scheduleWake(ahead.length > 0 ? Math.min(...ahead) : null);
+        return;
+      }
+      // Closed, switched away, or never mounted: reset canvas state.
       this.canvas = "loading";
       this.canvasLoadingSince = null;
       this.canvasDocumentId = null;
@@ -410,6 +495,11 @@ export class WhiteboardSession {
         wakes.push(this.canvasLoadingSince + CANVAS_READY_TIMEOUT_MS);
       }
     } else {
+      // No usable access for the current board (e.g. switched away): the canvas
+      // unmounts, so a rapid switch back starts fresh rather than claiming ready.
+      this.canvasDocumentId = null;
+      this.canvas = "loading";
+      this.canvasLoadingSince = null;
       // Minting needs a seated connection, which LiveKit's gives.
       if (!this.livekitConnected) {
         this.waitingSince = now;
@@ -487,9 +577,11 @@ export class WhiteboardSession {
     const canAttemptOpen = this.canAttemptOpen;
     const visible = this.locallyVisible;
     const accessReady = this.accessReady;
+    const canMount = (visible || this.keepMounted) && accessReady && !this.opening && !this.openFailed;
     return {
       sharedSurfaceOpen: this.surface.open,
       locallyVisible: visible,
+      canMount,
       view: this.viewFor(visible, accessReady),
       canAttemptOpen,
       disabledReason: canAttemptOpen ? null : this.joinDisabledReason,
@@ -506,6 +598,8 @@ export class WhiteboardSession {
 
   private viewFor(visible: boolean, accessReady: boolean): WhiteboardViewState {
     if (!visible) return "idle";
+    if (this.openFailed) return "fatal";
+    if (this.opening) return "loading";
     if (!accessReady) {
       const waited = this.waitingSince !== null && this.now() - this.waitingSince >= ACCESS_FAILED_AFTER_MS;
       return waited && this.mintFailures > 0 ? "fatal" : "loading";

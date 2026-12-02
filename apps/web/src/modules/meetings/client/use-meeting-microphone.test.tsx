@@ -325,4 +325,49 @@ describe("useMeetingMicrophone", () => {
       expect(result.current?.isMicOn).toBe(false);
     });
   });
+
+  describe("full reconnect while the page is hidden (N2-7)", () => {
+    let visibility: DocumentVisibilityState = "visible";
+    beforeAll(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+    });
+    afterEach(() => {
+      visibility = "visible";
+    });
+
+    it("defers driving the mic back on until the page is visible so a background reconnect never forces mic intent off", async () => {
+      const { room, publish, unpublish } = fakeRoom();
+      const addToast = vi.fn();
+      let latest: ReturnType<typeof useMeetingMicrophone> | null = null;
+      function Probe() {
+        latest = useMeetingMicrophone({ roomInstance: room, code: "abc-defg-hij", addToast });
+        return null;
+      }
+      root = createRoot(document.createElement("div"));
+      act(() => root!.render(<Probe />));
+      act(() => publish());
+      expect(latest!.isMicOn).toBe(true);
+
+      // Backgrounded tab completes a full reconnect after republish dropped the mic track.
+      visibility = "hidden";
+      act(() => {
+        unpublish();
+        (room as unknown as EventEmitter).emit(RoomEvent.Reconnected);
+      });
+
+      const setMicrophoneEnabled = room.localParticipant.setMicrophoneEnabled as ReturnType<typeof vi.fn>;
+      expect(setMicrophoneEnabled).not.toHaveBeenCalled();
+      expect(latest!.isMicOn).toBe(true);
+      expect(addToast).not.toHaveBeenCalled();
+
+      // Returning to the foreground restores the microphone cleanly.
+      visibility = "visible";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await vi.waitFor(() => expect(setMicrophoneEnabled).toHaveBeenCalledWith(true));
+      expect(latest!.isMicOn).toBe(true);
+      expect(addToast).not.toHaveBeenCalled();
+    });
+  });
 });

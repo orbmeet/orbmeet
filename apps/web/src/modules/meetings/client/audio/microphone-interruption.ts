@@ -371,7 +371,7 @@ export class MicrophoneInterruption {
     if (this.disposed || this.disarmGesture || !this.recoversUnprompted()) return;
     this.disarmGesture = this.port.onNextUserGesture(() => {
       this.disarmGesture = null;
-      if (this.now() - this.lastAttemptAt < GESTURE_RESTART_SPACING_MS) {
+      if (!this.mayRestartUnprompted() || this.now() - this.lastAttemptAt < GESTURE_RESTART_SPACING_MS) {
         this.arm();
         return;
       }

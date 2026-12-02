@@ -337,8 +337,14 @@ export function MathaticPagePill({
     problems[problems.length - 1] ??
     null;
 
+  const activeProblemId = activeMeta?.problemId ?? null;
+  const activePaperId = activeMeta?.paperId ?? "";
+  const activeNumber = activeMeta?.number ?? null;
+  const activeLang = activeMeta?.lang ?? null;
+  const isPeeking = peekKind !== null;
+
   // Close peek popover when switching pages or when the active problem changes/disappears
-  const activeKey = activeMeta ? `${activeMeta.problemId}|${activeMeta.lang}` : null;
+  const activeKey = activeProblemId && activeLang ? `${activeProblemId}|${activeLang}` : null;
   useEffect(() => {
     setPeekKind(null);
     setError(null);
@@ -357,12 +363,18 @@ export function MathaticPagePill({
     setPopoverCoords({ left, top });
   }, []);
 
-  // Load problem detail (with answer + solution) when peeking
+  // Position the peek popover whenever it opens or switches mode/problem
   useEffect(() => {
-    if (!peekKind || !activeMeta) return;
+    if (!peekKind || !activeProblemId) return;
     computePopoverPosition();
+  }, [peekKind, activeProblemId, computePopoverPosition]);
 
-    const cacheKey = `${activeMeta.problemId}|${activeMeta.paperId}|${activeMeta.number ?? ""}|${activeMeta.lang}`;
+  // Load problem detail (with answer + solution) when peeking; keyed on primitive
+  // fields so unrelated board updates never abort or restart an in-flight fetch.
+  useEffect(() => {
+    if (!isPeeking || !activeProblemId || !activeLang) return;
+
+    const cacheKey = `${activeProblemId}|${activePaperId}|${activeNumber ?? ""}|${activeLang}`;
     const cached = detailCacheRef.current.get(cacheKey);
     if (cached) {
       setDetail(cached);
@@ -377,16 +389,17 @@ export function MathaticPagePill({
     void source
       .getProblem(
         {
-          id: activeMeta.problemId,
-          paper: activeMeta.paperId || undefined,
-          number: activeMeta.number ?? undefined,
-          lang: activeMeta.lang,
+          id: activeProblemId,
+          paper: activePaperId || undefined,
+          number: activeNumber ?? undefined,
+          lang: activeLang,
           includeAnswer: true,
           includeSolution: true,
         },
         controller.signal,
       )
       .then((loaded) => {
+        if (controller.signal.aborted) return;
         detailCacheRef.current.set(cacheKey, loaded);
         setDetail(loaded);
       })
@@ -399,7 +412,7 @@ export function MathaticPagePill({
       });
 
     return () => controller.abort();
-  }, [peekKind, activeMeta, source, computePopoverPosition]);
+  }, [isPeeking, activeProblemId, activePaperId, activeNumber, activeLang, source]);
 
   // Dismiss popover on Escape or outside pointerdown
   useEffect(() => {

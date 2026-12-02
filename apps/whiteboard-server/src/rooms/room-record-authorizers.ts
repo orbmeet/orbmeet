@@ -17,6 +17,8 @@ export interface RecordAuthorizerHost {
   canAcceptMutations(): boolean;
   /** Whether `userId` drives the room's navigation now (see `RoomNavigation`). */
   isActiveNavigator(userId: string): boolean;
+  /** Inherited whiteboard asset keys already belonging to this room's document/snapshots. */
+  allowedAssetKeys?: ReadonlySet<string>;
   roomLabel: string;
 }
 
@@ -77,8 +79,11 @@ export function roomRecordAuthorizers(host: RecordAuthorizerHost): TLRecordAutho
       if (!writer(session.sessionId, write)) return null;
       if (write.next === null) return write.prev;
       const documentId = host.sessionMeta(session.sessionId)?.documentId;
-      if (!isAllowedAsset(write.next, documentId)) {
-        return refuse(session.sessionId, `an asset loading what it may not (${describeAssetSources(write.next, documentId)})`);
+      if (!isAllowedAsset(write.next, documentId, host.allowedAssetKeys)) {
+        return refuse(
+          session.sessionId,
+          `an asset loading what it may not (${describeAssetSources(write.next, documentId, host.allowedAssetKeys)})`,
+        );
       }
       return write.next;
     },

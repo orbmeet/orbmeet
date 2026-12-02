@@ -33,7 +33,7 @@ export function observe(state: MeetingState, input: Observation, now: number): v
       // join. The departure only marks the attempt absent; the next presence
       // check decides.
       if (input.sid && attempt.sid && input.sid !== attempt.sid) return;
-      attempt.absentSince ??= now;
+      if (attempt.joinedAt !== null) attempt.absentSince ??= now;
       state.room.lastPresenceCheckAt = null;
       return;
     }
@@ -176,8 +176,13 @@ export function reconcilePresence(
       if (requestedAt - attempt.issuedAt >= ISSUE_GRACE_MS) endAttempt(state, attempt, "unused", now, roles.get(attempt.id));
       continue;
     }
-    attempt.absentSince ??= now;
-    if (now - attempt.absentSince >= ABSENT_GRACE_MS) {
+    // A listing asked for before the attempt joined or before its current
+    // session became known cannot speak to whether it is absent now.
+    if (requestedAt < attempt.joinedAt || (attempt.sidKnownSince !== null && requestedAt < attempt.sidKnownSince)) {
+      continue;
+    }
+    attempt.absentSince ??= requestedAt;
+    if (requestedAt - attempt.absentSince >= ABSENT_GRACE_MS) {
       endAttempt(state, attempt, "participant_left", now, roles.get(attempt.id));
       attempt.removed = true;
     }
@@ -187,7 +192,9 @@ export function reconcilePresence(
     const attempt = attemptByIdentity(state, identity);
     if (!attempt || attempt.endedAt !== null) addStray(state, identity);
   }
-  state.room.lastPresenceCheckAt = predatesDeparture ? null : requestedAt;
+  state.room.lastPresenceCheckAt = predatesDeparture
+    ? null
+    : Math.max(state.room.lastPresenceCheckAt ?? requestedAt, requestedAt);
 }
 
 /**

@@ -6,6 +6,7 @@ import {
 import type { TLRecord } from "@tldraw/tlschema";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { whiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
+import { LEGACY_STANDALONE_WHITEBOARD_CONNECTION_ID } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { RateLimiter } from "../lib/rate-limiter.ts";
 import { canEditWhiteboardForMeta } from "./room-authority.ts";
@@ -225,19 +226,13 @@ export class RoomConnections {
       documentId,
     } = data;
 
-    let liveRoomConnections = 0;
-    for (const socket of this.sockets.values()) {
-      if (socket.readyState === SOCKET_OPEN) liveRoomConnections += 1;
-    }
-    if (liveRoomConnections >= MAX_CONNECTIONS_PER_ROOM) {
-      ws.close(1008, "Whiteboard room is full");
-      return;
-    }
-
-    // A client can reconnect (after a 1006 abnormal close) before the server
-    // processes the old socket's close, burning through every slot and
-    // looping 1006 → reconnect → 1008. Drop this user's sockets that are no
-    // longer OPEN so the cap below counts only live ones.
+    // A client can reconnect (after a 1006 abnormal close or half-open TCP
+    // drop) before the server processes the old socket's close, burning through
+    // every slot and looping 1006 → reconnect → 1008. Drop this user's sockets
+    // that are no longer OPEN, and supersede any still-OPEN socket belonging
+    // to the same `(userId, connectionId)` tab before checking the room/user
+    // caps. Legacy `"solo"` tokens predate per-tab `solo_<uuid>` ids and can
+    // legitimately share a connectionId across tabs/users, so skip those.
     evictStaleUserSockets({
       activeSockets: this.sockets,
       room: this.host.sync,
@@ -253,6 +248,18 @@ export class RoomConnections {
       },
       userId,
     });
+    if (connectionId !== LEGACY_STANDALONE_WHITEBOARD_CONNECTION_ID) {
+      this.evictSupersededConnectionSockets(userId, connectionId, tldrawSessionId);
+    }
+
+    let liveRoomConnections = 0;
+    for (const socket of this.sockets.values()) {
+      if (socket.readyState === SOCKET_OPEN) liveRoomConnections += 1;
+    }
+    if (liveRoomConnections >= MAX_CONNECTIONS_PER_ROOM) {
+      ws.close(1008, "Whiteboard room is full");
+      return;
+    }
 
     if (this.liveCount(userId) >= MAX_CONNECTIONS_PER_USER) {
       ws.close(1008, "Too many connections");
@@ -306,6 +313,44 @@ export class RoomConnections {
       `[Room ${this.host.whiteboardRoomId}] Connected: ${userName} (${userId}) readonly=${isReadonly} (${this.liveCount(userId)}/${MAX_CONNECTIONS_PER_USER} connections)`,
     );
     // The state broadcast waits for the tldraw connect handshake (see Room.handleMessage).
+  }
+
+  /**
+   * Supersede any older still-OPEN socket for the same `(userId, connectionId)`
+   * tab (e.g. a half-open TCP socket after a network blip) so reconnects never
+   * trip `MAX_CONNECTIONS_PER_USER` while waiting on tldraw's idle prune.
+   */
+  private evictSupersededConnectionSockets(
+    userId: string,
+    connectionId: string,
+    incomingSessionId: string,
+  ): void {
+    const superseded: Array<{ sessionId: string; socket: TldrawSocket }> = [];
+    for (const [sessionId, meta] of this.metas) {
+      if (sessionId === incomingSessionId) continue;
+      if (meta.userId !== userId || meta.connectionId !== connectionId) continue;
+      const socket = this.sockets.get(sessionId);
+      if (socket) superseded.push({ sessionId, socket });
+    }
+    for (const { sessionId, socket } of superseded) {
+      logInfo(
+        `[Room ${this.host.whiteboardRoomId}] Superseding previous socket ${sessionId} for ${userId} (${connectionId})`,
+      );
+      this.refreshing.delete(sessionId);
+      this.sockets.delete(sessionId);
+      this.metas.delete(sessionId);
+      this.host.sessionRemoved(sessionId);
+      try {
+        socket.close(1001, "Superseded by newer connection");
+      } catch {
+        // Best-effort close on an already-broken half-open socket.
+      }
+      try {
+        this.host.sync.handleSocketClose(sessionId);
+      } catch {
+        // Session may already be removed from tldraw - safe to ignore.
+      }
+    }
   }
 
   // A socket error is always followed by its close, so close is the single

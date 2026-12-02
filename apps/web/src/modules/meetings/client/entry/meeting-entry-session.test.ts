@@ -1039,3 +1039,73 @@ describe("the participant's choices across connections", () => {
     expect(h.snapshot().link).toBe(link);
   });
 });
+
+// ── Page visibility & bfcache recovery ───────────────────────────────────────
+
+describe("pageShown and bfcache recovery (N2-5, N2-6/C5)", () => {
+  it("resumes a recovery held offline when pageShown() fires after the network quietly returned (N2-5)", async () => {
+    const h = createHarness();
+    const link = await joinAndConnect(h);
+    h.setOnline(false);
+    h.session.linkDisconnected(link.id, undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(0);
+    expect(h.snapshot().phase).toBe("recovering");
+
+    // Still offline: pageShown() stays held and does not spend an attempt.
+    h.session.pageShown();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(0);
+
+    // Network returned without emitting `online`: returning to the tab sends immediately.
+    h.setOnline(true);
+    h.session.pageShown();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(1);
+    await h.answer(joined());
+    expect(h.snapshot().phase).toBe("connecting");
+  });
+
+  it("recovers cleanly on bfcache pageshow when pagehide disconnected a still-connecting room (N2-6/C5)", async () => {
+    const h = createHarness();
+    h.session.submitPreJoin(submission);
+    await vi.advanceTimersByTimeAsync(0);
+    await h.answer(joined(access({ connectionId: "conn-1" })));
+    const deadLink = h.snapshot().link!;
+    expect(h.snapshot().phase).toBe("connecting");
+
+    // `pagehide` (persisted=true) called room.disconnect() while connecting:
+    // Cancelled + CLIENT_INITIATED (everConnected=false) are both ignored.
+    h.session.linkError(deadLink.id, ConnectionError.cancelled("pagehide"));
+    h.session.linkDisconnected(deadLink.id, DisconnectReason.CLIENT_INITIATED);
+    expect(h.snapshot().phase).toBe("connecting");
+    expect(h.snapshot().link).toBe(deadLink);
+
+    // User returns from bfcache (`pageshow` with persisted=true): dead room is torn down and recovery runs.
+    h.session.pageRestoredFromBfcache();
+    expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0].request.unreachableMediaUrl).toBeUndefined();
+    expect(h.requests[0].request.replacesConnectionId).toBe("conn-1");
+
+    await h.answer(joined(access({ connectionId: "conn-2" })));
+    expect(h.snapshot().phase).toBe("connecting");
+    expect(h.snapshot().link?.id).not.toBe(deadLink.id);
+    h.connect();
+    expect(h.snapshot().phase).toBe("connected");
+  });
+
+  it("recovers cleanly on bfcache pageshow when the session was connected or already recovering (N2-6/C5)", async () => {
+    const h = createHarness();
+    await joinAndConnect(h);
+    expect(h.snapshot().phase).toBe("connected");
+
+    // Even if `Disconnected` didn't transition before bfcache froze, pageshow restores recovery.
+    h.session.pageRestoredFromBfcache();
+    expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0].request.unreachableMediaUrl).toBeUndefined();
+  });
+});

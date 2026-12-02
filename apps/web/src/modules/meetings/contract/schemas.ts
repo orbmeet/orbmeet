@@ -96,6 +96,7 @@ export const decideScreenShareSchema = v.object({
   ...moderatorConnection,
   admissionId: idSchema,
   allow: v.boolean(),
+  revision: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
 });
 export const setCountdownSchema = v.object({
   ...moderatorConnection,

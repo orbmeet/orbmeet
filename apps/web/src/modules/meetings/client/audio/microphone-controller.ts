@@ -263,8 +263,10 @@ export class MicrophoneController {
         this.options.onRecoveryResult?.(result);
         if (this.generation === generation) this.verifiedGeneration = generation;
       } catch (error) {
+        if (this.disposed) return;
+        if (this.generation !== generation) continue;
         this.options.onFailure?.("heal", error);
-        if (this.generation === generation) this.forceOff();
+        this.forceOff();
       }
     }
   }

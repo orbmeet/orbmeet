@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { PARTICIPANT_ATTRIBUTE } from "@/modules/meetings/contract/live-state";
 import { AUTHORITY_CHECK_MS, SCREEN_SHARE_ASK_TTL_MS, grantFor } from "./model";
 import { nextWakeAt } from "./plan";
+import { newestAuthority } from "./state/authority";
 
 import type { Subject } from "./protocol";
 import type { SurfaceFocus } from "./model";
@@ -144,6 +145,69 @@ describe("moderation state is server-owned", () => {
       const next = m.admitted(ada, { replacesAttemptId: a.attemptId });
       m.joined(next.identity);
       expect(admission().screenShare).toBe("granted");
+    });
+
+    it("ignores a delayed approval or denial stamped with an older screenShareRevision after withdraw and re-request (c#9)", () => {
+      const { m, a, admission, stop } = asking();
+      const firstRevision = admission().screenShareRevision;
+      expect(firstRevision).toBe(1);
+
+      // Attendee withdraws (rev 2) and submits a replacement request (rev 3).
+      stop();
+      m.apply({ kind: "requestScreenShare", subject: ada, attemptId: a.attemptId });
+      expect(admission().screenShare).toBe("requested");
+      expect(admission().screenShareRevision).toBe(3);
+
+      // Delayed decisions for rev 1 must not grant or decline the rev 3 request.
+      m.apply({ kind: "decideScreenShare", subject: host, admissionId: a.admissionId, allow: true, revision: firstRevision });
+      expect(admission().screenShare).toBe("requested");
+      expect(admission().screenShareRevision).toBe(3);
+
+      m.apply({ kind: "decideScreenShare", subject: host, admissionId: a.admissionId, allow: false, revision: firstRevision });
+      expect(admission().screenShare).toBe("requested");
+      expect(admission().screenShareRevision).toBe(3);
+
+      // A decision matching the current revision succeeds.
+      m.apply({ kind: "decideScreenShare", subject: host, admissionId: a.admissionId, allow: true, revision: 3 });
+      expect(admission().screenShare).toBe("granted");
+      expect(admission().screenShareRevision).toBe(4);
+    });
+  });
+
+  describe("caption language updates (n#4.8)", () => {
+    it("updates caption language on a pending attempt and preserves it on repeated join token re-mint", () => {
+      const m = new Meeting();
+      const a = m.admitted(ada, { clientAttemptId: "cap-1" });
+      expect(m.state.attempts[a.attemptId].joinedAt).toBeNull();
+
+      m.apply({ kind: "setCaptionLanguage", subject: ada, attemptId: a.attemptId, language: "fr" });
+      expect(m.state.attempts[a.attemptId].captionLanguage).toBe("fr");
+      // Not joined yet: no livekit.grant planned while pending.
+      expect(m.plan()).not.toContainEqual(expect.objectContaining({ kind: "livekit.grant", attemptId: a.attemptId }));
+
+      // Re-minting for the same clientAttemptId carries the updated caption language.
+      const reminted = m.admitted(ada, { admissionId: a.admissionId, clientAttemptId: "cap-1" });
+      expect(reminted.captionLanguage).toBe("fr");
+      expect(reminted.grant.attributes[PARTICIPANT_ATTRIBUTE.captionLanguage]).toBe("fr");
+
+      // Once joined, livekit.grant pushes the updated language attribute.
+      m.joined(a.identity);
+      const grant = m.plan().find((effect) => effect.kind === "livekit.grant" && effect.attemptId === a.attemptId);
+      expect(grant && grant.kind === "livekit.grant" && grant.grant.attributes[PARTICIPANT_ATTRIBUTE.captionLanguage]).toBe("fr");
+    });
+
+    it("plans a livekit.grant update when a live participant changes caption language", () => {
+      const m = new Meeting();
+      const a = m.admitted(ada);
+      m.joined(a.identity);
+      const initial = m.plan().find((effect) => effect.kind === "livekit.grant" && effect.attemptId === a.attemptId);
+      if (initial?.kind !== "livekit.grant") throw new Error("expected initial grant");
+      m.apply({ kind: "grantApplied", placement: m.here(), attemptId: a.attemptId, sid: initial.sid, hash: initial.hash });
+      expect(m.plan()).not.toContainEqual(expect.objectContaining({ kind: "livekit.grant", attemptId: a.attemptId }));
+
+      m.apply({ kind: "setCaptionLanguage", subject: ada, attemptId: a.attemptId, language: "es" });
+      const updated = m.plan().find((effect) => effect.kind === "livekit.grant" && effect.attemptId === a.attemptId);
+      expect(updated && updated.kind === "livekit.grant" && updated.grant.attributes[PARTICIPANT_ATTRIBUTE.captionLanguage]).toBe("es");
     });
   });
 
@@ -481,6 +545,41 @@ describe("Space authority read order", () => {
 
     expect(m.state.admissions[a.admissionId]).toMatchObject({ status: "revoked", spaceRole: "visitor", spaceRoleAt: removedAt });
     expect(m.state.authorityReads.ada).toEqual({ spaceRole: "visitor", readAt: removedAt });
+  });
+
+  it("breaks same-millisecond readAt ties fail-closed so a stale read at T cannot overwrite a revocation or demotion at T (n#3.10)", () => {
+    const m = new Meeting({ spaceKind: "shared" });
+    const manager: Subject = { kind: "user", userId: "ada", spaceRole: "admin" };
+    const a = m.admitted(manager);
+    m.joined(a.identity);
+
+    // Demotion to member commits at ms T; a concurrent stale admin read stamped at the same ms T lands after.
+    const sameMs = m.now + 1_000;
+    m.now = sameMs;
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "member", reason: "space_role_changed", readAt: sameMs });
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "admin", reason: "space_membership_removed", readAt: sameMs });
+    expect(m.state.admissions[a.admissionId]).toMatchObject({ spaceRole: "member", spaceRoleAt: sameMs, status: "approved" });
+    expect(newestAuthority(m.state, "ada", { spaceRole: "admin", readAt: sameMs })).toEqual({
+      spaceRole: "member",
+      readAt: sameMs,
+    });
+
+    // Revocation commits at the same ms T; a concurrent stale member/admin read at ms T cannot resurrect it.
+    m.apply({ kind: "revoke", userId: "ada", reason: "space_membership_removed" });
+    m.apply({ kind: "authority", userId: "ada", spaceRole: "admin", reason: "space_membership_removed", readAt: sameMs });
+    expect(m.state.admissions[a.admissionId]).toMatchObject({ status: "revoked", spaceRole: "visitor", spaceRoleAt: sameMs });
+    expect(newestAuthority(m.state, "ada", { spaceRole: "admin", readAt: sameMs })).toEqual({
+      spaceRole: "visitor",
+      readAt: sameMs,
+    });
+
+    // A strictly newer read at T + 1 (e.g. re-added to Space) still succeeds.
+    const laterMs = sameMs + 1;
+    m.now = laterMs;
+    expect(newestAuthority(m.state, "ada", { spaceRole: "member", readAt: laterMs })).toEqual({
+      spaceRole: "member",
+      readAt: laterMs,
+    });
   });
 });
 

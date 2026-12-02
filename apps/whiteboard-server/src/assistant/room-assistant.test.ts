@@ -13,6 +13,7 @@ import {
   type AssistantEvent,
   type AssistantPageContext,
 } from "@orbmeet/whiteboard-core/assistant";
+import { createStandaloneWhiteboardConnectionId } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { pruneContext, RoomAssistant, type AssistantSender } from "./room-assistant.ts";
 
 const PAGE: AssistantPageContext = {
@@ -536,5 +537,62 @@ describe("tool parameters", () => {
       properties: { shapes: { type: "array", items: { anyOf: expect.any(Array) } } },
     });
     expect(create?.parameters).not.toHaveProperty("$schema");
+  });
+});
+
+describe("standalone per-tab connection isolation (n#1.3)", () => {
+  it("isolates private tool calls and tool results across distinct solo_<uuid> collaborators", async () => {
+    const soloAlice: AssistantSender = {
+      userId: "alice",
+      participant: "user:alice",
+      userName: "Alice",
+      connectionId: createStandaloneWhiteboardConnectionId(),
+    };
+    const soloBob: AssistantSender = {
+      userId: "bob",
+      participant: "user:bob",
+      userName: "Bob",
+      connectionId: createStandaloneWhiteboardConnectionId(),
+    };
+    expect(soloAlice.connectionId).not.toBe(soloBob.connectionId);
+
+    const t = setup({
+      responses: [
+        fauxAssistantMessage(
+          [fauxToolCall("create_shapes", { shapes: [{ _type: "rectangle", shapeId: "s1", x: 0, y: 0, w: 10, h: 10 }] })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Done."),
+      ],
+      editors: [soloAlice.userId, soloBob.userId],
+      connected: [soloAlice.connectionId, soloBob.connectionId],
+    });
+    open.push(t.assistant);
+
+    expect(prompt(t.assistant, soloAlice).status).toBe(200);
+    await until(() => t.toolCalls.length === 1, "tool call for soloAlice");
+    expect(t.toolCalls).toHaveLength(1);
+    expect(t.toolCalls[0].connectionId).toBe(soloAlice.connectionId);
+
+    // Bob's separate solo_<uuid> connection cannot hijack Alice's pending tool call.
+    const hijack = t.assistant.handle(soloBob, {
+      type: "tool-result",
+      runId: t.toolCalls[0].event.runId,
+      callId: t.toolCalls[0].event.callId,
+      ok: true,
+      text: "Hijacked",
+    });
+    expect(hijack.status).toBe(409);
+
+    // Alice's own connection completes the call cleanly.
+    const accepted = t.assistant.handle(soloAlice, {
+      type: "tool-result",
+      runId: t.toolCalls[0].event.runId,
+      callId: t.toolCalls[0].event.callId,
+      ok: true,
+      text: "Created.",
+    });
+    expect(accepted.status).toBe(200);
+    await until(() => runEnded(t.broadcasts), "run end");
   });
 });

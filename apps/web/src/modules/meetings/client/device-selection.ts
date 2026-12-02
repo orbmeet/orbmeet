@@ -121,20 +121,46 @@ export function resolveJoinMediaDeviceId({
     : undefined;
 }
 
+/**
+ * True when `enumerateDevices()` returned permission-placeholder entries
+ * (`deviceId === ""`) for `kind`. Browsers like Safari and Firefox withhold
+ * concrete device IDs until a track of that kind is actively capturing.
+ */
+export function hasUnexposedMediaDevices(
+  devices: readonly Pick<MediaDeviceInfo, "kind" | "deviceId">[],
+  kind: MediaDeviceKind,
+): boolean {
+  return devices.some((device) => device.kind === kind && device.deviceId === "");
+}
+
 export function resolveRefreshedMediaDeviceSelection({
   selectedDeviceId,
   activeDeviceId,
   devices,
+  hasUnexposedDevices = false,
 }: {
   selectedDeviceId: string | undefined;
   activeDeviceId: string | undefined;
   devices: readonly DeviceWithId[];
+  hasUnexposedDevices?: boolean;
 }): RefreshedMediaDeviceSelection {
+  const concreteDevices = devices.filter((device) => isConcreteMediaDeviceId(device.deviceId));
+  // When enumeration only exposes empty placeholder entries (`deviceId === ""`),
+  // concrete IDs are hidden rather than unplugged — preserve the existing choice.
+  if (
+    concreteDevices.length === 0 &&
+    (hasUnexposedDevices || devices.some((device) => device.deviceId === ""))
+  ) {
+    return {
+      selectedDeviceId,
+      shouldSwitchToDefault: false,
+    };
+  }
   const selectedDeviceAvailable =
-    !selectedDeviceId || devices.some((device) => device.deviceId === selectedDeviceId);
+    !selectedDeviceId || concreteDevices.some((device) => device.deviceId === selectedDeviceId);
   const activeDeviceAvailable =
     !isConcreteMediaDeviceId(activeDeviceId) ||
-    devices.some((device) => device.deviceId === activeDeviceId);
+    concreteDevices.some((device) => device.deviceId === activeDeviceId);
 
   return {
     selectedDeviceId: selectedDeviceAvailable ? selectedDeviceId : undefined,

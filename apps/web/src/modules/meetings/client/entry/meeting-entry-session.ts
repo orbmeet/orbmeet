@@ -312,9 +312,34 @@ export class MeetingEntrySession {
     if (!this.active) return;
     const episode = this.episode;
     if (!episode || episode.won || !waitsOutTheNetwork(episode)) return;
-    if (episode.awaitingAnswer || episode.nextStepAt === null) return;
+    if (episode.awaitingAnswer) return;
+    if (episode.heldOffline) {
+      this.sendOrHold(episode);
+      return;
+    }
+    if (episode.nextStepAt === null) return;
     if (episode.nextStepAt <= this.now()) return;
     this.scheduleStep(episode, 0);
+  }
+
+  /**
+   * The page returned from the back/forward cache (`pageshow` with
+   * `event.persisted === true`). `MeetingConnection` disconnected its LiveKit
+   * room on `pagehide`; if the link was still connecting (where both
+   * `Cancelled` and `CLIENT_INITIATED` are ignored) or is still holding the
+   * disconnected room, tear down the dead link and recover cleanly without
+   * blaming the media node. If recovery is already running, resume it now.
+   */
+  pageRestoredFromBfcache(): void {
+    if (!this.active) return;
+    if ((this.phase === "connecting" || this.phase === "connected") && this.link) {
+      this.link = null;
+      this.phase = "recovering";
+      this.startEpisode("recover", 0, this.access?.connectionId, false);
+      this.changed();
+      return;
+    }
+    this.pageShown();
   }
 
   /** The browser has a network again: send the request held for it. */

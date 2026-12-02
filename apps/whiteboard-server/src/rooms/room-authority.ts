@@ -66,6 +66,15 @@ export class RoomAuthority {
   private appliedSequence = 0;
   private unavailableSince: number | null = null;
   private checkRunning = false;
+  /**
+   * Principals whose edit request was just approved in D1 while their socket is
+   * still awaiting the authority refresh + reconnect with writable claims.
+   * Reflected in broadcast `STATE` frames so `ACCESS_GRANTED` is not
+   * immediately followed by `canEditWhiteboard: false`, without mutating the
+   * socket's own `capabilities` (which must stay stale so `revalidate` triggers
+   * a reconnect to a writable `TLSyncRoom` session).
+   */
+  private readonly pendingEditApprovals = new Set<string>();
 
   private readonly host: RoomAuthorityHost;
 
@@ -79,6 +88,21 @@ export class RoomAuthority {
 
   canEditWhiteboardForMeta(meta: SessionMeta): boolean {
     return canEditWhiteboardForMeta(meta);
+  }
+
+  /**
+   * Edit status reflected in `WHITEBOARD_EVENTS.STATE` broadcasts: includes an
+   * in-flight approval while the requester's socket is refreshing into a
+   * writable session, so the UI never flickers back to read-only.
+   */
+  canEditWhiteboardForState(meta: SessionMeta): boolean {
+    if (meta.writesSuspended) return false;
+    return canEditWhiteboardForMeta(meta) || this.pendingEditApprovals.has(meta.grantPrincipalKey);
+  }
+
+  /** Mark `principalKey` as approved for edit access while its authority refresh is in flight. */
+  noteEditApproved(principalKey: string): void {
+    this.pendingEditApprovals.add(principalKey);
   }
 
   canManageWhiteboard(userId: string): boolean {
@@ -95,13 +119,30 @@ export class RoomAuthority {
 
   /** Principals holding edit access through a grant rather than their role. */
   grantedEditorPrincipalKeys(): string[] {
+    const live = this.host.liveConnections();
+    this.prunePendingEditApprovals(live);
     const keys = new Set<string>();
-    for (const { meta } of this.host.liveConnections()) {
-      if (!isBaseManager(meta) && canEditWhiteboardForMeta(meta)) {
+    for (const { meta } of live) {
+      if (!isBaseManager(meta) && this.canEditWhiteboardForState(meta)) {
         keys.add(meta.grantPrincipalKey);
       }
     }
     return [...keys];
+  }
+
+  private prunePendingEditApprovals(live: LiveConnection[]): void {
+    if (this.pendingEditApprovals.size === 0) return;
+    const stillWaitingReadonly = new Set<string>();
+    for (const { meta } of live) {
+      if (!canEditWhiteboardForMeta(meta) && !meta.writesSuspended) {
+        stillWaitingReadonly.add(meta.grantPrincipalKey);
+      }
+    }
+    for (const principalKey of this.pendingEditApprovals) {
+      if (!stillWaitingReadonly.has(principalKey)) {
+        this.pendingEditApprovals.delete(principalKey);
+      }
+    }
   }
 
   /** Room-manager tick: re-verify every socket's authority. Skips itself while a check runs. */
@@ -167,9 +208,15 @@ export class RoomAuthority {
             meta.writesSuspended = false;
             changed = true;
           }
+          // D1 confirmed this readonly claim is still current (no grant exists
+          // or it was already revoked): drop any optimistic pending approval.
+          if (!canEditWhiteboardForMeta(meta) && this.pendingEditApprovals.delete(meta.grantPrincipalKey)) {
+            changed = true;
+          }
         } else if (verdict === "refresh") {
           this.host.reconnect(sessionId);
         } else {
+          this.pendingEditApprovals.delete(meta.grantPrincipalKey);
           this.host.deny(sessionId);
         }
       }
@@ -188,7 +235,7 @@ export class RoomAuthority {
     // land after it: an "active" one would lift the suspension below.
     this.appliedSequence = this.requestSequence;
     if (principalKey) {
-      let suspended = false;
+      let suspended = this.pendingEditApprovals.delete(principalKey);
       for (const meta of this.host.sessionMetas()) {
         if (meta.grantPrincipalKey !== principalKey) continue;
         meta.writesSuspended = true;

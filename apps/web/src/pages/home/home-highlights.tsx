@@ -1,9 +1,14 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
-import { useInfiniteQuery, useSuspenseInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient, useSuspenseInfiniteQuery } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
+import { useToast } from "@orbmeet/ui/react";
+import { getErrorMessage } from "@/lib/error-inspection";
+import { queryKeys } from "@/lib/query-keys";
+import { EndMeetingDialog } from "@/modules/meetings/client/components/end-meeting-dialog";
 import { homeRecentMeetingsQueryOptions } from "@/modules/meetings/client/meetings.queries";
+import { endMeeting } from "@/modules/meetings/server/runtime/live.functions";
 import { myUpcomingMeetingSchedulesQueryOptions } from "@/modules/scheduling/client/schedules.queries";
 import { meetingDisplayTitle } from "@/modules/meetings/client/components/meeting-format";
 import { beginMeetingEntryFlow } from "@/modules/meetings/client/entry-metrics";
@@ -66,6 +71,7 @@ const styles = stylex.create({
     color: ink.onAccent,
     backgroundColor: { default: accent.a600, [env.hoverable]: { default: accent.a600, ":hover": accent.a700 } },
   },
+  rowActions: { display: "flex", alignItems: "center", gap: space.s2, flexShrink: 0 },
   secondary: {
     display: "inline-flex",
     alignItems: "center",
@@ -81,7 +87,8 @@ const styles = stylex.create({
     fontWeight: weight.medium,
     textDecorationLine: "none",
     color: ink.strong,
-    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n100 } },
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover:not(:disabled)": neutral.n100 } },
+    opacity: { default: 1, ":disabled": 0.6 },
   },
   justEnded: {
     display: "flex",
@@ -175,11 +182,61 @@ function formatWhen(iso: string, now: number): string {
   return `${day}, ${clock}`;
 }
 
+function EndOpenMeetingButton({
+  meetingId,
+  peopleCount,
+  onEnded,
+}: {
+  meetingId: string;
+  peopleCount: number;
+  onEnded: () => void;
+}) {
+  const [pending, setPending] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const { add: addToast } = useToast();
+  const end = () => {
+    setPending(true);
+    endMeeting({ data: { meetingId } })
+      .then(() => {
+        setConfirming(false);
+        onEnded();
+      })
+      .catch((error: unknown) => {
+        addToast({
+          title: "The meeting couldn’t be ended",
+          description: getErrorMessage(error, "Try again in a moment."),
+          data: { variant: "error" },
+        });
+      })
+      .finally(() => setPending(false));
+  };
+  return (
+    <>
+      <button
+        type="button"
+        disabled={pending}
+        onClick={() => (peopleCount > 0 ? setConfirming(true) : end())}
+        {...stylex.props(styles.secondary, motion.tint, focus.ring)}
+      >
+        {pending && !confirming ? "Ending…" : "End it"}
+      </button>
+      <EndMeetingDialog
+        show={confirming}
+        pending={pending}
+        peopleCount={peopleCount}
+        onCancel={() => setConfirming(false)}
+        onConfirm={end}
+      />
+    </>
+  );
+}
+
 /**
  * What you would act on next: anything happening now, the next few scheduled
  * meetings, and your own meeting link under them.
  */
 export function Upcoming({ threads, now, children }: { threads: Thread[]; now: number; children?: ReactNode }) {
+  const queryClient = useQueryClient();
   const query = useSuspenseInfiniteQuery(myUpcomingMeetingSchedulesQueryOptions());
   const [scheduling, setScheduling] = useState(false);
   const upcoming = query.data.pages
@@ -187,8 +244,12 @@ export function Upcoming({ threads, now, children }: { threads: Thread[]; now: n
     .filter((item) => item.state === "upcoming" || item.state === "late_start")
     .slice(0, UPCOMING_LIMIT);
   const liveNow = threads.flatMap((thread) =>
-    thread.openMeeting && thread.openMeeting.participantCount > 0 ? [{ thread, meeting: thread.openMeeting }] : [],
+    thread.openMeeting ? [{ thread, meeting: thread.openMeeting }] : [],
   );
+  const handleEnded = () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.threads() });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.meetings.lists() });
+  };
 
   return (
     <section aria-labelledby="home-upcoming" {...stylex.props(styles.section, enter.fadeUp)}>
@@ -204,18 +265,31 @@ export function Upcoming({ threads, now, children }: { threads: Thread[]; now: n
       <ul {...stylex.props(styles.list)}>
         {liveNow.map(({ thread, meeting }) => (
           <li key={meeting.meetingId} {...stylex.props(styles.row)}>
-            <span {...stylex.props(styles.when, styles.whenLive)}>Happening now</span>
+            <span {...stylex.props(styles.when, styles.whenLive)}>
+              {meeting.participantCount > 0 ? "Happening now" : "Open"}
+            </span>
             <div {...stylex.props(styles.lines)}>
               <h3 {...stylex.props(styles.title, layout.truncate)}>{meeting.title?.trim() || thread.title}</h3>
-              <p {...stylex.props(styles.meta)}>{meeting.participantCount} in the meeting</p>
+              <p {...stylex.props(styles.meta)}>
+                {meeting.participantCount > 0 ? `${meeting.participantCount} in the meeting` : "Waiting for others"}
+              </p>
             </div>
-            <a
-              href={`/${meeting.code}`}
-              onClick={() => beginMeetingEntryFlow({ source: "home-join", code: meeting.code })}
-              {...stylex.props(styles.primary, motion.tint, focus.ring)}
-            >
-              Join
-            </a>
+            <div {...stylex.props(styles.rowActions)}>
+              {meeting.canEnd ? (
+                <EndOpenMeetingButton
+                  meetingId={meeting.meetingId}
+                  peopleCount={meeting.participantCount}
+                  onEnded={handleEnded}
+                />
+              ) : null}
+              <a
+                href={`/${meeting.code}`}
+                onClick={() => beginMeetingEntryFlow({ source: "home-join", code: meeting.code })}
+                {...stylex.props(styles.primary, motion.tint, focus.ring)}
+              >
+                Join
+              </a>
+            </div>
           </li>
         ))}
         {upcoming.map((meeting) => (

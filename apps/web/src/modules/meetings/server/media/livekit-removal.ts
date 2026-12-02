@@ -35,16 +35,29 @@ export function isLiveKitMissingError(err: unknown): boolean {
   return message.includes("not found") || message.includes("does not exist");
 }
 
+const TERMINAL_EGRESS_STATUS_RE = /\bEGRESS_(?:COMPLETE|FAILED|ABORTED|LIMIT_REACHED)\b/i;
+
 /**
- * Whether LiveKit refused to stop an egress because it is no longer running:
- * it completed, failed or was aborted on its own. LiveKit answers that with
- * FailedPrecondition ("egress with status … cannot be stopped"), not
- * NotFound, and it means what a stop was for has already happened.
+ * Whether LiveKit answered a request with FailedPrecondition (HTTP 412).
+ * For `StopEgress`, this covers both terminal states (`EGRESS_COMPLETE`, etc.)
+ * and `EGRESS_ENDING` (still finalizing/uploading).
  */
-export function isLiveKitEgressOverError(err: unknown): boolean {
+export function isLiveKitFailedPreconditionError(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return false;
   const code = (err as { code?: unknown }).code;
   return typeof code === "string" && code.toLowerCase() === "failed_precondition";
+}
+
+/**
+ * Whether LiveKit refused to stop an egress because it already reached a
+ * terminal state: completed, failed, aborted, or limit reached. A
+ * FailedPrecondition for `EGRESS_ENDING` (still finalizing/uploading) is NOT
+ * terminal and returns false so callers wait for `listEgress` to confirm completion.
+ */
+export function isLiveKitEgressOverError(err: unknown): boolean {
+  if (!isLiveKitFailedPreconditionError(err)) return false;
+  const message = (err as { message?: unknown }).message;
+  return typeof message === "string" && TERMINAL_EGRESS_STATUS_RE.test(message);
 }
 
 /**

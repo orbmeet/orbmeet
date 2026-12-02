@@ -218,12 +218,18 @@ export function AssistantPanel({
       if (!text || !canPrompt || sending) return;
       setSending(true);
       setError(null);
-      void onPrompt(text).then((failure) => {
-        setSending(false);
-        if (failure) setError(failure);
-        // Clear only what was sent, never text typed while it was sending.
-        else setDraft((current) => (current === draft ? "" : current));
-      });
+      void (async () => {
+        try {
+          const failure = await onPrompt(text);
+          if (failure) setError(failure);
+          // Clear only what was sent, never text typed while it was sending.
+          else setDraft((current) => (current === draft ? "" : current));
+        } catch {
+          setError("The request could not be sent.");
+        } finally {
+          setSending(false);
+        }
+      })();
     },
     [canPrompt, draft, onPrompt, sending],
   );

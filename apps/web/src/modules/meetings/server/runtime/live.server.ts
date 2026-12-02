@@ -102,12 +102,18 @@ export function egressFields(egress: EgressView) {
 
 // ─── Connection ──────────────────────────────────────────────────────────────
 
-export async function leaveMeeting(data: Input<typeof ownConnectionSchema>, context: RequestFnContext) {
+export async function leaveMeeting(
+  data: Input<typeof ownConnectionSchema>,
+  context: RequestFnContext,
+  options: { clearWhiteboardCookies?: boolean } = {},
+) {
   const reply = expect(
     await send(context, "leave", data, (subject) => ({ kind: "leave", subject, attemptId: data.connectionId })),
     "left",
   );
-  if (reply.found) await clearMeetingWhiteboardCookies(context.db, context.env, data.meetingId);
+  if (reply.found && options.clearWhiteboardCookies !== false) {
+    await clearMeetingWhiteboardCookies(context.db, context.env, data.meetingId);
+  }
   return { success: true, found: reply.found };
 }
 
@@ -299,6 +305,7 @@ export async function decideScreenShare(data: Input<typeof decideScreenShareSche
     subject,
     admissionId: data.admissionId,
     allow: data.allow,
+    ...(data.revision !== undefined ? { revision: data.revision } : {}),
   }));
   return { success: true };
 }

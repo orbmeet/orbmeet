@@ -686,7 +686,11 @@ export interface ParticipantGrant {
  * grant belongs to an attendee; above attendee the role covers each, so they
  * are hidden, not cleared — a stand-in who hands back finds them as they were.
  */
-export function grantFor(state: MeetingState, admission: Admission): ParticipantGrant {
+export function grantFor(
+  state: MeetingState,
+  admission: Admission,
+  captionLanguage?: string,
+): ParticipantGrant {
   const role = roleOf(state, admission);
   return {
     role,
@@ -701,6 +705,7 @@ export function grantFor(state: MeetingState, admission: Admission): Participant
       [PARTICIPANT_ATTRIBUTE.board]: role === "attendee" && admission.boardRequested ? "requested" : "",
       [PARTICIPANT_ATTRIBUTE.transcriptionStop]:
         role === "attendee" && admission.transcriptionStopRequested ? "requested" : "",
+      ...(captionLanguage !== undefined ? { [PARTICIPANT_ATTRIBUTE.captionLanguage]: captionLanguage } : {}),
     },
   };
 }

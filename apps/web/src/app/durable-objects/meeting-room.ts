@@ -61,6 +61,7 @@ export class MeetingRoom extends DurableObject<Env> {
         },
       }, {
         whiteboardEffects: meetingWhiteboardEffects,
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
       });
     })().catch((error: unknown) => {
       // Let the next request load it again rather than keep the failure.

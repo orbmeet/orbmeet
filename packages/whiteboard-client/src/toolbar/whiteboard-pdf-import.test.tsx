@@ -118,4 +118,55 @@ describe("WhiteboardPdfImport cancellation and edit revocation", () => {
     });
     expect(importMock.calls[0].signal?.aborted).toBe(true);
   });
+
+  it("aborts cleanly when Cancel is clicked while Space file save is still in flight", async () => {
+    let resolveSave!: (value: { fileId: string }) => void;
+    const savePromise = new Promise<{ fileId: string }>((resolve) => {
+      resolveSave = resolve;
+    });
+    const overlayActionsRef: { current: WhiteboardOverlayActions } = { current: {} };
+    const ctx = createContext(overlayActionsRef, {
+      pdfLibrary: {
+        list: vi.fn(async () => []),
+        save: vi.fn(() => savePromise),
+      },
+    });
+
+    const { container } = render(
+      <WhiteboardToolbarContext.Provider value={ctx}>
+        <WhiteboardPdfImport />
+      </WhiteboardToolbarContext.Provider>,
+    );
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const pdfFile = new File(["%PDF-1.4"], "notes.pdf", { type: "application/pdf" });
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [pdfFile] } });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("Add after page 1"));
+    });
+
+    // Progress chip is visible while awaiting Space upload.
+    expect(screen.getByText("Adding to this Space's files…")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    });
+
+    // Cancel exits importing state immediately.
+    expect(screen.queryByText("Adding to this Space's files…")).toBeNull();
+    expect(importMock.calls).toHaveLength(0);
+
+    // Late resolution of save must not start importing pages.
+    await act(async () => {
+      resolveSave({ fileId: "file_late" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(importMock.calls).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
 });

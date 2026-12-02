@@ -16,6 +16,33 @@ const CONTROL_CHARACTER_RUNS = /[\u0000-\u001f\u007f-\u009f]+/g;
 const MAX_NAME_LENGTH = 256;
 export const WHITEBOARD_ROLES = ["participant", "guest"] as const;
 export type WhiteboardRole = (typeof WHITEBOARD_ROLES)[number];
+
+/** Legacy standalone connection id, accepted alongside per-tab `solo_<uuid>` ids across deploys. */
+export const LEGACY_STANDALONE_WHITEBOARD_CONNECTION_ID = "solo";
+export const STANDALONE_WHITEBOARD_CONNECTION_ID_PREFIX = "solo_";
+const SCOPED_STANDALONE_CONNECTION_ID_PATTERN =
+  /^solo_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STANDALONE_CONNECTION_ID_PATTERN = /^solo_[0-9a-zA-Z_-]+$/;
+
+/** Mint a per-tab connection id for a standalone whiteboard session. */
+export function createStandaloneWhiteboardConnectionId(): string {
+  return `${STANDALONE_WHITEBOARD_CONNECTION_ID_PREFIX}${crypto.randomUUID()}`;
+}
+
+/** Whether `value` is a well-formed per-tab `solo_<uuid>` connection id. */
+export function isScopedStandaloneWhiteboardConnectionId(value: string): boolean {
+  return SCOPED_STANDALONE_CONNECTION_ID_PATTERN.test(value);
+}
+
+/**
+ * Whether `value` identifies a standalone (`service: "solo"`) whiteboard
+ * connection: either a per-tab `solo_<id>` or the legacy `"solo"` id for
+ * tokens already in flight during a deploy.
+ */
+export function isStandaloneWhiteboardConnectionId(value: string): boolean {
+  return value === LEGACY_STANDALONE_WHITEBOARD_CONNECTION_ID
+    || (value.length <= 256 && STANDALONE_CONNECTION_ID_PATTERN.test(value));
+}
 export interface WhiteboardCapabilities {
   canEditWhiteboard: boolean;
   /** May open or close the Meeting-wide shared surface. */

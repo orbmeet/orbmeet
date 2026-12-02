@@ -63,9 +63,13 @@ export function useLiveKitScreenShare({
   );
 
   const decide = React.useCallback(async (identity: string, allow: boolean) => {
-    const admissionId = room?.remoteParticipants.get(identity)?.attributes[PARTICIPANT_ATTRIBUTE.participant];
+    const participant = room?.remoteParticipants.get(identity);
+    const admissionId = participant?.attributes[PARTICIPANT_ATTRIBUTE.participant];
     if (!admissionId) throw new Error("This participant is no longer in the meeting.");
-    await decideScreenShare({ data: { meetingId, connectionId, admissionId, allow } });
+    const ask = parseScreenShareAsk(participant?.attributes[PARTICIPANT_ATTRIBUTE.screenShare]);
+    await decideScreenShare({
+      data: { meetingId, connectionId, admissionId, allow, revision: ask?.revision },
+    });
   }, [connectionId, meetingId, room]);
 
   return {

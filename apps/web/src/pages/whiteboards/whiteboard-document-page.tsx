@@ -277,14 +277,42 @@ export function WhiteboardDocumentPage() {
     })
   ), [document.id]);
 
+  // Keep one stable per-tab `solo_<uuid>` connectionId across token refreshes
+  // on this board so reconnects cleanly supersede stale sockets and preserve
+  // assistant tool routing without colliding with other tabs or collaborators.
+  const standaloneConnectionRef = React.useRef<{ documentId: string; connectionId: string } | null>(null);
+  React.useEffect(() => {
+    const connectionId = access.data?.connectionId;
+    if (!connectionId) return;
+    if (standaloneConnectionRef.current?.documentId !== document.id) {
+      standaloneConnectionRef.current = {
+        documentId: document.id,
+        connectionId,
+      };
+    }
+  }, [access.data?.connectionId, document.id]);
+
   // The first access request gets the page onto the canvas. Every WebSocket
   // attempt after that mints fresh standalone authority, so a long-lived editor
   // can reconnect after the one-hour JWT expires. Updating the query entry also
   // keeps asset and side-channel authorization aligned with the socket token.
   const getStandaloneWebSocketUri = React.useCallback(async () => {
+    const cachedConnectionId = queryClient.getQueryData<{ connectionId?: string }>(
+      queryKeys.whiteboards.standaloneAccess(document.id),
+    )?.connectionId;
+    const existingConnectionId = standaloneConnectionRef.current?.documentId === document.id
+      ? standaloneConnectionRef.current.connectionId
+      : cachedConnectionId;
     const refreshed = await getStandaloneWhiteboardAccess({
-      data: { whiteboardId: document.id },
+      data: {
+        whiteboardId: document.id,
+        ...(existingConnectionId ? { connectionId: existingConnectionId } : {}),
+      },
     });
+    standaloneConnectionRef.current = {
+      documentId: document.id,
+      connectionId: refreshed.connectionId,
+    };
     queryClient.setQueryData(
       queryKeys.whiteboards.standaloneAccess(document.id),
       refreshed,

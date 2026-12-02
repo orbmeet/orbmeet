@@ -259,6 +259,8 @@ describe("MicrophoneInterruption", () => {
     await samples(1);
     device.callInterrupts();
     await samples(1);
+    // The call ends while the track stays muted; gesture recovery is now permitted.
+    device.callEnds();
 
     device.fireGesture();
     await vi.advanceTimersByTimeAsync(0);
@@ -329,9 +331,10 @@ describe("MicrophoneInterruption", () => {
     const { watch } = track(device);
     watch.start();
     await samples(1);
-    device.callArrives();
-    device.state.audioSession = "interrupted"; // so only gestures restart
+    device.callInterrupts();
     watch.check();
+    // Call ends while capture stays muted; rapid pen strokes arrive before the backoff timer.
+    device.callEnds();
 
     device.fireGesture();
     await vi.advanceTimersByTimeAsync(0);
@@ -342,6 +345,32 @@ describe("MicrophoneInterruption", () => {
 
     expect(device.port.restart).toHaveBeenCalledTimes(1);
     expect(device.armed).toBe(true);
+    watch.dispose();
+  });
+
+  it("does not trigger an unprompted gesture restart while the audio session is still interrupted or already recovered (N4-7)", async () => {
+    const device = createDevice();
+    const { watch } = track(device);
+    watch.start();
+    await samples(1);
+    device.callInterrupts();
+    watch.check();
+
+    // Tapping during an active phone call must not call restart(), and must stay armed.
+    device.fireGesture();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(device.port.restart).not.toHaveBeenCalled();
+    expect(device.armed).toBe(true);
+
+    // If the system already gave the microphone back before the next sample clears the banner,
+    // an incidental tap must not cut off the working capture with an unnecessary restart.
+    device.callEnds();
+    device.state.trackMuted = false;
+    device.state.upstreamPaused = false;
+    device.state.flowing = true;
+    device.fireGesture();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(device.port.restart).not.toHaveBeenCalled();
     watch.dispose();
   });
 

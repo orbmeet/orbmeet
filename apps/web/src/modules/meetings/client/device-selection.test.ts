@@ -202,6 +202,33 @@ describe("meeting device selection", () => {
       shouldSwitchToDefault: false,
     });
   });
+
+  it("preserves a pre-join selected device when enumeration only returns empty permission placeholders (N4-2)", () => {
+    // Raw placeholder entries directly passed:
+    expect(
+      resolveRefreshedMediaDeviceSelection({
+        selectedDeviceId: "mic-usb",
+        activeDeviceId: undefined,
+        devices: [{ deviceId: "" }],
+      }),
+    ).toEqual({
+      selectedDeviceId: "mic-usb",
+      shouldSwitchToDefault: false,
+    });
+
+    // Empty concrete list with `hasUnexposedDevices: true` (Safari/Firefox before capture exposes IDs):
+    expect(
+      resolveRefreshedMediaDeviceSelection({
+        selectedDeviceId: "camera-usb",
+        activeDeviceId: undefined,
+        devices: [],
+        hasUnexposedDevices: true,
+      }),
+    ).toEqual({
+      selectedDeviceId: "camera-usb",
+      shouldSwitchToDefault: false,
+    });
+  });
 });
 
 describe("selectedDeviceLabel", () => {

@@ -132,6 +132,8 @@ const styles = stylex.create({
     transitionTimingFunction: "ease-out",
   },
   inert: { pointerEvents: "none" },
+  /** Keeps a mounted surface (e.g. whiteboard) alive without unmounting or collapsing to 0×0. */
+  hiddenLayer: { visibility: "hidden", pointerEvents: "none" },
 });
 
 const LazyMeetingIdentity = React.lazy(() =>
@@ -291,6 +293,20 @@ export function MeetingStageLayout({
   const showSurfaceContent = surfaceReady && !showScreenShareStage;
   const hasContent = surfaceRequested || showScreenShareStage;
   const showSurfaceStage = showSurfaceContent || showScreenShareStage;
+  const surfaceMounted = Boolean(stageSurface?.canMount);
+  const surfaceHidden = !surfaceRequested || showScreenShareStage;
+  const surfaceContainerRef = React.useRef<HTMLDivElement | null>(null);
+
+  // When a mounted board moves behind Talk or a screen share, blur any focused
+  // element inside it so keyboard shortcuts never fire against the hidden canvas.
+  React.useEffect(() => {
+    if (!surfaceHidden) return;
+    const container = surfaceContainerRef.current;
+    const active = document.activeElement;
+    if (container && active instanceof HTMLElement && container.contains(active)) {
+      active.blur();
+    }
+  }, [surfaceHidden]);
 
   const composition = selectComposition({
     participantCount: connectedParticipants.length,
@@ -437,88 +453,110 @@ export function MeetingStageLayout({
       />
 
       <div {...stylex.props(styles.stage, hasContent ? inStage.fill : inStage.fillBesidePanel)}>
-        {hasContent ? (
-          <>
-            <div {...stylex.props(layout.fill, styles.participantLayout, styles.participantColumn)}>
-              <div {...stylex.props(styles.contentRow)}>
-                <div {...stylex.props(styles.surfaceCell, !isPhone && styles.surfaceCard)}>
-                  <div
-                    {...stylex.props(
-                      layout.fill,
-                      styles.surfaceContent,
-                      showSurfaceStage ? styles.shown : styles.inert,
-                    )}
-                  >
-                    {showScreenShareStage ? (
+        {(hasContent || surfaceMounted) && (
+          <div
+            aria-hidden={!hasContent || undefined}
+            inert={!hasContent || undefined}
+            {...stylex.props(
+              layout.fill,
+              styles.participantLayout,
+              styles.participantColumn,
+              !hasContent && styles.hiddenLayer,
+            )}
+          >
+            <div {...stylex.props(styles.contentRow)}>
+              <div {...stylex.props(styles.surfaceCell, !isPhone && styles.surfaceCard)}>
+                <div
+                  {...stylex.props(
+                    layout.fill,
+                    styles.surfaceContent,
+                    showSurfaceStage ? styles.shown : styles.inert,
+                  )}
+                >
+                  {surfaceMounted && (
+                    <div
+                      ref={surfaceContainerRef}
+                      aria-hidden={surfaceHidden || undefined}
+                      inert={surfaceHidden || undefined}
+                      {...stylex.props(layout.fill, surfaceHidden && styles.hiddenLayer)}
+                    >
+                      {stageSurface?.content}
+                    </div>
+                  )}
+                  {showScreenShareStage && (
+                    <div {...stylex.props(layout.fill)}>
                       <React.Suspense fallback={<div {...stylex.props(styles.fillBox)} />}>
                         <LazyScreenShareStage onStopPresenting={onStopPresenting} />
                       </React.Suspense>
-                    ) : stageSurface?.canMount ? (
-                      stageSurface.content
-                    ) : null}
-                    {boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
-                    {!readOnly && roomLayout.faces === "strip" && (
-                      <div {...stylex.props(styles.boardFacesStrip)}>
-                        <React.Suspense fallback={null}>
-                          <LazyRoomFaces
-                            variant="strip"
-                            roomy={!isNarrow}
-                            readOnly={false}
-                            raisedHands={raisedHands}
-                            onShowEveryone={onShowEveryone}
-                          />
-                        </React.Suspense>
-                      </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
+                  {hasContent && boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
+                  {hasContent && !readOnly && roomLayout.faces === "strip" && (
+                    <div {...stylex.props(styles.boardFacesStrip)}>
+                      <React.Suspense fallback={null}>
+                        <LazyRoomFaces
+                          variant="strip"
+                          roomy={!isNarrow}
+                          readOnly={false}
+                          raisedHands={raisedHands}
+                          onShowEveryone={onShowEveryone}
+                        />
+                      </React.Suspense>
+                    </div>
+                  )}
                 </div>
               </div>
-
-              {roomLayout.faces === "row" && (
-                <div
-                  {...stylex.props(
-                    styles.contentFoot,
-                    isPhone ? styles.contentFootPhone : styles.contentFootCard,
-                  )}
-                >
-                  <React.Suspense fallback={null}>
-                    <LazyRoomFaces
-                      variant="row"
-                      roomy={!isPhone}
-                      readOnly={readOnly}
-                      raisedHands={raisedHands}
-                      onShowEveryone={onShowEveryone}
-                    />
-                    {phoneContentFootExtra}
-                  </React.Suspense>
-                </div>
-              )}
-
-              {roomLayout.placement === "below" && renderBelowPanel?.()}
             </div>
 
-            {surfaceRequested &&
-              !showScreenShareStage &&
-              (surfaceLoading || surfaceReconnecting || surfaceError || surfaceDisabledByConfig) && (
-                <SurfaceUnavailableOverlay
-                  disabledByConfig={surfaceDisabledByConfig}
-                  disabledReason={stageSurface?.disabledReason}
-                  reconnecting={surfaceReconnecting}
-                  error={surfaceError}
-                  onClose={stageSurface?.onClose}
-                />
-              )}
-          </>
-        ) : roomLayout.placement === "below" ? (
-          <div {...stylex.props(layout.fill, styles.participantLayout, styles.participantColumn)}>
-            <div {...stylex.props(styles.talkStage)}>{mainVideoArea}</div>
-            {renderBelowPanel?.()}
+            {hasContent && roomLayout.faces === "row" && (
+              <div
+                {...stylex.props(
+                  styles.contentFoot,
+                  isPhone ? styles.contentFootPhone : styles.contentFootCard,
+                )}
+              >
+                <React.Suspense fallback={null}>
+                  <LazyRoomFaces
+                    variant="row"
+                    roomy={!isPhone}
+                    readOnly={readOnly}
+                    raisedHands={raisedHands}
+                    onShowEveryone={onShowEveryone}
+                  />
+                  {phoneContentFootExtra}
+                </React.Suspense>
+              </div>
+            )}
+
+            {hasContent && roomLayout.placement === "below" && renderBelowPanel?.()}
           </div>
-        ) : (
-          <>
-            {mainVideoArea}
-            {stageCaption && <div {...stylex.props(styles.stageCaption)}>{stageCaption}</div>}
-          </>
+        )}
+
+        {hasContent &&
+          surfaceRequested &&
+          !showScreenShareStage &&
+          (surfaceLoading || surfaceReconnecting || surfaceError || surfaceDisabledByConfig) && (
+            <SurfaceUnavailableOverlay
+              disabledByConfig={surfaceDisabledByConfig}
+              disabledReason={stageSurface?.disabledReason}
+              reconnecting={surfaceReconnecting}
+              error={surfaceError}
+              onClose={stageSurface?.onClose}
+            />
+          )}
+
+        {!hasContent && (
+          roomLayout.placement === "below" ? (
+            <div {...stylex.props(layout.fill, styles.participantLayout, styles.participantColumn)}>
+              <div {...stylex.props(styles.talkStage)}>{mainVideoArea}</div>
+              {renderBelowPanel?.()}
+            </div>
+          ) : (
+            <>
+              {mainVideoArea}
+              {stageCaption && <div {...stylex.props(styles.stageCaption)}>{stageCaption}</div>}
+            </>
+          )
         )}
       </div>
 

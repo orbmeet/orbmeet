@@ -216,6 +216,7 @@ export class CameraDirector {
   start(): () => void {
     const { editor } = this;
     const container = editor.getContainer();
+    let disposed = false;
     const onTick = (elapsed: number) => this.step(elapsed);
     const onEvent = (event: TLEventInfo) => {
       if (event.type === "pinch" || event.type === "wheel" || event.type === "keyboard") this.zoomInputAt = Date.now();
@@ -226,7 +227,7 @@ export class CameraDirector {
     // response waits for the microtask after it: never a camera write from
     // inside tldraw's own camera update.
     const stopCamera = editor.sideEffects.registerAfterChangeHandler("camera", (prev, next) => {
-      if (this.writing) return;
+      if (disposed || this.writing) return;
       if (Math.abs(Math.log(next.z / prev.z)) > ZOOMED_LOG) this.foreignZoomed = true;
       if (this.foreignPending) return;
       this.foreignPending = true;
@@ -234,6 +235,7 @@ export class CameraDirector {
         this.foreignPending = false;
         const zoomed = this.foreignZoomed;
         this.foreignZoomed = false;
+        if (disposed || editor.isDisposed) return;
         this.onForeignCameraChange(zoomed);
       });
     });
@@ -266,6 +268,9 @@ export class CameraDirector {
     this.syncGeometry();
 
     return () => {
+      disposed = true;
+      this.foreignPending = false;
+      this.foreignZoomed = false;
       stopCamera();
       editor.off("tick", onTick);
       editor.off("event", onEvent);

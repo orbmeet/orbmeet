@@ -7,6 +7,16 @@ const feeds = vi.hoisted(() => ({ upcoming: vi.fn(), meetings: vi.fn() }));
 vi.mock("@tanstack/react-query", () => ({
   useSuspenseInfiniteQuery: feeds.upcoming,
   useInfiniteQuery: feeds.meetings,
+  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+}));
+vi.mock("@orbmeet/ui/react", () => ({
+  useToast: () => ({ add: vi.fn() }),
+}));
+vi.mock("@/modules/meetings/client/components/end-meeting-dialog", () => ({
+  EndMeetingDialog: () => null,
+}));
+vi.mock("@/modules/meetings/server/runtime/live.functions", () => ({
+  endMeeting: vi.fn(),
 }));
 vi.mock("@/modules/meetings/client/meetings.queries", () => ({
   homeRecentMeetingsQueryOptions: () => ({}),
@@ -33,16 +43,53 @@ const NOW = Date.parse(schedule.startsAt) - 90 * 60_000;
 
 const liveThread = {
   id: "space-1", kind: "space", slug: "growth", code: null, title: "Growth team", lastActivityAt: null, latestMeeting: null,
-  openMeeting: { meetingId: "m-live", code: "liv-ecod-eee", title: "Design crit", startedAt: new Date(NOW - 4 * 60_000).toISOString(), participantCount: 3 },
+  openMeeting: { meetingId: "m-live", code: "liv-ecod-eee", title: "Design crit", startedAt: new Date(NOW - 4 * 60_000).toISOString(), participantCount: 3, canEnd: true },
 } as const;
 
 describe("Upcoming", () => {
-  it("puts what is happening now first, with a way in", () => {
+  it("puts what is happening now first, with a way in and to end it", () => {
     const html = renderToStaticMarkup(<Upcoming threads={[liveThread]} now={NOW} />);
     expect(html).toContain("Design crit");
     expect(html).toContain("Happening now");
     expect(html).toContain("3 in the meeting");
+    expect(html).toContain("End it");
     expect(html).toContain('href="/liv-ecod-eee"');
+  });
+
+  it("shows an empty open meeting so the host can rejoin or end it", () => {
+    const emptyPersonal = {
+      id: "m-empty",
+      kind: "meeting",
+      slug: null,
+      code: "emp-tyro-oms",
+      title: "emp-tyro-oms",
+      lastActivityAt: null,
+      latestMeeting: null,
+      openMeeting: {
+        meetingId: "m-empty",
+        code: "emp-tyro-oms",
+        title: null,
+        startedAt: new Date(NOW - 60_000).toISOString(),
+        participantCount: 0,
+        canEnd: true,
+      },
+    } as const;
+    const html = renderToStaticMarkup(<Upcoming threads={[emptyPersonal]} now={NOW} />);
+    expect(html).toContain("Open");
+    expect(html).toContain("Waiting for others");
+    expect(html).toContain("End it");
+    expect(html).toContain('href="/emp-tyro-oms"');
+    expect(html).not.toContain("Nothing scheduled.");
+  });
+
+  it("hides End it when the viewer cannot end the open meeting", () => {
+    const attendeeThread = {
+      ...liveThread,
+      openMeeting: { ...liveThread.openMeeting, canEnd: false },
+    };
+    const html = renderToStaticMarkup(<Upcoming threads={[attendeeThread]} now={NOW} />);
+    expect(html).toContain("Happening now");
+    expect(html).not.toContain("End it");
   });
 
   it("lists scheduled meetings with a way in, skipping terminal schedules", () => {

@@ -1,0 +1,328 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { meetingAdmissions, meetingConnections, meetingLinks, meetings, users } from "@orbmeet/db/schema";
+import type { RequestFnContext } from "@/app/bootstrap/middleware";
+import { createTestDb, type TestDb } from "@/test/db";
+import { seedPersonalSpace } from "@/test/fixtures";
+import type { CoordinatorRequest } from "../runtime/api";
+import { ISSUE_GRACE_MS } from "../runtime/model";
+import { beginMeetingCloseStatement } from "./finalize";
+
+const mocks = vi.hoisted(() => ({
+  callCoordinator: vi.fn(),
+}));
+
+vi.mock("../runtime/client.server", async (original) => ({
+  ...await original<typeof import("../runtime/client.server")>(),
+  callCoordinator: mocks.callCoordinator,
+}));
+
+import { joinMeetingImpl } from "./join.server";
+
+let db: TestDb;
+
+beforeEach(async () => {
+  db = await createTestDb();
+  mocks.callCoordinator.mockReset();
+});
+
+async function seedPersonalMeetings(options: { stillConnected: boolean }) {
+  const now = new Date();
+  await db.insert(users).values({
+    id: "usr_free",
+    name: "Atiq",
+    email: "atiq@example.com",
+    normalizedEmail: "atiq@example.com",
+    role: "user",
+    createdAt: now,
+    updatedAt: now,
+  });
+  const spaceId = await seedPersonalSpace(db, "usr_free", { now });
+
+  await db.insert(meetingLinks).values([
+    {
+      id: "link_old",
+      code: "old-meet-lnk",
+      reusePolicy: "one_time",
+      spaceId,
+      spaceKind: "personal",
+      title: null,
+      allowGuests: true,
+      joinPolicy: "open",
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: "link_new",
+      code: "new-meet-lnk",
+      reusePolicy: "one_time",
+      spaceId,
+      spaceKind: "personal",
+      title: null,
+      allowGuests: true,
+      joinPolicy: "open",
+      createdAt: now,
+      updatedAt: now,
+    },
+  ]);
+
+  await db.insert(meetings).values({
+    id: "meet_old",
+    meetingLinkId: "link_old",
+    spaceId,
+    spaceKind: "personal",
+    title: null,
+    startedByUserId: "usr_free",
+    status: "open",
+    billingPrincipalType: "user",
+    billingPrincipalId: "usr_free",
+    billingPlan: "free",
+    allowGuests: true,
+    recordingEnabled: false,
+    joinPolicy: "open",
+    startedAt: now,
+    firstJoinedAt: now,
+    updatedAt: now,
+  });
+
+  await db.insert(meetingAdmissions).values({
+    id: "adm_old",
+    meetingId: "meet_old",
+    subjectType: "user",
+    subjectUserId: "usr_free",
+    displayName: "Atiq",
+    admissionStatus: "approved",
+    decidedAt: now,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await db.insert(meetingConnections).values({
+    id: "conn_old",
+    meetingId: "meet_old",
+    admissionId: "adm_old",
+    livekitIdentity: "usr_free_conn_old",
+    userId: "usr_free",
+    role: "host",
+    connectionStatus: options.stillConnected ? "live" : "ended",
+    reason: options.stillConnected ? null : "voluntary",
+    tokenIssuedAt: now,
+    connectedAt: now,
+    disconnectedAt: options.stillConnected ? null : now,
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+function makeContext(): RequestFnContext {
+  return {
+    env: { APP_URL: "https://orbmeet.test", ENVIRONMENT: "test", AUTH_SECRET: "x".repeat(32) } as unknown as Env,
+    db,
+    user: { id: "usr_free", name: "Atiq" },
+    clientIP: "203.0.113.7",
+  } as unknown as RequestFnContext;
+}
+
+describe("reclaiming an empty open meeting on concurrent limit", () => {
+  it("ends the host's empty open meeting and starts the new one immediately", async () => {
+    await seedPersonalMeetings({ stillConnected: false });
+    const reclaimedIds: string[] = [];
+
+    mocks.callCoordinator.mockImplementation(async (_env: Env, request: CoordinatorRequest) => {
+      if (request.kind === "command" && request.command.kind === "end" && request.command.onlyIfEmpty) {
+        reclaimedIds.push(request.meetingId);
+        await beginMeetingCloseStatement(db, request.meetingId, new Date());
+        return { kind: "ok" };
+      }
+      if (request.kind === "join") {
+        return {
+          kind: "admitted",
+          token: "lk-token",
+          serverUrl: "wss://sg1.rtc.orbmeet.test",
+          expiresIn: 300,
+          newGuestAdmission: false,
+          participant: {
+            meetingId: request.meetingId,
+            meetingStartedAt: Date.now(),
+            attemptId: "conn_new",
+            identity: "usr_free_conn_new",
+            admissionId: "adm_new",
+            displayName: "Atiq",
+            userId: "usr_free",
+            role: "host",
+            canModerate: true,
+            canManageMeeting: true,
+            joinPolicy: "open",
+            nodeId: "sg1",
+            captionLanguage: "en",
+            tokenExpiresAt: Date.now() + 300_000,
+            grant: { role: "host", canScreenShare: true, attributes: {} },
+            room: {
+              version: 1,
+              ended: false,
+              joinPolicy: "open",
+              transcription: true,
+              egressMode: null,
+              egressRevision: 0,
+              egressTransition: "sync",
+              countdown: { endsAt: null, version: 0 },
+              admissionsVersion: 0,
+              surface: { open: false, whiteboardId: null, revision: 0, openRevision: 0 },
+            },
+            recordingEnabled: false,
+            egress: {
+              recordingActive: false,
+              streamingActive: false,
+              egressId: null,
+              mode: null,
+              status: null,
+              revision: 0,
+              lastFailure: null,
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected coordinator call: ${request.kind}`);
+    });
+
+    const result = await joinMeetingImpl({
+      data: { code: "new-meet-lnk", clientAttemptId: crypto.randomUUID() },
+      context: makeContext(),
+      resolveJoinSurface: async () => ({}),
+    });
+
+    expect(result.state).toBe("joined");
+    expect(reclaimedIds).toEqual(["meet_old"]);
+    const oldMeeting = await db.query.meetings.findFirst({
+      where: { id: "meet_old" },
+      columns: { closingAt: true },
+    });
+    expect(oldMeeting?.closingAt).not.toBeNull();
+    const newMeetings = await db
+      .select({ id: meetings.id })
+      .from(meetings)
+      .where(eq(meetings.meetingLinkId, "link_new"));
+    expect(newMeetings).toHaveLength(1);
+  });
+
+  it("still blocks with PLAN_LIMIT_REACHED when the existing meeting has an active participant", async () => {
+    await seedPersonalMeetings({ stillConnected: true });
+
+    const result = await joinMeetingImpl({
+      data: { code: "new-meet-lnk", clientAttemptId: crypto.randomUUID() },
+      context: makeContext(),
+      resolveJoinSurface: async () => ({}),
+    });
+
+    expect(result).toMatchObject({ state: "blocked", code: "PLAN_LIMIT_REACHED" });
+    expect(mocks.callCoordinator).not.toHaveBeenCalled();
+  });
+
+  it("does not reclaim an empty meeting with a freshly approved lobby attendee who has not polled yet (c#8)", async () => {
+    await seedPersonalMeetings({ stillConnected: false });
+    const recent = new Date(Date.now() - 5_000);
+    await db.insert(meetingAdmissions).values({
+      id: "adm_fresh_guest",
+      meetingId: "meet_old",
+      subjectType: "guest",
+      guestSecretHash: "fresh_hash",
+      displayName: "Waiting Guest",
+      admissionStatus: "approved",
+      decidedAt: recent,
+      createdAt: recent,
+      updatedAt: recent,
+    });
+
+    const result = await joinMeetingImpl({
+      data: { code: "new-meet-lnk", clientAttemptId: crypto.randomUUID() },
+      context: makeContext(),
+      resolveJoinSurface: async () => ({}),
+    });
+
+    expect(result).toMatchObject({ state: "blocked", code: "PLAN_LIMIT_REACHED" });
+    expect(mocks.callCoordinator).not.toHaveBeenCalled();
+  });
+
+  it("still reclaims an empty meeting whose approved lobby attendee never showed up past ISSUE_GRACE_MS (c#8)", async () => {
+    await seedPersonalMeetings({ stillConnected: false });
+    const stale = new Date(Date.now() - ISSUE_GRACE_MS - 10_000);
+    await db.insert(meetingAdmissions).values({
+      id: "adm_stale_guest",
+      meetingId: "meet_old",
+      subjectType: "guest",
+      guestSecretHash: "stale_hash",
+      displayName: "Abandoned Guest",
+      admissionStatus: "approved",
+      decidedAt: stale,
+      createdAt: stale,
+      updatedAt: stale,
+    });
+
+    const reclaimedIds: string[] = [];
+    mocks.callCoordinator.mockImplementation(async (_env: Env, request: CoordinatorRequest) => {
+      if (request.kind === "command" && request.command.kind === "end" && request.command.onlyIfEmpty) {
+        reclaimedIds.push(request.meetingId);
+        await beginMeetingCloseStatement(db, request.meetingId, new Date());
+        return { kind: "ok" };
+      }
+      if (request.kind === "join") {
+        return {
+          kind: "admitted",
+          token: "lk-token",
+          serverUrl: "wss://sg1.rtc.orbmeet.test",
+          expiresIn: 300,
+          newGuestAdmission: false,
+          participant: {
+            meetingId: request.meetingId,
+            meetingStartedAt: Date.now(),
+            attemptId: "conn_new",
+            identity: "usr_free_conn_new",
+            admissionId: "adm_new",
+            displayName: "Atiq",
+            userId: "usr_free",
+            role: "host",
+            canModerate: true,
+            canManageMeeting: true,
+            joinPolicy: "open",
+            nodeId: "sg1",
+            captionLanguage: "en",
+            tokenExpiresAt: Date.now() + 300_000,
+            grant: { role: "host", canScreenShare: true, attributes: {} },
+            room: {
+              version: 1,
+              ended: false,
+              joinPolicy: "open",
+              transcription: true,
+              egressMode: null,
+              egressRevision: 0,
+              egressTransition: "sync",
+              countdown: { endsAt: null, version: 0 },
+              admissionsVersion: 0,
+              surface: { open: false, whiteboardId: null, revision: 0, openRevision: 0 },
+            },
+            recordingEnabled: false,
+            egress: {
+              recordingActive: false,
+              streamingActive: false,
+              egressId: null,
+              mode: null,
+              status: null,
+              revision: 0,
+              lastFailure: null,
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected coordinator call: ${request.kind}`);
+    });
+
+    const result = await joinMeetingImpl({
+      data: { code: "new-meet-lnk", clientAttemptId: crypto.randomUUID() },
+      context: makeContext(),
+      resolveJoinSurface: async () => ({}),
+    });
+
+    expect(result.state).toBe("joined");
+    expect(reclaimedIds).toEqual(["meet_old"]);
+  });
+});

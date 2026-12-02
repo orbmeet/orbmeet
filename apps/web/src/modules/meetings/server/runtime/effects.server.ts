@@ -23,7 +23,12 @@ import { finalizeMeetingEnd } from "../lifecycle/finalize";
 import { isSummaryGenerationConfigured } from "../history/summary-generation-policy";
 import { startMeetingFollowUp, startMeetingWhiteboardCapture } from "../lifecycle/follow-up.server";
 import { ROOM_COMPOSITE_EGRESS_PRESET } from "../media/egress-media-policy.server";
-import { isLiveKitEgressOverError, isLiveKitMissingError, zeroPermissionsAndRemoveParticipant } from "../media/livekit-removal";
+import {
+  isLiveKitEgressOverError,
+  isLiveKitFailedPreconditionError,
+  isLiveKitMissingError,
+  zeroPermissionsAndRemoveParticipant,
+} from "../media/livekit-removal";
 import type { MeetingState, ParticipantGrant, Placement } from "./model";
 import type { Effect, EffectSucceeded, ObservedEgress } from "./protocol";
 import { spaceRolesFor } from "./client.server";
@@ -156,9 +161,17 @@ export async function executeEffect(
         await createEgressClient(node(effect.placement)).stopEgress(effect.egressId);
         return { kind: "egressStopped", placement: effect.placement, egressId: effect.egressId, missing: false };
       } catch (error) {
-        // Gone, or over on its own: either way nothing is left to stop.
-        if (!isLiveKitMissingError(error) && !isLiveKitEgressOverError(error)) throw error;
-        return { kind: "egressStopped", placement: effect.placement, egressId: effect.egressId, missing: true };
+        // Gone, or reached a terminal state on its own: nothing is left to wait for.
+        if (isLiveKitMissingError(error) || isLiveKitEgressOverError(error)) {
+          return { kind: "egressStopped", placement: effect.placement, egressId: effect.egressId, missing: true };
+        }
+        // E.g. EGRESS_ENDING ("egress with status EGRESS_ENDING cannot be stopped"):
+        // already finalizing/uploading. Mark as stopping and let the 2s listEgress
+        // poll confirm terminal completion before settling.
+        if (isLiveKitFailedPreconditionError(error)) {
+          return { kind: "egressStopped", placement: effect.placement, egressId: effect.egressId, missing: false };
+        }
+        throw error;
       }
 
     case "livekit.deleteRoom":

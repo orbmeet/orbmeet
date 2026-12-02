@@ -10,6 +10,8 @@ export interface ThreadOpenMeeting {
   title: string | null;
   startedAt: string | null;
   participantCount: number;
+  /** Whether the viewer holds host authority to end this open meeting from outside. */
+  canEnd: boolean;
 }
 
 export interface ThreadLatestMeeting {

@@ -62,6 +62,13 @@ export class Room {
   private readonly presence: RoomPresenceLane;
   private readonly editRequests: RoomEditRequests;
   private readonly pageCommands: RoomPageCommands;
+  /**
+   * Whiteboard asset keys already referenced by this board's server-loaded
+   * document/snapshots (e.g. inherited from a duplicated or cross-space board).
+   * Clients may update or undo-recreate these assets, while arbitrary foreign
+   * board asset URLs remain refused.
+   */
+  private readonly inheritedAssetKeys = new Set<string>();
   private closed = false;
 
   readonly whiteboardRoomId: WhiteboardRoomId;
@@ -84,6 +91,7 @@ export class Room {
         endOperation: () => this.connections.endOperation(),
         disconnectAll: () => this.connections.revokeAll(TLSyncErrorCloseEventReason.FORBIDDEN),
         documentReplaced: () => {
+          this.rememberDocumentAssetKeys();
           this.attachLoosePageContent();
           this.messageGuard.noteServerSnapshotReplacement();
         },
@@ -93,6 +101,7 @@ export class Room {
           sessionMeta: (sessionId) => this.connections.meta(sessionId),
           canAcceptMutations: () => this.document.canAcceptMutations(),
           isActiveNavigator: (userId) => this.navigation.isActiveNavigator(userId),
+          allowedAssetKeys: this.inheritedAssetKeys,
         }),
       },
       { whiteboardId: dependencies.whiteboardId, initialSnapshot: dependencies.initialSnapshot },
@@ -102,6 +111,7 @@ export class Room {
     // database. Nothing before here owns a timer, so the document is all there
     // is to release.
     try {
+      this.rememberDocumentAssetKeys();
       this.navigation = new RoomNavigation({
         whiteboardRoomId,
         getMeta: this.document.store.getMeta,
@@ -127,6 +137,7 @@ export class Room {
         whiteboardRoomId,
         getSnapshot: () => this.sync.getCurrentSnapshot(),
         getRecord: (id) => this.sync.getRecord(id),
+        getPresence: (tldrawSessionId) => this.presence?.getBelieved(tldrawSessionId) ?? null,
         getSessionMeta: (tldrawSessionId) => this.connections.meta(tldrawSessionId),
         canEditWhiteboardForMeta,
         canAcceptDocumentMutations: () => this.document.canAcceptMutations(),
@@ -149,6 +160,7 @@ export class Room {
         canEditWhiteboardForMeta,
         canManageWhiteboard: (userId) => this.authority.canManageWhiteboard(userId),
         sendCustomMessage: (sessionId, data) => this.connections.send(sessionId, data),
+        noteEditApproved: (principalKey) => this.authority.noteEditApproved(principalKey),
         broadcastState: () => this.broadcastWhiteboardState(),
         refreshAuthority: () => this.authority.refresh(),
       });
@@ -258,11 +270,30 @@ export class Room {
     );
   }
 
-  /** Latest live editable `userId` for `principalKey` (e.g. after a meeting rejoin), or null if none. */
-  activeUserIdForPrincipal(principalKey: string): string | null {
-    return this.connections.live().find(
+  /**
+   * Latest live editable `userId` for `principalKey` (e.g. after a meeting
+   * rejoin), or null if none. Pass `{ requireManager: true }` when the
+   * operation requires manager authority (such as replacing an existing page
+   * during PDF import) so a non-manager standalone tab for the same principal
+   * is not chosen ahead of a managing meeting tab.
+   */
+  activeUserIdForPrincipal(
+    principalKey: string,
+    options: { requireManager?: boolean } = {},
+  ): string | null {
+    const live = this.connections.live();
+    if (options.requireManager) {
+      return live.find(
+        ({ meta }) => meta.grantPrincipalKey === principalKey && isBaseManager(meta),
+      )?.meta.userId ?? null;
+    }
+    return live.find(
       ({ meta }) => meta.grantPrincipalKey === principalKey && canEditWhiteboardForMeta(meta),
     )?.meta.userId ?? null;
+  }
+
+  private rememberDocumentAssetKeys(): void {
+    for (const key of this.document.assetKeys()) this.inheritedAssetKeys.add(key);
   }
 
   /**

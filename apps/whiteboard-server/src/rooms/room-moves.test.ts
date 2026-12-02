@@ -102,7 +102,7 @@ describe("moving a board between nodes", () => {
     expect(shapes(manager)).toBe(1);
   });
 
-  it("serves the handed-off generation again once the fence passes, as D1 then still names this node", async () => {
+  it("serves the handed-off generation again once the short fence passes, avoiding a 2-minute blackout (n#3.3)", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const objects = createMemoryObjectStore();
@@ -110,7 +110,15 @@ describe("moving a board between nodes", () => {
       await dispatchSyncCommand("open", open(1), manager);
       await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, manager);
 
-      vi.setSystemTime(Date.now() + 2 * 60_000);
+      // Immediately after handoff, generation 1 is fenced while D1 commits the move.
+      await expect(dispatchSyncCommand("open", open(1), manager)).resolves.toMatchObject({
+        ok: false,
+        reason: "conflict",
+      });
+
+      // If D1 never commits the move (e.g. reply timed out or Worker crashed),
+      // the fence expires after seconds instead of a 2-minute blackout.
+      vi.setSystemTime(Date.now() + 5_000);
 
       await expect(dispatchSyncCommand("open", open(1), manager)).resolves.toMatchObject({ ok: true });
       expect(shapes(manager)).toBe(1);

@@ -69,6 +69,8 @@ export interface MeetingRoomOptions {
   now?: () => number;
   /** Required: a host without it would skip whiteboard effects and still report them done. */
   whiteboardEffects: MeetingWhiteboardEffects;
+  /** Track outbound effects on the Durable Object's lifetime so they are not dropped after reply. */
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 /**
@@ -91,6 +93,7 @@ export class MeetingRoomHost {
   private readonly db: Database;
   private readonly now: () => number;
   private readonly whiteboardEffects: MeetingWhiteboardEffects;
+  private readonly waitUntil: ((promise: Promise<unknown>) => void) | undefined;
   /** Undefined until loaded; null for a meeting with no state. */
   private state: MeetingState | null | undefined;
   /**
@@ -112,6 +115,7 @@ export class MeetingRoomHost {
     this.db = createDb(env.DB);
     this.now = options.now ?? Date.now;
     this.whiteboardEffects = options.whiteboardEffects;
+    this.waitUntil = options.waitUntil;
   }
 
   async handle(request: CoordinatorRequest): Promise<CoordinatorReply> {
@@ -390,6 +394,7 @@ export class MeetingRoomHost {
       if (this.running.get(slot) === work) this.running.delete(slot);
     });
     this.running.set(slot, work);
+    this.waitUntil?.(work);
   }
 
   /** Run an effect and keep its result as the next input. */

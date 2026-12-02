@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as syncCore from "@tldraw/sync-core";
-import { TLSocketRoom } from "@tldraw/sync-core";
+import { TLSocketRoom, TLSyncErrorCloseEventReason } from "@tldraw/sync-core";
+import { createShapeId } from "@tldraw/tlschema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { WHITEBOARD_EVENTS } from "@orbmeet/whiteboard-core/protocol";
@@ -157,6 +158,90 @@ describe("RoomPresenceLane", () => {
     vi.advanceTimersByTime(1_000);
     expect(resyncs).toEqual([]);
   });
+
+  it("trims a 2,000-shape real createShapeId() selection instead of evicting the user (n#1.2)", () => {
+    const { lane, evicted } = createLane();
+    const selection = Array.from({ length: 2_000 }, () => createShapeId());
+    const selectionBytes = Buffer.byteLength(JSON.stringify(selection), "utf8");
+    expect(selectionBytes).toBeGreaterThan(WHITEBOARD_CONFIG.MAX_RETAINED_PRESENCE_BYTES);
+
+    // Selecting 2,000 real shapes (~60 KiB > 32 KiB retained cap) trims instead of evicting.
+    expect(lane.forward(SESSION, USER, ["put", { ...record, selectedShapeIds: selection }])).toEqual([
+      "put",
+      { ...record, selectedShapeIds: [] },
+    ]);
+    expect(evicted).toEqual([]);
+
+    // Moving the cursor while keeping the 2,000-shape selection still forwards trimmed presence.
+    expect(lane.forward(SESSION, USER, move(42))).toEqual([
+      "put",
+      { ...record, cursor: { x: 42, y: 0 }, selectedShapeIds: [] },
+    ]);
+    expect(evicted).toEqual([]);
+
+    // Deselecting restores full in-step sync.
+    expect(lane.forward(SESSION, USER, ["patch", { selectedShapeIds: ["put", []] }])).toEqual([
+      "put",
+      { ...record, cursor: { x: 42, y: 0 }, selectedShapeIds: [] },
+    ]);
+    expect(lane.forward(SESSION, USER, move(43))).toEqual(move(43));
+    expect(evicted).toEqual([]);
+  });
+
+  it("trims incremental selection appends before sync-core's retained store crosses 32 KiB (n#1.2)", () => {
+    const { lane, evicted } = createLane();
+    const batch = () => Array.from({ length: 400 }, () => createShapeId());
+    const first = batch();
+    const second = batch();
+    const third = batch();
+
+    // First two batches stay under 32 KiB and go through in-step.
+    expect(lane.forward(SESSION, USER, ["put", { ...record, selectedShapeIds: first }])).toEqual([
+      "put",
+      { ...record, selectedShapeIds: first },
+    ]);
+    expect(
+      lane.forward(SESSION, USER, ["patch", { selectedShapeIds: ["append", second, first.length] }]),
+    ).toEqual(["patch", { selectedShapeIds: ["append", second, first.length] }]);
+
+    // The third append crosses 32 KiB: the lane trims instead of pushing sync-core over 32 KiB.
+    expect(
+      lane.forward(SESSION, USER, ["patch", { selectedShapeIds: ["append", third, first.length + second.length] }]),
+    ).toEqual(["put", { ...record, selectedShapeIds: [] }]);
+    expect(evicted).toEqual([]);
+  });
+
+  it("still evicts unbounded non-trimmable bloat and extreme trimmable memory bloat (n#1.2)", () => {
+    const { lane, evicted } = createLane();
+    const hugeMeta = "m".repeat(WHITEBOARD_CONFIG.MAX_RETAINED_PRESENCE_BYTES + 1024);
+    expect(lane.forward(SESSION, USER, ["put", { ...record, meta: { blob: hugeMeta } }])).toBeNull();
+    expect(evicted).toHaveLength(1);
+
+    // Extreme trimmable selection (> 512 KiB hard ceiling) still evicts to bound server memory.
+    const hugeSelection = Array.from({ length: 20_000 }, () => createShapeId());
+    expect(lane.forward("session-2", "user-2", ["put", { ...record, selectedShapeIds: hugeSelection }])).toBeNull();
+    expect(evicted).toHaveLength(2);
+    expect(evicted[1].sessionId).toBe("session-2");
+  });
+
+  it("rejects a sparse-array presence patch before applyObjectDiff runs (n#1.1)", () => {
+    const { lane, evicted } = createLane();
+    lane.forward(SESSION, USER, ["put", { ...record, selectedShapeIds: [] }]);
+
+    const start = performance.now();
+    const forwarded = lane.forward(SESSION, USER, [
+      "patch",
+      { selectedShapeIds: ["patch", { "100000000": ["put", "shape:evil"] }] },
+    ]);
+    const elapsedMs = performance.now() - start;
+
+    expect(forwarded).toBeNull();
+    expect(evicted).toEqual([]);
+    expect(elapsedMs).toBeLessThan(100);
+    const believed = lane.getBelieved(SESSION);
+    expect(believed).not.toBeNull();
+    expect((believed?.selectedShapeIds as unknown[] | undefined)?.length).toBe(0);
+  });
 });
 
 describe("RoomPresenceLane, in a room", () => {
@@ -206,6 +291,70 @@ describe("RoomPresenceLane, in a room", () => {
     vi.advanceTimersByTime(1_000);
 
     expect(sent).toContainEqual({ sessionId, data: { type: WHITEBOARD_EVENTS.PRESENCE_RESYNC } });
+    room.close();
+  });
+
+  it("fast-rejects a read-only guest's sparse-array presence patch with zero amplification (n#1.1)", () => {
+    const { getTlsyncProtocolVersion } = syncCore as unknown as { getTlsyncProtocolVersion(): number };
+    const dir = mkdtempSync(join(tmpdir(), "orbmeet-presence-sparse-"));
+    dirs.push(dir);
+    const roomId = "meet-presence-sparse" as WhiteboardRoomId;
+    const room = createTestRoom(roomId, dir);
+    const closed: Array<[number?, string?]> = [];
+    const sessionId = "viewer:sparse";
+    room.handleConnect(
+      { readyState: 1, send: () => {}, close: (code, reason) => closed.push([code, reason]) },
+      {
+        tldrawSessionId: sessionId,
+        userId: "viewer",
+        userName: "Viewer",
+        role: "guest",
+        capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+        grantPrincipal: { type: "guest_admission", id: "guest-1" },
+        whiteboardRoomId: roomId,
+        connectionId: "conn-viewer-sparse",
+      },
+    );
+    room.handleMessage(sessionId, JSON.stringify({
+      type: "connect",
+      protocolVersion: getTlsyncProtocolVersion(),
+      schema: whiteboardTLSchema.serialize(),
+      connectRequestId: "c1",
+      lastServerClock: -1,
+    }));
+    room.handleMessage(sessionId, JSON.stringify({
+      type: "push",
+      clientClock: 1,
+      presence: ["put", {
+        typeName: "instance_presence",
+        id: "instance_presence:v",
+        userId: "user:viewer",
+        userName: "Viewer",
+        lastActivityTimestamp: 1,
+        color: "#000000",
+        camera: { x: 0, y: 0, z: 1 },
+        selectedShapeIds: [],
+        currentPageId: "page:page",
+        brush: null,
+        scribbles: [],
+        screenBounds: { x: 0, y: 0, w: 100, h: 100 },
+        followingUserId: null,
+        cursor: { x: 0, y: 0, type: "default", rotation: 0 },
+        chatMessage: "",
+        meta: {},
+      }],
+    }));
+
+    const start = performance.now();
+    room.handleMessage(sessionId, JSON.stringify({
+      type: "push",
+      clientClock: 2,
+      presence: ["patch", { selectedShapeIds: ["patch", { "100000000": ["put", "shape:evil"] }] }],
+    }));
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs).toBeLessThan(100);
+    expect(closed.at(-1)?.[1]).toBe(TLSyncErrorCloseEventReason.INVALID_RECORD);
     room.close();
   });
 });

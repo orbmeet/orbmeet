@@ -5,8 +5,8 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { meetings, meetingLinks, spaceDefaultMeetingLinks, spaces } from "@orbmeet/db/schema";
-import { and, eq } from "drizzle-orm";
+import { meetingAdmissions, meetingConnections, meetings, meetingLinks, spaceDefaultMeetingLinks, spaces } from "@orbmeet/db/schema";
+import { and, asc, eq, gt, isNull, notExists, or } from "drizzle-orm";
 import type * as v from "valibot";
 import { Errors, AppError } from "@/lib/app-errors";
 import { logError } from "@/lib/logger";
@@ -24,6 +24,8 @@ import { guestNetworkKey } from "../access/guest-network.server";
 import type { JoinReply, SubjectInput } from "../runtime/api";
 import { callCoordinator, userSubject } from "../runtime/client.server";
 import { egressFields } from "../runtime/live.server";
+import { ISSUE_GRACE_MS } from "../runtime/model";
+import { connectionIsUnfinished } from "../connection/state";
 import { acquireMeetingOccurrence } from "./meeting-occurrence";
 import { appErrorToJoinMeetingResult, endedOccurrenceJoinError, waitingForApproval } from "./join-results";
 import { participantKeyOf } from "@/modules/meetings/contract/live-state";
@@ -65,6 +67,98 @@ async function renewPermanentLink(
     .update(meetingLinks)
     .set({ lastUsedAt: renewedAt, expiresAt: null, updatedAt: renewedAt })
     .where(eq(meetingLinks.id, meetingLink.id));
+}
+
+/**
+ * When a host hits their plan's concurrent meeting limit because an earlier
+ * meeting is still open while waiting out its empty-room grace period, end one
+ * empty meeting they have authority to end so the new one can start right away.
+ * The coordinator re-checks emptiness atomically (`onlyIfEmpty`), so a meeting
+ * someone just joined or that is still recording is never interrupted.
+ */
+async function reclaimEmptyConcurrentMeeting(
+  db: Database,
+  env: Env,
+  billingPrincipal: { type: "user" | "organization"; id: string },
+  starterUserId: string,
+): Promise<boolean> {
+  const freshApprovalCutoff = new Date(Date.now() - ISSUE_GRACE_MS);
+  const candidates = await db
+    .select({ id: meetings.id })
+    .from(meetings)
+    .where(
+      and(
+        eq(meetings.billingPrincipalType, billingPrincipal.type),
+        eq(meetings.billingPrincipalId, billingPrincipal.id),
+        eq(meetings.status, "open"),
+        isNull(meetings.closingAt),
+        isNull(meetings.activeEgressId),
+        isNull(meetings.activeStreamEgressId),
+        notExists(
+          db
+            .select({ id: meetingConnections.id })
+            .from(meetingConnections)
+            .where(
+              and(
+                eq(meetingConnections.meetingId, meetings.id),
+                connectionIsUnfinished(),
+              ),
+            ),
+        ),
+        notExists(
+          db
+            .select({ id: meetingAdmissions.id })
+            .from(meetingAdmissions)
+            .where(
+              and(
+                eq(meetingAdmissions.meetingId, meetings.id),
+                or(
+                  eq(meetingAdmissions.admissionStatus, "pending"),
+                  // Protect a freshly approved lobby attendee whose next poll has
+                  // not yet created a connection attempt (for up to ISSUE_GRACE_MS).
+                  and(
+                    eq(meetingAdmissions.admissionStatus, "approved"),
+                    or(
+                      gt(meetingAdmissions.decidedAt, freshApprovalCutoff),
+                      and(isNull(meetingAdmissions.decidedAt), gt(meetingAdmissions.updatedAt, freshApprovalCutoff)),
+                    ),
+                    notExists(
+                      db
+                        .select({ id: meetingConnections.id })
+                        .from(meetingConnections)
+                        .where(eq(meetingConnections.admissionId, meetingAdmissions.id)),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ),
+      ),
+    )
+    .orderBy(asc(meetings.startedAt))
+    .limit(5);
+
+  for (const candidate of candidates) {
+    try {
+      await callCoordinator(env, {
+        kind: "command",
+        meetingId: candidate.id,
+        command: {
+          kind: "end",
+          subject: userSubject(starterUserId),
+          reason: "natural",
+          onlyIfEmpty: true,
+        },
+      });
+      return true;
+    } catch (error) {
+      const code = error instanceof AppError ? error.code : null;
+      if (code === "MEETING_ENDED" || code === "NOT_FOUND") return true;
+      if (code === "FORBIDDEN" || code === "CONFLICT") continue;
+      logError("[meetings] Failed to reclaim empty concurrent meeting", { meetingId: candidate.id }, error);
+    }
+  }
+  return false;
 }
 
 /** Join through a meeting link and return LiveKit access for its open meeting. */
@@ -179,12 +273,33 @@ export async function joinMeetingImpl({
       billingPlan: initialRow?.meeting?.billingPlan ?? null,
     });
 
-    const { meeting, createdMeetingId } = await acquireMeetingOccurrence(db, {
+    const acquireInput = {
       meetingLink: { ...meetingLink, isSpaceDefault },
       existingMeeting: initialRow?.meeting ?? null,
       starter: user,
       entitlement,
-    });
+    };
+    const { meeting, createdMeetingId } = await acquireMeetingOccurrence(db, acquireInput).catch(
+      async (error: unknown) => {
+        if (
+          !(error instanceof AppError) ||
+          error.code !== "PLAN_LIMIT_REACHED" ||
+          !user ||
+          initialRow?.meeting ||
+          entitlement.limits.maxConcurrentMeetings === null
+        ) {
+          throw error;
+        }
+        const reclaimed = await reclaimEmptyConcurrentMeeting(
+          db,
+          env,
+          entitlement.billingPrincipal,
+          user.id,
+        );
+        if (!reclaimed) throw error;
+        return acquireMeetingOccurrence(db, acquireInput);
+      },
+    );
     // Everything about who may enter, and on what terms, is decided by the
     // meeting's coordinator. A guest's cookie is set only when the coordinator
     // created (or found again) the admission it protects.

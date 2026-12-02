@@ -217,12 +217,21 @@ export class WhiteboardCredentials {
     attempt?: WhiteboardConnectAttempt,
     expectedDocumentId?: string | null,
   ): Promise<string> {
-    if (expectedDocumentId && surface.whiteboardId && surface.whiteboardId !== expectedDocumentId) {
+    const held = this.currentValue;
+    // Only treat room metadata as "switched away" when it is actually newer
+    // than the held credential. A credential minted or received at a newer
+    // revision is allowed to mount and connect while LiveKit room metadata
+    // still lags behind on the previous board.
+    if (
+      expectedDocumentId &&
+      surface.whiteboardId &&
+      surface.whiteboardId !== expectedDocumentId &&
+      surface.revision > (held?.revision ?? -1)
+    ) {
       throw new Error(
         `Whiteboard surface switched away from ${expectedDocumentId} to ${surface.whiteboardId}`,
       );
     }
-    const held = this.currentValue;
     const stale = !held
       || !this.isUsableFor(surface)
       || (expectedDocumentId != null && held.documentId !== expectedDocumentId)

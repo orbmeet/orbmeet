@@ -59,14 +59,30 @@ export class SnapshotStore {
     return object ? decodeSnapshotObject(key, object) : null;
   }
 
-  /** Store `snapshot` at `key`, or return what an earlier write already put there. */
-  async writeAt(key: string, snapshot: RoomSnapshot): Promise<SnapshotMeta> {
-    const existing = await this.load(key);
-    if (existing) return existing.meta;
-    return this.writeNew(key, snapshot);
+  /**
+   * Store `snapshot` at `key`, or return what an earlier write already put
+   * there. Pass `{ overwrite: true }` when updating an uncommitted restore
+   * point so a retried restore captures edits that landed after an earlier
+   * failed attempt.
+   */
+  async writeAt(
+    key: string,
+    snapshot: RoomSnapshot,
+    options: { overwrite?: boolean } = {},
+  ): Promise<SnapshotMeta> {
+    const overwrite = options.overwrite === true;
+    if (!overwrite) {
+      const existing = await this.load(key);
+      if (existing) return existing.meta;
+    }
+    return this.writeNew(key, snapshot, overwrite);
   }
 
-  private async writeNew(key: string, snapshot: RoomSnapshot): Promise<SnapshotMeta> {
+  private async writeNew(
+    key: string,
+    snapshot: RoomSnapshot,
+    overwrite: boolean,
+  ): Promise<SnapshotMeta> {
     const text = JSON.stringify(snapshot);
     const body = encoder.encode(text);
     if (body.byteLength > WHITEBOARD_CONFIG.MAX_SNAPSHOT_BYTES) {
@@ -84,11 +100,15 @@ export class SnapshotStore {
       [SNAPSHOT_METADATA.documentClock]: String(meta.documentClock),
     };
     try {
-      await this.objects.put(key, body, metadata, null);
+      await this.objects.put(key, body, metadata, overwrite ? undefined : null);
     } catch (error) {
-      // A lost reply to a put that landed: the object is the answer.
+      // A lost reply to a put that landed: the object is the answer. When
+      // overwriting an uncommitted restore point, only accept an object whose
+      // hash matches what we just wrote — never a stale earlier snapshot.
       const committed = await this.load(key);
-      if (committed) return committed.meta;
+      if (committed && (!overwrite || committed.meta.hash === meta.hash)) {
+        return committed.meta;
+      }
       throw error;
     }
     return meta;

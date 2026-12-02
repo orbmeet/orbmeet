@@ -7,6 +7,19 @@ export const Route = createFileRoute("/api/auth/callback/google")({
   server: {
     handlers: {
       GET: async ({ request }) => {
+        // Older service workers enabled navigation preload while leaving /api/*
+        // unhandled: Chromium fires a preload request with this header,
+        // discards its response (including Set-Cookie), and immediately sends
+        // the real navigation. Refusing to consume the single-use OAuth state
+        // on the preload lets the real navigation succeed even before the
+        // client activates the updated service worker.
+        if (request.headers.has("Service-Worker-Navigation-Preload")) {
+          return new Response(null, {
+            status: 204,
+            headers: { "Cache-Control": "no-store" },
+          });
+        }
+
         // Exchange the authorization code server-side to avoid
         // leaking it in browser history and Referer headers
         const url = new URL(request.url);

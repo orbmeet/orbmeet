@@ -3,7 +3,7 @@ import { ConnectionState, RoomEvent } from "livekit-client";
 import type { MeetingSurfaceState } from "@/modules/meetings/contract/live-state";
 import type { MeetingSurfaceAccess } from "@/modules/meetings/contract/types";
 import { MINT_TIMEOUT_MS, REMINT_WHILE_OFFLINE_MS } from "./whiteboard-credentials";
-import { WhiteboardSession, type WhiteboardSessionApi } from "./whiteboard-session";
+import { OPEN_TIMEOUT_MS, WhiteboardSession, type WhiteboardSessionApi } from "./whiteboard-session";
 
 const CONNECTION = "connection-1";
 const URL_BASE = "https://whiteboard.example";
@@ -491,6 +491,152 @@ describe("WhiteboardSession", () => {
     await expect(
       session.webSocketUri({ tokenRejected: true }, "wb_1"),
     ).rejects.toThrow("Whiteboard token document mismatch");
+    session.deactivate();
+  });
+
+  it("keeps the board mounted in the background across Talk and back, then unmounts when closed (C2)", async () => {
+    const server = fakeServer(surfaceState());
+    const session = await createSession({
+      api: server,
+      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+    });
+    session.setSurface(surfaceState());
+    session.canvasStatusChanged("ready");
+    expect(session.getSnapshot()).toMatchObject({
+      locallyVisible: true,
+      canMount: true,
+      view: "ready",
+      documentId: "wb_1",
+    });
+
+    // Switching to Talk hides the board locally without unmounting it or resetting canvas readiness.
+    session.showTalk();
+    expect(session.getSnapshot()).toMatchObject({
+      sharedSurfaceOpen: true,
+      locallyVisible: false,
+      canMount: true,
+      view: "idle",
+      documentId: "wb_1",
+    });
+
+    // Proactive refresh continues while mounted in the background.
+    await vi.advanceTimersByTimeAsync(59 * 60_000);
+    expect(server.mintAccess).toHaveBeenCalledTimes(1);
+
+    // Switching back to Board resumes immediately as "ready" with no loading spinner or remount.
+    await session.showBoard();
+    expect(session.getSnapshot()).toMatchObject({
+      locallyVisible: true,
+      canMount: true,
+      view: "ready",
+      documentId: "wb_1",
+    });
+
+    // Closing the shared surface unmounts the canvas cleanly.
+    await session.hideOrClose();
+    expect(session.getSnapshot()).toMatchObject({
+      sharedSurfaceOpen: false,
+      locallyVisible: false,
+      canMount: false,
+    });
+    session.deactivate();
+  });
+
+  it("times out a stalled openShared() on first open and reopen instead of spinning forever (C6)", async () => {
+    // 1) First open (surface.whiteboardId === null): stalled writeSurface(true) hits OPEN_TIMEOUT_MS.
+    const server1 = fakeServer(surfaceState({ open: false, whiteboardId: null, revision: 0, openRevision: 0 }));
+    server1.writeSurface.mockImplementationOnce(() => new Promise(() => {}));
+    const session1 = await createSession({ api: server1 });
+    void session1.openShared();
+    expect(session1.getSnapshot()).toMatchObject({ locallyVisible: true, view: "loading", canMount: false });
+
+    await vi.advanceTimersByTimeAsync(OPEN_TIMEOUT_MS);
+    expect(session1.getSnapshot()).toMatchObject({ locallyVisible: true, view: "fatal", canMount: false });
+
+    // Dismissing clears the failed open so the user can retry cleanly.
+    session1.dismiss();
+    expect(session1.getSnapshot()).toMatchObject({ locallyVisible: false, view: "idle" });
+    await session1.showBoard();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session1.getSnapshot()).toMatchObject({ sharedSurfaceOpen: true, accessReady: true, canMount: true });
+    session1.deactivate();
+
+    // 2) Reopen (surface.whiteboardId !== null, mintFailures === 0): stalled writeSurface(true) also times out.
+    const server2 = fakeServer(surfaceState({ open: false, whiteboardId: "wb_1", revision: 2, openRevision: 1 }));
+    server2.writeSurface.mockImplementationOnce(() => new Promise(() => {}));
+    const session2 = await createSession({ api: server2 });
+    session2.setSurface(server2.surface());
+    void session2.openShared();
+    expect(session2.getSnapshot()).toMatchObject({ locallyVisible: true, view: "loading" });
+
+    await vi.advanceTimersByTimeAsync(OPEN_TIMEOUT_MS);
+    expect(session2.getSnapshot()).toMatchObject({ locallyVisible: true, view: "fatal" });
+
+    // Late room metadata confirming open still recovers automatically.
+    const reopened = surfaceState({ open: true, whiteboardId: "wb_1", revision: 3, openRevision: 3 });
+    server2.setSurface(reopened);
+    session2.setSurface(reopened);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session2.getSnapshot()).toMatchObject({ sharedSurfaceOpen: true, accessReady: true, view: "loading" });
+    session2.deactivate();
+  });
+
+  it("resets canvas state on rapid A -> B -> A switches so a remounting or expired canvas A never claims ready (N3-9)", async () => {
+    const server = fakeServer(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
+    // Hold B's mint so it doesn't finish before switching back to A.
+    let resolveMint!: (value: Awaited<ReturnType<WhiteboardSessionApi["mintAccess"]>>) => void;
+    server.mintAccess.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveMint = resolve; }),
+    );
+    const session = await createSession({
+      api: server,
+      canModerate: false,
+      surface: joinSurface({ surfaceOpen: true, token: token("wb_A"), documentId: "wb_A" }),
+    });
+    session.setSurface(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
+    session.canvasStatusChanged("ready");
+    expect(session.getSnapshot()).toMatchObject({ view: "ready", documentId: "wb_A" });
+
+    // Rapid switch A -> B -> A while B's mint is still in flight.
+    session.setSurface(surfaceState({ whiteboardId: "wb_B", revision: 2 }));
+    expect(session.getSnapshot()).toMatchObject({ accessReady: false, canMount: false });
+
+    session.setSurface(surfaceState({ whiteboardId: "wb_A", revision: 3 }));
+    // Canvas A was unmounted on the switch to B, so it must start in "loading", never falsely "ready".
+    expect(session.getSnapshot()).toMatchObject({
+      accessReady: true,
+      canMount: true,
+      documentId: "wb_A",
+      view: "loading",
+    });
+
+    resolveMint({ token: token("wb_B"), whiteboardUrl: URL_BASE, documentId: "wb_B", documentTitle: "B" });
+    await vi.advanceTimersByTimeAsync(0);
+    session.deactivate();
+  });
+
+  it("does not reuse an expired token for A via stale canvasDocumentId after A -> B -> A (N3-9)", async () => {
+    const server = fakeServer(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
+    server.failMints = Number.POSITIVE_INFINITY;
+    const session = await createSession({
+      api: server,
+      canModerate: false,
+      surface: joinSurface({ surfaceOpen: true, token: token("wb_A"), documentId: "wb_A" }),
+    });
+    session.setSurface(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
+    session.canvasStatusChanged("ready");
+
+    // Let A's token expire while A is mounted (proactive refresh fails).
+    await vi.advanceTimersByTimeAsync(65 * 60_000);
+    expect(session.getSnapshot()).toMatchObject({ accessReady: true, view: "ready", documentId: "wb_A" });
+
+    // Switch to B (unmounts A and clears canvasDocumentId), then immediately back to A.
+    server.setSurface(surfaceState({ whiteboardId: "wb_A", revision: 3 }));
+    session.setSurface(surfaceState({ whiteboardId: "wb_B", revision: 2 }));
+    session.setSurface(surfaceState({ whiteboardId: "wb_A", revision: 3 }));
+
+    // Expired token must NOT satisfy accessReady after A unmounted.
+    expect(session.getSnapshot()).toMatchObject({ accessReady: false, canMount: false });
     session.deactivate();
   });
 });

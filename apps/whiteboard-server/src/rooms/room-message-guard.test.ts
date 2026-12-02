@@ -68,6 +68,10 @@ function createGuard(
   sessionMeta: SessionMeta | null = editorMeta(),
   canAcceptDocumentMutations = true,
   maxRoomAssemblyBytes?: number,
+  extra: {
+    getRecord?: (id: string) => unknown;
+    getPresence?: (sessionId: string) => unknown;
+  } = {},
 ) {
   let snapshot = initialSnapshot;
   const getSnapshot = vi.fn(() => snapshot);
@@ -79,6 +83,8 @@ function createGuard(
   const guard = new RoomMessageGuard({
     whiteboardRoomId: toWhiteboardRoomId("room"),
     getSnapshot,
+    ...(extra.getRecord ? { getRecord: extra.getRecord } : {}),
+    ...(extra.getPresence ? { getPresence: extra.getPresence } : {}),
     getSessionMeta: () => sessionMeta ?? undefined,
     canEditWhiteboardForMeta: () => canEditWhiteboard,
     canAcceptDocumentMutations: () => canAcceptDocumentMutations,
@@ -851,5 +857,102 @@ describe("RoomMessageGuard connect-request detection", () => {
     );
     expect(decision.accept).toBe(true);
     expect(decision.isConnectRequest).toBe(false);
+  });
+});
+
+describe("RoomMessageGuard sparse-array diff protection (n#1.1)", () => {
+  const drawRecord = {
+    id: "shape:draw-1",
+    typeName: "shape",
+    type: "draw",
+    props: { segments: [{ type: "free", points: "abc" }] },
+    meta: { arr: ["x"] },
+  };
+
+  it("discards an editor's out-of-bounds sparse-array patch on segments or meta without forwarding", () => {
+    const { guard, discardedPushes, closedSessions } = createGuard(
+      snapshotOfBytes(1024),
+      true,
+      editorMeta(),
+      true,
+      undefined,
+      { getRecord: (id) => (id === "shape:draw-1" ? drawRecord : undefined) },
+    );
+
+    const segmentsAttack = guard.evaluate(SESSION_ID, JSON.stringify({
+      type: "push",
+      clientClock: 11,
+      diff: {
+        "shape:draw-1": ["patch", {
+          props: ["patch", { segments: ["patch", { "2000000": ["put", { type: "free", points: "a" }] }] }],
+        }],
+      },
+    }));
+    expect(segmentsAttack.accept).toBe(false);
+    expect(segmentsAttack.forward).toBeNull();
+
+    const metaAttack = guard.evaluate(SESSION_ID, JSON.stringify({
+      type: "push",
+      clientClock: 12,
+      diff: {
+        "shape:draw-1": ["patch", {
+          meta: ["patch", { arr: ["patch", { "100000000": ["put", "boom"] }] }],
+        }],
+      },
+    }));
+    expect(metaAttack.accept).toBe(false);
+    expect(metaAttack.forward).toBeNull();
+    expect(closedSessions).toEqual([]);
+    expect(discardedPushes).toEqual([
+      { sessionId: SESSION_ID, clientClock: 11 },
+      { sessionId: SESSION_ID, clientClock: 12 },
+    ]);
+  });
+
+  it("blocks a revoked editor's sparse-array patch before it can reach TLSyncRoom", () => {
+    const { guard, discardedPushes } = createGuard(
+      snapshotOfBytes(1024),
+      false,
+      editorMeta(), // connectedReadonly: false (authority narrowing in flight)
+      true,
+      undefined,
+      { getRecord: (id) => (id === "shape:draw-1" ? drawRecord : undefined) },
+    );
+
+    const decision = guard.evaluate(SESSION_ID, JSON.stringify({
+      type: "push",
+      clientClock: 21,
+      diff: {
+        "shape:draw-1": ["patch", {
+          props: ["patch", { segments: ["patch", { "2000000": ["put", { type: "free", points: "a" }] }] }],
+        }],
+      },
+    }));
+
+    expect(decision.accept).toBe(false);
+    expect(decision.forward).toBeNull();
+    expect(discardedPushes).toEqual([{ sessionId: SESSION_ID, clientClock: 21 }]);
+  });
+
+  it("closes a session sending a sparse-array presence patch", () => {
+    const { guard, closedSessions, closeReasons } = createGuard(
+      snapshotOfBytes(1024),
+      false,
+      { ...editorMeta(), connectedReadonly: true },
+      true,
+      undefined,
+      { getPresence: () => ({ selectedShapeIds: [] }) },
+    );
+
+    const decision = guard.evaluate(SESSION_ID, JSON.stringify({
+      type: "push",
+      clientClock: 31,
+      presence: ["patch", { selectedShapeIds: ["patch", { "100000000": ["put", "shape:x"] }] }],
+    }));
+
+    expect(decision.accept).toBe(false);
+    expect(decision.forward).toBeNull();
+    expect(closedSessions).toEqual([SESSION_ID]);
+    expect(closeReasons).toEqual([TLSyncErrorCloseEventReason.INVALID_RECORD]);
   });
 });

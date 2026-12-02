@@ -115,11 +115,16 @@ export function useMeetingEntry({
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") session.pageShown();
     };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) session.pageRestoredFromBfcache();
+    };
     const handleOnline = () => session.networkRestored();
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pageshow", handlePageShow);
     window.addEventListener("online", handleOnline);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pageshow", handlePageShow);
       window.removeEventListener("online", handleOnline);
     };
   }, [session]);

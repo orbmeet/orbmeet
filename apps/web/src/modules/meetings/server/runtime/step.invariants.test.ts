@@ -36,6 +36,7 @@ const snapshot: MeetingSnapshot = {
 const USERS = ["host", "ada", "bob", "carol"] as const;
 const NETWORKS = ["net-1", "net-2", null] as const;
 const ROLES: SpaceRole[] = ["admin", "member", "visitor"];
+const ROLE_RANK: Record<SpaceRole, number> = { visitor: 0, member: 1, admin: 2 };
 
 /** mulberry32: a small seeded generator, so a failing run can be replayed by its seed. */
 function random(seed: number) {
@@ -241,10 +242,16 @@ function checkState(run: Run): void {
       throw new Error(`${admission.status} admission ${admission.id} is still a moderator`);
     }
     if (admission.userId && admission.status === "approved") {
-      // The newest read wins, whatever order reads arrive in.
+      // Strictly newer reads always win; same-ms ties break fail-closed so a
+      // stale pre-revocation/pre-demotion read at ms T can never outrank a
+      // stricter role at ms T.
       const truth = run.truth(admission.userId);
-      if ((admission.spaceRoleAt ?? 0) >= truth.since && admission.spaceRole !== truth.role) {
+      const roleAt = admission.spaceRoleAt ?? 0;
+      if (roleAt > truth.since && admission.spaceRole !== truth.role) {
         throw new Error(`${admission.userId} holds ${admission.spaceRole}; their Space says ${truth.role}`);
+      }
+      if (roleAt === truth.since && ROLE_RANK[admission.spaceRole] > ROLE_RANK[truth.role]) {
+        throw new Error(`${admission.userId} holds ${admission.spaceRole} on same-ms tie; their Space says ${truth.role}`);
       }
     }
   }

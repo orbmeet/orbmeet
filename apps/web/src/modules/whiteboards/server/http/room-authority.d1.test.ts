@@ -64,11 +64,11 @@ beforeEach(async () => {
   });
 });
 
-function soloClaim(userId: string): AuthorityClaim {
+function soloClaim(userId: string, connectionId = "solo"): AuthorityClaim {
   return {
     sub: userId,
     role: "participant",
-    connectionId: "solo",
+    connectionId,
     grantPrincipalKey: `user:${userId}`,
     capabilities: {
       canEditWhiteboard: true,
@@ -112,6 +112,24 @@ describe("handleRoomAuthority", () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ verdicts: ["denied", "active"] });
+  });
+
+  it("accepts per-tab solo_<uuid> connection ids and rejects malformed solo connection ids (n#1.3)", async () => {
+    const response = await handleRoomAuthority(
+      await authorityRequest({
+        whiteboardRoomId: toWhiteboardRoomId("whiteboard_1"),
+        claims: [
+          soloClaim("owner", "solo_11111111-1111-4111-8111-111111111111"),
+          soloClaim("owner", "solo_22222222-2222-4222-8222-222222222222"),
+          soloClaim("owner", "solo_"),
+          soloClaim("owner", "conn_not_solo"),
+        ],
+      }),
+      workerEnv,
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ verdicts: ["active", "active", "denied", "denied"] });
   });
 
   it("refreshes every claim of a room the board has moved on from, and judges the current one", async () => {

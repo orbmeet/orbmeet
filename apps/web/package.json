@@ -61,7 +61,6 @@
     "@types/react-dom": "catalog:",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "catalog:",
-    "cf": "catalog:",
     "esbuild": "0.28.2",
     "jsdom": "catalog:",
     "oxc-parser": "^0.158.0",

@@ -85,7 +85,9 @@ export type Command =
   | { kind: "lowerHand"; subject: Subject; attemptId: string }
   | { kind: "resolveHand"; subject: Subject; admissionId: string }
   | { kind: "requestScreenShare"; subject: Subject; attemptId: string }
-  | { kind: "decideScreenShare"; subject: Subject; admissionId: string; allow: boolean }
+  | { kind: "decideScreenShare"; subject: Subject; admissionId: string; allow: boolean; revision?: number }
+  /** Update the spoken caption language carried on this attempt's LiveKit attributes and re-minted tokens. */
+  | { kind: "setCaptionLanguage"; subject: Subject; attemptId: string; language: string }
   /** Let an attendee edit the meeting's boards, named as the board server names people. */
   | { kind: "grantBoardEdit"; subject: Subject; principal: WhiteboardGrantPrincipal }
   | { kind: "stopScreenShare"; subject: Subject; attemptId: string }
@@ -116,7 +118,17 @@ export type Command =
   | { kind: "setSurface"; subject: Subject; open: boolean; fallback: SurfaceFocus | null }
   /** Present a whiteboard the Worker attached to the meeting, opening the surface. */
   | { kind: "present"; subject: Subject; focus: SurfaceFocus }
-  | { kind: "end"; subject: Subject; reason: EndReason }
+  | {
+      kind: "end";
+      subject: Subject;
+      reason: EndReason;
+      /**
+       * End only when nobody is in or on the way to the room, nobody is
+       * waiting for approval, and no egress is active or starting. Used to
+       * reclaim an empty meeting when its host starts another.
+       */
+      onlyIfEmpty?: boolean;
+    }
   /**
    * A user's Space authority as the coordinator read it at `readAt`, on its
    * own clock. Not applied over a role an admission took from a later read.

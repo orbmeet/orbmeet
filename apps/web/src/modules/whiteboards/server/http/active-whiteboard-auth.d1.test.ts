@@ -84,4 +84,43 @@ describe("verifyActiveWhiteboardBearer solo access", () => {
       },
     });
   });
+
+  it("authorizes per-tab solo_<uuid> tokens and keeps distinct connectionIds (n#1.3)", async () => {
+    const connectionId = "solo_11111111-1111-4111-8111-111111111111";
+    const token = await createWhiteboardJWT(TEST_JWT_KEYRING, {
+      sub: "owner",
+      name: "Owner",
+      role: "participant",
+      capabilities: {
+        canEditWhiteboard: true,
+        canControlSurface: false,
+        canManageWhiteboard: false,
+      },
+      sid: toWhiteboardRoomId("whiteboard_1"),
+      connectionId,
+      grantPrincipal: { type: "user", id: "owner" },
+      service: "solo",
+      documentId: "whiteboard_1",
+    });
+
+    const result = await verifyActiveWhiteboardBearer(
+      new Request("https://app.example/api", {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      { ...TEST_WHITEBOARD_ENV } as Env,
+      db,
+    );
+
+    expect(result).not.toBeInstanceOf(Response);
+    expect(result).toMatchObject({
+      meetingId: null,
+      syncRoomId: "whiteboard_1",
+      access: {
+        connectionId,
+        userId: "owner",
+        participantIdentity: "owner",
+        canEditWhiteboard: true,
+      },
+    });
+  });
 });

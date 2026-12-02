@@ -73,6 +73,34 @@ export function decide(
   }
 }
 
+const SPACE_ROLE_RANK: Record<Admission["spaceRole"], number> = {
+  visitor: 0,
+  member: 1,
+  admin: 2,
+};
+
+/**
+ * Whether an incoming read at `incomingAt` with `incomingRole` is superseded
+ * by an existing observation at `existingAt` with `existingRole`.
+ *
+ * Strictly older reads always lose. On a same-millisecond tie (e.g. Cloudflare
+ * Workers freezing `Date.now()` between I/O), ties break fail-closed so the
+ * stricter (lower-privilege) role wins and a stale pre-revocation or
+ * pre-demotion read at ms `T` can never overwrite a revocation/demotion at `T`.
+ */
+function isSupersededAuthority(
+  existingRole: Admission["spaceRole"],
+  existingAt: number,
+  incomingRole: Admission["spaceRole"],
+  incomingAt: number,
+): boolean {
+  if (existingAt > incomingAt) return true;
+  if (existingAt === incomingAt) {
+    return SPACE_ROLE_RANK[incomingRole] > SPACE_ROLE_RANK[existingRole];
+  }
+  return false;
+}
+
 /**
  * Apply a user's Space authority as read no earlier than `readAt`. A read
  * requested before a newer read already applied for the user (a periodic check
@@ -91,7 +119,12 @@ export function applyAuthority(
   if (!rememberAuthority(state, userId, spaceRole, readAt)) return;
   const revoked = state.meta.spaceKind === "shared" && spaceRole === "visitor";
   for (const admission of Object.values(state.admissions)) {
-    if (admission.userId !== userId || admission.spaceRoleAt > readAt) continue;
+    if (
+      admission.userId !== userId ||
+      isSupersededAuthority(admission.spaceRole, admission.spaceRoleAt, spaceRole, readAt)
+    ) {
+      continue;
+    }
     if (revoked) {
       if (admission.status === "approved" || admission.status === "pending") {
         decide(state, admission, "revoked", null, reason, now);
@@ -113,7 +146,8 @@ export function applyAuthority(
 /**
  * Record the newest authority read applied for `userId`, kept whether or not
  * they have an admission yet (see `MeetingState.authorityReads`). Returns
- * `false` when a strictly newer read has already been applied for `userId`.
+ * `false` when a newer (or same-millisecond stricter) read has already been
+ * applied for `userId`.
  */
 function rememberAuthority(
   state: MeetingState,
@@ -122,7 +156,7 @@ function rememberAuthority(
   readAt: number,
 ): boolean {
   const known = state.authorityReads[userId];
-  if (known && known.readAt > readAt) return false;
+  if (known && isSupersededAuthority(known.spaceRole, known.readAt, spaceRole, readAt)) return false;
   if (known && known.readAt === readAt && known.spaceRole === spaceRole) return true;
   state.authorityReads[userId] = { spaceRole, readAt };
   const entries = Object.entries(state.authorityReads);
@@ -141,7 +175,7 @@ function rememberAuthority(
 
 /**
  * The Space role to act on for `userId`: `read`, unless this meeting has
- * already applied a newer read for them.
+ * already applied a newer (or same-millisecond stricter) read for them.
  */
 export function newestAuthority(
   state: MeetingState,
@@ -149,18 +183,22 @@ export function newestAuthority(
   read: { spaceRole: Admission["spaceRole"]; readAt: number },
 ): { spaceRole: Admission["spaceRole"]; readAt: number } {
   const known = state.authorityReads[userId];
-  return known && known.readAt > read.readAt ? known : read;
+  if (known && isSupersededAuthority(known.spaceRole, known.readAt, read.spaceRole, read.readAt)) {
+    return known;
+  }
+  return read;
 }
 
 export function revokeUser(state: MeetingState, userId: string, reason: string, now: number): void {
-  rememberAuthority(state, userId, "visitor", now);
+  const effectiveAt = Math.max(now, state.authorityReads[userId]?.readAt ?? now);
+  rememberAuthority(state, userId, "visitor", effectiveAt);
   for (const admission of Object.values(state.admissions)) {
     if (admission.userId !== userId) continue;
     if (admission.status === "approved" || admission.status === "pending") {
       decide(state, admission, "revoked", null, reason, now);
     }
     admission.spaceRole = "visitor";
-    if (admission.spaceRoleAt < now) admission.spaceRoleAt = now;
+    if (admission.spaceRoleAt < effectiveAt) admission.spaceRoleAt = effectiveAt;
   }
 }
 

@@ -11,8 +11,8 @@ import type {
  */
 
 import type { Database } from "@orbmeet/db";
-import { meetingConnections, meetingLinks, meetingSummaries, meetings } from "@orbmeet/db/schema";
-import { and, count, desc, eq, exists, inArray, sql } from "drizzle-orm";
+import { meetingConnections, meetingLinks, meetingSummaries, meetings, spaces } from "@orbmeet/db/schema";
+import { and, count, desc, eq, exists, inArray, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { selectDashboardMeetingLinks, type DashboardUser } from "../history/dashboard-queries";
@@ -29,13 +29,13 @@ interface OpenMeetingRow {
   startedAt: Date | null;
 }
 
-/** Open meetings on the user's current personal links / spaces, plus any they are connected to. */
+/** Open meetings on the user's personal space, shared spaces, plus any they are connected to. */
 async function selectOpenMeetings(
   db: Database,
   userId: string,
   linkIds: string[],
   spaceIds: string[],
-): Promise<Map<string, OpenMeetingRow>> {
+): Promise<{ byMeetingId: Map<string, OpenMeetingRow>; personalMeetingIds: Set<string> }> {
   // Built inside the function, not at module scope. This reads Drizzle schema
   // exports (meetings.id, meetingLinks.code, …), which the browser build stubs.
   // A module-scope literal would read them at client module-eval time and trip
@@ -50,6 +50,7 @@ async function selectOpenMeetings(
   };
 
   const byMeetingId = new Map<string, OpenMeetingRow>();
+  const personalMeetingIds = new Set<string>();
 
   const collect = (rows: OpenMeetingRow[]) => {
     for (const row of rows) byMeetingId.set(row.meetingId, row);
@@ -61,7 +62,25 @@ async function selectOpenMeetings(
         .select(openMeetingSelection)
         .from(meetings)
         .innerJoin(meetingLinks, eq(meetings.meetingLinkId, meetingLinks.id))
-        .where(and(eq(meetings.status, "open"), inArray(column, chunk))));
+        .where(and(eq(meetings.status, "open"), isNull(meetings.closingAt), inArray(column, chunk))));
+
+  // Every open meeting in the user's personal Space — reusable or one-time —
+  // counts against their plan's concurrency limit and can be rejoined or ended
+  // by them, even after their own connection has left.
+  const personalOpen = db
+    .select(openMeetingSelection)
+    .from(meetings)
+    .innerJoin(meetingLinks, eq(meetings.meetingLinkId, meetingLinks.id))
+    .innerJoin(spaces, eq(meetings.spaceId, spaces.id))
+    .where(
+      and(
+        eq(meetings.status, "open"),
+        isNull(meetings.closingAt),
+        eq(spaces.kind, "personal"),
+        eq(spaces.ownerUserId, userId),
+        isNull(spaces.archivedAt),
+      ),
+    );
 
   const connected = db
     .select(openMeetingSelection)
@@ -70,6 +89,7 @@ async function selectOpenMeetings(
     .where(
       and(
         eq(meetings.status, "open"),
+        isNull(meetings.closingAt),
         exists(
           db
             .select({ id: meetingConnections.id })
@@ -89,15 +109,18 @@ async function selectOpenMeetings(
     );
 
   // Each await is a round trip to D1, so these leave together.
-  for (const rows of await Promise.all([
+  const [personalRows, connectedRows, ...scopedRows] = await Promise.all([
+    personalOpen,
+    connected,
     ...openOn(meetings.meetingLinkId, linkIds),
     ...openOn(meetings.spaceId, spaceIds),
-    connected,
-  ])) {
-    collect(rows);
-  }
+  ]);
+  for (const row of personalRows) personalMeetingIds.add(row.meetingId);
+  collect(personalRows);
+  collect(connectedRows);
+  for (const rows of scopedRows) collect(rows);
 
-  return byMeetingId;
+  return { byMeetingId, personalMeetingIds };
 }
 
 async function selectConnectedCounts(
@@ -211,7 +234,7 @@ export async function selectMyThreads(db: Database, user: DashboardUser) {
   const linkIds = links.map((link) => link.id);
   const spaceIds = spacesForUser.map((space) => space.id);
 
-  const [openByMeetingId, latestByLinkId, latestBySpaceId] = await Promise.all([
+  const [{ byMeetingId: openByMeetingId, personalMeetingIds }, latestByLinkId, latestBySpaceId] = await Promise.all([
     selectOpenMeetings(db, user.id, linkIds, spaceIds),
     selectLatestMeetings(db, "meetingLinkId", linkIds),
     selectLatestMeetings(db, "spaceId", spaceIds),
@@ -234,20 +257,21 @@ export async function selectMyThreads(db: Database, user: DashboardUser) {
     }
   }
 
-  const toOpenMeeting = (row: OpenMeetingRow): ThreadOpenMeeting => ({
+  const toOpenMeeting = (row: OpenMeetingRow, canEnd: boolean): ThreadOpenMeeting => ({
     meetingId: row.meetingId,
     code: row.code,
     title: row.title,
     startedAt: row.startedAt?.toISOString() ?? null,
     participantCount: connectedCounts.get(row.meetingId) ?? 0,
+    canEnd,
   });
-  const toOptionalOpenMeeting = (row: OpenMeetingRow | undefined) =>
-    row ? toOpenMeeting(row) : null;
+  const toOptionalOpenMeeting = (row: OpenMeetingRow | undefined, canEnd: boolean) =>
+    row ? toOpenMeeting(row, canEnd) : null;
 
   const threads: Thread[] = [];
 
   for (const link of links) {
-    const openMeeting = toOptionalOpenMeeting(openByLinkId.get(link.id));
+    const openMeeting = toOptionalOpenMeeting(openByLinkId.get(link.id), true);
     const latestMeeting = toLatestMeeting(latestByLinkId.get(link.id));
     threads.push({
       kind: "personal",
@@ -264,7 +288,7 @@ export async function selectMyThreads(db: Database, user: DashboardUser) {
   }
 
   for (const space of spacesForUser) {
-    const openMeeting = toOptionalOpenMeeting(openBySpaceId.get(space.id));
+    const openMeeting = toOptionalOpenMeeting(openBySpaceId.get(space.id), space.capabilities.canManage);
     const latestMeeting = toLatestMeeting(latestBySpaceId.get(space.id));
     threads.push({
       kind: "space",
@@ -279,7 +303,7 @@ export async function selectMyThreads(db: Database, user: DashboardUser) {
   }
 
   for (const row of adHocOpen) {
-    const openMeeting = toOpenMeeting(row);
+    const openMeeting = toOpenMeeting(row, personalMeetingIds.has(row.meetingId));
     threads.push({
       kind: "meeting",
       id: row.meetingId,

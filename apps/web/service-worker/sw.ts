@@ -4,7 +4,7 @@
 import { CacheableResponsePlugin } from "workbox-cacheable-response";
 import { clientsClaim } from "workbox-core";
 import { ExpirationPlugin } from "workbox-expiration";
-import { enable as enableNavigationPreload } from "workbox-navigation-preload";
+import { disable as disableNavigationPreload } from "workbox-navigation-preload";
 import { cleanupOutdatedCaches, matchPrecache, precacheAndRoute } from "workbox-precaching";
 import { registerRoute, setCatchHandler } from "workbox-routing";
 import { CacheFirst, NetworkFirst } from "workbox-strategies";
@@ -29,7 +29,13 @@ declare const DOCUMENTS_CACHE: string;
 // (fonts, icons, images, sounds, manifest), each revisioned by its content.
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
-enableNavigationPreload();
+// Navigation preload must stay disabled: server routes (/api/*) are left
+// unhandled by this worker, and with preload enabled Chromium sends a parallel
+// preload request, discards its response (and Set-Cookie headers), and issues
+// a second navigation — consuming single-use OAuth callbacks on the discarded
+// first request. Calling disable() turns it off for registrations that enabled
+// it in an earlier build.
+disableNavigationPreload();
 clientsClaim();
 
 // The documents earlier builds kept load chunks this build's precache has just

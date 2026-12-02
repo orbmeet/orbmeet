@@ -248,8 +248,10 @@ export function useBackgroundEffect(
     releaseProcessor(getCameraTrackRef.current());
   }, [releaseProcessor, getCameraTrackRef]);
 
-  /** The latest `applyEffect`, for a processor's context-loss handler to call. */
-  const applyEffectRef = useRef<((mode: BackgroundMode, imagePath: string | null) => Promise<void>) | null>(null);
+  /** The latest context-loss recovery handler, for a processor's canvas listener to call. */
+  const recoverFromContextLossRef = useRef<
+    ((cameraTrack: LocalVideoTrack, deadProcessor: BackgroundProcessorWrapper) => Promise<void>) | null
+  >(null);
 
   /** The camera track's tail of processor changes; each waits for the one before. */
   const trackWorkRef = useRef<Promise<void>>(Promise.resolve());
@@ -311,16 +313,58 @@ export function useBackgroundEffect(
       }
       processorRef.current = processor;
       stopWatchingContextRef.current = onContextLost(cameraTrack, processor, () => {
-        if (processorRef.current !== processor) return;
-        logInfo("[BackgroundEffect] GPU context lost, rebuilding the effect");
-        // The new processor takes the dead one's place on the track;
-        // LiveKit stops the old one as it does.
-        dropProcessor();
-        void applyEffectRef.current?.(modeRef.current, imagePathRef.current);
+        void recoverFromContextLossRef.current?.(cameraTrack, processor);
       });
     },
     [dropProcessor],
   );
+
+  const recoverFromContextLoss = useCallback(
+    async (cameraTrack: LocalVideoTrack, deadProcessor: BackgroundProcessorWrapper): Promise<void> => {
+      if (processorRef.current !== deadProcessor) return;
+      logInfo("[BackgroundEffect] GPU context lost, detaching dead processor");
+      dropProcessor();
+      const callId = ++applyIdRef.current;
+      const superseded = () => callId !== applyIdRef.current || unmountedRef.current;
+      const desiredMode = modeRef.current;
+      const desiredImagePath = imagePathRef.current;
+
+      const work = trackWorkRef.current.then(async () => {
+        // Detach the dead processor first so the camera immediately falls back
+        // to raw frames instead of broadcasting black frames, even if the camera
+        // is muted or the GPU is not ready to create a replacement yet.
+        if (cameraTrack.getProcessor() === deadProcessor) {
+          await cameraTrack.stopProcessor().catch(() => undefined);
+        } else {
+          await destroyBackgroundProcessor(deadProcessor);
+        }
+        if (superseded() || desiredMode === "none") return;
+        if (!isCapturing(cameraTrack)) {
+          logInfo("[BackgroundEffect] Camera muted during GPU context loss, deferring rebuild until unmute");
+          return;
+        }
+        await applyToTrack(cameraTrack, desiredMode, desiredImagePath);
+      });
+      trackWorkRef.current = work.catch(() => undefined);
+      setIsProcessing(true);
+      try {
+        await work;
+      } catch (err) {
+        if (superseded()) return;
+        logError("[BackgroundEffect] Failed to rebuild effect after GPU context loss:", err);
+        setLastError(describeProcessorError(err));
+        // The dead processor is already detached so raw video is live; reflect
+        // that fallback honestly instead of claiming the effect is still active.
+        setMode("none");
+      } finally {
+        if (!superseded()) setIsProcessing(false);
+      }
+    },
+    [applyToTrack, dropProcessor, setMode],
+  );
+  useLayoutEffect(() => {
+    recoverFromContextLossRef.current = recoverFromContextLoss;
+  }, [recoverFromContextLoss]);
   // Core apply function — stable across mode/imagePath changes thanks to refs.
   const applyEffect = useCallback(
     async function applyEffect(newMode: BackgroundMode, newImagePath: string | null): Promise<void> {
@@ -399,9 +443,6 @@ export function useBackgroundEffect(
     },
     [room, getCameraTrack, setMode, setImagePath, recordPreference, applyToTrack],
   );
-  useLayoutEffect(() => {
-    applyEffectRef.current = applyEffect;
-  }, [applyEffect]);
 
   // When camera is toggled on, re-apply the saved background effect.
   // Reads mode/imagePath from refs so the handler stays fresh without

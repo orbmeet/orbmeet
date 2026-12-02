@@ -22,6 +22,8 @@ export interface RoomEditRequestHost {
   canEditWhiteboardForMeta(meta: SessionMeta): boolean;
   canManageWhiteboard(userId: string): boolean;
   sendCustomMessage(tldrawSessionId: string, data: RoomMessage): void;
+  /** Record an approved edit grant so the immediate state broadcast does not flicker read-only. */
+  noteEditApproved?(principalKey: string): void;
   broadcastState(): void;
   /** Re-read authority now: a grant made the requester's claims stale. */
   refreshAuthority(): void;
@@ -106,6 +108,7 @@ export class RoomEditRequests {
     }
 
     this.pending.delete(principalKey);
+    this.host.noteEditApproved?.(principalKey);
     this.notify(principalKey, { type: WHITEBOARD_EVENTS.ACCESS_GRANTED });
     this.host.broadcastState();
     // The grant is in D1 now; the requester's claims are stale, so the fresh
