@@ -79,8 +79,19 @@ export const STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS = 45 * 60_000;
 export const standaloneWhiteboardAccessQueryOptions = (whiteboardId: string) =>
   queryOptions({
     queryKey: queryKeys.whiteboards.standaloneAccess(whiteboardId),
-    queryFn: ({ signal }) =>
-      getStandaloneWhiteboardAccess({ data: { whiteboardId }, signal }),
+    queryFn: ({ client, queryKey, signal }) => {
+      // Preserve the tab's existing `solo_<uuid>` connectionId on proactive
+      // 45-minute refreshes so HTTP side-channels (like Assistant tool calls)
+      // stay bound to the live WebSocket session.
+      const existingConnectionId = client.getQueryData<{ connectionId?: string }>(queryKey)?.connectionId;
+      return getStandaloneWhiteboardAccess({
+        data: {
+          whiteboardId,
+          ...(existingConnectionId ? { connectionId: existingConnectionId } : {}),
+        },
+        signal,
+      });
+    },
     staleTime: 30 * 60_000,
     refetchInterval: STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS,
     refetchIntervalInBackground: false,

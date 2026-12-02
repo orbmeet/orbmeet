@@ -28,6 +28,9 @@ class FakeCameraTrack extends EventEmitter {
   isMuted = false;
   mediaStreamTrack = { readyState: "live" };
   processor: FakeProcessor | undefined;
+  mute = vi.fn(async () => {
+    this.isMuted = true;
+  });
   setProcessor = vi.fn(async (processor: FakeProcessor) => {
     await this.processor?.destroy();
     this.processor = processor;
@@ -42,6 +45,9 @@ class FakeCameraTrack extends EventEmitter {
 function fakeRoom(track: FakeCameraTrack): Room {
   const room = new EventEmitter() as EventEmitter & { localParticipant: unknown };
   room.localParticipant = {
+    setCameraEnabled: vi.fn(async (enabled: boolean) => {
+      track.isMuted = !enabled;
+    }),
     getTrackPublication: (source: Track.Source) =>
       source === Track.Source.Camera ? { source, track } : undefined,
   };
@@ -167,10 +173,20 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
     expect(processor.destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("detaches the dead processor immediately on GPU context loss even if rebuilding fails (N3-2)", async () => {
+  it("pauses the camera before detaching the dead processor on GPU context loss if rebuilding fails", async () => {
     const track = new FakeCameraTrack();
     let effect: ReturnType<typeof useBackgroundEffect> | null = null;
     const room = fakeRoom(track);
+    const events: string[] = [];
+    (room.localParticipant.setCameraEnabled as unknown as ReturnType<typeof vi.fn<(enabled: boolean) => Promise<void>>>).mockImplementation(async (enabled: boolean) => {
+      events.push(`camera:${enabled}`);
+      track.isMuted = !enabled;
+    });
+    const originalStop = track.stopProcessor;
+    track.stopProcessor = vi.fn(async () => {
+      events.push("stopProcessor");
+      await originalStop();
+    });
     function Probe() {
       effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
       return null;
@@ -184,13 +200,14 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
     expect(track.processor).toBe(first);
 
     // GPU is not ready yet so creating/attaching the replacement fails:
-    // the dead processor MUST already be stopped via stopProcessor() so raw video streams cleanly.
+    // the camera MUST be muted before stopProcessor() so raw video never leaks.
     track.setProcessor.mockRejectedValueOnce(new Error("WebGL context still lost"));
     await act(async () => {
       loseContext(first);
     });
 
-    expect(track.stopProcessor).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["camera:false", "stopProcessor"]);
+    expect(track.isMuted).toBe(true);
     expect(track.processor).toBeUndefined();
     expect(first.destroy).toHaveBeenCalledTimes(1);
     expect(effect!.mode).toBe("none");

@@ -9,6 +9,7 @@ export interface PendingScreenShareRequest {
   userId: string;
   userName: string;
   requestedAt: number;
+  revision: number;
 }
 
 /**
@@ -58,24 +59,25 @@ export function useLiveKitScreenShare({
       userId: participant.identity,
       userName: participant.name?.trim() || "Participant",
       requestedAt: firstSeen.get(participant.identity) ?? 0,
+      revision: parseScreenShareAsk(participant.attributes[PARTICIPANT_ATTRIBUTE.screenShare])?.revision ?? 0,
     })),
     [firstSeen, requesters],
   );
 
-  const decide = React.useCallback(async (identity: string, allow: boolean) => {
+  const decide = React.useCallback(async (identity: string, allow: boolean, expectedRevision?: number) => {
     const participant = room?.remoteParticipants.get(identity);
     const admissionId = participant?.attributes[PARTICIPANT_ATTRIBUTE.participant];
     if (!admissionId) throw new Error("This participant is no longer in the meeting.");
     const ask = parseScreenShareAsk(participant?.attributes[PARTICIPANT_ATTRIBUTE.screenShare]);
     await decideScreenShare({
-      data: { meetingId, connectionId, admissionId, allow, revision: ask?.revision },
+      data: { meetingId, connectionId, admissionId, allow, revision: expectedRevision ?? ask?.revision },
     });
   }, [connectionId, meetingId, room]);
 
   return {
     pendingRequests,
     ownAsk,
-    approveRequest: React.useCallback((identity: string) => decide(identity, true), [decide]),
-    denyRequest: React.useCallback((identity: string) => decide(identity, false), [decide]),
+    approveRequest: React.useCallback((identity: string, revision?: number) => decide(identity, true, revision), [decide]),
+    denyRequest: React.useCallback((identity: string, revision?: number) => decide(identity, false, revision), [decide]),
   };
 }

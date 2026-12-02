@@ -330,20 +330,45 @@ export function useBackgroundEffect(
       const desiredImagePath = imagePathRef.current;
 
       const work = trackWorkRef.current.then(async () => {
-        // Detach the dead processor first so the camera immediately falls back
-        // to raw frames instead of broadcasting black frames, even if the camera
-        // is muted or the GPU is not ready to create a replacement yet.
-        if (cameraTrack.getProcessor() === deadProcessor) {
-          await cameraTrack.stopProcessor().catch(() => undefined);
-        } else {
-          await destroyBackgroundProcessor(deadProcessor);
+        // Privacy first: never detach a dead processor onto a live unmuted camera
+        // track, because LiveKit immediately falls back to publishing raw video.
+        if (superseded() || desiredMode === "none") {
+          if (isCapturing(cameraTrack)) {
+            await room?.localParticipant.setCameraEnabled?.(false).catch(() => undefined);
+            if (!cameraTrack.isMuted) await cameraTrack.mute?.().catch(() => undefined);
+          }
+          if (cameraTrack.getProcessor() === deadProcessor) {
+            await cameraTrack.stopProcessor().catch(() => undefined);
+          } else {
+            await destroyBackgroundProcessor(deadProcessor);
+          }
+          return;
         }
-        if (superseded() || desiredMode === "none") return;
         if (!isCapturing(cameraTrack)) {
+          if (cameraTrack.getProcessor() === deadProcessor) {
+            await cameraTrack.stopProcessor().catch(() => undefined);
+          } else {
+            await destroyBackgroundProcessor(deadProcessor);
+          }
           logInfo("[BackgroundEffect] Camera muted during GPU context loss, deferring rebuild until unmute");
           return;
         }
-        await applyToTrack(cameraTrack, desiredMode, desiredImagePath);
+        try {
+          // LiveKit's `setProcessor` replaces the dead processor directly without
+          // falling back to raw camera frames in between.
+          await applyToTrack(cameraTrack, desiredMode, desiredImagePath);
+        } catch (rebuildError) {
+          // Replacement failed: pause the camera BEFORE detaching the dead
+          // processor so the user's unfiltered background is never broadcast.
+          await room?.localParticipant.setCameraEnabled?.(false).catch(() => undefined);
+          if (!cameraTrack.isMuted) await cameraTrack.mute?.().catch(() => undefined);
+          if (cameraTrack.getProcessor() === deadProcessor) {
+            await cameraTrack.stopProcessor().catch(() => undefined);
+          } else {
+            await destroyBackgroundProcessor(deadProcessor);
+          }
+          throw rebuildError;
+        }
       });
       trackWorkRef.current = work.catch(() => undefined);
       setIsProcessing(true);
@@ -353,14 +378,12 @@ export function useBackgroundEffect(
         if (superseded()) return;
         logError("[BackgroundEffect] Failed to rebuild effect after GPU context loss:", err);
         setLastError(describeProcessorError(err));
-        // The dead processor is already detached so raw video is live; reflect
-        // that fallback honestly instead of claiming the effect is still active.
         setMode("none");
       } finally {
         if (!superseded()) setIsProcessing(false);
       }
     },
-    [applyToTrack, dropProcessor, setMode],
+    [applyToTrack, dropProcessor, room, setMode],
   );
   useLayoutEffect(() => {
     recoverFromContextLossRef.current = recoverFromContextLoss;

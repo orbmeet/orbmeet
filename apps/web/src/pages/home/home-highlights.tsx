@@ -215,7 +215,7 @@ function EndOpenMeetingButton({
       <button
         type="button"
         disabled={pending}
-        onClick={() => (peopleCount > 0 ? setConfirming(true) : end())}
+        onClick={() => setConfirming(true)}
         {...stylex.props(styles.secondary, motion.tint, focus.ring)}
       >
         {pending && !confirming ? "Ending…" : "End it"}

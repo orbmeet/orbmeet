@@ -31,6 +31,7 @@ export type HostPermissionRequest =
       id: string;
       userId: string;
       userName: string;
+      revision?: number;
       decisionPending?: boolean;
     }
   | {

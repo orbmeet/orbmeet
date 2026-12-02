@@ -476,6 +476,7 @@ export function MeetingStageLayout({
                   {surfaceMounted && (
                     <div
                       ref={surfaceContainerRef}
+                      data-surface-stage=""
                       aria-hidden={surfaceHidden || undefined}
                       inert={surfaceHidden || undefined}
                       {...stylex.props(layout.fill, surfaceHidden && styles.hiddenLayer)}

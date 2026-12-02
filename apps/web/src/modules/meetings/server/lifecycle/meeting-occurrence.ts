@@ -471,7 +471,7 @@ export async function findClaimableSchedule(
 ): Promise<ScheduleForOccurrence | null> {
   const earlyBoundary = new Date(now.getTime() + SCHEDULED_MEETING_EARLY_JOIN_MS);
   const lateBoundary = new Date(now.getTime() - SCHEDULED_MEETING_LATE_JOIN_MS);
-  const schedule = await db.query.meetingSchedules.findFirst({
+  const candidates = await db.query.meetingSchedules.findMany({
     where: {
       RAW: (row) =>
         and(
@@ -489,10 +489,18 @@ export async function findClaimableSchedule(
       startsAt: true,
       endsAt: true,
     },
-    // The same reusable personal or Space link can have yesterday's missed
-    // occurrence and today's imminent occurrence inside the late/early windows.
-    // The newest eligible start is the occurrence the entrant is actually joining.
     orderBy: (row) => [desc(row.startsAt)],
+    limit: 20,
   });
-  return schedule ?? null;
+  if (candidates.length === 0) return null;
+  const nowMs = now.getTime();
+  // Priority: (1) currently in progress (`startsAt <= now <= endsAt`), latest start first;
+  // (2) upcoming inside the early-join window (`startsAt > now`), earliest start first;
+  // (3) recently ended inside the late-join window (`endsAt < now`), latest start first.
+  const active = candidates.find((s) => s.startsAt.getTime() <= nowMs && s.endsAt.getTime() >= nowMs);
+  if (active) return active;
+  const upcoming = candidates
+    .filter((s) => s.startsAt.getTime() > nowMs)
+    .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime())[0];
+  return upcoming ?? candidates[0] ?? null;
 }

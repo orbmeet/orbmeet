@@ -93,9 +93,26 @@ export function WhiteboardModal({
   sx,
 }: WhiteboardModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<HTMLSpanElement>(null);
   const dismissFromEffect = useEffectEvent(onDismiss);
   const titleId = useId();
   const descriptionId = useId();
+
+  // Dismiss when the surrounding meeting stage hides the whiteboard (e.g. an
+  // incoming screen share) so portaled dialogs never float over the share.
+  useEffect(() => {
+    const stage = anchorRef.current?.closest<HTMLElement>("[data-surface-stage]");
+    if (!stage) return;
+    if (stage.inert || stage.hasAttribute("inert")) {
+      dismissFromEffect();
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      if (stage.inert || stage.hasAttribute("inert")) dismissFromEffect();
+    });
+    observer.observe(stage, { attributes: true, attributeFilter: ["inert"] });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement
@@ -188,5 +205,10 @@ export function WhiteboardModal({
     </div>
   );
 
-  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
+  return (
+    <>
+      <span ref={anchorRef} hidden />
+      {typeof document !== "undefined" ? createPortal(modal, document.body) : modal}
+    </>
+  );
 }

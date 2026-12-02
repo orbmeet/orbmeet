@@ -303,6 +303,7 @@ export function useMeetingScreenShare({
         id: `screen-${request.identity}`,
         userId: request.identity,
         userName: request.userName,
+        revision: request.revision,
         decisionPending: pendingDecisionIdentities.has(request.identity),
       })),
     [pendingDecisionIdentities, screenShareRequests],
@@ -314,11 +315,11 @@ export function useMeetingScreenShare({
   );
 
   const handleApproveScreenShare = React.useCallback(
-    async (targetUserIdentity: string) => {
+    async (targetUserIdentity: string, revision?: number) => {
       if (pendingDecisionIdentitiesRef.current.has(targetUserIdentity)) return;
       setDecisionPending(targetUserIdentity, true);
       try {
-        await approveScreenShareRequest(targetUserIdentity);
+        await approveScreenShareRequest(targetUserIdentity, revision);
       } catch (err) {
         logError("[Meeting] Failed to grant screen share:", err);
         addToast({
@@ -334,11 +335,11 @@ export function useMeetingScreenShare({
   );
 
   const handleDenyScreenShare = React.useCallback(
-    async (targetUserIdentity: string) => {
+    async (targetUserIdentity: string, revision?: number) => {
       if (pendingDecisionIdentitiesRef.current.has(targetUserIdentity)) return;
       setDecisionPending(targetUserIdentity, true);
       try {
-        await denyScreenShareRequest(targetUserIdentity);
+        await denyScreenShareRequest(targetUserIdentity, revision);
       } catch (err) {
         logError("[Meeting] Failed to revoke screen share:", err);
         addToast({

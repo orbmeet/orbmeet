@@ -978,11 +978,11 @@ export function LiveMeetingLayout({
           <div {...stylex.props(styles.requestDock)}>
             <HostPermissionDock
               requests={hostPermissionRequests}
-              onApproveScreenShare={(userId) => {
-                void meeting.screenShare.handleApproveScreenShare(userId);
+              onApproveScreenShare={(userId, revision) => {
+                void meeting.screenShare.handleApproveScreenShare(userId, revision);
               }}
-              onDenyScreenShare={(userId) => {
-                void meeting.screenShare.handleDenyScreenShare(userId);
+              onDenyScreenShare={(userId, revision) => {
+                void meeting.screenShare.handleDenyScreenShare(userId, revision);
               }}
               onApproveAdmission={(admissionId) => {
                 void meeting.handleApproveAdmission(admissionId);

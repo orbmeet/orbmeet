@@ -141,8 +141,8 @@ export function HostPermissionDock({
   onDenyExtraPermission,
 }: {
   requests: HostPermissionRequest[];
-  onApproveScreenShare: (userId: string) => void;
-  onDenyScreenShare: (userId: string) => void;
+  onApproveScreenShare: (userId: string, revision?: number) => void;
+  onDenyScreenShare: (userId: string, revision?: number) => void;
   onApproveAdmission: (admissionId: string) => void;
   onDenyAdmission: (admissionId: string) => void;
   /** An extension's request, by its own `id`: an extension may ask for several things. */
@@ -203,7 +203,7 @@ export function HostPermissionDock({
 
         const handleDeny = () => {
           if (isScreenShare) {
-            onDenyScreenShare(request.userId);
+            onDenyScreenShare(request.userId, request.revision);
             return;
           }
           if (isAdmission) {
@@ -214,7 +214,7 @@ export function HostPermissionDock({
         };
         const handleApprove = () => {
           if (isScreenShare) {
-            onApproveScreenShare(request.userId);
+            onApproveScreenShare(request.userId, request.revision);
             return;
           }
           if (isAdmission) {
