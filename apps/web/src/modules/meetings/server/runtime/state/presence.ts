@@ -17,6 +17,7 @@ import { closeSurface } from "./surface";
 export function observe(state: MeetingState, input: Observation, now: number): void {
   switch (input.kind) {
     case "participantJoined": {
+      if (isOpen(state)) state.room.unreachableSince = null;
       const attempt = attemptByIdentity(state, input.identity);
       if (!attempt || attempt.endedAt !== null) {
         addStray(state, input.identity);
@@ -37,6 +38,7 @@ export function observe(state: MeetingState, input: Observation, now: number): v
       return;
     }
     case "roomStarted":
+      if (isOpen(state)) state.room.unreachableSince = null;
       newRoomInstance(state);
       state.room.deleted = false;
       return;
@@ -255,6 +257,19 @@ export function abandonNode(state: MeetingState, reason: string, now: number): v
   newRoomInstance(state);
   state.room.lastPresenceCheckAt = null;
   state.room.unreachableSince = null;
+  // Backoff earned by a dead or abandoned node does not carry over to its replacement.
+  for (const key of Object.keys(state.retries)) {
+    if (
+      key === "presence" ||
+      key === "metadata" ||
+      key === "room.delete" ||
+      key.startsWith("egress.") ||
+      key.startsWith("grant:") ||
+      key.startsWith("remove:")
+    ) {
+      delete state.retries[key];
+    }
+  }
 }
 
 /**

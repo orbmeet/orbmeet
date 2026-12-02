@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EGRESS_START_RESULT_TIMEOUT_MS, PRESENCE_CHECK_MS, roomMetadataFor } from "./model";
+import { EGRESS_START_RESULT_TIMEOUT_MS, EGRESS_START_TIMEOUT_MS, PRESENCE_CHECK_MS, roomMetadataFor } from "./model";
 
 import { T0, host, ada, Meeting, kinds } from "./step-test-support";
 
@@ -238,6 +238,38 @@ describe("results from a placement the meeting has left", () => {
     const { m, onA } = moved();
     m.apply({ kind: "effectFailed", key: "presence", error: "timeout", placement: onA });
     expect(m.state.room.unreachableSince).toBeNull();
+    expect(m.state.retries.presence).toBeUndefined();
+  });
+
+  it("clears media-node retries when moving to a replacement node, without touching non-media retries (N1-16)", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    m.joined(h.identity);
+    m.apply({ kind: "setCountdown", subject: host, endsAt: T0 + 300_000 });
+    m.apply({ kind: "effectFailed", key: "presence", error: "dead node", placement: m.here() });
+    m.apply({ kind: "effectFailed", key: "metadata", error: "dead node", placement: m.here() });
+    m.apply({ kind: "effectFailed", key: "authority", error: "d1 hiccup" });
+    expect(m.state.retries.presence).toBeDefined();
+    expect(m.state.retries.metadata).toBeDefined();
+    expect(m.state.retries.authority).toBeDefined();
+
+    // Moving to node-b abandons node-a and clears media-node backoffs immediately.
+    const movedJoin = m.admitted(host, { admissionId: h.admissionId, placement: { nodeId: "node-b", from: "node-a" } });
+    m.joined(movedJoin.identity);
+    expect(m.state.retries.presence).toBeUndefined();
+    expect(m.state.retries.metadata).toBeUndefined();
+    expect(m.state.retries.authority).toBeDefined();
+    expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.listParticipants", placement: m.here() }));
+    expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.roomMetadata", placement: m.here() }));
+  });
+
+  it("does not record failure backoff on the new placement from a late old-placement error (N1-16)", () => {
+    const { m, onA } = moved();
+    m.apply({ kind: "effectFailed", key: "metadata", error: "old node timeout", placement: onA });
+    m.apply({ kind: "effectFailed", key: "presence", error: "old node timeout", placement: onA });
+    expect(m.state.retries.metadata).toBeUndefined();
+    expect(m.state.retries.presence).toBeUndefined();
+    expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.roomMetadata", placement: m.here() }));
   });
 
   it("acts on the node each effect was planned for", () => {
@@ -381,5 +413,59 @@ describe("egress, late and failed", () => {
     expect(m.apply(stream("rtmps://a.example/live/key")).once).toEqual([]);
     expect(m.refuse(stream("rtmps://b.example/live/key")).code).toBe("VALIDATION_ERROR");
     expect(m.state.egress.target).toBe("rtmps://a.example/live/key");
+  });
+
+  it("does not resurrect a cancelled starting egress to active/started (N1-20)", () => {
+    const { m, opId } = recording();
+    m.apply({ kind: "egressStartResult", placement: m.here(), opId, egressId: "EG_1", error: null });
+    // Host cancels before LiveKit reports active.
+    m.apply({ kind: "setEgress", subject: host, mode: "recording", on: false, target: null });
+    expect(m.state.egress).toMatchObject({ desired: null, status: "starting" });
+
+    // Late active poll arrives before stopEgress completes.
+    m.apply({ kind: "egressObserved", placement: m.here(), complete: true, requestedAt: m.now, egresses: [active("EG_1")] });
+    expect(m.state.egress.status).not.toBe("active");
+    expect(m.state.egress.transition).not.toBe("started");
+    expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.stopEgress", egressId: "EG_1" }));
+  });
+
+  it("does not resurrect a timed-out egress or repeat failEgress on subsequent polls (N1-20)", () => {
+    const { m, opId } = recording();
+    m.apply({ kind: "egressStartResult", placement: m.here(), opId, egressId: "EG_1", error: null });
+    m.now += EGRESS_START_TIMEOUT_MS + 1;
+    m.apply({
+      kind: "egressObserved",
+      placement: m.here(),
+      complete: true,
+      requestedAt: m.now,
+      egresses: [{ egressId: "EG_1", status: "starting", streamActive: false, streamFailure: null, error: null }],
+    });
+    expect(m.state.egress).toMatchObject({ desired: null, transition: "failed" });
+    expect(m.state.egress.lastFailure).toMatch(/did not become active/);
+    const failedRevision = m.state.egress.revision;
+    const roomVersionAtFailure = m.state.room.version;
+
+    // Repeated 2s polls while still starting or reporting active/streamFailure must not loop failEgress or resurrect.
+    m.now += 2_000;
+    m.apply({
+      kind: "egressObserved",
+      placement: m.here(),
+      complete: true,
+      requestedAt: m.now,
+      egresses: [{ egressId: "EG_1", status: "starting", streamActive: false, streamFailure: "stream err", error: null }],
+    });
+    m.now += 2_000;
+    m.apply({
+      kind: "egressObserved",
+      placement: m.here(),
+      complete: true,
+      requestedAt: m.now,
+      egresses: [active("EG_1")],
+    });
+    expect(m.state.egress.revision).toBe(failedRevision);
+    expect(m.state.room.version).toBe(roomVersionAtFailure);
+    expect(m.state.egress.transition).toBe("failed");
+    expect(m.state.egress.status).not.toBe("active");
+    expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.stopEgress", egressId: "EG_1" }));
   });
 });

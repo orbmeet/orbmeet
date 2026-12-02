@@ -62,6 +62,7 @@ function pdfGrantContext(deps: HttpRouterDeps, claims: JWTClaims) {
     meetingSid: claims.sid,
     connectionId: claims.connectionId,
     participantIdentity: claims.sub,
+    grantPrincipalKey: whiteboardGrantPrincipalKey(claims.grantPrincipal),
     appUrl: deps.appUrl,
     callbackKeyring: deps.callbackKeyring,
   };
@@ -82,7 +83,7 @@ async function handlePdfRoute(
   const grant = pdfGrantContext(deps, claims);
   if (route.type === "start") {
     const room = deps.roomManager.getRoomIfExists(claims.sid);
-    if (!room?.canUserAddPages(claims.sub)) {
+    if (!room?.canPrincipalAddPages(grant.grantPrincipalKey)) {
       return Reply.json({ error: "Whiteboard edit access is required" }, 403);
     }
     return deps.pdfImport.handleStart(req, url, grant, {
@@ -91,7 +92,7 @@ async function handlePdfRoute(
     });
   }
   if (req.method === "GET") return deps.pdfImport.handleStatus(route.id, grant);
-  if (req.method === "DELETE") return deps.pdfImport.handleCancel(route.id, claims.sub, claims.sid);
+  if (req.method === "DELETE") return deps.pdfImport.handleCancel(route.id, grant.grantPrincipalKey, claims.sid);
   return Reply.text("Method not allowed", 405);
 }
 
@@ -109,10 +110,13 @@ export function createHttpRequestHandler(deps: HttpRouterDeps) {
   const { auth, cors } = deps;
 
   return async function handleHttpRequest(req: IncomingMessage): Promise<Reply> {
+    const url = new URL(req.url ?? "/", "http://localhost");
     if (deps.isShuttingDown()) {
+      if (req.method === "POST" && parseSyncCommandPath(url.pathname)) {
+        return syncCommandReply(syncCommandFailure("unavailable", "Whiteboard server is shutting down"));
+      }
       return Reply.text("Service shutting down", 503);
     }
-    const url = new URL(req.url ?? "/", "http://localhost");
 
     // Handle CORS preflight for all non-WebSocket endpoints
     if (req.method === "OPTIONS") {

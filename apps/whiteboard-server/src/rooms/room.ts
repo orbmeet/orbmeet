@@ -238,9 +238,31 @@ export class Room {
     );
   }
 
+  /** Whether a live connection of `principalKey` currently has edit access to add pages. */
+  canPrincipalAddPages(principalKey: string): boolean {
+    if (!this.document.canAcceptMutations()) return false;
+    return this.connections.live().some(
+      ({ meta }) => meta.grantPrincipalKey === principalKey && canEditWhiteboardForMeta(meta),
+    );
+  }
+
   /** Replacing a page's content (a PDF imported onto it) is a manager's. */
   canUserReplaceExistingPage(userId: string): boolean {
     return this.authority.canManageWhiteboard(userId);
+  }
+
+  /** Whether a live connection of `principalKey` currently manages the whiteboard. */
+  canPrincipalReplaceExistingPage(principalKey: string): boolean {
+    return this.connections.live().some(
+      ({ meta }) => meta.grantPrincipalKey === principalKey && isBaseManager(meta),
+    );
+  }
+
+  /** Latest live editable `userId` for `principalKey` (e.g. after a meeting rejoin), or null if none. */
+  activeUserIdForPrincipal(principalKey: string): string | null {
+    return this.connections.live().find(
+      ({ meta }) => meta.grantPrincipalKey === principalKey && canEditWhiteboardForMeta(meta),
+    )?.meta.userId ?? null;
   }
 
   /**
@@ -316,8 +338,11 @@ export class Room {
     }
   }
 
-  handleMessage(tldrawSessionId: string, message: string | Uint8Array): void {
+  handleMessage(tldrawSessionId: string, message: string | Uint8Array, ws?: TldrawSocket): void {
     if (this.closed) return;
+    // A superseded socket's straggling messages must not disrupt the newer
+    // socket that now owns `tldrawSessionId`.
+    if (ws && !this.connections.isCurrentSocket(tldrawSessionId, ws)) return;
     const sessionMeta = this.connections.meta(tldrawSessionId);
     const userId = sessionMeta?.userId ?? tldrawSessionId;
     if (!this.connections.admitIngress(tldrawSessionId, userId, message)) return;

@@ -49,6 +49,7 @@ const defaultVars = {
   AI_MODEL: "gemini-3.1-flash-lite-preview",
   AI_MODEL_FALLBACK: "gemma-4-31b-it",
   MATHINK_ORIGIN_URL: "https://mathink-origin.your-domain.example/api/mathink",
+  MATHATIC_ORIGIN_URL: "https://mathatic.com",
   // UptimeRobot monitor ids for /status. Video meetings takes one monitor per
   // media node, comma-separated; it is down only while every node is.
   UPTIMEROBOT_MONITOR_LIVEKIT_ID: "",

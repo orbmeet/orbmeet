@@ -43,19 +43,24 @@ describe("ending", () => {
     expect(m.state.meta.phase).toBe("provisional");
   });
 
-  it("discards an occurrence nobody ever joined, once no token it issued can still make its room", () => {
+  it("discards an unstarted occurrence immediately so D1 is unlocked, and drains once its tokens expire (N1-18)", () => {
     const m = new Meeting();
     const a = m.admitted(host);
     m.apply({ kind: "release", subject: host, attemptId: a.attemptId });
     m.advance(EMPTY_MEETING_GRACE_MS);
     expect(m.state.meta.endReason).toBe("discarded");
-    // The host's token still works: forgetting the meeting now would leave a
-    // room it recreates answering to no one.
-    expect(kinds(m.plan())).not.toContain("meeting.discard");
+    // Delete the unstarted D1 row immediately so links, Spaces, and plan limits are not locked out.
+    expect(kinds(m.plan())).toContain("meeting.discard");
+    m.apply({ kind: "finalized" });
+    m.apply({ kind: "roomDeleted", placement: m.here() });
+    // The host's token still works: keep the coordinator alive (not drained) until it expires.
+    expect(readyToDrain(m.state, m.now)).toBe(false);
+    expect(kinds(m.plan())).not.toContain("meeting.drain");
     expect(nextWakeAt(m.state, m.now)).toBeLessThanOrEqual(T0 + MEDIA_TOKEN_TTL_MS);
 
     m.advance(T0 + MEDIA_TOKEN_TTL_MS - m.now);
-    expect(kinds(m.plan())).toContain("meeting.discard");
+    expect(readyToDrain(m.state, m.now)).toBe(true);
+    expect(kinds(m.plan())).toContain("meeting.drain");
   });
 
   it("keeps attempts longer than their tokens last, so none still usable is forgotten", () => {
@@ -101,6 +106,31 @@ describe("ending", () => {
     ] });
     m.advance(10_000);
     expect(m.state.attempts[a.attemptId].endedAt).toBeNull();
+  });
+
+  it("clears unreachableSince on verified participantJoined and roomStarted webhooks (S1-3)", () => {
+    const m = new Meeting();
+    const a = m.admitted(ada);
+    m.joined(a.identity);
+    m.apply({ kind: "effectFailed", key: "presence", error: "room api timeout" });
+    expect(m.state.room.unreachableSince).not.toBeNull();
+
+    // Near the 5-minute mark, a verified participantJoined webhook proves the media node is live.
+    m.now += MEDIA_NODE_UNREACHABLE_GRACE_MS - 1_000;
+    const b = m.admitted(bob);
+    m.joined(b.identity);
+    expect(m.state.room.unreachableSince).toBeNull();
+
+    // Room API fails again; roomStarted also clears unreachableSince on an open meeting.
+    m.apply({ kind: "effectFailed", key: "presence", error: "room api timeout" });
+    expect(m.state.room.unreachableSince).not.toBeNull();
+    m.now += MEDIA_NODE_UNREACHABLE_GRACE_MS - 1_000;
+    m.apply({ kind: "roomStarted" });
+    expect(m.state.room.unreachableSince).toBeNull();
+
+    m.advance(10_000);
+    expect(m.state.attempts[a.attemptId].endedAt).toBeNull();
+    expect(m.state.meta.phase).toBe("live");
   });
 
   it("drains an ended meeting whose media node is gone", () => {

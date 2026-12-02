@@ -267,4 +267,67 @@ describe("moving a board between nodes", () => {
     await expect(preparing).resolves.toBeNull();
     expect(shapes(singapore.manager)).toBe(1);
   });
+
+  it("coalesces concurrent prepare() calls for a cold board so every caller opens the room", async () => {
+    const inner = createMemoryObjectStore();
+    const amsterdam = node(inner);
+    await dispatchSyncCommand("open", open(1), amsterdam.manager);
+    await dispatchSyncCommand("handoff", { whiteboardRoomId: ROOM, whiteboardId: "wb_a", generation: 1 }, amsterdam.manager);
+
+    let getCalls = 0;
+    let releaseGet = () => {};
+    const getGate = new Promise<void>((resolve) => {
+      releaseGet = resolve;
+    });
+    const gatedObjects: ObjectStore = {
+      ...inner,
+      async get(key) {
+        getCalls += 1;
+        await getGate;
+        return inner.get(key);
+      },
+    };
+    const singapore = node(gatedObjects);
+
+    const callers = Array.from({ length: 5 }, async (_, index) => {
+      const failure = await singapore.manager.prepare(ROOM, 2);
+      expect(failure).toBeNull();
+      if (index % 2 === 0) {
+        return singapore.manager.openRoomForSocket(ROOM, "wb_a")?.document.generation ?? null;
+      }
+      return singapore.manager.withRoom(ROOM, "wb_a", (room) => room.document.generation);
+    });
+
+    await vi.waitFor(() => expect(getCalls).toBe(1));
+    releaseGet();
+
+    expect(await Promise.all(callers)).toEqual([2, 2, 2, 2, 2]);
+    expect(getCalls).toBe(1);
+  });
+
+  it("fast-paths prepare() on a resident board without fencing concurrent callers or stale tokens", async () => {
+    const objects = createMemoryObjectStore();
+    const { manager } = node(objects);
+    await dispatchSyncCommand("open", open(2), manager);
+
+    // Concurrent prepare() + openRoomForSocket()/withRoom() on a hot resident board all succeed.
+    const results = await Promise.all(
+      Array.from({ length: 5 }, async (_, index) => {
+        const preparing = manager.prepare(ROOM, 2);
+        // Fast path never fences the resident room while resolving.
+        expect(manager.getRoomIfExists(ROOM)).not.toBeNull();
+        expect(await preparing).toBeNull();
+        if (index % 2 === 0) {
+          return manager.openRoomForSocket(ROOM, "wb_a")?.document.generation ?? null;
+        }
+        return manager.withRoom(ROOM, "wb_a", (room) => room.document.generation);
+      }),
+    );
+    expect(results).toEqual([2, 2, 2, 2, 2]);
+
+    // A stale-generation prepare() returns conflict without fencing the live room.
+    const stale = manager.prepare(ROOM, 1);
+    expect(manager.getRoomIfExists(ROOM)).not.toBeNull();
+    await expect(stale).resolves.toMatchObject({ ok: false, reason: "conflict" });
+  });
 });

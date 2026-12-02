@@ -5,7 +5,12 @@ import type { LiveMeetingState } from "@/modules/meetings/client/use-live-meetin
 import { toLocalTime } from "@/modules/meetings/client/meeting-clock";
 import type { JoinResult } from "@/modules/meetings/contract/types";
 import type { MeetingSurfaceState } from "@/modules/meetings/contract/live-state";
-import type { AssistantHost, AssistantView, WhiteboardFollowState } from "@orbmeet/whiteboard-client/react";
+import type {
+  AssistantHost,
+  AssistantView,
+  WhiteboardConnectAttempt,
+  WhiteboardFollowState,
+} from "@orbmeet/whiteboard-client/react";
 import { logError } from "@/lib/logger";
 import { getServerErrorCode } from "@/lib/error-inspection";
 import { reportBoundaryError } from "@/lib/telemetry/client-errors";
@@ -254,6 +259,11 @@ export function useMeetingWhiteboard({
   // the URL — mount only once the real value has arrived.
   const resolvedWhiteboardId =
     whiteboardDocumentId ?? joinResult.surface?.documentId ?? null;
+  const getWebSocketUri = React.useCallback(
+    (attempt: WhiteboardConnectAttempt) =>
+      session.webSocketUri(attempt, resolvedWhiteboardId),
+    [resolvedWhiteboardId, session],
+  );
   const whiteboardCanMount =
     showWhiteboard &&
     whiteboardState.accessReady &&
@@ -409,7 +419,7 @@ export function useMeetingWhiteboard({
                 ref={whiteboardRef}
                 whiteboardUrl={whiteboardWsUrl!}
                 token={whiteboardToken!}
-                getWebSocketUri={session.webSocketUri}
+                getWebSocketUri={getWebSocketUri}
                 meetingId={joinResult.meetingId}
                 whiteboardId={resolvedWhiteboardId!}
                 connectionId={joinResult.connectionId}

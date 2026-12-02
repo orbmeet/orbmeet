@@ -101,8 +101,6 @@ export class WhiteboardSession {
   private hiddenAtOpenRevision: number | null = null;
   /** This participant asked to open it; shown before the room confirms. */
   private opening = false;
-  /** Unlike `opening`, stays set when metadata reports the open before the call returns. */
-  private awaitingOpenAnswer = false;
   private canvas: WhiteboardCanvasStatus = "loading";
   /** Since when the canvas has been connecting with a usable credential. */
   private canvasLoadingSince: number | null = null;
@@ -201,7 +199,6 @@ export class WhiteboardSession {
     if (!this.canAttemptOpen || !this.canModerate) return;
     // Immediate feedback, and the canvas download overlaps the room's write.
     this.opening = true;
-    this.awaitingOpenAnswer = true;
     this.hiddenAtOpenRevision = null;
     this.options.onOpening?.();
     this.changed();
@@ -218,7 +215,6 @@ export class WhiteboardSession {
     } finally {
       // The room answered: from here its surface decides what shows.
       this.opening = false;
-      this.awaitingOpenAnswer = false;
       this.changed();
     }
   }
@@ -299,8 +295,11 @@ export class WhiteboardSession {
   };
 
   /** The URI for one sync-adapter connection attempt. */
-  webSocketUri = (attempt?: WhiteboardConnectAttempt): Promise<string> =>
-    this.credentials.webSocketUri(this.surface, attempt);
+  webSocketUri = (
+    attempt?: WhiteboardConnectAttempt,
+    expectedDocumentId?: string | null,
+  ): Promise<string> =>
+    this.credentials.webSocketUri(this.surface, attempt, expectedDocumentId);
 
   // ─── Convergence ───────────────────────────────────────────────────────
 
@@ -319,7 +318,17 @@ export class WhiteboardSession {
   }
 
   private get accessReady(): boolean {
-    return this.credentials.isUsableFor(this.surface);
+    if (this.credentials.isUsableFor(this.surface)) return true;
+    // Once mounted for a document, keep the canvas mounted even if the JWT
+    // passes `expiresAt` during a Worker outage or laptop sleep: proactive
+    // refresh keeps retrying in the background, and `webSocketUri` mints fresh
+    // credentials whenever a new socket connection is needed.
+    const documentId = this.credentials.current?.documentId ?? null;
+    return (
+      documentId !== null &&
+      documentId === this.canvasDocumentId &&
+      this.credentials.hasCredentialFor(this.surface)
+    );
   }
 
   private hideLocally(): void {
@@ -370,6 +379,7 @@ export class WhiteboardSession {
       this.waitingSince = null;
       this.canvas = "loading";
       this.canvasLoadingSince = null;
+      this.canvasDocumentId = null;
       this.scheduleWake(null);
       return;
     }
@@ -388,8 +398,11 @@ export class WhiteboardSession {
       // one until the new one arrives.
       const refreshAt = this.credentials.refreshAt;
       if (refreshAt !== null) {
-        if (now >= refreshAt) this.mintWhenDue(now, wakes);
-        else wakes.push(refreshAt);
+        if (now >= refreshAt) {
+          if (this.livekitConnected) this.mintWhenDue(now, wakes);
+        } else {
+          wakes.push(refreshAt);
+        }
       }
       // The canvas's own deadline: missing it means sync is still recovering.
       if (this.canvas === "loading") {
@@ -413,10 +426,10 @@ export class WhiteboardSession {
   }
 
   private mintWhenDue(now: number, wakes: number[]): void {
-    // The open's answer carries access, and the room's metadata can arrive
-    // before it does. Asking now would mint the same token twice; the answer
-    // converges again, and mints then if it brought none.
-    if (this.awaitingOpenAnswer || this.credentials.minting) return;
+    // Wait while opening has not yet been confirmed by either `writeSurface`
+    // or room metadata; once `setSurface({ open: true })` arrives, `opening`
+    // clears so a slow `writeSurface` RPC cannot deadlock minting.
+    if (this.opening || this.credentials.minting) return;
     if (now < this.mintRetryAt) {
       wakes.push(this.mintRetryAt);
       return;

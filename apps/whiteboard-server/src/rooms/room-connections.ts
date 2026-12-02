@@ -183,6 +183,11 @@ export class RoomConnections {
     return this.metas.get(tldrawSessionId);
   }
 
+  /** Whether `ws` is still the active socket owning `tldrawSessionId`. */
+  isCurrentSocket(tldrawSessionId: string, ws: TldrawSocket): boolean {
+    return this.sockets.get(tldrawSessionId) === ws;
+  }
+
   /** Every admitted session, including one whose socket has not closed yet. */
   allMetas(): Iterable<SessionMeta> {
     return this.metas.values();

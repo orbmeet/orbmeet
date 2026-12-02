@@ -489,4 +489,28 @@ describe("Space authority read while a join is on its way", () => {
     // A read newer than the removal (re-added since) wins in turn.
     expect(newestAuthority(m.state, "eve", { spaceRole: "member", readAt: T0 + 400 }).spaceRole).toBe("member");
   });
+
+  it("fences pre-eviction D1 authority reads after revokeUser (N1-17)", () => {
+    const m = new Meeting({ spaceKind: "shared", startedByUserId: "starter" });
+    m.now = T0 + 100;
+    const joined = m.admitted({ kind: "user", userId: "eve", spaceRole: "member", spaceRoleReadAt: T0 + 100 });
+    expect(m.state.admissions[joined.admissionId].status).toBe("approved");
+
+    // A concurrent D1 read started at T0 + 200 before eviction.
+    const preEvictionReadAt = T0 + 200;
+    // Eviction commits at T0 + 300 via revoke.
+    m.now = T0 + 300;
+    m.apply({ kind: "revoke", userId: "eve", reason: "space_membership_removed" });
+    expect(m.state.admissions[joined.admissionId].status).toBe("revoked");
+    expect(m.state.authorityReads.eve).toEqual({ spaceRole: "visitor", readAt: T0 + 300 });
+
+    // The stale pre-eviction read lands afterwards and must be fenced.
+    m.now = T0 + 350;
+    m.apply({ kind: "authority", userId: "eve", spaceRole: "member", reason: "joining", readAt: preEvictionReadAt });
+    expect(m.state.authorityReads.eve).toEqual({ spaceRole: "visitor", readAt: T0 + 300 });
+    expect(newestAuthority(m.state, "eve", { spaceRole: "member", readAt: preEvictionReadAt })).toEqual({
+      spaceRole: "visitor",
+      readAt: T0 + 300,
+    });
+  });
 });

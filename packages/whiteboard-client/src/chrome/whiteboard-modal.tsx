@@ -45,6 +45,14 @@ const styles = stylex.create({
     fontWeight: weight.semibold,
     color: ink.strong,
   },
+  srOnly: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    overflow: "hidden",
+    clipPath: "inset(50%)",
+    whiteSpace: "nowrap",
+  },
   description: {
     marginTop: space.s2,
     fontSize: text.sm,
@@ -64,6 +72,7 @@ const FOCUSABLE_SELECTOR = [
 
 interface WhiteboardModalProps {
   title: string;
+  hideTitle?: boolean;
   description?: ReactNode;
   children: ReactNode;
   onDismiss: () => void;
@@ -73,6 +82,7 @@ interface WhiteboardModalProps {
 
 export function WhiteboardModal({
   title,
+  hideTitle = false,
   description,
   children,
   onDismiss,
@@ -162,7 +172,7 @@ export function WhiteboardModal({
         {...stylex.props(styles.dialog, sx)}
         onPointerDown={(event) => event.stopPropagation()}
       >
-        <h3 id={titleId} {...stylex.props(styles.title)}>
+        <h3 id={titleId} {...stylex.props(hideTitle ? styles.srOnly : styles.title)}>
           {title}
         </h3>
         {description && (

@@ -114,6 +114,7 @@ export default defineConfig({
 			AI_MODEL: bindings.text(vars.AI_MODEL),
 			AI_MODEL_FALLBACK: bindings.text(vars.AI_MODEL_FALLBACK),
 			MATHINK_ORIGIN_URL: bindings.text(vars.MATHINK_ORIGIN_URL),
+			MATHATIC_ORIGIN_URL: bindings.text(vars.MATHATIC_ORIGIN_URL),
 			UPTIMEROBOT_MONITOR_LIVEKIT_ID: bindings.text(
 				vars.UPTIMEROBOT_MONITOR_LIVEKIT_ID,
 			),

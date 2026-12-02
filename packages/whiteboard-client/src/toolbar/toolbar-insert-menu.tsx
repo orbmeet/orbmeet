@@ -1,6 +1,7 @@
 import type React from "react";
 import { useActions } from "tldraw";
 import {
+  BookOpen,
   ClipboardPaste,
   Copy,
   FileText,
@@ -117,26 +118,37 @@ export function InsertMediaItems({
   canEditWhiteboard: boolean;
   onRun: (action: () => void) => void;
 }) {
-  const { uploadFile, overlayActionsRef } = useWhiteboardToolbarContext();
-  if (!uploadFile) return null;
+  const { uploadFile, mathaticSource, overlayActionsRef } = useWhiteboardToolbarContext();
+  if (!uploadFile && !(mathaticSource && canEditWhiteboard)) return null;
 
   return (
     <>
-      <DropdownItem
-        icon={<ClipboardPaste size={16} />}
-        label="Paste from clipboard"
-        onClick={() => onRun(() => overlayActionsRef?.current.paste?.())}
-      />
-      <DropdownItem
-        icon={<Image size={16} />}
-        label="Insert image"
-        onClick={() => onRun(() => overlayActionsRef?.current.openImagePicker?.())}
-      />
-      {canEditWhiteboard && (
+      {uploadFile && (
+        <>
+          <DropdownItem
+            icon={<ClipboardPaste size={16} />}
+            label="Paste from clipboard"
+            onClick={() => onRun(() => overlayActionsRef?.current.paste?.())}
+          />
+          <DropdownItem
+            icon={<Image size={16} />}
+            label="Insert image"
+            onClick={() => onRun(() => overlayActionsRef?.current.openImagePicker?.())}
+          />
+          {canEditWhiteboard && (
+            <DropdownItem
+              icon={<FileText size={16} />}
+              label="Insert PDF"
+              onClick={() => onRun(() => overlayActionsRef?.current.openPdfPicker?.())}
+            />
+          )}
+        </>
+      )}
+      {mathaticSource && canEditWhiteboard && (
         <DropdownItem
-          icon={<FileText size={16} />}
-          label="Insert PDF"
-          onClick={() => onRun(() => overlayActionsRef?.current.openPdfPicker?.())}
+          icon={<BookOpen size={16} />}
+          label="From Mathatic"
+          onClick={() => onRun(() => overlayActionsRef?.current.openMathaticPicker?.())}
         />
       )}
     </>
@@ -156,7 +168,7 @@ export function InsertMenuDropdown({
   currentToolId: string;
   onToolSelect: (toolId: string) => void;
 }) {
-  const { pageManager, isCompactChrome, canEditWhiteboard, uploadFile } =
+  const { pageManager, isCompactChrome, canEditWhiteboard, uploadFile, mathaticSource } =
     useWhiteboardToolbarContext();
   const compact = !!isCompactChrome;
   const actions = useActions();
@@ -205,7 +217,9 @@ export function InsertMenuDropdown({
       {uploadFile && (
         <DropdownItem icon={<ToolIcon toolId="screenshot" />} label="Snip to image" onClick={() => run(() => onToolSelect("screenshot"))} />
       )}
-      {uploadFile && <div {...stylex.props(boardDivider.horizontal, styles.insertRule)} />}
+      {(uploadFile || (mathaticSource && canEditWhiteboard)) && (
+        <div {...stylex.props(boardDivider.horizontal, styles.insertRule)} />
+      )}
       <InsertMediaItems canEditWhiteboard={canEditWhiteboard} onRun={run} />
       {/* Its result — an article or a picture — lands on the page, so it is
           looked up from here rather than from a search box of its own. */}

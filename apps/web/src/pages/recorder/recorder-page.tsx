@@ -84,6 +84,35 @@ const LazyRecorderWhiteboard = React.lazy(async () => {
   };
 });
 
+/**
+ * Isolates chunk-load or render crashes inside `<LazyRecorderWhiteboard>` so
+ * `<LiveKitRoom>` and `<RecorderAudioMixer>` keep recording and the layout
+ * falls back to the video stage.
+ */
+export class RecorderWhiteboardErrorBoundary extends React.Component<
+  {
+    children: React.ReactNode;
+    onError: (error: Error) => void;
+  },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error("[Recorder] Whiteboard crashed:", error, info.componentStack);
+    this.props.onError(error);
+  }
+
+  render() {
+    if (this.state.failed) return null;
+    return this.props.children;
+  }
+}
+
 export function RecorderPage() {
   return (
     <ClientOnly
@@ -335,6 +364,10 @@ function RecorderMeetingContent({
     [connectedParticipants, localParticipant.identity],
   );
 
+  const handleWhiteboardError = React.useCallback(() => {
+    setWbStatus("error");
+  }, []);
+
   const stageSurface = React.useMemo<MeetingStageSurface>(
     () => ({
       show: showWhiteboard,
@@ -344,23 +377,28 @@ function RecorderMeetingContent({
       disabledByConfig: !hasWhiteboard,
       disabledReason: hasWhiteboard ? null : "Whiteboard is unavailable.",
       content: (
-        <React.Suspense fallback={<div {...stylex.props(styles.stage)} />}>
-          <div {...stylex.props(styles.stage)}>
-            <LazyRecorderWhiteboard
-              capabilities={getWhiteboardClientCapabilities()}
-              licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
-              whiteboardUrl={whiteboardUrl}
-              recorderToken={recorderToken}
-              whiteboardId={presentedWhiteboardId}
-              recorderAuthUrl={RECORDER_WHITEBOARD_AUTH_URL}
-              onStatusChange={setWbStatus}
-              onContentStateChange={setWbHasContent}
-            />
-          </div>
-        </React.Suspense>
+        <RecorderWhiteboardErrorBoundary
+          key={`${presentedWhiteboardId ?? "whiteboard"}:${showWhiteboard ? "open" : "closed"}`}
+          onError={handleWhiteboardError}
+        >
+          <React.Suspense fallback={<div {...stylex.props(styles.stage)} />}>
+            <div {...stylex.props(styles.stage)}>
+              <LazyRecorderWhiteboard
+                capabilities={getWhiteboardClientCapabilities()}
+                licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
+                whiteboardUrl={whiteboardUrl}
+                recorderToken={recorderToken}
+                whiteboardId={presentedWhiteboardId}
+                recorderAuthUrl={RECORDER_WHITEBOARD_AUTH_URL}
+                onStatusChange={setWbStatus}
+                onContentStateChange={setWbHasContent}
+              />
+            </div>
+          </React.Suspense>
+        </RecorderWhiteboardErrorBoundary>
       ),
     }),
-    [hasWhiteboard, presentedWhiteboardId, recorderToken, showWhiteboard, wbStatus, whiteboardUrl],
+    [handleWhiteboardError, hasWhiteboard, presentedWhiteboardId, recorderToken, showWhiteboard, wbStatus, whiteboardUrl],
   );
 
   return (

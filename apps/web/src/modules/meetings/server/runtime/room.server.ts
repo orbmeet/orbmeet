@@ -23,6 +23,7 @@ import {
   EFFECT_RETRY_BASE_MS,
   initialState,
   isOpen,
+  placementOf,
   upgradeState,
   type MeetingSnapshot,
   type MeetingState,
@@ -38,6 +39,9 @@ import { applyInputs } from "./step";
  * effect lost to an eviction is planned again rather than waiting on a timer.
  */
 const EFFECT_WATCHDOG_MS = 30_000;
+
+/** Bound concurrent LiveKit participant removals so large rooms don't fan out unbounded HTTP calls. */
+const MAX_CONCURRENT_REMOVALS = 6;
 
 /** A meeting's kept state, and the state D1 last showed while D1 may lag it. */
 export interface StoredMeeting {
@@ -352,12 +356,30 @@ export class MeetingRoomHost {
   /**
    * Start what the state calls for and is not already running. A `once`
    * effect always starts: nothing plans it again, so waiting for an earlier
-   * run of the same key would lose it.
+   * run of the same key would lose it. Placement-scoped effects are keyed by
+   * `(key, placement)` so a hanging call on an abandoned node never blocks
+   * dispatch on its replacement.
    */
   private start(state: MeetingState, once: readonly Effect[]): void {
     for (const effect of once) this.run(`${effect.key}#${crypto.randomUUID()}`, effect, state);
+    const currentPlacement = placementOf(state);
+    const currentSuffix = currentPlacement
+      ? `@${currentPlacement.nodeId}:${currentPlacement.generation}`
+      : null;
+    let runningRemovals = 0;
+    for (const slot of this.running.keys()) {
+      if (slot.startsWith("remove:") && (!currentSuffix || slot.endsWith(currentSuffix))) {
+        runningRemovals += 1;
+      }
+    }
     for (const effect of plan(state, this.now())) {
-      if (!this.running.has(effect.key)) this.run(effect.key, effect, state);
+      const slot = effectSlot(effect);
+      if (this.running.has(slot)) continue;
+      if (effect.kind === "livekit.remove") {
+        if (runningRemovals >= MAX_CONCURRENT_REMOVALS) continue;
+        runningRemovals += 1;
+      }
+      this.run(slot, effect, state);
     }
   }
 
@@ -516,6 +538,12 @@ export class MeetingRoomHost {
     const spaceRole = await spaceRoleFor(this.db, meta, userId);
     return { kind: "authority", userId, spaceRole, reason, readAt };
   }
+}
+
+function effectSlot(effect: Effect): string {
+  return "placement" in effect
+    ? `${effect.key}@${effect.placement.nodeId}:${effect.placement.generation}`
+    : effect.key;
 }
 
 function durableStateSignature(state: MeetingState): string {

@@ -102,6 +102,7 @@ import { WHITEBOARD_RECORD_SCHEMAS } from "@orbmeet/whiteboard-core/room-schema"
 import { buildWhiteboardConnectUrl, WHITEBOARD_EVENTS } from "@orbmeet/whiteboard-core/protocol";
 import { readPageTarget } from "@orbmeet/whiteboard-core/sync-commands";
 import { useBoardAssistant } from "./assistant/use-board-assistant";
+import type { MathaticProblemSource } from "./mathatic/mathatic-source";
 import { createRoomChannel } from "./sync/room-channel";
 import type { RoomMessage } from "@orbmeet/whiteboard-core/room-messages";
 
@@ -321,6 +322,8 @@ export interface SyncedWhiteboardProps {
   uploadFile?: UploadFileFn;
   /** Space Files for Insert PDF. Absent falls back to upload-from-disk only. */
   pdfLibrary?: PdfLibrary;
+  /** Meeting-only Mathatic problem source. Absent hides the Mathatic picker. */
+  mathaticSource?: MathaticProblemSource;
   resolveAssetUrl?: (src: string) => string;
   onRequestEditAccess?: () => Promise<{ status?: string } | void>;
   chrome?: WhiteboardChromeConfig;
@@ -405,6 +408,7 @@ export function SyncedWhiteboard({
   assetUrls,
   uploadFile,
   pdfLibrary,
+  mathaticSource,
   resolveAssetUrl,
   onRequestEditAccess,
   chrome: whiteboardChrome = DEFAULT_WHITEBOARD_CHROME,
@@ -557,6 +561,7 @@ export function SyncedWhiteboard({
     editor,
     navigator,
     myUserId: identity.userId,
+    myParticipant: identity.participant,
     isPresenter,
     presents,
     onPagePresented,
@@ -682,19 +687,40 @@ export function SyncedWhiteboard({
   });
 
   const overlayActionsRef = useRef<WhiteboardOverlayActions>({});
+  const onPagesChanged = wb.onPagesChanged;
+  const addPageAfter = useCallback(
+    async (afterPageNumber: number) => {
+      if (onAddPage && syncReady) {
+        const response = await onAddPage({ afterPageNumber });
+        return readPageTarget((response as { page?: unknown } | null | undefined)?.page);
+      }
+      if (canManagePages && pageManager) {
+        const inserted = pageManager.insertPagesAt(afterPageNumber, 1);
+        const frameId = inserted[0];
+        if (!frameId) return null;
+        onPagesChanged();
+        return { pageId: frameId, pageNumber: afterPageNumber + 1 };
+      }
+      return null;
+    },
+    [canManagePages, onAddPage, onPagesChanged, pageManager, syncReady],
+  );
 
   const toolbarContextValue = useMemo(
     () => ({
       pageManager,
-      onPagesChanged: wb.onPagesChanged,
+      onPagesChanged,
       currentPage: wb.currentPage,
       pages: wb.pages,
       onPageChange: turnPage,
       canEditWhiteboard: canMutateWhiteboard,
       editAccess: canEdit,
       canManagePages,
+      canAddPages,
+      addPageAfter: canAddPages ? addPageAfter : undefined,
       uploadFile,
       pdfLibrary,
+      mathaticSource,
       getVisibleViewportCenter: () =>
         navigator?.cameraConstraints.getVisibleViewportCenter() ?? null,
       isCompactChrome,
@@ -708,16 +734,19 @@ export function SyncedWhiteboard({
       overlayActionsRef,
     }),
     [
-      wb.onPagesChanged,
+      onPagesChanged,
       wb.pages,
       wb.currentPage,
       pageManager,
       canEdit,
       canMutateWhiteboard,
       canManagePages,
+      canAddPages,
+      addPageAfter,
       turnPage,
       uploadFile,
       pdfLibrary,
+      mathaticSource,
       navigator,
       isCompactChrome,
       canvasChrome.isMeetingPhonePortrait,

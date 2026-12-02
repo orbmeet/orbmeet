@@ -150,3 +150,53 @@ describe("useBackgroundEffect when the choice changes while an effect is startin
     );
   });
 });
+
+describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () => {
+  it("detaches the processor via cameraTrack.stopProcessor() on unmount instead of stranding a destroyed processedTrack", async () => {
+    const track = await mountWithBlur();
+    const [processor] = created;
+    expect(track.processor).toBe(processor);
+
+    await act(async () => {
+      root!.unmount();
+    });
+    root = null;
+
+    expect(track.stopProcessor).toHaveBeenCalledTimes(1);
+    expect(track.processor).toBeUndefined();
+    expect(processor.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops the attached dead processor when choosing None after GPU context loss", async () => {
+    const track = new FakeCameraTrack();
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    const room = fakeRoom(track);
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+    await act(async () => {
+      await effect!.setBlur();
+    });
+    const [first] = created;
+    expect(track.processor).toBe(first);
+
+    // Make the context-loss rebuild fail so processorRef is null while `first` remains attached on track.
+    track.setProcessor.mockRejectedValueOnce(new Error("WebGL context still lost"));
+    await act(async () => {
+      loseContext(first);
+    });
+    expect(track.processor).toBe(first);
+
+    // User chooses "None": must check cameraTrack.getProcessor() and call stopProcessor().
+    await act(async () => {
+      await effect!.clearEffect();
+    });
+
+    expect(track.stopProcessor).toHaveBeenCalledTimes(1);
+    expect(track.processor).toBeUndefined();
+    expect(effect!.mode).toBe("none");
+  });
+});

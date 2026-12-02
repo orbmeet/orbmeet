@@ -9,6 +9,7 @@ import { meetings, meetingLinks, spaceDefaultMeetingLinks, spaces } from "@orbme
 import { and, eq } from "drizzle-orm";
 import type * as v from "valibot";
 import { Errors, AppError } from "@/lib/app-errors";
+import { logError } from "@/lib/logger";
 import { sanitizeDisplayName } from "@/lib/sanitize";
 import type { RequestFnContext } from "@/app/bootstrap/middleware";
 import { resolveMeetingEntitlement } from "@/modules/billing/server/entitlements.server";
@@ -231,7 +232,14 @@ export async function joinMeetingImpl({
     // These do not depend on one another, and each is a round trip to D1.
     const [, surface, spaceTranscription] = await Promise.all([
       renewPermanentLink(db, meetingLink),
-      resolveJoinSurface({ db, env, meetingId: meeting.id, participant }),
+      resolveJoinSurface({ db, env, meetingId: meeting.id, participant }).catch((err: unknown) => {
+        logError(
+          "[meetings] Failed to resolve join surface; continuing without whiteboard surface",
+          { meetingId: meeting.id },
+          err,
+        );
+        return {};
+      }),
       // A Space admin's switch in the meeting can also set the Space's default.
       user ? manageableSpaceTranscription(db, meetingLink.spaceId, user.id) : null,
     ]);

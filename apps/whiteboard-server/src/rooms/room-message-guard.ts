@@ -260,6 +260,7 @@ export class RoomMessageGuard {
     this.refreshPageFrameIds();
     this.acceptedMutationBytesSinceMeasure = 0;
     this.measureSnapshotBytes();
+    this.maybeSignalRoomSizeRecovered();
   }
 
   /**
@@ -426,8 +427,9 @@ export class RoomMessageGuard {
       logWarn(
         `[Room ${this.options.whiteboardRoomId}] Rejected page-frame mutation above the ${MAX_PAGES}-page limit from ${meta.userId}`,
       );
-      this.options.closeSession(tldrawSessionId, TLSyncErrorCloseEventReason.FORBIDDEN);
-      return decide({ accept: false, hasPageFrameMutation: true });
+      if (clientClock === null) this.options.closeSessionTransiently(tldrawSessionId);
+      else this.options.discardPush(tldrawSessionId, clientClock, presence);
+      return decide({ accept: false, hasPageFrameMutation: false });
     }
 
     if (verdict === "last-page") {
@@ -654,10 +656,18 @@ export class RoomMessageGuard {
       return;
     }
     this.measureSnapshotBytes(snapshot);
-    if (this.measurementIsExact && this.serializedSnapshotBytes <= MAX_ROOM_WRITE_BYTES) {
-      this.roomSizeLimitSignaled = false;
-      this.options.onRoomSizeRecovered();
+    this.maybeSignalRoomSizeRecovered();
+  }
+
+  private maybeSignalRoomSizeRecovered(): void {
+    if (!this.roomSizeLimitSignaled) return;
+    if (!this.measurementIsExact || this.serializedSnapshotBytes > MAX_ROOM_WRITE_BYTES) return;
+    if (this.recoveryCheck) {
+      clearTimeout(this.recoveryCheck);
+      this.recoveryCheck = null;
     }
+    this.roomSizeLimitSignaled = false;
+    this.options.onRoomSizeRecovered();
   }
 
   private remeasureIfDue(snapshot?: unknown): void {

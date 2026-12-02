@@ -107,21 +107,25 @@ async function chooseBoardNode(
       return { node: meetingNode, ifIdle: false };
     }
   }
-  if (holderUp && holder.weight > 0 && intent.kind === "editor") {
-    // Someone opening it on their own, for whom another node is clearly
-    // faster than its own: it goes to them, unless a Meeting shows it or
-    // someone is using it there.
+  if (holderUp && intent.kind === "editor") {
+    // Someone opening it on their own: move off a retiring node or toward a
+    // clearly faster node only when idle and no live Meeting is using it —
+    // evicting a live Meeting's board from a retiring node would ping-pong it
+    // straight back on the next Meeting join.
     const nearest = pickNode(nodes, up, intent.latencies, board.id);
     const fast = nearest ? intent.latencies[nearest.id] : undefined;
     const own = intent.latencies[holder.id];
-    if (
-      nearest
-      && fast !== undefined
-      && (own === undefined || own > fast + NEAR_MS)
-      && !await inUseByMeeting(db, board.id)
-    ) {
+    const wantsMove =
+      nearest !== null
+      && nearest.id !== holder.id
+      && (
+        holder.weight === 0
+        || (fast !== undefined && (own === undefined || own > fast + NEAR_MS))
+      );
+    if (wantsMove && !await inUseByMeeting(db, board.id)) {
       return { node: nearest, ifIdle: true };
     }
+    return { node: holder, ifIdle: false };
   }
   // A retiring node keeps the Meetings it has, so it keeps the boards they
   // show too: moving one off would only bring it straight back with the

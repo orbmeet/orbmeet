@@ -38,74 +38,62 @@ afterEach(() => {
 });
 
 describe("buildWhiteboardJoinAccessExtras", () => {
-  it("mints a token when the service is configured", async () => {
+  it("reports an open document directly from D1 without placing the board or minting a token", async () => {
     const { buildWhiteboardJoinAccessExtras } = await import("@/modules/whiteboards/server/orchestration.server");
+    const { placeBoard } = await import("@/modules/whiteboards/server/board-placement.server");
+    vi.mocked(placeBoard).mockClear();
 
-    const result = await buildWhiteboardJoinAccessExtras(
+    const result = buildWhiteboardJoinAccessExtras(
       {
         ...TEST_WHITEBOARD_ENV,
         APP_URL: "https://app.example.com",
         ENVIRONMENT: "test",
       } as unknown as Env,
       {
-        meetingId: "mtg_1",
-        participantIdentity: "usr_1",
-        participantName: "Atiq",
-        participantRole: "participant",
-        participantCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
-        grantPrincipal: { type: "user", id: "usr_1" },
-        connectionId: "conn_1",
-        mediaNodeId: "test-node",
         whiteboardDocument: {
           whiteboardId: "whiteboard_1",
-          syncRoomId: "whiteboard_1",
           title: "Planning",
           surfaceOpen: true,
         },
       },
     );
 
-    expect(result.surface?.availability).toBe("available");
-    expect(result.surface?.disabledReason).toBeNull();
-    expect(result.surface?.surfaceOpen).toBe(true);
-    expect(typeof result.surface?.token).toBe("string");
-    expect((result.surface?.token ?? "").length).toBeGreaterThan(0);
-    expect(result.surface?.url).toBe("https://whiteboard.test");
-    const claims = JSON.parse(atob((result.surface?.token ?? "").split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
-    expect(claims.generation).toBe(4);
+    expect(placeBoard).not.toHaveBeenCalled();
+    expect(result.surface).toEqual({
+      availability: "available",
+      disabledReason: null,
+      surfaceOpen: true,
+      token: null,
+      url: null,
+      documentId: "whiteboard_1",
+      documentTitle: "Planning",
+    });
   });
 
   it("exposes a selected closed document without minting a credential", async () => {
     const { buildWhiteboardJoinAccessExtras } = await import("@/modules/whiteboards/server/orchestration.server");
 
-    const result = await buildWhiteboardJoinAccessExtras(
+    const result = buildWhiteboardJoinAccessExtras(
       {
         ...TEST_WHITEBOARD_ENV,
         APP_URL: "https://app.example.com",
         ENVIRONMENT: "test",
       } as unknown as Env,
       {
-        meetingId: "mtg_1",
-        participantIdentity: "usr_1",
-        participantName: "Atiq",
-        participantRole: "participant",
-        participantCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
-        grantPrincipal: { type: "user", id: "usr_1" },
-        connectionId: "conn_1",
-        mediaNodeId: "test-node",
         whiteboardDocument: {
           whiteboardId: "whiteboard_1",
-          syncRoomId: "whiteboard_1",
           title: "Planning",
           surfaceOpen: false,
         },
       },
     );
 
-    expect(result.surface).toMatchObject({
+    expect(result.surface).toEqual({
       availability: "available",
+      disabledReason: null,
       surfaceOpen: false,
       token: null,
+      url: null,
       documentId: "whiteboard_1",
       documentTitle: "Planning",
     });
@@ -114,22 +102,13 @@ describe("buildWhiteboardJoinAccessExtras", () => {
   it("keeps a lazy unprovisioned surface available without creating a document", async () => {
     const { buildWhiteboardJoinAccessExtras } = await import("@/modules/whiteboards/server/orchestration.server");
 
-    const result = await buildWhiteboardJoinAccessExtras(
+    const result = buildWhiteboardJoinAccessExtras(
       {
         ...TEST_WHITEBOARD_ENV,
         APP_URL: "https://app.example.com",
         ENVIRONMENT: "test",
       } as unknown as Env,
-      {
-        meetingId: "mtg_1",
-        participantIdentity: "usr_1",
-        participantName: "Atiq",
-        participantRole: "participant",
-        participantCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
-        grantPrincipal: { type: "user", id: "usr_1" },
-        connectionId: "conn_1",
-        mediaNodeId: "test-node",
-      },
+      {},
     );
 
     expect(result.surface).toEqual({
@@ -146,22 +125,13 @@ describe("buildWhiteboardJoinAccessExtras", () => {
   it("returns disabled when the URL is not configured", async () => {
     const { buildWhiteboardJoinAccessExtras } = await import("@/modules/whiteboards/server/orchestration.server");
 
-    const result = await buildWhiteboardJoinAccessExtras(
+    const result = buildWhiteboardJoinAccessExtras(
       {
         NODES: "",
         APP_URL: "",
         ENVIRONMENT: "test",
       } as unknown as Env,
-      {
-        meetingId: "mtg_1",
-        participantIdentity: "usr_1",
-        participantName: "Atiq",
-        participantRole: "participant",
-        participantCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
-        grantPrincipal: { type: "user", id: "usr_1" },
-        connectionId: "conn_1",
-        mediaNodeId: "test-node",
-      },
+      {},
     );
 
     expect(result.surface?.availability).toBe("unavailable");

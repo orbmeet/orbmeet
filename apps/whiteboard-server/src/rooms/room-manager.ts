@@ -78,7 +78,10 @@ export class RoomManager {
   /** Boards moving to another node: like purges, their rooms take no new work. */
   private readonly handoffs = new Map<WhiteboardRoomId, Promise<SyncCommandResult<"handoff">>>();
   /** Rooms being brought to a newer generation; they open once it lands. */
-  private readonly preparing = new Map<WhiteboardRoomId, Promise<SyncCommandFailure | null>>();
+  private readonly preparing = new Map<
+    WhiteboardRoomId,
+    { generation: number; promise: Promise<SyncCommandFailure | null> }
+  >();
   /**
    * Boards this node just handed off: the generation it handed each off at,
    * and until when that refuses requests. The Worker records a move in D1
@@ -208,17 +211,41 @@ export class RoomManager {
         return syncCommandFailure("conflict", "This whiteboard is moving to another node");
       }
       const running = this.preparing.get(whiteboardRoomId);
-      if (!running) break;
-      await running;
+      if (running) {
+        if (running.generation === generation) return running.promise;
+        await running.promise;
+        this.assertAcceptingWork();
+        continue;
+      }
+      const handedOff = this.handedOffAt(whiteboardRoomId);
+      if (handedOff !== null && generation <= handedOff) {
+        return syncCommandFailure("conflict", "This whiteboard has moved to another node");
+      }
+      const resident = this.rooms.get(whiteboardRoomId);
+      if (resident) {
+        const held = resident.document.generation;
+        if (held === generation) {
+          if (handedOff !== null) this.handedOff.delete(whiteboardRoomId);
+          return null;
+        }
+        if (held > generation) {
+          return syncCommandFailure("conflict", "This whiteboard has moved to another node");
+        }
+      }
+      break;
     }
-    const run = this.prepareNow(whiteboardRoomId, generation)
+    const promise = this.prepareNow(whiteboardRoomId, generation)
       .catch((error: unknown) => {
         logError(`[RoomManager] ${whiteboardRoomId}: could not load generation ${generation}`, error);
         return syncCommandFailure("unavailable", "Whiteboard state could not be loaded");
       })
-      .finally(() => this.preparing.delete(whiteboardRoomId));
-    this.preparing.set(whiteboardRoomId, run);
-    return run;
+      .finally(() => {
+        if (this.preparing.get(whiteboardRoomId)?.promise === promise) {
+          this.preparing.delete(whiteboardRoomId);
+        }
+      });
+    this.preparing.set(whiteboardRoomId, { generation, promise });
+    return promise;
   }
 
   private async prepareNow(whiteboardRoomId: WhiteboardRoomId, generation: number): Promise<SyncCommandFailure | null> {
@@ -281,6 +308,12 @@ export class RoomManager {
     await room.connections.waitForOperations();
     room.connections.revokeAll(reason);
     room.close();
+    // Track before dropping from `this.rooms` so an interrupted handoff or
+    // failed R2 upload never strands a dirty database outside `runSaveRound`
+    // and `closeAll`.
+    if (!this.purges.has(room.whiteboardRoomId) && roomDatabaseExists(this.dataDir, room.whiteboardRoomId)) {
+      this.pendingSaveRooms.add(room.whiteboardRoomId);
+    }
     if (this.rooms.get(room.whiteboardRoomId) === room) this.rooms.delete(room.whiteboardRoomId);
   }
 
@@ -307,7 +340,7 @@ export class RoomManager {
       return Promise.resolve(syncCommandFailure("busy", "Someone is using this whiteboard here"));
     }
     const handoff = (async (): Promise<SyncCommandResult<"handoff">> => {
-      await this.preparing.get(whiteboardRoomId);
+      await this.preparing.get(whiteboardRoomId)?.promise;
       // Whatever this node was told about the board as new goes with it.
       this.newBoardGenerations.delete(whiteboardRoomId);
       const room = this.rooms.get(whiteboardRoomId);
@@ -335,6 +368,7 @@ export class RoomManager {
         return syncCommandFailure("unavailable", "Whiteboard state could not be saved");
       }
       this.assertAcceptingWork();
+      this.pendingSaveRooms.delete(whiteboardRoomId);
       removeRoomFiles(this.dataDir, whiteboardRoomId);
       forgetRoomCopy(this.dataDir, whiteboardRoomId);
       this.fenceHandedOff(whiteboardRoomId, generation ?? held);
@@ -364,9 +398,18 @@ export class RoomManager {
         // the purge or overwrite the newer copy state.
         if (this.purges.has(whiteboardRoomId) || this.preparing.has(whiteboardRoomId)) return null;
         this.assertStorageWriterOwned();
-        const saved = await saveRoomCopy({ dataDir: this.dataDir, objects: this.options.objects, whiteboardRoomId });
-        this.pendingSaveRooms.delete(whiteboardRoomId);
-        return saved;
+        try {
+          const saved = await saveRoomCopy({ dataDir: this.dataDir, objects: this.options.objects, whiteboardRoomId });
+          this.pendingSaveRooms.delete(whiteboardRoomId);
+          return saved;
+        } catch (error) {
+          if (!this.purges.has(whiteboardRoomId) && roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
+            this.pendingSaveRooms.add(whiteboardRoomId);
+          } else {
+            this.pendingSaveRooms.delete(whiteboardRoomId);
+          }
+          throw error;
+        }
       }))
       .finally(() => {
         if (this.saves.get(whiteboardRoomId) === save) this.saves.delete(whiteboardRoomId);
@@ -421,11 +464,6 @@ export class RoomManager {
       try {
         await this.saveRoom(whiteboardRoomId, { fresh });
       } catch (error) {
-        if (!this.purges.has(whiteboardRoomId) && roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
-          this.pendingSaveRooms.add(whiteboardRoomId);
-        } else {
-          this.pendingSaveRooms.delete(whiteboardRoomId);
-        }
         logError(`[RoomManager] ${whiteboardRoomId}: could not save to R2`, error);
       }
     });
@@ -548,7 +586,7 @@ export class RoomManager {
 
   private async purgeNow(whiteboardRoomId: WhiteboardRoomId, whiteboardId: string): Promise<SyncCommandResult<"purge">> {
     await Promise.allSettled([
-      this.preparing.get(whiteboardRoomId),
+      this.preparing.get(whiteboardRoomId)?.promise,
       this.handoffs.get(whiteboardRoomId),
       this.saves.get(whiteboardRoomId),
     ]);
@@ -640,12 +678,13 @@ export class RoomManager {
     let room: Room;
     try {
       room = new Room(whiteboardRoomId, this.dataDir, () => {
-        if (this.rooms.get(whiteboardRoomId) === room) this.rooms.delete(whiteboardRoomId);
-        // Nobody is left: mark dirty and save what they did now rather than at
-        // the next tick; if that upload fails, the next round or closeAll retries it.
+        // Nobody is left: mark dirty before leaving `this.rooms` and save now
+        // rather than at the next tick; if that upload fails, the next round or
+        // closeAll retries it.
         if (!this.purges.has(whiteboardRoomId) && roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
           this.pendingSaveRooms.add(whiteboardRoomId);
         }
+        if (this.rooms.get(whiteboardRoomId) === room) this.rooms.delete(whiteboardRoomId);
         if (this.servesLiveTraffic()) void this.saveRooms([whiteboardRoomId], { fresh: true });
       }, {
         snapshots: this.snapshots,
@@ -742,7 +781,7 @@ export class RoomManager {
       ...this.saves.values(),
       ...this.handoffs.values(),
       ...this.purges.values(),
-      ...this.preparing.values(),
+      ...Array.from(this.preparing.values(), (entry) => entry.promise),
     ]);
     this.writerLock?.release();
     this.writerLock = null;

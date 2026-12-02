@@ -154,6 +154,56 @@ describe("MicrophoneController", () => {
     expect(port.isMicrophoneEnabled).toBe(false);
   });
 
+  it("ignores a stale setPortEnabled failure when a newer user intent arrived in flight (S2-9)", async () => {
+    // Scenario 1: Mute starts (gen 1) -> user clicks Unmute (gen 2) -> user clicks Mute (gen 3);
+    // stale disable #1 rejects, must NOT adoptLiveMicrophone() and override Mute (gen 3).
+    const { port } = createPort({ startOn: true });
+    const onFailure = vi.fn();
+    const controller = new MicrophoneController(port, "on", { recover: healthy, onFailure });
+    const setEnabled = vi.mocked(port.setMicrophoneEnabled);
+    const apply = setEnabled.getMockImplementation()!;
+
+    let rejectFirstDisable!: (err: Error) => void;
+    setEnabled.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => {
+        rejectFirstDisable = reject;
+      }),
+    );
+
+    controller.setIntent("off");
+    controller.setIntent("on");
+    controller.setIntent("off");
+
+    setEnabled.mockImplementation(apply);
+    rejectFirstDisable(new Error("transient mute error"));
+
+    await vi.waitFor(() => expect(controller.pending).toBe(false));
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(controller.intentOn).toBe(false);
+    expect(port.isMicrophoneEnabled).toBe(false);
+
+    // Scenario 2: Unmute starts (gen 4) -> user clicks Mute (gen 5) -> user clicks Unmute (gen 6);
+    // stale enable #1 rejects, must NOT forceOff() and override Unmute (gen 6).
+    let rejectFirstEnable!: (err: Error) => void;
+    setEnabled.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => {
+        rejectFirstEnable = reject;
+      }),
+    );
+
+    controller.setIntent("on");
+    controller.setIntent("off");
+    controller.setIntent("on");
+
+    setEnabled.mockImplementation(apply);
+    rejectFirstEnable(new Error("transient enable error"));
+
+    await vi.waitFor(() => expect(controller.pending).toBe(false));
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(controller.intentOn).toBe(true);
+    expect(port.isMicrophoneEnabled).toBe(true);
+  });
+
   it("falls back to muted when the repair ladder gives up", async () => {
     const { port } = createPort();
     const onFailure = vi.fn();

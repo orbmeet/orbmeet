@@ -3,11 +3,14 @@ import { env as testEnv } from "cloudflare:workers";
 import { meetingLinks, meetings, spaceMembers, users } from "@orbmeet/db/schema";
 import { eq } from "drizzle-orm";
 import { createTestDb, type TestDb } from "@/test/db";
-import { seedPersonalSpace } from "@/test/fixtures";
+import { seedPersonalSpace, seedSharedSpace } from "@/test/fixtures";
 import { TEST_MEDIA_ENV, TEST_MEDIA_NODE } from "@/test/nodes";
 import { MemoryStorage } from "@/test/meeting-room-storage";
+import { acquireMeetingOccurrence } from "../lifecycle/meeting-occurrence";
 import type { CoordinatorReply, CoordinatorRequest, JoinReply } from "./api";
+import { spaceRolesFor } from "./client.server";
 import type { MeetingWhiteboardEffects } from "./effects.server";
+import { EMPTY_MEETING_GRACE_MS } from "./model";
 
 /** The meeting runtime without a whiteboard server: every whiteboard effect is a no-op. */
 const noWhiteboardEffects: MeetingWhiteboardEffects = {
@@ -19,7 +22,8 @@ const noWhiteboardEffects: MeetingWhiteboardEffects = {
 const livekit = vi.hoisted(() => ({
   updateParticipant: vi.fn(async () => ({})),
   removeParticipant: vi.fn(async () => undefined),
-  listParticipants: vi.fn(async () => [] as Array<{ identity: string; sid: string; kind: number }>),
+  listParticipants: vi.fn(async (_room: string) => [] as Array<{ identity: string; sid: string; kind: number }>),
+  listParticipantsForNode: null as ((room: string, nodeId: string) => Promise<Array<{ identity: string; sid: string; kind: number }>>) | null,
   listRooms: vi.fn(async () => []),
   updateRoomMetadata: vi.fn(async () => ({})),
   deleteRoom: vi.fn(async () => undefined),
@@ -28,12 +32,21 @@ const livekit = vi.hoisted(() => ({
   startRoomCompositeEgress: vi.fn(async () => ({ egressId: "EG_1" })),
 }));
 vi.mock("@/platform/realtime/livekit-clients.server", () => ({
-  createRoomServiceClient: () => livekit,
+  createRoomServiceClient: (node: { id: string }) => ({
+    ...livekit,
+    listParticipants: (roomName: string) =>
+      livekit.listParticipantsForNode
+        ? livekit.listParticipantsForNode(roomName, node.id)
+        : livekit.listParticipants(roomName),
+  }),
   createEgressClient: () => livekit,
 }));
 
 /** Holds the next placement until the test lets it go; passes every other one through. */
-const placement = vi.hoisted(() => ({ hold: null as Promise<void> | null }));
+const placement = vi.hoisted(() => ({
+  hold: null as Promise<void> | null,
+  overrideNode: null as { id: string; url: string; apiKey: string; apiSecret: string; weight: number; capacity: number; region: string | null } | null,
+}));
 vi.mock("../room/media-placement.server", async (original) => {
   const actual = await original<typeof import("../room/media-placement.server")>();
   return {
@@ -42,6 +55,11 @@ vi.mock("../room/media-placement.server", async (original) => {
       const held = placement.hold;
       placement.hold = null;
       if (held) await held;
+      if (placement.overrideNode) {
+        const chosen = placement.overrideNode;
+        placement.overrideNode = null;
+        return chosen;
+      }
       return actual.choosePlacement(...args);
     },
   };
@@ -55,7 +73,18 @@ const T0 = new Date(Math.floor((Date.now() - 60_000) / 1000) * 1000);
 beforeEach(async () => {
   db = await createTestDb();
   d1.failures = { batches: 0, afterCommit: false };
-  for (const mock of Object.values(livekit)) mock.mockClear();
+  livekit.listParticipantsForNode = null;
+  placement.hold = null;
+  placement.overrideNode = null;
+  livekit.updateParticipant.mockReset().mockResolvedValue({});
+  livekit.removeParticipant.mockReset().mockResolvedValue(undefined);
+  livekit.listParticipants.mockReset().mockResolvedValue([]);
+  livekit.listRooms.mockReset().mockResolvedValue([]);
+  livekit.updateRoomMetadata.mockReset().mockResolvedValue({});
+  livekit.deleteRoom.mockReset().mockResolvedValue(undefined);
+  livekit.listEgress.mockReset().mockResolvedValue([]);
+  livekit.stopEgress.mockReset().mockResolvedValue({});
+  livekit.startRoomCompositeEgress.mockReset().mockResolvedValue({ egressId: "EG_1" });
   await db.insert(users).values(["host", "ada"].map((id) => ({
     id, name: id, email: `${id}@example.com`, normalizedEmail: `${id}@example.com`,
     role: "user" as const, createdAt: T0, updatedAt: T0,
@@ -406,5 +435,291 @@ describe("MeetingRoomHost", () => {
 
     release();
     await expect(moving).resolves.toMatchObject({ kind: "admitted" });
+  });
+
+  it("does not let a hanging old-node effect block dispatch on the replacement node (N1-16)", async () => {
+    const twoNodesEnv: Env = {
+      ...env(),
+      NODES: JSON.stringify({
+        "test-node": { media: { url: TEST_MEDIA_NODE.url, capacity: 100, keys: { [TEST_MEDIA_NODE.apiKey]: TEST_MEDIA_NODE.apiSecret } } },
+        "node-b": { media: { url: "wss://node-b.example.test", capacity: 100, keys: { "b-key": "b-secret" } } },
+      }),
+    };
+    const storage = new MemoryStorage();
+    const host = new MeetingRoomHost(twoNodesEnv, "meeting_1", storage, { whiteboardEffects: noWhiteboardEffects });
+    const send = (request: RoomRequest) => host.handle({ ...request, meetingId: "meeting_1" });
+
+    // Hang listParticipants on test-node indefinitely.
+    const listedNodes: string[] = [];
+    let resolveDeadNode!: (v: Array<{ identity: string; sid: string; kind: number }>) => void;
+    livekit.listParticipantsForNode = (_room: string, nodeId: string) => {
+      listedNodes.push(nodeId);
+      if (nodeId === "test-node") {
+        return new Promise((resolve) => {
+          resolveDeadNode = resolve;
+        });
+      }
+      return Promise.resolve([]);
+    };
+
+    await join(send, hostSubject);
+    await vi.waitFor(() => expect(listedNodes).toContain("test-node"));
+
+    // Move the meeting to node-b while test-node's presence call is still hanging.
+    placement.overrideNode = {
+      id: "node-b",
+      url: "wss://node-b.example.test",
+      apiKey: "b-key",
+      apiSecret: "b-secret",
+      weight: 1,
+      capacity: 100,
+      region: null,
+    };
+    await join(send, ada);
+
+    // node-b immediately dispatches its own presence check without waiting for test-node.
+    await vi.waitFor(() => expect(listedNodes).toContain("node-b"));
+    resolveDeadNode([]);
+    await host.idle();
+  });
+
+  it("immediately unlocks reusable links, one-time links, shared Spaces, and Free-plan concurrency after discarding an unstarted meeting (N1-18)", async () => {
+    // Seed a shared Space, a one-time link, and a second personal link for Free-plan concurrency check.
+    const sharedSpaceId = await seedSharedSpace(db, {
+      id: "space_shared_discard",
+      ownerUserId: "host",
+      slug: "shared-discard",
+      members: [{ userId: "host", role: "owner" }],
+    });
+    await db.insert(meetingLinks).values([
+      {
+        id: "link_onetime",
+        code: "one-time-dsc",
+        reusePolicy: "one_time",
+        spaceId: "host_space",
+        spaceKind: "personal",
+        allowGuests: true,
+        createdAt: T0,
+        updatedAt: T0,
+      },
+      {
+        id: "link_shared",
+        code: "shr-spac-dsc",
+        reusePolicy: "reusable",
+        spaceId: sharedSpaceId,
+        spaceKind: "shared",
+        allowGuests: false,
+        createdAt: T0,
+        updatedAt: T0,
+      },
+      {
+        id: "link_other_personal",
+        code: "oth-pers-dsc",
+        reusePolicy: "reusable",
+        spaceId: "host_space",
+        spaceKind: "personal",
+        allowGuests: true,
+        createdAt: T0,
+        updatedAt: T0,
+      },
+    ]);
+
+    const freeEntitlement = {
+      billingPrincipal: { type: "user" as const, id: "host" },
+      plan: "free" as const,
+      limits: { recordingEnabled: false, maxConcurrentMeetings: 1 },
+    };
+
+    // Helper: create an unstarted meeting, admit & release host, advance EMPTY_MEETING_GRACE_MS -> discarded.
+    const discardMeeting = async (meetingId: string) => {
+      let clock = T0.getTime();
+      const storage = new MemoryStorage();
+      const hostRoom = new MeetingRoomHost(env(), meetingId, storage, {
+        now: () => clock,
+        whiteboardEffects: noWhiteboardEffects,
+      });
+      const send = (request: RoomRequest) => hostRoom.handle({ ...request, meetingId });
+      const first = await join(send, hostSubject);
+      await send({ kind: "command", command: { kind: "release", subject: hostSubject, attemptId: first.participant.attemptId } });
+      clock += EMPTY_MEETING_GRACE_MS;
+      await hostRoom.alarm();
+      await hostRoom.idle();
+      return { storage };
+    };
+
+    // 1. Reusable personal link + Free-plan maxConcurrentMeetings: 1 (meeting_1 already seeded on link_1).
+    const { storage: reusableStorage } = await discardMeeting("meeting_1");
+    expect(await db.query.meetings.findFirst({ where: { id: "meeting_1" } })).toBeUndefined();
+    // Coordinator stays alive until tokens expire even though D1 is already unlocked.
+    expect(reusableStorage.state).not.toBeNull();
+    // Immediately start a new meeting on another link under Free plan (maxConcurrentMeetings: 1) AND on the same reusable link!
+    const nextOnSameLink = await acquireMeetingOccurrence(db, {
+      meetingLink: {
+        id: "link_1",
+        reusePolicy: "reusable",
+        isSpaceDefault: false,
+        spaceId: "host_space",
+        title: null,
+        allowGuests: true,
+        joinPolicy: "open",
+        expiresAt: null,
+      },
+      existingMeeting: null,
+      starter: { id: "host" },
+      entitlement: freeEntitlement,
+    });
+    expect(nextOnSameLink.createdMeetingId).toBeTruthy();
+    await db.delete(meetings).where(eq(meetings.id, nextOnSameLink.meeting.id));
+
+    // 2. One-time link: unstarted meeting discarded restores spentAt and lets it start immediately.
+    await db.insert(meetings).values({
+      id: "meeting_onetime",
+      meetingLinkId: "link_onetime",
+      spaceId: "host_space",
+      spaceKind: "personal",
+      startedByUserId: "host",
+      status: "open",
+      billingPrincipalType: "user",
+      billingPrincipalId: "host",
+      billingPlan: "free",
+      allowGuests: true,
+      recordingEnabled: false,
+      joinPolicy: "open",
+      startedAt: T0,
+      updatedAt: T0,
+    });
+    await db.update(meetingLinks).set({ spentAt: T0, lastUsedAt: T0 }).where(eq(meetingLinks.id, "link_onetime"));
+    await discardMeeting("meeting_onetime");
+    const retriedOneTime = await acquireMeetingOccurrence(db, {
+      meetingLink: {
+        id: "link_onetime",
+        reusePolicy: "one_time",
+        isSpaceDefault: false,
+        spaceId: "host_space",
+        title: null,
+        allowGuests: true,
+        joinPolicy: "open",
+        expiresAt: null,
+      },
+      existingMeeting: null,
+      starter: { id: "host" },
+      entitlement: freeEntitlement,
+    });
+    expect(retriedOneTime.createdMeetingId).toBeTruthy();
+    await db.delete(meetings).where(eq(meetings.id, retriedOneTime.meeting.id));
+
+    // 3. Shared Space: unstarted meeting discarded immediately frees the Space's single open-meeting slot.
+    await db.insert(meetings).values({
+      id: "meeting_shared",
+      meetingLinkId: "link_shared",
+      spaceId: sharedSpaceId,
+      spaceKind: "shared",
+      startedByUserId: "host",
+      status: "open",
+      billingPrincipalType: "user",
+      billingPrincipalId: "host",
+      billingPlan: "free",
+      allowGuests: false,
+      recordingEnabled: false,
+      joinPolicy: "open",
+      startedAt: T0,
+      updatedAt: T0,
+    });
+    await discardMeeting("meeting_shared");
+    const retriedShared = await acquireMeetingOccurrence(db, {
+      meetingLink: {
+        id: "link_shared",
+        reusePolicy: "reusable",
+        isSpaceDefault: true,
+        spaceId: sharedSpaceId,
+        title: null,
+        allowGuests: false,
+        joinPolicy: "open",
+        expiresAt: null,
+      },
+      existingMeeting: null,
+      starter: { id: "host" },
+      entitlement: freeEntitlement,
+    });
+    expect(retriedShared.createdMeetingId).toBeTruthy();
+  });
+
+  it("batches spaceRolesFor across >100 seated users without per-user queries (N1-30)", async () => {
+    const sharedSpaceId = await seedSharedSpace(db, {
+      id: "space_large",
+      ownerUserId: "host",
+      slug: "large-space",
+      members: [{ userId: "host", role: "owner" }],
+    });
+    const extraUsers = Array.from({ length: 110 }, (_, i) => `u_batch_${i}`);
+    for (let i = 0; i < extraUsers.length; i += 10) {
+      await db.insert(users).values(extraUsers.slice(i, i + 10).map((id) => ({
+        id,
+        name: id,
+        email: `${id}@example.com`,
+        normalizedEmail: `${id}@example.com`,
+        role: "user" as const,
+        createdAt: T0,
+        updatedAt: T0,
+      })));
+    }
+    const members = extraUsers.slice(0, 105);
+    for (let i = 0; i < members.length; i += 15) {
+      await db.insert(spaceMembers).values(members.slice(i, i + 15).map((userId, offset) => ({
+        id: `sm_${userId}`,
+        spaceId: sharedSpaceId,
+        userId,
+        role: i + offset === 0 ? ("admin" as const) : ("member" as const),
+        joinedAt: T0,
+      })));
+    }
+
+    const roles = await spaceRolesFor(db, { spaceId: sharedSpaceId }, ["host", ...extraUsers]);
+    const byId = new Map(roles.map((r) => [r.userId, r.spaceRole]));
+    expect(byId.get("host")).toBe("admin");
+    expect(byId.get("u_batch_0")).toBe("admin");
+    expect(byId.get("u_batch_104")).toBe("member");
+    expect(byId.get("u_batch_105")).toBe("visitor");
+    expect(byId.get("u_batch_109")).toBe("visitor");
+  });
+
+  it("caps concurrent livekit.remove executions instead of fanning out unbounded HTTP calls (N1-30)", async () => {
+    const { host, send } = room();
+    const hostJoin = await join(send, hostSubject);
+    await send(joined(hostJoin.participant.identity, "PA_h"));
+    await host.idle();
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    livekit.removeParticipant.mockImplementation(() => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise<undefined>((resolve) => {
+        resolvers.push(() => {
+          inFlight -= 1;
+          resolve(undefined);
+        });
+      });
+    });
+
+    // Inject 15 strays at once.
+    for (let i = 0; i < 15; i += 1) {
+      await send(joined(`stray_${i}`, `PA_s_${i}`));
+    }
+
+    await vi.waitFor(() => expect(resolvers.length).toBeGreaterThan(0));
+    expect(maxInFlight).toBeLessThanOrEqual(6);
+
+    // Drain every batch until idle.
+    while (resolvers.length > 0) {
+      const batch = resolvers.splice(0);
+      for (const done of batch) done();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await host.idle();
+
+    expect(maxInFlight).toBeLessThanOrEqual(6);
+    expect(livekit.removeParticipant).toHaveBeenCalledTimes(15);
   });
 });

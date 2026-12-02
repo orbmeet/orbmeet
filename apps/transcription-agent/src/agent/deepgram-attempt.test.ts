@@ -147,6 +147,53 @@ describe("DeepgramAttempt", () => {
     expect(socket.control).not.toContain("close");
   });
 
+  it("drains 100 buffered frames to Deepgram before CloseStream on graceful close", async () => {
+    const events: TranscriptEvent[] = [];
+    const framesSentBeforeCloseStream: number[] = [];
+    let socket!: FakeSocket;
+    const chunks = Array.from({ length: 100 }, (_, index) => ({
+      capturedAt: 10_000 + index * 20,
+      speech: true,
+    }));
+    const source = sourceWith(chunks);
+    const open = vi.fn(async (language: string) => {
+      socket = new FakeSocket(language, false);
+      const originalCloseStream = socket.closeStream.bind(socket);
+      socket.closeStream = () => {
+        framesSentBeforeCloseStream.push(socket.sent.length);
+        originalCloseStream();
+      };
+      queueMicrotask(() => socket.opened());
+      return socket;
+    });
+
+    const transcription = new TranscriptionSupervisor({
+      source,
+      open,
+      language: "en-US",
+      onEvent: (event) => events.push(event),
+      id: "job-drain",
+    });
+    transcription.start();
+    // Wait until the first frame is sent and pump() is sleeping in catch-up pacing.
+    await vi.waitFor(() => expect(socket?.sent.length ?? 0).toBeGreaterThanOrEqual(1));
+    expect(source.bufferedCount).toBeGreaterThan(50);
+
+    const closing = transcription.close();
+    await vi.waitFor(() => expect(socket.control).toContain("CloseStream"));
+    expect(framesSentBeforeCloseStream).toEqual([100]);
+    expect(socket.sent).toHaveLength(100);
+    expect(source.bufferedCount).toBe(0);
+
+    // Late final result covering the tail of the drained backlog still arrives before interrupt.
+    socket.emit(results("final drained words", { start: 1.98, duration: 0.02, is_final: true }));
+    socket.serverClose();
+    await closing;
+
+    expect(events.map((event) => event.kind)).toEqual(["words", "interrupt"]);
+    expect(events[0]).toMatchObject({ kind: "words", text: "final drained words", startedAt: 11_980 });
+  });
+
   it("fails when the connection closes on its own, and still ends the utterance", async () => {
     const socket = new FakeSocket("en-US");
     const events: TranscriptEvent[] = [];

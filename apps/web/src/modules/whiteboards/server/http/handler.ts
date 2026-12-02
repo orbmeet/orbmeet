@@ -1,3 +1,4 @@
+import { MATHATIC_API_PREFIX } from "@orbmeet/whiteboard-core/mathatic-contract";
 import { MATHINK_RECOGNIZE_PATH } from "@orbmeet/whiteboard-core/mathink-constants";
 import {
   CODE_RUN_CANCEL_PATH,
@@ -114,6 +115,15 @@ const ROUTES: readonly Route[] = [
     method: null, path: MATHINK_RECOGNIZE_PATH, auth: "bearer",
     handle: async (request, env) =>
       (await import("@/modules/whiteboards/server/mathink/proxy")).handleAuthenticatedMathInkRequest(request, env),
+  },
+  {
+    method: "GET", path: `${MATHATIC_API_PREFIX}/`, prefix: true, auth: "bearer",
+    handle: async (request, env, pathname) =>
+      (await import("@/modules/whiteboards/server/mathatic/proxy")).handleAuthenticatedMathaticRequest(
+        request,
+        env,
+        pathname.slice(`${MATHATIC_API_PREFIX}/`.length),
+      ),
   },
 ];
 

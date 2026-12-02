@@ -275,6 +275,91 @@ describe("joining", () => {
     expect(h.snapshot().phase).toBe("connecting");
   });
 
+  it("ignores a stale timed-out FORBIDDEN after a newer retry already succeeded (S1-6)", async () => {
+    const h = createHarness();
+    h.setStoredAdmissionId("stale");
+    h.session.submitPreJoin(submission);
+    await vi.advanceTimersByTimeAsync(0);
+    const attempt1 = h.requests.shift()!;
+
+    // Attempt 1 times out at 25s, and Attempt 2 starts after 1s retry delay.
+    await vi.advanceTimersByTimeAsync(25_000 + 1_000);
+    expect(h.requests).toHaveLength(1);
+    const attempt2 = h.requests.shift()!;
+
+    // Attempt 2 succeeds with a fresh admission.
+    attempt2.resolve(joined(access({ admissionId: "fresh-admission" })));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.snapshot().phase).toBe("connecting");
+    h.admissionIds.clear.mockClear();
+
+    // Late timed-out FORBIDDEN from Attempt 1 must NOT wipe fresh-admission or fire a third join.
+    attempt1.resolve(blocked("FORBIDDEN", false));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.admissionIds.clear).not.toHaveBeenCalled();
+    expect(h.requests).toHaveLength(0);
+    expect(h.admissionIds.load()).toBe("fresh-admission");
+  });
+
+  it("does not mint duplicate firstJoinKeys across overlapping FORBIDDEN retries (S2-5)", async () => {
+    const h = createHarness();
+    h.setStoredAdmissionId("stale");
+    h.session.submitPreJoin(submission);
+    await vi.advanceTimersByTimeAsync(0);
+    const attempt1 = h.requests.shift()!;
+
+    // Attempt 1 times out and Attempt 2 also sends stale admission id.
+    await vi.advanceTimersByTimeAsync(25_000 + 1_000);
+    const attempt2 = h.requests.shift()!;
+    expect(attempt2.request.reconnectAdmissionId).toBe("stale");
+
+    // Attempt 1's late FORBIDDEN arrives first — ignored because Attempt 2 is latest.
+    attempt1.resolve(blocked("FORBIDDEN", false));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(0);
+
+    // Attempt 2's FORBIDDEN falls back once with a single firstJoinKey.
+    attempt2.resolve(blocked("FORBIDDEN", false));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(1);
+    const fallback1 = h.requests.shift()!;
+    expect(fallback1.request.firstJoinKey).toEqual(expect.any(String));
+
+    // Even if storage somehow surfaces a stale admission again before the fallback wins,
+    // the next FORBIDDEN fallback keeps the same firstJoinKey instead of duplicating lobby requests.
+    h.setStoredAdmissionId("stale-again");
+    fallback1.reject(new Error("network blip"));
+    await vi.advanceTimersByTimeAsync(3_000);
+    const attempt3 = h.requests.shift()!;
+    attempt3.resolve(blocked("FORBIDDEN", false));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0].request.firstJoinKey).toBe(fallback1.request.firstJoinKey);
+  });
+
+  it("falls back to in-memory admissionId for lobby polling and rejoin when sessionStorage is unavailable (N1-24)", async () => {
+    const h = createHarness();
+    // Simulate storage-restricted browser: persist is a no-op, load always returns undefined.
+    h.admissionIds.load.mockImplementation(() => undefined);
+    h.admissionIds.persist.mockImplementation(() => {});
+
+    h.session.submitPreJoin(submission);
+    await vi.advanceTimersByTimeAsync(0);
+    await h.answer(waitingForApproval("adm-in-memory"));
+    expect(h.snapshot().lobby).toEqual({ reason: "approval", requestId: "adm-in-memory" });
+
+    // Next lobby poll reuses the in-memory admissionId instead of creating a duplicate guest request.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.requests[0].request.reconnectAdmissionId).toBe("adm-in-memory");
+
+    // Once admitted and connected, a transport disconnect also reuses the in-memory admissionId.
+    await h.answer(joined(access({ admissionId: "adm-in-memory" })));
+    const link = h.connect();
+    h.session.linkDisconnected(link.id, DisconnectReason.SIGNAL_CLOSE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests[0].request.reconnectAdmissionId).toBe("adm-in-memory");
+  });
+
   it("releases an admitted answer that arrived without credentials", async () => {
     const h = createHarness();
     h.session.submitPreJoin(submission);
@@ -770,12 +855,28 @@ describe("recovery after losing an established connection", () => {
     expect(h.releaseAccess).not.toHaveBeenCalled();
   });
 
-  it("reports an ended meeting when the room is deleted", async () => {
+  it("verifies via the join endpoint when the room is deleted, ending if ended and moving if relocated (O1-3)", async () => {
     const h = createHarness();
     const link = await joinAndConnect(h);
     h.session.linkDisconnected(link.id, DisconnectReason.ROOM_DELETED);
+    expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.requests[0].request.resumeMeetingId).toBe("meeting-1");
+    await h.answer(blocked("MEETING_ENDED", false));
     expect(h.snapshot()).toMatchObject({ phase: "ended", link: null });
     expect(h.snapshot().access?.meetingId).toBe("meeting-1");
+
+    // When the abandoned room was deleted on an old media node after failover,
+    // the join endpoint admits the participant onto the new media node instead.
+    const h2 = createHarness();
+    const link2 = await joinAndConnect(h2);
+    h2.session.linkDisconnected(link2.id, DisconnectReason.ROOM_DELETED);
+    await vi.advanceTimersByTimeAsync(0);
+    await h2.answer(joined(access({ serverUrl: "wss://node-b.test" })));
+    expect(h2.snapshot()).toMatchObject({
+      phase: "connecting",
+      link: { serverUrl: "wss://node-b.test" },
+    });
   });
 
   it("retries once in compatibility mode when the signal server is unreachable", async () => {

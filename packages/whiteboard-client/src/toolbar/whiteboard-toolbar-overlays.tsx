@@ -26,6 +26,7 @@ import { useWhiteboardToast } from "../chrome/use-whiteboard-toast";
 import { isAbortError } from "../editor/abort-signals";
 import { useAbortableImport } from "./use-abortable-import";
 import { WhiteboardPdfImport } from "./whiteboard-pdf-import";
+import { WhiteboardMathaticImport } from "../mathatic/whiteboard-mathatic-import";
 
 const styles = stylex.create({
   /** The screenshot tool's per-frame brush rectangle. */
@@ -159,6 +160,7 @@ export function WhiteboardCanvasOverlays() {
       <WhiteboardClipboardPaste />
       <WhiteboardImageImport />
       <WhiteboardPdfImport />
+      <WhiteboardMathaticImport />
     </>
   );
 }
@@ -201,7 +203,7 @@ function WhiteboardClipboardPaste() {
   const addToast = useWhiteboardToast();
   const { pageManager, onPagesChanged, currentPage, uploadFile, overlayActionsRef } =
     useWhiteboardToolbarContext();
-  const runImport = useAbortableImport();
+  const { run: runImport } = useAbortableImport();
 
   const handlePaste = useCallback(async () => {
     if (!pageManager || !uploadFile) return;
@@ -305,7 +307,7 @@ function WhiteboardImageImport() {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [importPhase, setImportPhase] = useState<ImageImportPhase>("preparing");
-  const runImport = useAbortableImport();
+  const { run: runImport } = useAbortableImport();
 
   useEffect(() => {
     if (!overlayActionsRef) return;

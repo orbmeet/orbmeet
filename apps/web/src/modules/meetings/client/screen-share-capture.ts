@@ -212,6 +212,7 @@ export class ScreenShareCapture {
       this.port.notify("unsupported");
       return;
     }
+    if (this.flow.kind === "publishing") return;
     if (this.canModerate) {
       await this.shareDirectly();
       return;
@@ -264,7 +265,10 @@ export class ScreenShareCapture {
       if (tracks.length === 0) return;
       this.hold(tracks);
       this.changed();
-      await this.sendRequest(tracks);
+      // Do not hold the media queue across the network request: if the user
+      // cancels or the 15s decision deadline expires while request() is still
+      // pending, the next Share click must not block behind it.
+      void this.sendRequest(tracks);
     } catch (error) {
       if (this.reportedRefusal(error)) return;
       this.port.logError("[Meeting] Screen share capture error:", error);
@@ -299,6 +303,7 @@ export class ScreenShareCapture {
         this.releaseTracks();
         this.flow = IDLE;
         this.port.notify("request-failed");
+        this.changed();
       }
     }
   }

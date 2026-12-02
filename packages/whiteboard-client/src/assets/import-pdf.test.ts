@@ -131,4 +131,67 @@ describe("importPdfToWhiteboard", () => {
     })).rejects.toThrow("whiteboard page limit reached");
     expect(requests).toEqual([]);
   });
+
+  it("throws immediately on terminal poll HTTP statuses (404 and 403) without looping", async () => {
+    for (const status of [404, 403]) {
+      let getCount = 0;
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.startsWith(START_URL) && method === "POST") {
+          return Response.json({ id: JOB_ID, pageCount: 3 });
+        }
+        if (url === STATUS_URL && method === "GET") {
+          getCount += 1;
+          return Response.json({ error: `Terminal (${status})` }, { status });
+        }
+        return new Response(null, { status: 204 });
+      }));
+
+      const outcome = importPdfToWhiteboard({
+        ...base,
+        sourceFileId: "asset-deck",
+        pageManager: pageManagerStub(),
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const error = await outcome;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(`Terminal (${status})`);
+      expect(getCount).toBe(1);
+    }
+  });
+
+  it("aborts a stalled status poll at the 5-minute deadline and sends DELETE", async () => {
+    const deleteCalls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.startsWith(START_URL) && method === "POST") {
+        return Response.json({ id: JOB_ID, pageCount: 3 });
+      }
+      if (url === STATUS_URL && method === "GET") {
+        // Stalls until its per-request deadline signal aborts it.
+        return await new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      if (url === STATUS_URL && method === "DELETE") {
+        deleteCalls.push(url);
+        return new Response(null, { status: 204 });
+      }
+      return new Response("Unexpected", { status: 500 });
+    }));
+
+    const outcome = importPdfToWhiteboard({
+      ...base,
+      sourceFileId: "asset-deck",
+      pageManager: pageManagerStub(),
+    }).catch((error: unknown) => error);
+
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 1_000);
+    const error = await outcome;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("PDF import timed out.");
+    expect(deleteCalls).toEqual([STATUS_URL]);
+  });
 });

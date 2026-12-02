@@ -90,6 +90,65 @@ describe("RoomNavigationSync, presenting", () => {
     navigator.changePage(2);
     expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({ roam: true, pageNumber: 2 });
   });
+
+  it("preserves roam across presenter rejoin on a new connection attempt", () => {
+    const { editor, navigator, pages } = boardWithPages(3);
+    receive(editor, {
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "usr_host_attempt1",
+      roam: true,
+    });
+
+    // Presenter rejoins with a new attemptId under the same grant principal.
+    start(editor, navigator, {
+      myUserId: "usr_host_attempt2",
+      myParticipant: "user:usr_host",
+      isPresenter: true,
+      presents: true,
+    });
+
+    // Mounting lands on the room's page without clobbering roam.
+    expect(navigator.director.view.get()?.pageId).toBe(pages[1].id);
+    expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
+      pageId: pages[1].id,
+      presenterId: "usr_host_attempt1",
+      roam: true,
+    });
+
+    // Turning a page after rejoin claims presenterId while preserving roam.
+    navigator.changePage(3);
+    expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
+      pageId: pages[2].id,
+      pageNumber: 3,
+      presenterId: "usr_host_attempt2",
+      roam: true,
+    });
+  });
+
+  it("preserves roam when a second moderator mounts on the same board", () => {
+    const { editor, navigator, pages } = boardWithPages(3);
+    receive(editor, {
+      pageId: pages[1].id,
+      pageNumber: 2,
+      presenterId: "usr_host1_attempt1",
+      roam: true,
+    });
+
+    start(editor, navigator, {
+      myUserId: "usr_host2_attempt1",
+      myParticipant: "user:usr_host2",
+      isPresenter: true,
+      presents: true,
+    });
+
+    expect(navigator.director.view.get()?.pageId).toBe(pages[1].id);
+    expect(editor.store.get(ROOM_NAVIGATION_ID)).toMatchObject({
+      pageId: pages[1].id,
+      presenterId: "usr_host1_attempt1",
+      roam: true,
+    });
+  });
 });
 
 describe("RoomNavigationSync, following", () => {

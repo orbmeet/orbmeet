@@ -37,6 +37,22 @@ async function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+/**
+ * Only prefetch same-origin URLs (relative paths or matching `location.origin`)
+ * and local blob URLs. Peer-authored cross-origin URLs must never be fetched.
+ */
+function isAllowedPrefetchUrl(url: string): boolean {
+  if (url.startsWith("blob:")) return true;
+  if (url.startsWith("/") && !url.startsWith("//")) return true;
+  const origin = globalThis.location?.origin;
+  if (!origin || origin === "null") return false;
+  try {
+    return new URL(url, origin).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
 async function prefetchImageAssets(
   editor: Editor,
   shapeIds: TLShapeId[],
@@ -45,6 +61,7 @@ async function prefetchImageAssets(
   const seenAssetIds = new Set<TLAssetId>();
 
   const fetchJobs: { assetId: TLAssetId; src: string }[] = [];
+  const resolveAsset = editor.store?.props?.assets?.resolve;
 
   for (const id of shapeIds) {
     const shape = editor.getShape(id);
@@ -55,23 +72,22 @@ async function prefetchImageAssets(
 
     const asset = editor.getAsset(assetId);
     if (!asset) continue;
-    const src = asset.props.src as string | undefined;
-    if (!src || src.startsWith("data:")) continue;
+    const resolved = resolveAsset
+      ? await resolveAsset(asset, {
+          screenScale: 1,
+          steppedScreenScale: 1,
+          dpr: 1,
+          networkEffectiveType: null,
+          shouldResolveToOriginal: true,
+        })
+      : ((asset.props.src as string | null | undefined) ?? null);
+    if (!resolved || resolved.startsWith("data:") || !isAllowedPrefetchUrl(resolved)) continue;
 
-    fetchJobs.push({ assetId, src });
+    fetchJobs.push({ assetId, src: resolved });
   }
 
   await Promise.allSettled(
     fetchJobs.map(async ({ assetId, src }) => {
-      // `same-origin`, never `include`: a peer can author an image asset whose
-      // src points at any host, and `include` would turn another participant's
-      // export into a credentialed request to it. Same-origin keeps the cookie
-      // for the app's own /api/wb-assets endpoint, which needs it; a cross-origin
-      // asset is fetched without credentials, exactly as displaying it already
-      // does.
-      //
-      // A peer also chooses the host, which may accept the connection and
-      // never answer; the timeout bounds the body too, so export always ends.
       const response = await fetch(src, {
         credentials: "same-origin",
         signal: AbortSignal.timeout(ASSET_FETCH_TIMEOUT_MS),

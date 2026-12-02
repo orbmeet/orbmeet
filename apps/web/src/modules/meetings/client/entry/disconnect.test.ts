@@ -3,8 +3,8 @@ import { DisconnectReason } from "livekit-client";
 import { getMeetingDisconnectDisposition } from "./disconnect";
 
 describe("getMeetingDisconnectDisposition", () => {
-  it("treats room shutdown as an ended meeting", () => {
-    expect(getMeetingDisconnectDisposition(DisconnectReason.ROOM_DELETED, true)).toEqual({ kind: "ended" });
+  it("treats room closure as ended and verifies ROOM_DELETED via the join endpoint (O1-3)", () => {
+    expect(getMeetingDisconnectDisposition(DisconnectReason.ROOM_DELETED, true)).toEqual({ kind: "removed" });
     expect(getMeetingDisconnectDisposition(DisconnectReason.ROOM_CLOSED, true)).toEqual({ kind: "ended" });
   });
 

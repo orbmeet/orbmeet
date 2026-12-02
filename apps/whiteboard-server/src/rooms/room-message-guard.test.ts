@@ -163,6 +163,65 @@ describe("RoomMessageGuard room-size accounting", () => {
     expect(closedSessions).toEqual([]);
   });
 
+  it("clears room-size-limited state and notifies recovery on a smaller server snapshot replacement", () => {
+    const { guard, setSnapshot, roomSizeRecovered } = createGuard(snapshotOfBytes(MAX_ROOM_WRITE_BYTES));
+    expect(guard.evaluate(SESSION_ID, putMessage()).accept).toBe(false);
+    expect(guard.isRoomSizeLimited()).toBe(true);
+    expect(roomSizeRecovered).not.toHaveBeenCalled();
+
+    // Restoring a snapshot that is still over the limit must not signal recovery.
+    setSnapshot(snapshotOfBytes(MAX_ROOM_WRITE_BYTES + 1024));
+    guard.noteServerSnapshotReplacement();
+    expect(guard.isRoomSizeLimited()).toBe(true);
+    expect(roomSizeRecovered).not.toHaveBeenCalled();
+
+    // Restoring a smaller history snapshot immediately clears the flag and notifies listeners.
+    setSnapshot(snapshotOfBytes(1024));
+    guard.noteServerSnapshotReplacement();
+    expect(guard.isRoomSizeLimited()).toBe(false);
+    expect(roomSizeRecovered).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a push that exceeds the page limit without closing the session", () => {
+    const pages = Array.from({ length: WHITEBOARD_CONFIG.MAX_PAGES }, (_, index) => ({
+      state: {
+        id: `shape:page-${index}`,
+        typeName: "shape",
+        type: "whiteboard-page",
+        props: { w: 1200, h: 900, name: `Page ${index + 1}`, background: "white" },
+      },
+    }));
+    const { guard, closedSessions, discardedPushes } = createGuard({ documents: pages });
+
+    const decision = guard.evaluate(
+      SESSION_ID,
+      JSON.stringify({
+        type: "push",
+        clientClock: 7,
+        presence: ["patch", { cursor: ["put", { x: 10, y: 20 }] }],
+        diff: {
+          "shape:page-overflow": [
+            "put",
+            {
+              id: "shape:page-overflow",
+              typeName: "shape",
+              type: "whiteboard-page",
+              props: { w: 1200, h: 900, name: "Overflow", background: "white" },
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(decision.accept).toBe(false);
+    expect(closedSessions).toEqual([]);
+    expect(discardedPushes).toEqual([{
+      sessionId: SESSION_ID,
+      clientClock: 7,
+      presence: ["patch", expect.objectContaining({ cursor: ["put", { x: 10, y: 20 }] })],
+    }]);
+  });
+
   it("passes on the presence a refused push carried", () => {
     const { guard, discardedPushes } = createGuard(snapshotOfBytes(MAX_ROOM_WRITE_BYTES));
     const message = JSON.parse(putMessage()) as Record<string, unknown>;

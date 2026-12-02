@@ -126,16 +126,29 @@ export class WhiteboardCredentials {
   }
 
   /**
-   * Whether the held credential serves the surface at `revision` showing
-   * `whiteboardId`: bound to this connection, unexpired, and for that board.
+   * Whether the held credential is bound to this connection and serves the
+   * board at `surface` (regardless of whether the token has since expired).
    */
-  isUsableFor(surface: { whiteboardId: string | null; revision: number }): boolean {
+  hasCredentialFor(surface: { whiteboardId: string | null; revision: number }): boolean {
     const credential = this.currentValue;
     if (!credential) return false;
     const { access } = credential;
     if (!access.participantBound || access.connectionId !== this.options.connectionId) return false;
-    if (!access.expiresAt || this.now() >= access.expiresAt) return false;
     return credential.documentId === surface.whiteboardId || credential.revision >= surface.revision;
+  }
+
+  /** Whether the held credential's JWT is still unexpired for new connections/HTTP. */
+  isUnexpired(): boolean {
+    const expiresAt = this.currentValue?.access.expiresAt;
+    return Boolean(expiresAt && this.now() < expiresAt);
+  }
+
+  /**
+   * Whether the held credential serves the surface at `revision` showing
+   * `whiteboardId`: bound to this connection, unexpired, and for that board.
+   */
+  isUsableFor(surface: { whiteboardId: string | null; revision: number }): boolean {
+    return this.hasCredentialFor(surface) && this.isUnexpired();
   }
 
   /** When the held credential should be replaced ahead of its expiry, if it expires. */
@@ -202,10 +215,17 @@ export class WhiteboardCredentials {
   async webSocketUri(
     surface: { whiteboardId: string | null; revision: number },
     attempt?: WhiteboardConnectAttempt,
+    expectedDocumentId?: string | null,
   ): Promise<string> {
+    if (expectedDocumentId && surface.whiteboardId && surface.whiteboardId !== expectedDocumentId) {
+      throw new Error(
+        `Whiteboard surface switched away from ${expectedDocumentId} to ${surface.whiteboardId}`,
+      );
+    }
     const held = this.currentValue;
     const stale = !held
       || !this.isUsableFor(surface)
+      || (expectedDocumentId != null && held.documentId !== expectedDocumentId)
       || this.now() >= (this.refreshAt ?? 0)
       || this.droppedSinceMint
       // The server read these claims against D1 and found them out of date. A
@@ -214,6 +234,11 @@ export class WhiteboardCredentials {
       || attempt?.tokenRejected === true
       || (!this.wasOnline && this.now() - held.mintedAt >= REMINT_WHILE_OFFLINE_MS);
     const credential = stale ? await this.mint(surface.revision) : held;
+    if (expectedDocumentId && credential.documentId !== expectedDocumentId) {
+      throw new Error(
+        `Whiteboard token document mismatch (expected ${expectedDocumentId}, got ${credential.documentId})`,
+      );
+    }
     const { token, whiteboardUrl } = credential.access;
     if (!token || !whiteboardUrl) throw new Error("Whiteboard connection is unavailable");
     return buildWhiteboardConnectUrl(whiteboardUrl, token);

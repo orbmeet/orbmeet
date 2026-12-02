@@ -105,19 +105,23 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
   const changed = await plan(shell, inv, name);
   const media = changed.filter((service) => (SERVICES.media as readonly string[]).includes(service));
   if (media.length && !ctx.assumeYes && await runs(shell, inv, name, "livekit")) {
-    let live = await liveOn(ctx, name);
     // Drained, a node that alone takes Meetings would still be given every new one.
     const others = Object.entries(inv.nodes).filter(([other, node]) =>
       other !== name && node.services.includes("media") && node.weight > 0);
-    if (busy(live) && others.length === 0) {
-      throw new OpsError(`${name} is the only media node taking Meetings, so it cannot be drained; `
-        + `rerun with --yes to restart its ${describe(live)} now`);
-    }
-    if (others.length > 0) {
+    if (others.length === 0) {
+      const live = await liveOn(ctx, name);
+      if (busy(live)) {
+        throw new OpsError(`${name} is the only media node taking Meetings, so it cannot be drained; `
+          + `rerun with --yes to restart its ${describe(live)} now`);
+      }
+    } else {
       await publish(ctx, name);
       let applyStarted = false;
       let applySucceeded = false;
       try {
+        // Sample after weight=0 is published so a meeting that landed during
+        // secret upload is drained rather than cut off by the restart.
+        let live = await liveOn(ctx, name);
         if (busy(live)) {
           ctx.log(`[drain] ${name}: replacing ${media.join(", ")}; no new Meetings go to it, and it restarts once its `
             + `${describe(live)} end. Ctrl-C restores its weight and stops waiting; --yes restarts now.`);

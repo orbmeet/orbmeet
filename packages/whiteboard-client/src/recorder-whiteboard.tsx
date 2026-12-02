@@ -12,6 +12,9 @@ const RECORDER_TOKEN_REFRESH_BUFFER_MS = 60 * 1000;
 const RECORDER_TOKEN_MIN_REFRESH_DELAY_MS = 30 * 1000;
 const RECORDER_TOKEN_RETRY_INITIAL_MS = 2 * 1000;
 const RECORDER_TOKEN_RETRY_MAX_MS = 30 * 1000;
+const RECORDER_OFFLINE_REMINT_MS = 30 * 1000;
+const FOLLOW_RETRY_INITIAL_MS = 500;
+const FOLLOW_RETRY_MAX_MS = 10 * 1000;
 
 export interface RecorderWhiteboardProps {
   capabilities: WhiteboardClientCapabilities;
@@ -36,10 +39,8 @@ interface RecorderWhiteboardAuth {
   /** The board this access is for. */
   documentId: string | null;
   expiresAt: number | null;
+  mintedAt: number;
 }
-
-/** Follow attempts per presented board, so a disagreement cannot loop. */
-const MAX_FOLLOW_ATTEMPTS = 3;
 
 function getTokenExpiresAt(token: string): number | null {
   const decoded = decodeUnverifiedWhiteboardJwtPayload(token);
@@ -74,6 +75,7 @@ async function requestRecorderWhiteboardAuth(
     whiteboardUrl: payload.whiteboardUrl,
     documentId: typeof payload.documentId === "string" ? payload.documentId : null,
     expiresAt: getTokenExpiresAt(payload.token),
+    mintedAt: Date.now(),
   };
 }
 
@@ -111,6 +113,8 @@ export function RecorderWhiteboard({
   const authRef = useRef<RecorderWhiteboardAuth | null>(null);
   const generationRef = useRef(0);
   const refreshInFlightRef = useRef<RecorderAuthRequest | null>(null);
+  const wasOnlineRef = useRef(false);
+  const droppedSinceMintRef = useRef(false);
   // Late-bound like the status callbacks in synced-whiteboard.tsx, and for a
   // sharper reason: the auth effect below aborts the in-flight request and
   // clears `auth`, and this component renders nothing without `auth`. Keying it
@@ -144,6 +148,10 @@ export function RecorderWhiteboard({
         if (controller.signal.aborted || generationRef.current !== generation) {
           throw new DOMException("Recorder auth request is stale", "AbortError");
         }
+        if (authRef.current?.documentId !== next.documentId) {
+          wasOnlineRef.current = false;
+        }
+        droppedSinceMintRef.current = false;
         authRef.current = next;
         setAuth(next);
         return next;
@@ -158,20 +166,33 @@ export function RecorderWhiteboard({
     return promise;
   }, [recorderAuthUrl, recorderToken]);
 
+  const handleConnectionStatusChange = useCallback((status: "online" | "offline") => {
+    if (status === "online") {
+      wasOnlineRef.current = true;
+      return;
+    }
+    if (!wasOnlineRef.current) return;
+    wasOnlineRef.current = false;
+    droppedSinceMintRef.current = true;
+  }, []);
+
   /**
-   * The access to connect with: the one held while it is not near expiry,
-   * else a new one. A token the sync server rejected (its claims went stale:
-   * the board moved node, or its grants changed) is never sent again, however
-   * long it has left — resending it only earns the same rejection.
+   * The access to connect with: the one held while it is not near expiry and
+   * its socket has not dropped, else a new one. Any disconnect after coming
+   * online (e.g. a node failover or restart) or a server rejection forces a
+   * fresh exchange so the recorder discovers the board's new `whiteboardUrl`.
    */
   const getFreshAuth = useCallback(async (attempt?: WhiteboardConnectAttempt) => {
     const current = authRef.current;
+    const now = Date.now();
     if (
       !attempt?.tokenRejected &&
+      !droppedSinceMintRef.current &&
       current &&
       current.recorderToken === recorderToken &&
       current.expiresAt &&
-      Date.now() < current.expiresAt - RECORDER_TOKEN_REFRESH_BUFFER_MS
+      now < current.expiresAt - RECORDER_TOKEN_REFRESH_BUFFER_MS &&
+      (wasOnlineRef.current || now - current.mintedAt < RECORDER_OFFLINE_REMINT_MS)
     ) {
       return current;
     }
@@ -181,6 +202,8 @@ export function RecorderWhiteboard({
   useEffect(() => {
     generationRef.current += 1;
     const generation = generationRef.current;
+    wasOnlineRef.current = false;
+    droppedSinceMintRef.current = false;
     authRef.current = null;
     setAuth(null);
     onStatusChangeRef.current?.("loading");
@@ -245,24 +268,40 @@ export function RecorderWhiteboard({
     };
   }, [auth?.expiresAt, auth?.recorderToken, onStatusChangeRef, recorderToken, refreshAuth]);
 
-  // The meeting switched boards: ask for access to the one it presents now.
-  const followAttemptsRef = useRef<{ whiteboardId: string | null; attempts: number }>({
-    whiteboardId: null,
-    attempts: 0,
-  });
+  // The meeting switched boards: keep asking for access with bounded backoff
+  // until the exchange returns the board the meeting presents now, recovering
+  // from both transient auth failures and lagging replies naming the old board.
+  const currentDocumentId = auth?.documentId ?? null;
+  const hasMatchingAuth = Boolean(auth && auth.recorderToken === recorderToken);
   useEffect(() => {
-    if (!auth || !whiteboardId || auth.documentId === whiteboardId) return;
-    const follow = followAttemptsRef.current;
-    if (follow.whiteboardId !== whiteboardId) {
-      followAttemptsRef.current = { whiteboardId, attempts: 0 };
-    }
-    if (followAttemptsRef.current.attempts >= MAX_FOLLOW_ATTEMPTS) return;
-    followAttemptsRef.current.attempts += 1;
-    void refreshAuth().catch((error: unknown) => {
-      if (isAbortError(error)) return;
-      console.warn("[Recorder] Could not follow the presented whiteboard:", error);
-    });
-  }, [auth, refreshAuth, whiteboardId]);
+    if (!hasMatchingAuth || !whiteboardId || currentDocumentId === whiteboardId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let delayMs = FOLLOW_RETRY_INITIAL_MS;
+
+    const attemptFollow = async () => {
+      try {
+        const next = await refreshAuth();
+        if (cancelled || next.documentId === whiteboardId) return;
+      } catch (error: unknown) {
+        if (cancelled || isAbortError(error)) return;
+        console.warn("[Recorder] Could not follow the presented whiteboard:", error);
+      }
+      if (cancelled) return;
+      const waitMs = delayMs;
+      delayMs = Math.min(delayMs * 2, FOLLOW_RETRY_MAX_MS);
+      timer = setTimeout(() => {
+        timer = null;
+        void attemptFollow();
+      }, waitMs);
+    };
+
+    void attemptFollow();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [currentDocumentId, hasMatchingAuth, refreshAuth, whiteboardId]);
 
   const getWebSocketUri = useCallback(async (attempt: WhiteboardConnectAttempt) => {
     const next = await getFreshAuth(attempt);
@@ -287,6 +326,7 @@ export function RecorderWhiteboard({
       onStatusChange={(status) => {
         onStatusChange?.(status === "fatal" ? "error" : status);
       }}
+      onConnectionStatusChange={handleConnectionStatusChange}
       onContentStateChange={onContentStateChange}
       aiEnabled={false}
       // The recording shows what the room is shown: it follows the presenter.

@@ -1,4 +1,4 @@
-import { isGuestIdentity, type MeetingRole } from "@/modules/meetings/contract/constants";
+import type { MeetingRole } from "@/modules/meetings/contract/constants";
 import type { WhiteboardCapabilities, WhiteboardRole } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 
 // Whiteboard roles are identity labels only. Authority comes from capabilities.
@@ -25,12 +25,4 @@ export function whiteboardRoleForMeetingConnection(connection: {
   userId: string | null;
 }): WhiteboardRole {
   return projectWhiteboardRole(connection.userId === null);
-}
-
-export function whiteboardRoleForMeetingIdentity(
-  role: MeetingRole,
-  participantIdentity: string,
-): WhiteboardRole {
-  void role;
-  return projectWhiteboardRole(isGuestIdentity(participantIdentity));
 }

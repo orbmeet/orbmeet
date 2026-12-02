@@ -55,6 +55,15 @@ const ROTATION_SETTLE_MS = 1500;
  * Resolves whether a chosen device is the one now capturing; the system's
  * choice has no device to compare, so it resolves true once applied.
  */
+/**
+ * Underlying camera capture behind `track`. When a background processor is
+ * active, `track.mediaStreamTrack` is the processor's canvas output (which
+ * stays `"live"` and unmuted), while `_mediaStreamTrack` is the real capture.
+ */
+function rawCameraTrack(track: LocalVideoTrack): MediaStreamTrack {
+  return (track as unknown as { _mediaStreamTrack?: MediaStreamTrack })._mediaStreamTrack ?? track.mediaStreamTrack;
+}
+
 async function switchCamera(room: Room, deviceId: string | undefined): Promise<boolean> {
   const switched = await room.switchActiveDevice("videoinput", deviceId ?? "default", Boolean(deviceId));
   return deviceId === undefined || switched;
@@ -359,16 +368,41 @@ export function useMeetingCamera({
     const handleVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
       void enqueueUserAction(async () => {
+        if (cameraLostRef.current) {
+          cameraLostRef.current = false;
+          try {
+            await roomInstance.localParticipant.setCameraEnabled(
+              true,
+              getCameraCaptureOptions(currentVideoDeviceIdRef.current),
+              getCameraPublishOptions(),
+            );
+            emitMeetingEntryDiagnostic("local_camera_device_restored");
+          } catch (err) {
+            logError("[Meeting] Failed to restore camera on foreground:", err);
+            emitMeetingEntryDiagnostic("local_camera_restart_failed", {
+              reason: "foreground",
+              errorName: err instanceof Error ? err.name : undefined,
+            });
+            addToast({
+              title: "Camera stopped",
+              description: "Your camera could not be reopened. Turn it on to try again.",
+              data: { variant: "error" },
+            });
+          }
+          return;
+        }
         const track = roomInstance.localParticipant.getTrackPublication(Track.Source.Camera)?.track as
           | LocalVideoTrack
           | undefined;
-        if (!track || track.isMuted || track.mediaStreamTrack.readyState !== "ended") return;
+        if (!track || track.isMuted) return;
+        const raw = rawCameraTrack(track);
+        if (raw.readyState !== "ended" && !raw.muted) return;
         await restartCameraOrTurnOff(track, "foreground");
       });
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
-  }, [enqueueUserAction, restartCameraOrTurnOff, roomInstance]);
+  }, [addToast, enqueueUserAction, restartCameraOrTurnOff, roomInstance]);
 
   const handleSelectVideoDevice = React.useCallback(
     (deviceId: string | undefined) => enqueueUserAction(async () => {

@@ -52,8 +52,10 @@ export class TranscriptionSupervisor {
   private readonly id: string;
   private language: string;
   private current: { attempt: DeepgramAttempt; controller: AbortController } | null = null;
+  private backoff: AbortController | null = null;
   private loop: Promise<void> | null = null;
   private finalizeTimer: ReturnType<typeof setTimeout> | null = null;
+  private failures = 0;
   private enabled: boolean;
   private wakeEnabled: (() => void) | null = null;
 
@@ -72,7 +74,9 @@ export class TranscriptionSupervisor {
   setLanguage(language: string): void {
     if (language === this.language || this.scope.signal.aborted) return;
     this.language = language;
+    this.failures = 0;
     this.current?.controller.abort(new Error("caption language changed"));
+    this.backoff?.abort();
   }
 
   /** The meeting turned transcription on or off. */
@@ -81,11 +85,14 @@ export class TranscriptionSupervisor {
     this.enabled = enabled;
     this.options.source.setAccepting(enabled);
     if (enabled) {
+      this.backoff?.abort();
       this.wakeEnabled?.();
       return;
     }
+    this.failures = 0;
     this.cancelFinalize();
     this.current?.controller.abort(new Error("transcription turned off"));
+    this.backoff?.abort();
   }
 
   /** The microphone went quiet on purpose: close the utterance now rather than at the next pause. */
@@ -107,6 +114,7 @@ export class TranscriptionSupervisor {
 
   async close(): Promise<void> {
     this.cancelFinalize();
+    this.options.source.end();
     this.scope.abort(new Error("transcription stopping"));
     try {
       await this.loop;
@@ -117,9 +125,9 @@ export class TranscriptionSupervisor {
 
   private async run(): Promise<void> {
     const now = this.options.now ?? Date.now;
-    let failures = 0;
     while (!this.scope.signal.aborted) {
       if (!this.enabled) {
+        this.failures = 0;
         removeTranscriptionConnectionStatus(this.id);
         await this.untilEnabled();
         continue;
@@ -143,8 +151,9 @@ export class TranscriptionSupervisor {
       try {
         await attempt.run();
         // Stopped on purpose (a language change); nothing failed.
-        failures = 0;
+        this.failures = 0;
       } catch (error) {
+        if (this.scope.signal.aborted) break;
         // Turned off mid-attempt: the stop was ours, not a failure to retry.
         if (!this.enabled) continue;
         // A quiet socket replaced before speech goes into it. Not a failure:
@@ -152,15 +161,21 @@ export class TranscriptionSupervisor {
         // to half a minute, and called a healthy connection failed. A socket
         // that never answers still fails, on the speech sent to its successor.
         if (error instanceof DeepgramRefresh) continue;
-        if (openedAt !== null && now() - openedAt >= STABLE_CONNECTION_MS) failures = 0;
-        failures += 1;
-        const retryDelay = RECONNECT_DELAYS_MS[Math.min(failures - 1, RECONNECT_DELAYS_MS.length - 1)];
-        logWarn("Deepgram connection attempt failed", { attempt: failures, retryDelay, error });
+        if (openedAt !== null && now() - openedAt >= STABLE_CONNECTION_MS) this.failures = 0;
+        this.failures += 1;
+        const retryDelay = RECONNECT_DELAYS_MS[Math.min(this.failures - 1, RECONNECT_DELAYS_MS.length - 1)];
+        logWarn("Deepgram connection attempt failed", { attempt: this.failures, retryDelay, error });
         // While waiting to retry, the last recorded phase is the truthful one.
-        if (failures >= RECONNECT_DELAYS_MS.length) {
+        if (this.failures >= RECONNECT_DELAYS_MS.length) {
           recordTranscriptionConnectionStatus(this.id, "failed", error);
         }
-        await sleep(retryDelay, this.scope.signal);
+        const backoff = new AbortController();
+        this.backoff = backoff;
+        try {
+          await sleep(retryDelay, AbortSignal.any([this.scope.signal, backoff.signal]));
+        } finally {
+          if (this.backoff === backoff) this.backoff = null;
+        }
       } finally {
         this.current = null;
         controller.abort();

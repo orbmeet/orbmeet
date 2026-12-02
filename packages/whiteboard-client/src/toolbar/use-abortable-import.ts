@@ -3,12 +3,14 @@ import { useCallback, useEffect, useRef } from "react";
 export function useAbortableImport() {
   const activeControllerRef = useRef<AbortController | null>(null);
 
-  useEffect(() => () => {
+  const abort = useCallback(() => {
     activeControllerRef.current?.abort();
     activeControllerRef.current = null;
   }, []);
 
-  return useCallback(async <T,>(operation: (signal: AbortSignal) => Promise<T>) => {
+  useEffect(() => abort, [abort]);
+
+  const run = useCallback(async <T,>(operation: (signal: AbortSignal) => Promise<T>) => {
     activeControllerRef.current?.abort();
     const controller = new AbortController();
     activeControllerRef.current = controller;
@@ -20,4 +22,6 @@ export function useAbortableImport() {
       }
     }
   }, []);
+
+  return { run, abort };
 }

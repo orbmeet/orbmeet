@@ -124,13 +124,16 @@ export class RoomAuthority {
    * checked — an active participant keeps a socket while D1 says they belong.
    */
   async revalidate(): Promise<void> {
-    const groups = new Map<string, { claim: AuthorityClaim; sessionIds: string[] }>();
+    const groups = new Map<
+      string,
+      { claim: AuthorityClaim; sessions: Array<{ sessionId: string; meta: SessionMeta }> }
+    >();
     for (const { tldrawSessionId, meta } of this.host.liveConnections()) {
       const claim = authorityClaimForSession(meta);
       const key = authorityClaimKey(claim);
       const group = groups.get(key);
-      if (group) group.sessionIds.push(tldrawSessionId);
-      else groups.set(key, { claim, sessionIds: [tldrawSessionId] });
+      if (group) group.sessions.push({ sessionId: tldrawSessionId, meta });
+      else groups.set(key, { claim, sessions: [{ sessionId: tldrawSessionId, meta }] });
     }
     if (groups.size === 0) return;
 
@@ -151,11 +154,14 @@ export class RoomAuthority {
     this.appliedSequence = sequence;
 
     let changed = false;
-    entries.forEach(({ sessionIds }, index) => {
+    entries.forEach(({ sessions }, index) => {
       const verdict = verdicts[index];
-      for (const sessionId of sessionIds) {
+      for (const { sessionId, meta: checkedMeta } of sessions) {
         const meta = this.host.sessionMeta(sessionId);
-        if (!meta) continue;
+        // A socket that reconnected under the same session id while the Worker
+        // was answering carries a fresh SessionMeta and fresh claims — never
+        // apply the superseded connection's verdict to it.
+        if (!meta || meta !== checkedMeta) continue;
         if (verdict === "active") {
           if (meta.writesSuspended) {
             meta.writesSuspended = false;

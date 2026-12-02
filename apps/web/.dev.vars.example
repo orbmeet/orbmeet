@@ -44,6 +44,9 @@ AI_MODEL_FALLBACK=gemma-4-31b-it
 MATHINK_ORIGIN_URL=http://localhost:8080
 MATHINK_ORIGIN_SECRET=development-only-mathink-secret
 
+# Mathatic problem archive (run ~/mathatic with `pnpm dev` on :5173, or point at https://mathatic.com)
+MATHATIC_ORIGIN_URL=http://localhost:5173
+
 # tldraw license — leave blank for localhost development.
 # A real key is required for production deployments; obtain one from tldraw.dev.
 VITE_TLDRAW_LICENSE_KEY=

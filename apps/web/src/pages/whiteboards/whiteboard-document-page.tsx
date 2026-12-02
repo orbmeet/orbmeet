@@ -391,14 +391,16 @@ export function WhiteboardDocumentPage() {
         {/* A div: the authed shell's <main> already holds this page, and a
             landmark inside a landmark of the same kind confuses screen readers. */}
         <div {...stylex.props(styles.main)}>
-          {access.error ? (
-            <div {...stylex.props(styles.centered, styles.accessError)}>
-              {getErrorMessage(access.error)}
-            </div>
-          ) : !access.data ? (
-            <div {...stylex.props(styles.centered)}>
-              <Spinner size="lg" brand />
-            </div>
+          {!access.data ? (
+            access.error ? (
+              <div {...stylex.props(styles.centered, styles.accessError)}>
+                {getErrorMessage(access.error)}
+              </div>
+            ) : (
+              <div {...stylex.props(styles.centered)}>
+                <Spinner size="lg" brand />
+              </div>
+            )
           ) : (
             <div {...stylex.props(styles.canvas)}>
               <SyncedWhiteboard

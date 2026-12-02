@@ -247,6 +247,8 @@ export class MeetingEntrySession {
   private lastRemovalRecheckAt: number | null = null;
   /** The first join under way, until the server names its admission. */
   private firstJoinKey: string | null = null;
+  /** In-memory admission fallback when sessionStorage is unavailable. */
+  private admissionId: string | null = null;
   private active = true;
 
   constructor(private readonly deps: MeetingEntryDeps) {
@@ -618,15 +620,26 @@ export class MeetingEntrySession {
       });
 
     const send = async (): Promise<JoinMeetingResult> => {
-      const storedAdmissionId = this.deps.admissionIds.load();
+      const storedAdmissionId =
+        this.deps.admissionIds.load() ?? this.admissionId ?? undefined;
       const response = await request(storedAdmissionId);
       // sessionStorage outlives the credential that proves ownership of a
       // stored admission id, and it survives reload. Drop a rejected one and
       // ask again as a first-time joiner; a meeting the user genuinely cannot
       // enter answers FORBIDDEN again from the fresh-admission path.
       if (!storedAdmissionId || !isStaleReconnectRejection(response)) return response;
-      if (this.episode !== episode) return response;
-      this.forgetAdmission();
+      // Only the episode's latest in-flight attempt may fall back: a timed-out
+      // FORBIDDEN arriving after a retry started or won must not wipe the newer
+      // admission or fire a duplicate join.
+      if (
+        !this.active ||
+        this.episode !== episode ||
+        episode.latestAttempt !== attemptId ||
+        episode.won
+      ) {
+        return response;
+      }
+      this.forgetAdmission({ keepFirstJoinKey: true });
       this.diagnostic("reconnect_admission_discarded");
       return request(undefined);
     };
@@ -817,14 +830,16 @@ export class MeetingEntrySession {
 
   /** The server named the admission: later joins reconnect to it. */
   private rememberAdmission(admissionId: string): void {
+    this.admissionId = admissionId;
     this.deps.admissionIds.persist(admissionId);
     this.firstJoinKey = null;
   }
 
   /** The admission is no longer this client's: the next join is a new first join. */
-  private forgetAdmission(): void {
+  private forgetAdmission(options?: { keepFirstJoinKey?: boolean }): void {
+    this.admissionId = null;
     this.deps.admissionIds.clear();
-    this.firstJoinKey = null;
+    if (!options?.keepFirstJoinKey) this.firstJoinKey = null;
   }
 
   private currentLink(linkId: number): LinkState | null {

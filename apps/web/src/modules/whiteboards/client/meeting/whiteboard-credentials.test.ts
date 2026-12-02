@@ -39,3 +39,27 @@ it("ages the join's token from when the join arrived, not from when it is built"
   const prompt = credentialsBuiltAt(JOINED_AT + 1_000);
   expect(prompt.isUsableFor(surface)).toBe(true);
 });
+
+it("rejects webSocketUri when the minted token is for a different document than expected", async () => {
+  const wrongBoardToken = () => {
+    const iat = Math.floor(JOINED_AT / 1000);
+    const payload = { iat, exp: iat + 3600, connectionId: CONNECTION, documentId: "wb_2" };
+    return `header.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.signature`;
+  };
+  const credentials = new WhiteboardCredentials({
+    connectionId: CONNECTION,
+    initial: { token: null, url: null, documentId: null, documentTitle: null, receivedAt: JOINED_AT },
+    mint: vi.fn(async () => ({
+      token: wrongBoardToken(),
+      whiteboardUrl: "https://whiteboard.example",
+      documentId: "wb_2",
+      documentTitle: "Board 2",
+    })),
+    onChange: () => {},
+    now: () => JOINED_AT,
+  });
+
+  await expect(
+    credentials.webSocketUri({ whiteboardId: "wb_1", revision: 1 }, { tokenRejected: false }, "wb_1"),
+  ).rejects.toThrow("Whiteboard token document mismatch");
+});

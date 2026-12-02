@@ -302,23 +302,61 @@ describe("publisher transcription job", () => {
     await entry;
   });
 
-  it("stops listening before it closes the journal", async () => {
+  it("stops listening and publishes final captions before the room disconnects, idempotently", async () => {
     const { publisher, room, entry, context, shutdownCallbacks } = startJob();
-    await settled(room);
-    room.emit("participantDisconnected", publisher);
     await entry;
-    expect(context.shutdown).toHaveBeenLastCalledWith("publisher left the room");
+    await settled(room);
+    const { onEvent } = mocks.supervisors[0].options;
 
+    // Leave an open interim utterance so shutdown `interrupt` must emit its final caption.
+    onEvent({
+      kind: "words", text: "closing remark", isFinal: false, endpoint: false, fromFinalize: false,
+      startedAt: 1_000, endedAt: 1_500, trackSid: "TR_mic", language: "en-US", receivedAt: 2_000,
+    });
+
+    room.emit("participantDisconnected", publisher);
+    await vi.waitFor(() => expect(context.shutdown).toHaveBeenLastCalledWith("publisher left the room"));
+
+    // `@livekit/agents` runs `onSessionEnd` before `room.disconnect()`, then `shutdownCallbacks`.
+    await agent.onSessionEnd?.(context as never);
+    mocks.order.push("room.disconnect");
     await shutdownCallbacks[0]();
-    expect(mocks.order).toEqual(["supervisor.close", "captions.close", "source.close", "journal.close"]);
+
+    expect(mocks.order).toEqual([
+      "supervisor.close",
+      "captions.close",
+      "source.close",
+      "journal.close",
+      "room.disconnect",
+    ]);
+    expect(mocks.offered.at(-1)).toEqual({
+      segmentId: "AJ_job:u0",
+      text: "closing remark",
+      isFinal: true,
+    });
+    expect(mocks.supervisors[0].close).toHaveBeenCalledOnce();
+    expect(mocks.sources[0].close).toHaveBeenCalledOnce();
+  });
+
+  it("returns from entry promptly and aborts departure waiting on job shutdown", async () => {
+    const { publisher, room, entry, context } = startJob();
+    // `entry()` must resolve once subscribed so SIGTERM does not stall on ENTRYPOINT_SHUTDOWN_TIMEOUT.
+    await entry;
+    await settled(room);
+
+    await agent.onSessionEnd?.(context as never);
+    expect(room.listeners.get("participantDisconnected")?.size ?? 0).toBe(0);
+    room.emit("participantDisconnected", publisher);
+    await Promise.resolve();
+    expect(context.shutdown).not.toHaveBeenCalled();
   });
 
   it("ends the job when the LiveKit room disconnects", async () => {
     const { room, entry, context } = startJob();
+    await entry;
     await settled(room);
     room.emit("disconnected");
-    await entry;
-    expect(context.shutdown).toHaveBeenCalledWith("LiveKit room disconnected");
+    await vi.waitFor(() => expect(context.shutdown).toHaveBeenCalledWith("LiveKit room disconnected"));
   });
 
   it("stops waiting when a dispatched publisher is already gone", async () => {

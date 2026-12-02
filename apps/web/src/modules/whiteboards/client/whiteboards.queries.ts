@@ -71,11 +71,18 @@ export const whiteboardQueryOptions = (whiteboardId: string) =>
 // `getStandaloneWebSocketUri`); this cached entry authorizes assets and the
 // first paint. Sharing the key keeps the board-list invalidation boundary that
 // whiteboard-query-cache.test.ts pins: list refreshes must not re-roll tokens.
+// Proactive refresh interval for standalone whiteboard JWTs (well under the 60m TTL)
+// so HTTP actions (PDF import, code run, MathInk, bookmark unfurl) never 401 on a
+// focused tab left open past an hour.
+export const STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS = 45 * 60_000;
+
 export const standaloneWhiteboardAccessQueryOptions = (whiteboardId: string) =>
   queryOptions({
     queryKey: queryKeys.whiteboards.standaloneAccess(whiteboardId),
     queryFn: ({ signal }) =>
       getStandaloneWhiteboardAccess({ data: { whiteboardId }, signal }),
     staleTime: 30 * 60_000,
+    refetchInterval: STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS,
+    refetchIntervalInBackground: false,
     retry: false,
   });

@@ -246,6 +246,35 @@ describe("placeBoard", () => {
     expect(await placeBoard(db, retiring, "wb_1", { kind: "service" })).toMatchObject({ node: { id: "sg1" }, generation: 3 });
     expect(await placeBoard(db, retiring, "wb_1", { kind: "editor", latencies: FROM_SINGAPORE }))
       .toMatchObject({ node: { id: "ams1" }, generation: 4 });
+    expect(received).toEqual([{
+      node: "sg1",
+      name: "handoff",
+      body: { whiteboardRoomId: "meet-wb_1", whiteboardId: "wb_1", generation: 3, ifIdle: true },
+    }]);
+  });
+
+  it("does not evict a live Meeting's board from a retiring node on a standalone editor open", async () => {
+    const retiring = env({ sg1: node("sg1", 0) });
+    await insertBoard("sg1", 3);
+    await showInMeeting("mtg_live", "sg1");
+
+    expect(await placeBoard(db, retiring, "wb_1", { kind: "editor", latencies: FROM_LONDON }))
+      .toMatchObject({ node: { id: "sg1" }, generation: 3 });
+    expect(received).toEqual([]);
+  });
+
+  it("keeps a busy board on a retiring node when a standalone editor opens it", async () => {
+    const retiring = env({ sg1: node("sg1", 0) });
+    await insertBoard("sg1", 3);
+    handoff = () => Response.json({ ok: false, reason: "busy", message: "Busy" }, { status: 409 });
+
+    expect(await placeBoard(db, retiring, "wb_1", { kind: "editor", latencies: FROM_LONDON }))
+      .toMatchObject({ node: { id: "sg1" }, generation: 3 });
+    expect(received).toEqual([{
+      node: "sg1",
+      name: "handoff",
+      body: { whiteboardRoomId: "meet-wb_1", whiteboardId: "wb_1", generation: 3, ifIdle: true },
+    }]);
   });
 
   it("keeps a board beside a Meeting that a retiring node still hosts, however many join", async () => {

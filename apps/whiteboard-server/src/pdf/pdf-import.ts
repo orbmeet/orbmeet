@@ -45,8 +45,9 @@ import { logError } from "../lib/log.ts";
 
 /** The part of a Room an import uses. */
 export interface ImportRoom {
-  canUserAddPages(userId: string): boolean;
-  canUserReplaceExistingPage(userId: string): boolean;
+  canPrincipalAddPages(principalKey: string): boolean;
+  canPrincipalReplaceExistingPage(principalKey: string): boolean;
+  activeUserIdForPrincipal?(principalKey: string): string | null;
   insertImportedPages(
     userId: string,
     spec: {
@@ -136,15 +137,16 @@ export class PdfImportService {
   ): Promise<Reply> {
     if (req.method !== "POST") return Reply.text("Method not allowed", 405);
     const userId = grant.participantIdentity;
-    // Every later read or cancel is gated on this id; an unowned import would be
-    // open to any authenticated caller.
-    if (!userId) return Reply.text("Unauthorized", 401);
+    const principalKey = grant.grantPrincipalKey;
+    // Every later read or cancel is gated on this stable principal key; an
+    // unowned import would be open to any authenticated caller.
+    if (!userId || !principalKey) return Reply.text("Unauthorized", 401);
 
     const placement = parseImportPlacement(url);
     if (!placement) return Reply.json({ error: "Invalid import placement" }, 400);
     // Asked here, not only when the first batch is placed: refused there, the
     // whole PDF would already have been received, rendered and uploaded.
-    if (placement.reuseFrameId && !deps.findRoom()?.canUserReplaceExistingPage(userId)) {
+    if (placement.reuseFrameId && !deps.findRoom()?.canPrincipalReplaceExistingPage(principalKey)) {
       return Reply.json({ error: "Only a whiteboard manager can import onto an existing page" }, 403);
     }
     if (!hasR2Config(deps.r2Config)) {
@@ -154,14 +156,14 @@ export class PdfImportService {
 
     const input = await readRenderInput(
       req,
-      userId,
+      principalKey,
       r2Config,
       (uid) => this.state.checkUploadAttemptRateLimit(uid),
     );
     if ("status" in input) return input;
     if (this.shuttingDown) return Reply.text("Service shutting down", 503);
 
-    const reservation = ImportReservation.admit(userId, this.state);
+    const reservation = ImportReservation.admit(principalKey, this.state);
     if (!(reservation instanceof ImportReservation)) return reservation;
 
     // Whether the app holds a quota reservation, which every refusal from here
@@ -204,7 +206,7 @@ export class PdfImportService {
 
       // Consumed only after quota accepted the import and the body proved to be
       // a PDF: every refusal before this is work the user never got to start.
-      if (!this.state.checkUserRateLimit(userId)) {
+      if (!this.state.checkUserRateLimit(principalKey)) {
         return await refuse(Reply.json(
           { error: "Too many PDF imports. Please wait a minute." },
           429,
@@ -240,6 +242,7 @@ export class PdfImportService {
       const render = new PageRender(pdfPath, reservation.dir, renderRange, this.state.capacity.activeRenders);
       const job: ImportJob = {
         id: reservation.id,
+        principalKey,
         userId,
         meetingSid: grant.meetingSid,
         grant,
@@ -291,17 +294,18 @@ export class PdfImportService {
   }
 
   /** The import `id` as its owner may see it, or why not. */
-  private ownedJob(id: string, userId: string, meetingSid: string): ImportJob | Reply {
+  private ownedJob(id: string, principalKey: string, meetingSid: string): ImportJob | Reply {
     const job = this.state.jobs.get(id);
     if (!job) return Reply.text("Not found", 404);
-    if (job.userId !== userId || job.meetingSid !== meetingSid) return Reply.text("Forbidden", 403);
+    if (job.principalKey !== principalKey || job.meetingSid !== meetingSid) return Reply.text("Forbidden", 403);
     return job;
   }
 
   handleStatus(id: string, grant: PdfImportGrantConfig): Reply {
-    const job = this.ownedJob(id, grant.participantIdentity, grant.meetingSid);
+    const job = this.ownedJob(id, grant.grantPrincipalKey, grant.meetingSid);
     if ("status" in job) return job;
     job.grant = grant;
+    job.userId = grant.participantIdentity;
     return Reply.json({
       state: job.state,
       pageCount: job.pageCount,
@@ -311,8 +315,8 @@ export class PdfImportService {
   }
 
   /** Stop before the next batch; pages already on the board stay. */
-  handleCancel(id: string, userId: string, meetingSid: string): Reply {
-    const job = this.ownedJob(id, userId, meetingSid);
+  handleCancel(id: string, principalKey: string, meetingSid: string): Reply {
+    const job = this.ownedJob(id, principalKey, meetingSid);
     if ("status" in job) return job;
     this.cancelJob(job);
     return Reply.empty(204);
@@ -423,7 +427,7 @@ export class PdfImportService {
         if (job.cancelled) throw new ImportStopped("PDF import was cancelled");
 
         const room = deps.findRoom();
-        if (!room?.canUserAddPages(job.userId)) {
+        if (!room?.canPrincipalAddPages(job.principalKey)) {
           throw new ImportStopped("Whiteboard edit access is required");
         }
         const pages = batch.map((index, offset) => importedPageSpec(
@@ -439,7 +443,8 @@ export class PdfImportService {
         // Only the first batch is positioned by number. Every later one follows
         // the page this import placed last, which the room finds wherever it now
         // is, so pages inserted by someone else meanwhile cannot split the import.
-        const result = room.insertImportedPages(job.userId, {
+        const actorUserId = room.activeUserIdForPrincipal?.(job.principalKey) ?? job.userId;
+        const result = room.insertImportedPages(actorUserId, {
           importId: job.id,
           insertIndex: placement.insertIndex,
           pages: specs,

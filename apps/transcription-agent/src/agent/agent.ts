@@ -97,6 +97,13 @@ function isMicrophone(publication: TrackPublication): boolean {
 }
 
 /**
+ * Per-job graceful flush invoked from `onSessionEnd` (while the room is still
+ * connected so final captions publish) with an idempotent fallback in
+ * `ctx.addShutdownCallback` for abnormal teardown.
+ */
+const sessionFlushes = new WeakMap<JobContext, () => Promise<void>>();
+
+/**
  * One publisher's transcription, for the life of their LiveKit session.
  *
  * The job owns four parts, each with one job of its own: the audio source
@@ -205,6 +212,30 @@ export default defineAgent({
       supervisor.setLanguage(normalizeSpeechLanguage(participant.attributes[LANGUAGE_ATTRIBUTE]));
     };
 
+    const departureAbort = new AbortController();
+    let flushPromise: Promise<void> | null = null;
+    const flushAndClose = () => {
+      flushPromise ??= (async () => {
+        departureAbort.abort();
+        ctx.room.off(RoomEvent.TrackPublished, onTrackPublished);
+        ctx.room.off(RoomEvent.TrackSubscribed, onTrackSubscribed);
+        ctx.room.off(RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+        ctx.room.off(RoomEvent.TrackMuted, onTrackMuted);
+        ctx.room.off(RoomEvent.TrackUnmuted, onTrackUnmuted);
+        ctx.room.off(RoomEvent.ParticipantAttributesChanged, onAttributesChanged);
+        ctx.room.off(RoomEvent.RoomMetadataChanged, onRoomMetadataChanged);
+        // Stop listening first: Deepgram drains what was buffered and returns
+        // its final results, which are journaled and offered as captions while
+        // the room is still connected.
+        await supervisor.close();
+        handleEvent({ kind: "interrupt" });
+        await captions.close(CAPTION_SHUTDOWN_GRACE_MS);
+        await source.close();
+        journal.close();
+      })();
+      return flushPromise;
+    };
+
     ctx.room.on(RoomEvent.TrackPublished, onTrackPublished);
     ctx.room.on(RoomEvent.TrackSubscribed, onTrackSubscribed);
     ctx.room.on(RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
@@ -212,23 +243,8 @@ export default defineAgent({
     ctx.room.on(RoomEvent.TrackUnmuted, onTrackUnmuted);
     ctx.room.on(RoomEvent.ParticipantAttributesChanged, onAttributesChanged);
     ctx.room.on(RoomEvent.RoomMetadataChanged, onRoomMetadataChanged);
-    ctx.addShutdownCallback(async () => {
-      ctx.room.off(RoomEvent.TrackPublished, onTrackPublished);
-      ctx.room.off(RoomEvent.TrackSubscribed, onTrackSubscribed);
-      ctx.room.off(RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
-      ctx.room.off(RoomEvent.TrackMuted, onTrackMuted);
-      ctx.room.off(RoomEvent.TrackUnmuted, onTrackUnmuted);
-      ctx.room.off(RoomEvent.ParticipantAttributesChanged, onAttributesChanged);
-      ctx.room.off(RoomEvent.RoomMetadataChanged, onRoomMetadataChanged);
-      // Stop listening first: Deepgram returns what it was sent, and every
-      // final it returns is journaled as it arrives. Nothing durable is left
-      // in flight once the supervisor has closed.
-      await supervisor.close();
-      handleEvent({ kind: "interrupt" });
-      await captions.close(CAPTION_SHUTDOWN_GRACE_MS);
-      await source.close();
-      journal.close();
-    });
+    sessionFlushes.set(ctx, flushAndClose);
+    ctx.addShutdownCallback(flushAndClose);
 
     // Only the publisher's microphone: every other track in the room is
     // someone else's job, and receiving it would cost media for nothing.
@@ -248,8 +264,18 @@ export default defineAgent({
       else publication.setSubscribed(true);
     }
 
-    ctx.shutdown(await waitForDeparture(ctx.room, participantIdentity, {
+    // Do not block `entry()` on `waitForDeparture`: `@livekit/agents` waits
+    // for `entry()` to return before running `onSessionEnd`, so returning here
+    // avoids a 15s ENTRYPOINT_SHUTDOWN_TIMEOUT stall on SIGTERM while keeping
+    // the job alive until either the publisher departs or shutdown arrives.
+    void waitForDeparture(ctx.room, participantIdentity, {
       checkPresence: serverPresence(config, roomName, participantIdentity),
-    }));
+      signal: departureAbort.signal,
+    }).then((reason) => {
+      if (!departureAbort.signal.aborted) ctx.shutdown(reason);
+    });
+  },
+  onSessionEnd: async (ctx: JobContext) => {
+    await sessionFlushes.get(ctx)?.();
   },
 });

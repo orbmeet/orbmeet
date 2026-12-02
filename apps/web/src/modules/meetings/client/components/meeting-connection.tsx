@@ -1,8 +1,5 @@
 import * as React from "react";
-import {
-  RoomContext,
-  useSequentialRoomConnectDisconnect,
-} from "@livekit/components-react";
+import { RoomContext } from "@livekit/components-react";
 import {
   MediaDeviceFailure,
   Room,
@@ -131,7 +128,7 @@ export function MeetingConnection({
   const [connected, setConnected] = React.useState(false);
   const [initialMediaSettled, setInitialMediaSettled] =
     React.useState<Promise<InitialMeetingMediaResult> | null>(null);
-  const { connect, disconnect } = useSequentialRoomConnectDisconnect(room);
+  const disconnectPromiseRef = React.useRef<Promise<void>>(Promise.resolve());
 
   const callbacksRef = useCommittedRef({
     onConnected,
@@ -247,19 +244,27 @@ export function MeetingConnection({
   React.useEffect(() => {
     let active = true;
 
-    void connect(
-      connection.serverUrl,
-      connection.token,
-      connection.connectOptions,
-    ).catch((error) => {
-      if (active) callbacksRef.current.onError(error);
-    });
+    // Wait only for a prior disconnect (React StrictMode remount), never block
+    // disconnect behind an in-flight connect — LiveKit aborts pending connects
+    // natively when room.disconnect() is called.
+    void disconnectPromiseRef.current
+      .then(() => {
+        if (!active) return;
+        return room.connect(
+          connection.serverUrl,
+          connection.token,
+          connection.connectOptions,
+        );
+      })
+      .catch((error) => {
+        if (active) callbacksRef.current.onError(error);
+      });
 
     return () => {
       active = false;
-      void disconnect();
+      disconnectPromiseRef.current = room.disconnect().catch(() => undefined);
     };
-  }, [callbacksRef, connect, connection, disconnect]);
+  }, [callbacksRef, connection, room]);
 
   return (
     // The old `lk-room-container` class matched no rule in any stylesheet this

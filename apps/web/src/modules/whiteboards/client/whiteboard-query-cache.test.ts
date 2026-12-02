@@ -1,8 +1,19 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { queryKeys } from "@/lib/query-keys";
+import {
+  STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS,
+  standaloneWhiteboardAccessQueryOptions,
+} from "./whiteboards.queries";
 
 describe("Whiteboard query-key boundaries", () => {
+  it("proactively refreshes standalone whiteboard access well before the 60m JWT TTL", () => {
+    const options = standaloneWhiteboardAccessQueryOptions("whiteboard_1");
+    expect(options.refetchInterval).toBe(STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS);
+    expect(STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS).toBeGreaterThan(0);
+    expect(STANDALONE_WHITEBOARD_ACCESS_REFRESH_MS).toBeLessThan(60 * 60_000);
+  });
+
   it("refreshing the document list does not invalidate active access authority", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },

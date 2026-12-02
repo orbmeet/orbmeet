@@ -189,7 +189,7 @@ describe("WhiteboardSession", () => {
     session.deactivate();
   });
 
-  it("waits for the open's answer when room metadata gets there first", async () => {
+  it("mints as soon as room metadata confirms open even if writeSurface hangs", async () => {
     const server = fakeServer(surfaceState({ open: false, whiteboardId: null }));
     let answer!: (value: MeetingSurfaceState) => void;
     server.writeSurface.mockImplementationOnce(
@@ -197,15 +197,21 @@ describe("WhiteboardSession", () => {
     );
     const session = await createSession({ api: server });
     const opening = session.showBoard();
-    session.setSurface(surfaceState());
+    // Room metadata confirms open while the untimed writeSurface RPC is still pending.
+    const opened = surfaceState();
+    server.setSurface(opened);
+    session.setSurface(opened);
     await vi.advanceTimersByTimeAsync(0);
-    expect(server.mintAccess).not.toHaveBeenCalled();
 
-    // An answer with no access falls back to minting.
-    answer(surfaceState());
-    await opening;
-    await vi.advanceTimersByTimeAsync(0);
     expect(server.mintAccess).toHaveBeenCalledTimes(1);
+    expect(session.getSnapshot()).toMatchObject({
+      sharedSurfaceOpen: true,
+      accessReady: true,
+      documentId: "wb_1",
+    });
+
+    answer(opened);
+    await opening;
     session.deactivate();
   });
 
@@ -431,6 +437,60 @@ describe("WhiteboardSession", () => {
 
     await session.webSocketUri({ tokenRejected: true });
     expect(server.mintAccess).toHaveBeenCalledTimes(1);
+    session.deactivate();
+  });
+
+  it("keeps a mounted canvas alive and never flips fatal when its JWT expires during a Worker outage or laptop sleep", async () => {
+    const server = fakeServer(surfaceState());
+    const session = await createSession({
+      api: server,
+      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+    });
+    session.setSurface(surfaceState());
+    session.canvasStatusChanged("ready");
+    session.canvasConnectionChanged("online");
+    expect(session.getSnapshot()).toMatchObject({
+      accessReady: true,
+      view: "ready",
+      documentId: "wb_1",
+    });
+
+    // Worker outage: every proactive refresh fails while the laptop sleeps past the 1-hour JWT expiry.
+    server.failMints = Number.POSITIVE_INFINITY;
+    await vi.advanceTimersByTimeAsync(65 * 60_000);
+
+    // Canvas stays mounted (documentId/token/wsUrl preserved) and view stays "ready", never "fatal".
+    expect(session.getSnapshot()).toMatchObject({
+      accessReady: true,
+      view: "ready",
+      documentId: "wb_1",
+    });
+    expect(session.getSnapshot().token).toBeTruthy();
+    expect(session.getSnapshot().wsUrl).toBe(URL_BASE);
+    expect(server.mintAccess.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // Once the Worker recovers, background refresh succeeds and replaces the expired token.
+    const previousToken = session.getSnapshot().token;
+    server.failMints = 0;
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(session.getSnapshot().token).toBeTruthy();
+    expect(session.getSnapshot().token).not.toBe(previousToken);
+    expect(session.getSnapshot().view).toBe("ready");
+    session.deactivate();
+  });
+
+  it("refuses webSocketUri when the board switched away from the mounted canvas documentId", async () => {
+    const server = fakeServer(surfaceState({ whiteboardId: "wb_2", revision: 2 }));
+    const session = await createSession({
+      api: server,
+      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+    });
+    session.setSurface(surfaceState({ whiteboardId: "wb_1", revision: 1 }));
+
+    // Server already moved to wb_2 before room metadata caught up on this client.
+    await expect(
+      session.webSocketUri({ tokenRejected: true }, "wb_1"),
+    ).rejects.toThrow("Whiteboard token document mismatch");
     session.deactivate();
   });
 });

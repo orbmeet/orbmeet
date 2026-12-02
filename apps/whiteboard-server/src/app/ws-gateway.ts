@@ -51,6 +51,7 @@ export function createWebSocketGateway({ roomManager, isShuttingDown, admit }: W
     perMessageDeflate: false,
     handleProtocols: (protocols) => (protocols.has(SYNC_SUBPROTOCOL) ? SYNC_SUBPROTOCOL : false),
   });
+  wss.on("error", (error) => logWarn("[ws] server error:", error.message));
 
   const backlog = new OutboundBacklog(() => wss.clients);
   const awaitingPong = new WeakSet<WebSocket>();
@@ -73,7 +74,12 @@ export function createWebSocketGateway({ roomManager, isShuttingDown, admit }: W
     code: number,
     reason: string,
   ): void {
-    wss.handleUpgrade(req, socket, head, (ws) => ws.close(code, reason));
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      // `ws@8` keeps Receiver active while CLOSING, so a pipelined malformed
+      // or unmasked frame emits `error` on `ws` and crashes Node if unhandled.
+      ws.on("error", () => ws.terminate());
+      ws.close(code, reason);
+    });
   }
 
   function reject(req: IncomingMessage, socket: Duplex, head: Buffer, reason: WsFatalCloseReason): void {
@@ -116,7 +122,7 @@ export function createWebSocketGateway({ roomManager, isShuttingDown, admit }: W
       }
       try {
         const bytes = toBuffer(data);
-        current.handleMessage(tldrawSessionId, isBinary ? bytes : bytes.toString("utf8"));
+        current.handleMessage(tldrawSessionId, isBinary ? bytes : bytes.toString("utf8"), socket);
       } catch (error) {
         logError("[ws] message: handler threw", error);
         ws.close(1011, "Server error");

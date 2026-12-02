@@ -77,11 +77,29 @@ describe("choosing the system camera", () => {
 });
 
 /** A camera publication on the room, whose track can end the way an unplug ends it. */
-function publishFakeCamera(room: Room, track: Partial<{ isMuted: boolean; readyState: string; restartTrack: () => Promise<unknown> }> = {}) {
+function publishFakeCamera(
+  room: Room,
+  track: Partial<{
+    isMuted: boolean;
+    readyState: string;
+    muted: boolean;
+    rawReadyState: string;
+    rawMuted: boolean;
+    restartTrack: () => Promise<unknown>;
+  }> = {},
+) {
   const emitter = new EventEmitter();
   const fakeTrack = Object.assign(emitter, {
     isMuted: track.isMuted ?? false,
-    mediaStreamTrack: { readyState: track.readyState ?? "live" },
+    mediaStreamTrack: { readyState: track.readyState ?? "live", muted: track.muted ?? false },
+    ...(track.rawReadyState !== undefined || track.rawMuted !== undefined
+      ? {
+          _mediaStreamTrack: {
+            readyState: track.rawReadyState ?? "live",
+            muted: track.rawMuted ?? false,
+          },
+        }
+      : {}),
     restartTrack: vi.fn(track.restartTrack ?? (async () => undefined)),
   });
   const publication = { source: Track.Source.Camera, track: fakeTrack };
@@ -188,6 +206,42 @@ describe("a camera the system stopped while the page was away", () => {
     await act(async () => document.dispatchEvent(new Event("visibilitychange")));
 
     expect(published.track.restartTrack).not.toHaveBeenCalled();
+  });
+
+  it("re-opens when a background processor's canvas track is live but the underlying _mediaStreamTrack ended (N1-11)", async () => {
+    asIpad();
+    const { room } = mount();
+    const published = publishFakeCamera(room, { readyState: "live", rawReadyState: "ended" });
+
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+
+    expect(published.track.restartTrack).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-opens a system-muted camera track whose readyState is still live (N1-11)", async () => {
+    asIpad();
+    const { room } = mount();
+    const published = publishFakeCamera(room, { readyState: "live", muted: true });
+
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+
+    expect(published.track.restartTrack).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-enables a camera that LiveKit muted after a background TrackEvent.Ended (N1-11)", async () => {
+    asIpad();
+    const { room, setCameraEnabled } = mount();
+    setCameraEnabled.mockResolvedValue(undefined);
+    const published = publishFakeCamera(room, { readyState: "live" });
+
+    // Background ended -> LiveKit mutes -> cameraLostRef becomes true.
+    act(() => published.deviceLost());
+    expect(published.track.isMuted).toBe(true);
+
+    // Returning to foreground re-enables the camera without waiting for devicechange.
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+
+    expect(setCameraEnabled).toHaveBeenCalledWith(true, expect.anything(), expect.anything());
   });
 });
 

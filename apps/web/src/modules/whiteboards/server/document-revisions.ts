@@ -67,6 +67,20 @@ export {
  * pointers only move forward in document time: a pin that lost a race with a
  * later one for the same board leaves the later one in place.
  */
+/**
+ * Extract the monotonic Meeting surface boundary revision from a boundary pin's
+ * `commandId` (`wbpin-<revision>-<usageId>`). Using the boundary revision lets
+ * a newer post-failover capture advance the pointer even if the replacement
+ * sync node loaded an older R2 backup with a lower `documentClock`, while still
+ * rejecting late out-of-order pins from earlier boundaries.
+ */
+function parsePinRevision(commandId: string): number | null {
+  const match = /^wbpin-([0-9]+)-/.exec(commandId);
+  if (!match) return null;
+  const revision = Number(match[1]);
+  return Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
+}
+
 export async function pinMeetingWhiteboardSharedState(
   db: Database,
   env: Env,
@@ -129,6 +143,40 @@ export async function pinMeetingWhiteboardSharedState(
   // The slot moves to the new capture, unless the queue has already started
   // deleting it; the one it held is owed to the queue, which keeps it should
   // this update not land and leave it there.
+  //
+  // Boundary pins carry a monotonic Meeting surface revision (`wbpin-<rev>-...`).
+  // Preferring that revision over `documentClock` allows a post-failover capture
+  // (whose replacement node may have a lower clock) to advance the pointer, while
+  // still rejecting late out-of-order pins from an earlier boundary.
+  const incomingRevision = parsePinRevision(pin.commandId);
+  const existingRevisionSql = sql`CASE
+    WHEN instr(${meetingWhiteboards.lastSharedSnapshotR2Key}, '/wbpin-') > 0
+    THEN CAST(substr(${meetingWhiteboards.lastSharedSnapshotR2Key}, instr(${meetingWhiteboards.lastSharedSnapshotR2Key}, '/wbpin-') + 7) AS INTEGER)
+    ELSE NULL
+  END`;
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const advancesSharedStateSql = incomingRevision !== null
+    ? sql`(
+        ${meetingWhiteboards.lastSharedSnapshotR2Key} IS NULL
+        OR (${existingRevisionSql} IS NOT NULL AND ${incomingRevision} > ${existingRevisionSql})
+        OR (
+          ${existingRevisionSql} IS NULL
+          AND (
+            coalesce(${meetingWhiteboards.lastSharedDocumentClock}, -1) <= ${copy.documentClock}
+            OR coalesce(${meetingWhiteboards.lastSharedAt}, 0) < ${nowSeconds}
+          )
+        )
+        OR (
+          ${existingRevisionSql} = ${incomingRevision}
+          AND coalesce(${meetingWhiteboards.lastSharedDocumentClock}, -1) <= ${copy.documentClock}
+        )
+      )`
+    : sql`(
+        ${meetingWhiteboards.lastSharedSnapshotR2Key} IS NULL
+        OR coalesce(${meetingWhiteboards.lastSharedDocumentClock}, -1) <= ${copy.documentClock}
+        OR coalesce(${meetingWhiteboards.lastSharedAt}, 0) < ${nowSeconds}
+      )`;
+
   await db.batch([
     db
       .update(meetingWhiteboards)
@@ -141,7 +189,7 @@ export async function pinMeetingWhiteboardSharedState(
       })
       .where(and(
         unsettled,
-        sql`coalesce(${meetingWhiteboards.lastSharedDocumentClock}, -1) <= ${copy.documentClock}`,
+        advancesSharedStateSql,
         sql`not ${r2KeyBeingDeletedSql(captureKey)}`,
       )),
     ...r2ObjectCleanupStatements(db, usage.previousCaptureKey ? [usage.previousCaptureKey] : [], now),

@@ -1,6 +1,9 @@
 import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
+import { spaceMembers, spaces } from "@orbmeet/db/schema";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { getSpaceAccess } from "@/modules/spaces/server/helpers";
+import { boundedStatements } from "@/platform/database/db-batching";
 import { sendMeetingRoomRpc } from "@/platform/realtime/meeting-room-rpc.server";
 import { getGuestCookieSecret } from "../access/guest-cookie.server";
 import type { CoordinatorReply, CoordinatorRequest, SubjectInput } from "./api";
@@ -32,6 +35,48 @@ export async function spaceRoleFor(db: Database, meeting: { spaceId: string }, u
   const access = await getSpaceAccess(db, meeting.spaceId, userId);
   if (!access?.capabilities.canView) return "visitor";
   return access.capabilities.canManage ? "admin" : "member";
+}
+
+/**
+ * Batch form of {@link spaceRoleFor} for periodic authority checks: reads
+ * every seated user's standing in one query (chunked only at D1's bound
+ * parameter cap) instead of one query per participant.
+ */
+export async function spaceRolesFor(
+  db: Database,
+  meeting: { spaceId: string },
+  userIds: readonly string[],
+): Promise<Array<{ userId: string; spaceRole: SpaceRole }>> {
+  if (userIds.length === 0) return [];
+  const roleByUser = new Map<string, SpaceRole>();
+  const statements = boundedStatements([...new Set(userIds)], (ids) =>
+    db
+      .select({
+        userId: spaceMembers.userId,
+        role: spaceMembers.role,
+        spaceKind: spaces.kind,
+        ownerUserId: spaces.ownerUserId,
+      })
+      .from(spaceMembers)
+      .innerJoin(spaces, eq(spaces.id, spaceMembers.spaceId))
+      .where(and(
+        eq(spaceMembers.spaceId, meeting.spaceId),
+        isNull(spaces.archivedAt),
+        inArray(spaceMembers.userId, ids),
+      )),
+  );
+  for (const statement of statements) {
+    for (const row of await statement) {
+      const spaceRole: SpaceRole = row.spaceKind === "personal"
+        ? (row.ownerUserId === row.userId ? "admin" : "visitor")
+        : (row.role === "admin" ? "admin" : "member");
+      roleByUser.set(row.userId, spaceRole);
+    }
+  }
+  return userIds.map((userId) => ({
+    userId,
+    spaceRole: roleByUser.get(userId) ?? "visitor",
+  }));
 }
 
 /**

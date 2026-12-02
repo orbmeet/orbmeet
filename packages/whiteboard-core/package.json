@@ -13,6 +13,7 @@
     "./math-shape-schema": "./src/math-shape-schema.ts",
     "./math/constants": "./src/math/constants.ts",
     "./math/math-rich-text-schema": "./src/math/math-rich-text-schema.ts",
+    "./mathatic-contract": "./src/mathatic-contract.ts",
     "./mathink-constants": "./src/mathink-constants.ts",
     "./mathink-contract": "./src/mathink-contract.ts",
     "./page-background": "./src/page-background.ts",

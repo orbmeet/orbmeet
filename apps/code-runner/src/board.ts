@@ -97,6 +97,8 @@ export class Board {
   readonly #log: (message: string, detail?: unknown) => void;
   readonly #info: (message: string, detail?: unknown) => void;
   #starting: Promise<void> | null = null;
+  /** True after `start()` until an `exec()` confirms the container has finished booting. */
+  #booting = false;
   /** The container's replacement while it runs: no run starts until it is done. */
   #replacing: Promise<void> | null = null;
   /** Why the container is unfit, while a replacement could not destroy it. */
@@ -127,7 +129,7 @@ export class Board {
 
     let cleanup: { exited: boolean } | null = null;
     try {
-      const coldStart = !this.#container.running || this.#starting !== null;
+      const coldStart = !this.#container.running || this.#booting;
       await this.#bounded(this.#ensureRunning(), CODE_CONTAINER_START_ALLOWANCE_MS, "the container did not start");
       if (generation !== this.#table.generation) {
         throw new RunnerUnavailableError("The container was replaced before the run began");
@@ -136,8 +138,8 @@ export class Board {
 
       // `container.start()` returns synchronously before the image finishes
       // booting; the first `exec()` is what actually waits for readiness, so
-      // give a cold-started container the full start allowance instead of
-      // replacing it mid-boot at EXEC_DEADLINE_MS.
+      // give every run arriving during a cold boot the full start allowance
+      // instead of replacing the container mid-boot at EXEC_DEADLINE_MS.
       const execDeadlineMs = coldStart ? CODE_CONTAINER_START_ALLOWANCE_MS : EXEC_DEADLINE_MS;
       const process = await this.#bounded(
         this.#container.exec(cellrunArgv(slot, request.language), {
@@ -154,6 +156,7 @@ export class Board {
         stop(process);
         throw new RunnerUnavailableError("The container was replaced before the run began");
       }
+      this.#booting = false;
       // Drained from the start, so cellrun never blocks on a full pipe. It
       // closes only when cellrun exits, after the slot's cleanup.
       const diagnostics = readAll(process.stderr, 8 * 1024).catch(() => new Uint8Array(0));
@@ -268,6 +271,7 @@ export class Board {
     this.#replacing ??= (async () => {
       this.#log(`replacing the container: ${reason}`, cause);
       this.#starting = null;
+      this.#booting = false;
       try {
         await this.#container.destroy(reason);
         this.#unfit = null;
@@ -308,6 +312,7 @@ export class Board {
   #ensureRunning(): Promise<void> {
     if (this.#starting) return this.#starting;
     if (this.#container.running) return Promise.resolve();
+    this.#booting = true;
     const attempt = (async () => {
       this.#container.start({ enableInternet: false });
       await this.#container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);

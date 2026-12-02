@@ -1,8 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { parseSyncCommandPath, syncCommandFailure } from "@orbmeet/whiteboard-core/sync-commands";
 import { RoomCapacityError, RoomManagerUnavailableError } from "../rooms/room-manager-types.ts";
 import { RoomManager } from "../rooms/room-manager.ts";
 import { createAuthorityClient, type AuthorityValidator } from "../http/authority-client.ts";
+import { syncCommandReply } from "../http/commands.ts";
 import {
   createFileObjectStore,
   createR2ObjectStore,
@@ -175,23 +177,34 @@ export class WhiteboardSyncApp {
     try {
       reply = await this.handleHttpRequest(req);
     } catch (error) {
-      reply = this.renderError(error);
+      reply = this.renderError(req, error);
     }
     sendReply(req, res, reply);
   }
 
-  private renderError(error: unknown): Reply {
+  private renderError(req: IncomingMessage, error: unknown): Reply {
     logError("[whiteboard-server] Unhandled request error:", error);
     if (error instanceof RoomManagerUnavailableError || error instanceof RoomCapacityError) {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (req.method === "POST" && parseSyncCommandPath(url.pathname)) {
+        return syncCommandReply(syncCommandFailure(
+          "unavailable",
+          error instanceof RoomManagerUnavailableError
+            ? "Whiteboard server is shutting down"
+            : "Whiteboard temporarily unavailable",
+        ));
+      }
       return Reply.text("Whiteboard temporarily unavailable", 503);
     }
     return Reply.text("Internal server error", 500);
   }
 
   /**
-   * Graceful shutdown: stop admitting work, stop background timers, close the
-   * listener, ask every client to reconnect, then close every room.
-   * Idempotent; a second call returns the first one's completion.
+   * Graceful shutdown: stop admitting work, stop background timers, ask every
+   * client to reconnect, flush every dirty room to R2 while keeping the HTTP
+   * listener answering structured `"unavailable"` to Worker commands, and close
+   * the listener once rooms are drained. Idempotent; a second call returns the
+   * first one's completion.
    */
   shutdown(signal: string): Promise<void> {
     if (this.shutdownDone) return this.shutdownDone;
@@ -211,12 +224,10 @@ export class WhiteboardSyncApp {
     hardExit.unref?.();
 
     this.shutdownDone = (async () => {
-      // New requests are refused with a 503 from here on; ones in flight
-      // finish, and idle keep-alive connections are let go now.
-      const closed = this.server.listening
-        ? new Promise<void>((resolve) => this.server.close(() => resolve()))
-        : Promise.resolve();
-      this.server.closeIdleConnections();
+      // Stop live WebSocket clients immediately while keeping the HTTP listener
+      // open so Worker commands receive structured JSON `"unavailable"` (not a
+      // connection reset that triggers failover to a stale R2 copy) until
+      // `closeAll()` finishes flushing dirty SQLite databases.
       this.websocket.closeAll(1012, "server restarting");
 
       try {
@@ -234,6 +245,9 @@ export class WhiteboardSyncApp {
         process.exitCode = 1;
       } finally {
         this.websocket.terminateAll();
+        const closed = this.server.listening
+          ? new Promise<void>((resolve) => this.server.close(() => resolve()))
+          : Promise.resolve();
         this.server.closeAllConnections();
         await closed;
         clearTimeout(hardExit);

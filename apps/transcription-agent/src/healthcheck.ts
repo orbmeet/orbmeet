@@ -3,7 +3,6 @@ import { connect as tcpConnect } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { connect } from "node:tls";
 import { pathToFileURL } from "node:url";
-import * as v from "valibot";
 import {
   isUnhealthyTranscriptionConnection,
   readActiveTranscriptionConnectionStatuses,
@@ -12,7 +11,12 @@ import { loadAgentConfig } from "./config.js";
 
 const CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
 const PROBE_TIMEOUT_MS = 5_000;
-const workerHealthSchema = v.object({ worker_type: v.string() });
+/**
+ * `@livekit/agents` answers `GET /` with 200 only once registered and
+ * connected to LiveKit (503 otherwise), unlike `/worker` which always returns
+ * 200.
+ */
+export const AGENT_HEALTH_URL = "http://127.0.0.1:8081/";
 
 export interface TlsEndpoint {
   host: string;
@@ -79,11 +83,12 @@ async function probeTcp(value: string): Promise<void> {
   });
 }
 
-async function fetchJson<Output>(url: string, schema: v.GenericSchema<unknown, Output>): Promise<Output> {
+export async function checkWorkerHealth(url = AGENT_HEALTH_URL): Promise<void> {
   const response = await fetch(url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`${url} returned ${response.status}`);
-  const value: unknown = await response.json();
-  return v.parse(schema, value);
+  if (!response.ok) {
+    const body = (await response.text()).trim();
+    throw new Error(`${url} returned ${response.status}${body ? `: ${body}` : ""}`);
+  }
 }
 
 /**
@@ -115,10 +120,7 @@ export function checkJournal(path: string): { pending: number; oldestAt: number 
 
 async function checkAgent(): Promise<void> {
   const config = loadAgentConfig();
-  const worker = await fetchJson("http://127.0.0.1:8081/worker", workerHealthSchema);
-  if (worker.worker_type !== "JT_PUBLISHER") {
-    throw new Error("publisher worker is not registered");
-  }
+  await checkWorkerHealth();
   const connectionStatuses = readActiveTranscriptionConnectionStatuses();
   // A job-level ctx.connect() failure cannot distinguish a broken container
   // from the routine case where its room or publisher disappeared during

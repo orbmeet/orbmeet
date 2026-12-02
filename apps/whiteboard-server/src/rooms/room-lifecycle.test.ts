@@ -617,6 +617,27 @@ describe("stale socket eviction", () => {
     expect(ended).not.toHaveBeenCalled();
     room.close();
   });
+
+  it("drops messages from a superseded socket instead of delivering them to the replacement session (O1-4)", () => {
+    const whiteboardRoomId = "meet-superseded-message" as WhiteboardRoomId;
+    const room = createTestRoom(whiteboardRoomId, makeDataDir(), () => {});
+    const data = makeWsData(whiteboardRoomId);
+
+    const first = makeSocket();
+    room.handleConnect(first, data);
+    first.readyState = 3;
+    const second = makeSocket();
+    room.handleConnect(second, data);
+
+    // An invalid or straggling frame from the superseded socket must be ignored
+    // rather than closing or disrupting the replacement socket owning the id.
+    room.handleMessage(data.tldrawSessionId, "{not valid json", first);
+
+    expect(second.closed).toHaveLength(0);
+    expect(room.connections.isCurrentSocket(data.tldrawSessionId, second)).toBe(true);
+    expect(room.connections.isCurrentSocket(data.tldrawSessionId, first)).toBe(false);
+    room.close();
+  });
 });
 
 describe("refresh reconnects", () => {
@@ -836,6 +857,38 @@ describe("authority", () => {
     await vi.advanceTimersByTimeAsync(121_000);
     await room.authority.revalidate();
     expect(socket.closed.at(-1)?.[1]).toBe(TLSyncErrorCloseEventReason.UNKNOWN_ERROR);
+    room.close();
+  });
+
+  it("does not apply a stale authority verdict to a replacement socket sharing the same session id (S1-4)", async () => {
+    const whiteboardRoomId = "meet-stale-verdict" as WhiteboardRoomId;
+    let resolveVerdict!: (verdicts: Array<"active" | "refresh" | "denied">) => void;
+    const authority = {
+      verdicts: () =>
+        new Promise<Array<"active" | "refresh" | "denied">>((resolve) => {
+          resolveVerdict = resolve;
+        }),
+    };
+    const room = createTestRoom(whiteboardRoomId, makeDataDir(), () => {}, { authority });
+    const data = editorData(whiteboardRoomId);
+
+    const first = makeSocket();
+    room.handleConnect(first, data);
+
+    // Start revalidating the first connection; before the Worker responds, the
+    // client reconnects under the same tldrawSessionId with a new connectionId.
+    const pendingCheck = room.authority.revalidate();
+    first.readyState = 3;
+    const replacement = makeSocket();
+    room.handleConnect(replacement, { ...data, connectionId: "editor-connection-2" });
+
+    // The Worker returns `denied` for the superseded connection's claims.
+    resolveVerdict(["denied"]);
+    await pendingCheck;
+
+    // The replacement socket must NOT inherit the superseded socket's FORBIDDEN close.
+    expect(replacement.closed).toHaveLength(0);
+    expect(room.connections.isCurrentSocket(data.tldrawSessionId, replacement)).toBe(true);
     room.close();
   });
 });

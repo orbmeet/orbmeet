@@ -5,6 +5,7 @@ import {
   ROOM_NAVIGATION_ID,
   type RoomNavigationRecord,
 } from "@orbmeet/whiteboard-core/room-navigation";
+import { parseWhiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
 import type { PageNavigator } from "../pages/page-navigator";
 import type { WhiteboardPage } from "../pages/page-manager";
 import { isPresenceOf } from "./whiteboard-follow";
@@ -12,6 +13,8 @@ import { isPresenceOf } from "./whiteboard-follow";
 /** Who this client is in the room's navigation. Changes as the room does. */
 export interface RoomNavigationRole {
   myUserId: string | null;
+  /** Stable participant key (`user:<id>` or `guest_admission:<id>`) across meeting rejoins. */
+  myParticipant?: string | null;
   /** This client drives the room's navigation: the navigation controller, else a manager. */
   isPresenter: boolean;
   /**
@@ -20,6 +23,29 @@ export interface RoomNavigationRole {
    * the room's navigation and nobody follows it.
    */
   presents: boolean;
+}
+
+/**
+ * Whether `currentPresenterId` belongs to the same participant as `myUserId`.
+ * Meeting identities include a per-attempt suffix (`${principalId}_${attemptId}`
+ * or `guest_${admissionId}_${attemptId}`), so a rejoining presenter keeps their
+ * own roam switch even though `myUserId` changed.
+ */
+function isSamePresenter(
+  currentPresenterId: string | null,
+  myUserId: string,
+  myParticipant?: string | null,
+): boolean {
+  if (!currentPresenterId) return false;
+  if (currentPresenterId === myUserId) return true;
+  if (!myParticipant) return false;
+  const principal = parseWhiteboardGrantPrincipalKey(myParticipant);
+  if (!principal) return false;
+  const userPrefix = `${principal.id}_`;
+  if (myUserId.startsWith(userPrefix) && currentPresenterId.startsWith(userPrefix)) return true;
+  const guestPrefix = `guest_${principal.id}_`;
+  if (myUserId.startsWith(guestPrefix) && currentPresenterId.startsWith(guestPrefix)) return true;
+  return false;
 }
 
 export interface RoomPresenter {
@@ -82,6 +108,7 @@ export class RoomNavigationSync {
     const current = this.role.get();
     if (
       current.myUserId === role.myUserId &&
+      current.myParticipant === role.myParticipant &&
       current.isPresenter === role.isPresenter &&
       current.presents === role.presents
     ) {
@@ -177,9 +204,9 @@ export class RoomNavigationSync {
    */
   private present(): void {
     if (!this.isPresenting() || !this.navigator.initialCameraReady.get()) return;
+    const record = this.editor.store.unsafeGetWithoutCapture(ROOM_NAVIGATION_ID);
     if (!this.presenterPlaced) {
       this.presenterPlaced = true;
-      const record = this.editor.store.unsafeGetWithoutCapture(ROOM_NAVIGATION_ID);
       const roomPage = record?.pageId ? this.resolvePage(record) : null;
       if (roomPage && roomPage.id !== this.viewedPage()?.id) {
         this.navigator.changePageById(roomPage.id);
@@ -187,7 +214,12 @@ export class RoomNavigationSync {
       }
     }
     const page = this.viewedPage();
-    if (page) this.write({ pageId: page.id, pageNumber: page.number });
+    if (!page) return;
+    // Skip no-op writes when the room already points at this page: a rejoining
+    // presenter or a second moderator joining must not clobber `roam` or
+    // steal `presenterId` before actually turning a page.
+    if (record && record.pageId === page.id) return;
+    this.write({ pageId: page.id, pageNumber: page.number });
   }
 
   // ─── Helpers ───────────────────────────────────────────────────────────
@@ -229,12 +261,12 @@ export class RoomNavigationSync {
    * a new presenter starts with everyone following.
    */
   private write(fields: Partial<Pick<RoomNavigationRecord, "pageId" | "pageNumber" | "roam">>): void {
-    const { myUserId } = this.role.get();
+    const { myUserId, myParticipant } = this.role.get();
     if (!myUserId) return;
     const current = this.editor.store.unsafeGetWithoutCapture(ROOM_NAVIGATION_ID) ?? createRoomNavigation();
     const next: RoomNavigationRecord = {
       ...current,
-      roam: current.presenterId === myUserId ? current.roam : false,
+      roam: isSamePresenter(current.presenterId, myUserId, myParticipant) ? current.roam : false,
       ...fields,
       presenterId: myUserId,
     };

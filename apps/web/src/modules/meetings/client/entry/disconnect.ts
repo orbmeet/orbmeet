@@ -36,11 +36,14 @@ export function getMeetingDisconnectDisposition(
 ): MeetingDisconnectDisposition {
   if (!everConnected) return { kind: "ignore" };
   switch (reason) {
-    case DisconnectReason.ROOM_DELETED:
     case DisconnectReason.ROOM_CLOSED:
       return { kind: "ended" };
     case DisconnectReason.DUPLICATE_IDENTITY:
       return { kind: "terminal", message: "This meeting is open in another tab or device." };
+    // ROOM_DELETED can also come from an abandoned room cleaned up on an old
+    // media node after failover; re-asking the join endpoint confirms whether
+    // the meeting actually ended or moved to another node.
+    case DisconnectReason.ROOM_DELETED:
     case DisconnectReason.PARTICIPANT_REMOVED:
       return { kind: "removed" };
     case DisconnectReason.CLIENT_INITIATED:

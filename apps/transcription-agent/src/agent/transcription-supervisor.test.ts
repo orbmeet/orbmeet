@@ -92,4 +92,75 @@ describe("TranscriptionSupervisor", () => {
     expect(vi.mocked(recordTranscriptionConnectionStatus).mock.calls.filter(([, status]) => status === "failed")).toEqual([]);
     await supervisor.close();
   });
+
+  it("wakes retry backoff immediately when toggled off and on, resetting backoff", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const source = new AudioSource();
+    let fail = true;
+    const opened: string[] = [];
+    const open = vi.fn(async (language: string) => {
+      opened.push(language);
+      if (fail) throw new Error("Deepgram unavailable");
+      return new AnsweringSocket();
+    });
+    const supervisor = new TranscriptionSupervisor({
+      source,
+      open,
+      language: "en-US",
+      enabled: true,
+      onEvent: () => undefined,
+      id: "job-backoff-toggle",
+    });
+    supervisor.start();
+    // Advance past the entire backoff ladder (0 + 0.25 + 1 + 3 + 8 + 15 = 27.25s) into a 30s sleep.
+    await vi.advanceTimersByTimeAsync(28_000);
+    const attemptsBeforeToggle = open.mock.calls.length;
+    expect(attemptsBeforeToggle).toBeGreaterThanOrEqual(7);
+
+    // Toggle off -> on while sleeping in the 30s backoff: must wake immediately, not after 30s.
+    supervisor.setEnabled(false);
+    await vi.advanceTimersByTimeAsync(10);
+    supervisor.setEnabled(true);
+    await vi.advanceTimersByTimeAsync(10);
+    // Because failures reset to 0 on disable, the immediate attempt fails with a 0ms retry too.
+    expect(open.mock.calls.length).toBeGreaterThanOrEqual(attemptsBeforeToggle + 2);
+
+    fail = false;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(opened.at(-1)).toBe("en-US");
+    await supervisor.close();
+  });
+
+  it("wakes retry backoff immediately when the caption language changes", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const source = new AudioSource();
+    const languages: string[] = [];
+    const open = vi.fn(async (language: string) => {
+      languages.push(language);
+      if (language === "en-US") throw new Error("Deepgram unavailable");
+      return new AnsweringSocket();
+    });
+    const supervisor = new TranscriptionSupervisor({
+      source,
+      open,
+      language: "en-US",
+      enabled: true,
+      onEvent: () => undefined,
+      id: "job-backoff-lang",
+    });
+    supervisor.start();
+    // Advance into the 30s backoff sleep.
+    await vi.advanceTimersByTimeAsync(28_000);
+    const attemptsBeforeChange = open.mock.calls.length;
+
+    supervisor.setLanguage("fr");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(open.mock.calls.length).toBe(attemptsBeforeChange + 1);
+    expect(languages.at(-1)).toBe("fr");
+    await supervisor.close();
+  });
 });

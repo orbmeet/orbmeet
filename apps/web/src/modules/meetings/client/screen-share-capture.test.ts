@@ -203,6 +203,67 @@ describe("ScreenShareCapture", () => {
     expect(port.withdraw).toHaveBeenCalledTimes(1);
     capture.deactivate();
   });
+
+  it("ignores toggle() while publishHeld() is already publishing tracks (N1-23)", async () => {
+    let finishPublish!: () => void;
+    const { capture, port } = started({
+      publish: vi.fn(() => new Promise<void>((resolve) => {
+        finishPublish = resolve;
+      })),
+    });
+    await capture.toggle();
+    expect(port.capture).toHaveBeenCalledTimes(1);
+
+    // Moderator grants permission -> converge() kicks off publishHeld() outside the queue.
+    capture.setPermission(true);
+    expect(port.publish).toHaveBeenCalledTimes(1);
+
+    // Clicking Share while publishHeld() is still in flight must NOT fall through to shareDirectly().
+    await capture.toggle();
+    expect(port.capture).toHaveBeenCalledTimes(1);
+
+    finishPublish();
+    await vi.advanceTimersByTimeAsync(0);
+    capture.deactivate();
+  });
+
+  it("does not block the next Share click behind a hung port.request() after timeout or cancel (S2-8)", async () => {
+    let rejectStaleRequest!: (error: unknown) => void;
+    let requestCalls = 0;
+    const { capture, port, state } = started({
+      request: vi.fn(() => {
+        requestCalls += 1;
+        if (requestCalls === 1) {
+          return new Promise<void>((_resolve, reject) => {
+            rejectStaleRequest = reject;
+          });
+        }
+        return Promise.resolve();
+      }),
+    });
+
+    // First attempt captures tracks and fires a hanging port.request().
+    await capture.toggle();
+    expect(state()).toBe("pending");
+    expect(port.capture).toHaveBeenCalledTimes(1);
+
+    // 15s decision timeout fires while port.request() #1 is still pending.
+    await vi.advanceTimersByTimeAsync(SCREEN_SHARE_DECISION_TIMEOUT_MS);
+    expect(state()).toBe("idle");
+    expect(port.notify).toHaveBeenCalledWith("decision-timed-out");
+
+    // Next Share click must immediately run without waiting for hung request #1.
+    await capture.toggle();
+    expect(port.capture).toHaveBeenCalledTimes(2);
+    expect(state()).toBe("pending");
+
+    // Late rejection from hung request #1 must not clobber flow #2 or show request-failed.
+    rejectStaleRequest(new Error("timed out"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state()).toBe("pending");
+    expect(port.notify).not.toHaveBeenCalledWith("request-failed");
+    capture.deactivate();
+  });
 });
 
 /**

@@ -455,6 +455,60 @@ describe("RoomPageCommands", () => {
       expect(placedPageIndices).toEqual([0]);
     });
 
+    it("lets an already-applied import retry through at the cap even when the importer drives navigation", () => {
+      // Regression for N1-28: writeNavigation must run AFTER assertMutationWithinRoomSize
+      // so the zero-byte idempotent bypass is not defeated by writing room navigation first.
+      const records = new Map<string, TLRecord>([
+        ["page:page", { id: "page:page", typeName: "page" } as unknown as TLRecord],
+      ]);
+      const frame = pageFrame(0, getIndexAbove(undefined));
+      records.set(frame.id, frame);
+      records.set(createShapeId("pdf-page-import-nav-0"), {
+        id: createShapeId("pdf-page-import-nav-0"),
+        typeName: "shape",
+        type: "image",
+        parentId: frame.id,
+      } as unknown as TLRecord);
+
+      const transaction = {
+        values: () => records.values(),
+        set: (id: TLRecord["id"], record: TLRecord) => {
+          records.set(id, record);
+        },
+      };
+      const host = {
+        runTransaction: vi.fn((operation: (t: typeof transaction) => unknown) =>
+          operation(transaction),
+        ),
+        canAddPages: vi.fn(() => true),
+        canReplaceExistingPage: vi.fn(() => true),
+        ...navigationHost(true),
+        getEstimatedRoomBytes: vi.fn(() => WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES + 1),
+        verifyRoomSizeEstimate: vi.fn(() => true),
+        noteMutationBytes: vi.fn(),
+        notePageFramesChanged: vi.fn(),
+      };
+      const commands = new RoomPageCommands("room-1", host);
+
+      const { reply, placedPageIndices } = commands.insertImportedPages("manager-1", {
+        importId: "import-nav",
+        insertIndex: 0,
+        pages: [{
+          pageIndex: 0,
+          r2Key: "whiteboards/wb/assets/imports/import-nav/page-1.png",
+          size: 1024,
+          sourceWidth: 1200,
+          sourceHeight: 900,
+          frameHeight: 900,
+          fileName: "page-1.png",
+        }],
+      });
+
+      expect(reply.status).toBe(200);
+      expect(placedPageIndices).toEqual([0]);
+      expect(host.navigated).toHaveBeenCalledWith("manager-1");
+    });
+
     it("charges a record rewritten inside one transaction once", () => {
       // A PDF import sets each frame up to three times (reuse shift, insert
       // shift, renumber) and each loose shape twice. Summing every `set`

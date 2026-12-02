@@ -17,6 +17,7 @@ import {
   type NodeHealthRow,
 } from "@/platform/realtime/node-health.server";
 import { connectionIsPresent } from "../connection/state";
+import { isLiveKitMissingError } from "../media/livekit-removal";
 import {
   liveKitMeetingRoomName,
   meetingIdFromLiveKitRoom,
@@ -194,16 +195,56 @@ async function abandonedRooms(db: Database, node: MediaNode, rooms: readonly str
   return abandoned;
 }
 
+const MAX_ABANDONED_ROOM_DRAIN_PASSES = 3;
+
+async function isRoomStillAbandoned(db: Database, meetingId: string, nodeId: string): Promise<boolean> {
+  const row = await db.query.meetings.findFirst({
+    where: { id: meetingId },
+    columns: { status: true, mediaNodeId: true },
+  });
+  return Boolean(row && row.status === "open" && row.mediaNodeId !== nodeId);
+}
+
 /**
- * Close a room its Meeting has left. Removing each participant first tells
- * their clients to ask to join again, which sends them to the Meeting's
- * current node; deleting the room alone would tell them the Meeting ended.
+ * Close a room its Meeting has left. Re-checks D1 placement before kicking and
+ * before deleting so a Meeting that returned to this node is never torn down,
+ * ignores participants who already left mid-cleanup, and drains reconnecting
+ * participants across bounded passes before deleting the room.
+ *
+ * Returns `false` if the Meeting returned to this node (or ended) before deletion.
  */
-async function closeAbandonedRoom(node: MediaNode, room: string): Promise<void> {
+async function closeAbandonedRoom(db: Database, node: MediaNode, room: string): Promise<boolean> {
+  const meetingId = meetingIdFromLiveKitRoom(room);
+  if (!meetingId) return false;
   const roomService = createRoomServiceClient(node);
-  const participants = await roomService.listParticipants(room);
-  await Promise.all(participants.map((p) => roomService.removeParticipant(room, p.identity)));
-  await roomService.deleteRoom(room);
+
+  for (let pass = 0; pass < MAX_ABANDONED_ROOM_DRAIN_PASSES; pass++) {
+    if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
+    let participants;
+    try {
+      participants = await roomService.listParticipants(room);
+    } catch (error) {
+      if (isLiveKitMissingError(error)) return true;
+      throw error;
+    }
+    if (participants.length === 0) break;
+    const removals = await Promise.allSettled(
+      participants.map((p) => roomService.removeParticipant(room, p.identity)),
+    );
+    const unexpected = removals.find(
+      (result): result is PromiseRejectedResult =>
+        result.status === "rejected" && !isLiveKitMissingError(result.reason),
+    );
+    if (unexpected) throw unexpected.reason;
+  }
+
+  if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
+  try {
+    await roomService.deleteRoom(room);
+  } catch (error) {
+    if (!isLiveKitMissingError(error)) throw error;
+  }
+  return true;
 }
 
 /**
@@ -285,10 +326,12 @@ export async function checkMediaNodes(
       logError("[media-nodes] Could not close rooms of drained Meetings", { node: node.id }, error);
     });
     const abandoned = await abandonedRooms(db, node, rooms);
-    const results = await Promise.allSettled(abandoned.map((room) => closeAbandonedRoom(node, room)));
+    const results = await Promise.allSettled(abandoned.map((room) => closeAbandonedRoom(db, node, room)));
     results.forEach((result, index) => {
       if (result.status === "fulfilled") {
-        logWarn("[media-nodes] Closed a room whose Meeting moved to another node", { room: abandoned[index], node: node.id });
+        if (result.value) {
+          logWarn("[media-nodes] Closed a room whose Meeting moved to another node", { room: abandoned[index], node: node.id });
+        }
       } else {
         logError("[media-nodes] Could not close a room whose Meeting moved", { room: abandoned[index], node: node.id }, result.reason);
       }

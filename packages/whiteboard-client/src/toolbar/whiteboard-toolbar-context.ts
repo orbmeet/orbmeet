@@ -1,13 +1,16 @@
 import { createContext, useContext } from "react";
 import type React from "react";
+import type { PageTarget } from "@orbmeet/whiteboard-core/sync-commands";
 import type { PageManager, WhiteboardPage } from "../pages/page-manager";
 import type { WhiteboardToastFn } from "../chrome/whiteboard-toast";
 import type { PdfLibrary, UploadFileFn } from "../synced-whiteboard";
+import type { MathaticProblemSource } from "../mathatic/mathatic-source";
 
 /** Imperative triggers registered by canvas overlay components for the toolbar. */
 export interface WhiteboardOverlayActions {
   openImagePicker?: () => void;
   openPdfPicker?: () => void;
+  openMathaticPicker?: () => void;
   paste?: () => void;
 }
 
@@ -26,9 +29,14 @@ export interface WhiteboardToolbarContextValue {
    */
   editAccess: boolean;
   canManagePages?: boolean;
+  canAddPages?: boolean;
+  /** Authoritatively adds a page after `afterPageNumber` and resolves with its target. */
+  addPageAfter?: (afterPageNumber: number) => Promise<PageTarget | null>;
   uploadFile?: UploadFileFn;
   /** Space Files integration. Absent falls back to upload-from-disk only. */
   pdfLibrary?: PdfLibrary;
+  /** Meeting-only Mathatic problem source. Absent hides the picker. */
+  mathaticSource?: MathaticProblemSource;
   getVisibleViewportCenter?: () => { x: number; y: number } | null;
   isCompactChrome?: boolean;
   /** Phone portrait in a meeting: selects the minimal annotate-only toolbar. */

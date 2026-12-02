@@ -178,10 +178,11 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
   if (meta.phase === "ended") {
     const egressIdle = !egress.egressId && !egress.op;
     if (meta.endReason === "discarded") {
-      // Discarding forgets the meeting, and with it the one thing that
-      // answers for its LiveKit room: wait until no token it issued could
-      // bring that room back. A late arrival meanwhile is removed as a stray.
-      if (!state.finalized && now >= tokensUsableUntil(state)) add({ key: "discard", kind: "meeting.discard" });
+      // Delete the unstarted D1 row immediately so links, shared Spaces, and
+      // concurrency limits are not locked out while tokens expire. The
+      // coordinator itself stays alive until `tokensUsableUntil` (gated by
+      // `readyToDrain`) so any late arrival on an old token is still removed.
+      if (!state.finalized) add({ key: "discard", kind: "meeting.discard" });
     } else {
       if (!state.finalized) add({ key: "finalize", kind: "meeting.finalize", reason: meta.endReason ?? "system" });
       else {
@@ -194,7 +195,7 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
       }
     }
     if (placement && !room.deleted && egressIdle) add({ key: "room.delete", kind: "livekit.deleteRoom", placement });
-    if (readyToDrain(state)) add({ key: "drain", kind: "meeting.drain" });
+    if (readyToDrain(state, now)) add({ key: "drain", kind: "meeting.drain" });
   }
   return [...effects.values()];
 }
@@ -265,10 +266,10 @@ function graceEnd(attempt: { issuedAt: number }): number {
   return attempt.issuedAt + ISSUE_GRACE_MS;
 }
 
-export function readyToDrain(state: MeetingState): boolean {
+export function readyToDrain(state: MeetingState, now = Number.POSITIVE_INFINITY): boolean {
   const { meta, egress, room } = state;
   const settled = meta.endReason === "discarded"
-    ? state.finalized
+    ? state.finalized && now >= tokensUsableUntil(state)
     : state.finalized && state.postMeetingDone && state.surface.captureStarted;
   return (
     meta.phase === "ended" &&
@@ -341,7 +342,9 @@ export function nextWakeAt(state: MeetingState, now: number): number | null {
   if (room.unreachableSince !== null) at(room.unreachableSince + MEDIA_NODE_UNREACHABLE_GRACE_MS);
   // Removals held for the end notice go once its grace runs out.
   if (endNoticePending(state, now)) at(meta.endedAt! + END_NOTICE_GRACE_MS);
-  if (meta.phase === "ended" && meta.endReason === "discarded" && !state.finalized) at(tokensUsableUntil(state));
+  if (meta.phase === "ended" && meta.endReason === "discarded" && now < tokensUsableUntil(state)) {
+    at(tokensUsableUntil(state));
+  }
   if (meta.phase === "ended") at(now + 60_000);
   return candidates.length > 0 ? Math.min(...candidates) : null;
 }

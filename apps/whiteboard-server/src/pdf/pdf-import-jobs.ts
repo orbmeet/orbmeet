@@ -41,6 +41,8 @@ export interface PdfImportGrantConfig {
   meetingSid: string;
   connectionId: string;
   participantIdentity: string;
+  /** Stable participant identity across meeting rejoins (`whiteboardGrantPrincipalKey`). */
+  grantPrincipalKey: string;
   appUrl: string;
   callbackKeyring: Keyring;
 }
@@ -48,6 +50,9 @@ export interface PdfImportGrantConfig {
 /** What the client can read about an import while it runs and shortly after. */
 export interface ImportJob {
   id: string;
+  /** Stable owner key so status polls, grant renewal, and cancellation survive meeting rejoins. */
+  principalKey: string;
+  /** Latest session identity of the owner; refreshed whenever `grant` is renewed. */
   userId: string;
   meetingSid: string;
   /**

@@ -221,9 +221,14 @@ export class MicrophoneController {
       const actualOn = this.port.isMicrophoneEnabled;
 
       if (desiredOn !== actualOn) {
+        const generation = this.generation;
         try {
           await this.setPortEnabled(desiredOn);
         } catch (error) {
+          if (this.disposed) return;
+          // A newer intent arrived while this call was in flight: ignore the
+          // stale failure and let the next iteration reconcile the newer intent.
+          if (this.generation !== generation) continue;
           this.options.onFailure?.(desiredOn ? "enable" : "disable", error);
           // Either way the loop settles on the state the track is really in,
           // so the button never shows a microphone muted that is still live.

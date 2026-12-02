@@ -28,6 +28,8 @@ declare global {
     POLAR_WEBHOOK_SECRET?: string;
     EMAIL_FROM_ADDRESS?: string;
     MATHINK_ORIGIN_SECRET?: string;
+    /** Base URL of the Mathatic problem archive (e.g. https://mathatic.com or http://localhost:5173). */
+    MATHATIC_ORIGIN_URL?: string;
     /** Shared with the orbmeet-code-runner Worker; absent locally. */
     CODE_RUNNER_SECRET?: string;
     /** Local code runner URL for development. */

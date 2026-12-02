@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { computed, react } from "@tldraw/state";
 import { TLSyncErrorCloseEventCode, TLSyncErrorCloseEventReason } from "@tldraw/sync-core";
+import { encodeBase64Url } from "@orbmeet/primitives";
 import {
   buildWhiteboardWebSocketRequest,
+  CONNECT_HANDSHAKE_TIMEOUT_MS,
   isTransientSyncErrorReason,
   jitterReconnectDelayMs,
   WhiteboardWebSocketAdapter,
@@ -642,6 +645,154 @@ describe("WhiteboardWebSocketAdapter sendMessage", () => {
     adapter.sendMessage({ type: "ping" });
 
     expect(socket.sent).toEqual([]);
+    adapter.close();
+  });
+});
+
+function jwtWithGeneration(generation: number): string {
+  const payload = encodeBase64Url(new TextEncoder().encode(JSON.stringify({ generation })));
+  return `header.${payload}.signature`;
+}
+
+describe("WhiteboardWebSocketAdapter reactive status, handshake timeout, and failover generation", () => {
+  beforeEach(() => {
+    vi.spyOn(Math, "random").mockReturnValue(1);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("exposes connectionStatus as a @tldraw/state reactive signal", async () => {
+    vi.useFakeTimers();
+    const { sockets } = installStubbedWebSocket();
+    const adapter = new WhiteboardWebSocketAdapter(
+      () => "wss://whiteboard.example/connect",
+      { sessionId: "s1", storeId: "st1" },
+    );
+    const derived = computed("derived connection status", () => adapter.connectionStatus);
+    const observed: string[] = [];
+    const stop = react("observe status", () => {
+      observed.push(derived.get());
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    const first = sockets.at(-1)!;
+    first.onopen?.();
+    first.onclose?.({ code: 1006, reason: "" });
+
+    await vi.advanceTimersByTimeAsync(500);
+    const second = sockets.at(-1)!;
+    second.onopen?.();
+
+    expect(observed).toEqual(["offline", "online", "offline", "online"]);
+    stop();
+    adapter.close();
+  });
+
+  it("retires and reconnects a half-open socket that never receives a connect reply", async () => {
+    vi.useFakeTimers();
+    const { sockets } = installStubbedWebSocket();
+    const adapter = new WhiteboardWebSocketAdapter(
+      () => "wss://whiteboard.example/connect",
+      { sessionId: "s1", storeId: "st1" },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const first = sockets.at(-1)!;
+    first.onopen?.();
+    expect(adapter.connectionStatus).toBe("online");
+
+    // Still waiting for handshake just before timeout.
+    await vi.advanceTimersByTimeAsync(CONNECT_HANDSHAKE_TIMEOUT_MS - 1);
+    expect(first.closeCalls).toBe(0);
+
+    // At timeout, the stalled socket is retired and a replacement opens after grace + backoff.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(first.closeCalls).toBe(1);
+    expect(adapter.connectionStatus).toBe("offline");
+
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(sockets).toHaveLength(2);
+    adapter.close();
+  });
+
+  it("nudges reconnect immediately on window online event", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, Set<() => void>>();
+    vi.stubGlobal("window", {
+      addEventListener: (event: string, cb: () => void) => {
+        if (!listeners.has(event)) listeners.set(event, new Set());
+        listeners.get(event)!.add(cb);
+      },
+      removeEventListener: (event: string, cb: () => void) => {
+        listeners.get(event)?.delete(cb);
+      },
+    });
+    const { sockets } = installStubbedWebSocket();
+    const adapter = new WhiteboardWebSocketAdapter(
+      () => "wss://whiteboard.example/connect",
+      { sessionId: "s1", storeId: "st1" },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const first = sockets.at(-1)!;
+    first.onopen?.();
+    first.onclose?.({ code: 1006, reason: "" });
+    expect(sockets).toHaveLength(1);
+
+    // Fire `online` before the 500ms reconnect timer expires.
+    for (const cb of listeners.get("online") ?? []) cb();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+
+    adapter.close();
+    expect(listeners.get("online")?.size ?? 0).toBe(0);
+  });
+
+  it("preserves lastServerClock on same generation and rewrites it to -1 when board generation changes", async () => {
+    vi.useFakeTimers();
+    const { sockets } = installStubbedWebSocket();
+    let currentGen = 3;
+    const adapter = new WhiteboardWebSocketAdapter(
+      () => `wss://whiteboard.example/connect#token=${jwtWithGeneration(currentGen)}`,
+      { sessionId: "s1", storeId: "st1" },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Initial connection on generation 3: sends original lastServerClock, completes handshake.
+    const s1 = sockets.at(-1)!;
+    s1.onopen?.();
+    adapter.sendMessage({ type: "connect", lastServerClock: 42 });
+    expect(JSON.parse(s1.sent[0])).toEqual({ type: "connect", lastServerClock: 42 });
+    s1.onmessage?.({ data: JSON.stringify({ type: "connect" }) });
+
+    // Reconnect on the SAME generation 3: lastServerClock is preserved.
+    s1.onclose?.({ code: 1006, reason: "" });
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.at(-1)!;
+    s2.onopen?.();
+    adapter.sendMessage({ type: "connect", lastServerClock: 42 });
+    expect(JSON.parse(s2.sent[0])).toEqual({ type: "connect", lastServerClock: 42 });
+    s2.onmessage?.({ data: JSON.stringify({ type: "connect" }) });
+
+    // Board fails over to generation 4: outgoing connect rewrites lastServerClock to -1.
+    currentGen = 4;
+    s2.onclose?.({ code: 1006, reason: "" });
+    await vi.advanceTimersByTimeAsync(500);
+    const s3 = sockets.at(-1)!;
+    s3.onopen?.();
+    adapter.sendMessage({ type: "connect", lastServerClock: 42 });
+    expect(JSON.parse(s3.sent[0])).toEqual({ type: "connect", lastServerClock: -1 });
+    s3.onmessage?.({ data: JSON.stringify({ type: "connect" }) });
+
+    // Subsequent reconnect on generation 4 preserves lastServerClock again.
+    s3.onclose?.({ code: 1006, reason: "" });
+    await vi.advanceTimersByTimeAsync(500);
+    const s4 = sockets.at(-1)!;
+    s4.onopen?.();
+    adapter.sendMessage({ type: "connect", lastServerClock: 99 });
+    expect(JSON.parse(s4.sent[0])).toEqual({ type: "connect", lastServerClock: 99 });
     adapter.close();
   });
 });

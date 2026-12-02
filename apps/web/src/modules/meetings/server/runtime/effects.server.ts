@@ -26,7 +26,7 @@ import { ROOM_COMPOSITE_EGRESS_PRESET } from "../media/egress-media-policy.serve
 import { isLiveKitEgressOverError, isLiveKitMissingError, zeroPermissionsAndRemoveParticipant } from "../media/livekit-removal";
 import type { MeetingState, ParticipantGrant, Placement } from "./model";
 import type { Effect, EffectSucceeded, ObservedEgress } from "./protocol";
-import { spaceRoleFor } from "./client.server";
+import { spaceRolesFor } from "./client.server";
 
 /**
  * Whiteboard-side effects triggered by a meeting's coordinator, supplied by the
@@ -126,18 +126,10 @@ export async function executeEffect(
     }
 
     case "space.authority": {
-      const meeting = {
-        spaceId: state.meta.spaceId,
-        spaceKind: state.meta.spaceKind,
-        startedByUserId: state.meta.startedByUserId,
-      };
       return {
         kind: "authorityChecked",
         requestedAt: effect.requestedAt,
-        roles: await Promise.all(effect.userIds.map(async (userId) => ({
-          userId,
-          spaceRole: await spaceRoleFor(db, meeting, userId),
-        }))),
+        roles: await spaceRolesFor(db, { spaceId: state.meta.spaceId }, effect.userIds),
       };
     }
 

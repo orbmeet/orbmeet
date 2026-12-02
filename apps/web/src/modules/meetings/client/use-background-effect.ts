@@ -14,9 +14,13 @@ import type { BackgroundProcessorWrapper } from "@livekit/track-processors";
 import { logError, logInfo } from "@/lib/logger";
 import { MEDIAPIPE_FILESET_PATH, SELFIE_SEGMENTER_MODEL_PATH } from "./mediapipe-assets";
 
+function underlyingCameraTrack(track: LocalVideoTrack): MediaStreamTrack {
+  return (track as unknown as { _mediaStreamTrack?: MediaStreamTrack })._mediaStreamTrack ?? track.mediaStreamTrack;
+}
+
 /** A camera capturing right now: on, with a live capture behind it. */
 function isCapturing(track: LocalVideoTrack): boolean {
-  return !track.isMuted && track.mediaStreamTrack.readyState === "live";
+  return !track.isMuted && underlyingCameraTrack(track).readyState === "live";
 }
 
 /**
@@ -199,6 +203,20 @@ export function useBackgroundEffect(
     processorRef.current = null;
     return processor;
   }, []);
+  /**
+   * Releases the processor via `cameraTrack.stopProcessor()` whenever it is
+   * still attached to the live track so the track is never left pointing at an
+   * ended `processedTrack`.
+   */
+  const releaseProcessor = useCallback((cameraTrack?: LocalVideoTrack) => {
+    const processor = dropProcessor();
+    const attached = cameraTrack?.getProcessor();
+    if (cameraTrack && attached && (!processor || attached === processor)) {
+      void cameraTrack.stopProcessor().catch(() => undefined);
+      return;
+    }
+    void destroyBackgroundProcessor(processor);
+  }, [dropProcessor]);
   // Store the timer ID so it can be cleared on unmount or track churn
   const reapplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unmountedRef = useRef(false);
@@ -225,6 +243,11 @@ export function useBackgroundEffect(
     return pub.track as LocalVideoTrack;
   }, [room]);
 
+  const getCameraTrackRef = useCommittedRef(getCameraTrack);
+  const releaseCurrentProcessor = useCallback(() => {
+    releaseProcessor(getCameraTrackRef.current());
+  }, [releaseProcessor, getCameraTrackRef]);
+
   /** The latest `applyEffect`, for a processor's context-loss handler to call. */
   const applyEffectRef = useRef<((mode: BackgroundMode, imagePath: string | null) => Promise<void>) | null>(null);
 
@@ -239,7 +262,7 @@ export function useBackgroundEffect(
   const applyToTrack = useCallback(
     async (cameraTrack: LocalVideoTrack, newMode: BackgroundMode, newImagePath: string | null): Promise<void> => {
       if (newMode === "none") {
-        if (processorRef.current) {
+        if (processorRef.current || cameraTrack.getProcessor()) {
           logInfo("[BackgroundEffect] Removing processor");
           await cameraTrack.stopProcessor();
           dropProcessor();
@@ -316,7 +339,7 @@ export function useBackgroundEffect(
       // track. Until a processor exists, an off camera is no camera: keep the
       // choice and apply it when the camera comes back on. (An attached
       // processor follows the camera through off and on by itself.)
-      if (!cameraTrack || (!processorRef.current && !isCapturing(cameraTrack))) {
+      if (!cameraTrack || (!processorRef.current && !cameraTrack.getProcessor() && !isCapturing(cameraTrack))) {
         logInfo("[BackgroundEffect] No live camera, saving preference for later");
         setMode(newMode);
         setImagePath(newImagePath);
@@ -389,7 +412,15 @@ export function useBackgroundEffect(
     const scheduleReapply = () => {
       // The old processor is tied to the old track; release its worker/WASM
       // resources before constructing one for the replacement capture.
-      void destroyBackgroundProcessor(dropProcessor());
+      const previous = dropProcessor();
+      if (previous) {
+        const currentTrack = getCameraTrackRef.current();
+        if (currentTrack?.getProcessor() === previous) {
+          void currentTrack.stopProcessor().catch(() => undefined);
+        } else {
+          void destroyBackgroundProcessor(previous);
+        }
+      }
       // Clear any pending re-apply timer before scheduling a new one
       if (reapplyTimerRef.current !== null) {
         clearTimeout(reapplyTimerRef.current);
@@ -434,7 +465,8 @@ export function useBackgroundEffect(
       existingCameraPub?.track &&
       isCapturing(existingCameraPub.track as LocalVideoTrack) &&
       modeRef.current !== "none" &&
-      !processorRef.current
+      !processorRef.current &&
+      !(existingCameraPub.track as LocalVideoTrack).getProcessor()
     ) {
       logInfo("[BackgroundEffect] Camera already live, applying pending effect");
       scheduleReapply();
@@ -449,7 +481,7 @@ export function useBackgroundEffect(
         reapplyTimerRef.current = null;
       }
     };
-  }, [room, applyEffect, dropProcessor]);
+  }, [room, applyEffect, dropProcessor, getCameraTrackRef]);
 
   const invalidateApplyWork = useCallback(() => {
     applyIdRef.current++;
@@ -463,13 +495,13 @@ export function useBackgroundEffect(
       // Bump the live generation counter to invalidate in-flight apply work;
       // reading the current ref at teardown is intentional, not a stale capture.
       invalidateApplyWork();
-      void destroyBackgroundProcessor(dropProcessor());
+      releaseCurrentProcessor();
       if (reapplyTimerRef.current !== null) {
         clearTimeout(reapplyTimerRef.current);
         reapplyTimerRef.current = null;
       }
     };
-  }, [invalidateApplyWork, dropProcessor]);
+  }, [invalidateApplyWork, releaseCurrentProcessor]);
 
   const setBlur = useCallback(() => applyEffect("blur", imagePathRef.current), [applyEffect]);
   const setImage = useCallback(
@@ -494,7 +526,7 @@ export async function applyBackgroundToTrack(
   processorRef: React.MutableRefObject<BackgroundProcessorWrapper | null>,
 ) {
   if (mode === "none") {
-    if (processorRef.current) {
+    if (processorRef.current || track.getProcessor()) {
       await track.stopProcessor();
       processorRef.current = null;
     }

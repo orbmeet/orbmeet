@@ -18,11 +18,15 @@ const TMP_DIR = mkdtempSync(join(tmpdir(), "orbmeet-pdf-import-"));
 const UPLOAD_PREFIX = (importId: string) => `whiteboards/wb-test/assets/imports/${importId}/`;
 const R2_CONFIG = { accessKeyId: "ak", secretAccessKey: "sk", accountId: "acct", bucketName: "bucket" };
 
-function grantFor(userId: string) {
+function grantFor(
+  userId: string,
+  options: { grantPrincipalKey?: string; connectionId?: string } = {},
+) {
   return {
     meetingSid: "meet-pdf-import",
-    connectionId: "conn-1",
+    connectionId: options.connectionId ?? "conn-1",
     participantIdentity: userId,
+    grantPrincipalKey: options.grantPrincipalKey ?? `user:${userId}`,
     appUrl: "https://app.test",
     callbackKeyring: TEST_CALLBACK_KEYRING,
   };
@@ -32,23 +36,29 @@ type InsertSpec = Parameters<ImportRoom["insertImportedPages"]>[1];
 
 /** A room that places whatever it is given, unless told otherwise. */
 function fakeRoom(options: {
-  canAdd?: () => boolean;
-  canReplace?: () => boolean;
-  insert?: (spec: InsertSpec) => ReturnType<ImportRoom["insertImportedPages"]>;
+  canAdd?: (principalKey: string) => boolean;
+  canReplace?: (principalKey: string) => boolean;
+  activeUserIdForPrincipal?: (principalKey: string) => string | null;
+  insert?: (spec: InsertSpec, userId: string) => ReturnType<ImportRoom["insertImportedPages"]>;
 } = {}) {
   const inserts: InsertSpec[] = [];
+  const insertUsers: string[] = [];
   const room: ImportRoom = {
-    canUserAddPages: () => options.canAdd?.() ?? true,
-    canUserReplaceExistingPage: () => options.canReplace?.() ?? true,
-    insertImportedPages: (_userId, spec) => {
+    canPrincipalAddPages: (principalKey) => options.canAdd?.(principalKey) ?? true,
+    canPrincipalReplaceExistingPage: (principalKey) => options.canReplace?.(principalKey) ?? true,
+    ...(options.activeUserIdForPrincipal
+      ? { activeUserIdForPrincipal: options.activeUserIdForPrincipal }
+      : {}),
+    insertImportedPages: (userId, spec) => {
       inserts.push(spec);
-      return options.insert?.(spec) ?? {
+      insertUsers.push(userId);
+      return options.insert?.(spec, userId) ?? {
         reply: Reply.json({ status: "pages_imported" }),
         placedPageIndices: spec.pages.map((page) => page.pageIndex),
       };
     },
   };
-  return { room, inserts };
+  return { room, inserts, insertUsers };
 }
 
 function uploadRequest(query: string): IncomingMessage {
@@ -258,7 +268,7 @@ describe("PDF import", () => {
     const { room, inserts } = fakeRoom();
 
     const { body } = await start(uploadRequest("insertIndex=0"), room);
-    expect(service.handleCancel(body.id, currentUser, "meet-pdf-import").status).toBe(204);
+    expect(service.handleCancel(body.id, grantFor(currentUser).grantPrincipalKey, "meet-pdf-import").status).toBe(204);
     mutool.releaseRender();
     expect(await finished(body.id)).toMatchObject({ state: "failed", placedCount: 0, error: "PDF import was cancelled" });
     expect(inserts).toEqual([]);
@@ -271,8 +281,79 @@ describe("PDF import", () => {
 
     const { body } = await start(uploadRequest("insertIndex=0"), room);
     expect(service.handleStatus(body.id, grantFor("someone-else")).status).toBe(403);
-    expect(service.handleCancel(body.id, "someone-else", "meet-pdf-import").status).toBe(403);
+    expect(service.handleCancel(body.id, grantFor("someone-else").grantPrincipalKey, "meet-pdf-import").status).toBe(403);
     await finished(body.id);
+  });
+
+  it("survives a full meeting rejoin with a new participantIdentity and connectionId under the same grantPrincipal", async () => {
+    const mutool = installMutoolDouble({ pageCount: 2, blockRender: true });
+    const stub = installPdfImportFetchStub({ uploadPrefix: UPLOAD_PREFIX });
+    const principalKey = "guest_admission:guest-stable-1";
+    const initialGrant = grantFor("guest_adm1", { grantPrincipalKey: principalKey, connectionId: "conn-1" });
+    const rejoinedGrant = grantFor("guest_adm2", { grantPrincipalKey: principalKey, connectionId: "conn-2" });
+
+    let activeIdentity = "guest_adm1";
+    const { room, insertUsers } = fakeRoom({
+      canAdd: (pk) => pk === principalKey,
+      activeUserIdForPrincipal: (pk) => (pk === principalKey ? activeIdentity : null),
+    });
+
+    const startReply = await service.handleStart(
+      uploadRequest("insertIndex=0"),
+      new URL("/pdf-import?insertIndex=0", "http://localhost"),
+      initialGrant,
+      { r2Config: R2_CONFIG, findRoom: () => room },
+    );
+    expect(startReply.status).toBe(200);
+    const { id } = startReply.json as { id: string };
+
+    // Participant rejoins the meeting: new participantIdentity and connectionId, same grantPrincipalKey.
+    activeIdentity = "guest_adm2";
+    const statusReply = service.handleStatus(id, rejoinedGrant);
+    expect(statusReply.status).toBe(200);
+    expect(statusReply.json).toMatchObject({ state: "importing", pageCount: 2, placedCount: 0 });
+
+    // A different principal is still forbidden.
+    expect(service.handleStatus(id, grantFor("guest_adm2", { grantPrincipalKey: "guest_admission:other" })).status).toBe(403);
+    expect(service.handleCancel(id, "guest_admission:other", initialGrant.meetingSid).status).toBe(403);
+
+    // Let rendering complete: commit/release use the renewed grant and placement uses the rejoined identity.
+    mutool.releaseRender();
+    const finalStatus = await vi.waitFor(() => {
+      const reply = service.handleStatus(id, rejoinedGrant);
+      expect(reply.status).toBe(200);
+      const body = reply.json as { state: string; placedCount: number; pageCount: number };
+      if (body.state === "importing") throw new Error("still importing");
+      return body;
+    });
+    expect(finalStatus).toEqual({ state: "done", pageCount: 2, placedCount: 2 });
+    expect(insertUsers).toEqual(["guest_adm2"]);
+    await vi.waitFor(() => expect(stub.grants.some((g) => g.phase === "release")).toBe(true));
+    expect(stub.grants.find((g) => g.phase === "commit")).toMatchObject({
+      participantIdentity: "guest_adm2",
+      connectionId: "conn-2",
+    });
+    expect(stub.grants.at(-1)).toMatchObject({
+      phase: "release",
+      participantIdentity: "guest_adm2",
+      connectionId: "conn-2",
+    });
+
+    // Cancellation also succeeds under the rejoined participant's stable principal key.
+    const mutool2 = installMutoolDouble({ pageCount: 2, blockRender: true });
+    const start2 = await service.handleStart(
+      uploadRequest("insertIndex=0"),
+      new URL("/pdf-import?insertIndex=0", "http://localhost"),
+      initialGrant,
+      { r2Config: R2_CONFIG, findRoom: () => room },
+    );
+    const { id: id2 } = start2.json as { id: string };
+    expect(service.handleCancel(id2, rejoinedGrant.grantPrincipalKey, rejoinedGrant.meetingSid).status).toBe(204);
+    mutool2.releaseRender();
+    await vi.waitFor(() => {
+      const body = service.handleStatus(id2, rejoinedGrant).json as { state: string };
+      if (body.state === "importing") throw new Error("still importing");
+    });
   });
 
   it("refuses a range longer than one import may render", async () => {
@@ -401,7 +482,7 @@ describe("PDF import cleanup", () => {
 
     const { body } = await start(uploadRequest("insertIndex=0"), room);
     await until(() => committing);
-    service.handleCancel(body.id, currentUser, grantFor(currentUser).meetingSid);
+    service.handleCancel(body.id, grantFor(currentUser).grantPrincipalKey, grantFor(currentUser).meetingSid);
     releaseCommit();
 
     expect(await finished(body.id)).toMatchObject({ state: "failed", placedCount: 0 });

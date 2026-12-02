@@ -153,11 +153,14 @@ export function newestAuthority(
 }
 
 export function revokeUser(state: MeetingState, userId: string, reason: string, now: number): void {
+  rememberAuthority(state, userId, "visitor", now);
   for (const admission of Object.values(state.admissions)) {
     if (admission.userId !== userId) continue;
     if (admission.status === "approved" || admission.status === "pending") {
       decide(state, admission, "revoked", null, reason, now);
     }
+    admission.spaceRole = "visitor";
+    if (admission.spaceRoleAt < now) admission.spaceRoleAt = now;
   }
 }
 

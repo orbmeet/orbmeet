@@ -23,6 +23,7 @@ import { getWhiteboardClientCapabilities } from "@/lib/browser-capabilities";
 import { changeTouchesPageFrames } from "@orbmeet/whiteboard-core/page-frame-model";
 import { getEditedPageIdsFromChanges } from "./edited-page-attribution";
 import { createPageEditBatcher } from "./page-edit-batcher";
+import { createMeetingMathaticSource } from "./whiteboard-mathatic-source";
 import * as stylex from "@stylexjs/stylex";
 
 const styles = stylex.create({
@@ -102,6 +103,8 @@ export function MeetingWhiteboard({
     meeting: { meetingId, connectionId },
   });
   const whiteboardRef = useRef<SyncedWhiteboardHandle | null>(null);
+  const tokenRef = useCommittedRef(token);
+  const mathaticSource = useMemo(() => createMeetingMathaticSource(tokenRef), [tokenRef]);
   const editorActivityCleanupRef = useRef<(() => void) | null>(null);
   const recordedEditedPageIdsRef = useRef(new Set<string>());
   // The same for pages presented: the first time is what is recorded.
@@ -285,6 +288,7 @@ export function MeetingWhiteboard({
         assetUrls={WHITEBOARD_ASSET_URLS}
         uploadFile={uploadFile}
         pdfLibrary={isAuthenticated ? pdfLibrary : undefined}
+        mathaticSource={mathaticSource}
         resolveAssetUrl={resolveAssetUrl}
         onEditorReady={handleEditorReady}
         onRequestEditAccess={handleRequestEditAccess}

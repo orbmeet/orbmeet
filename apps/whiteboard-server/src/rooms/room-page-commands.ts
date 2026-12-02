@@ -370,15 +370,15 @@ export class RoomPageCommands {
         const measured = new BufferedMeasuredTransaction(transaction);
         const result = insertImportedPagesInTransaction(measured, spec);
         if (result) {
+          assertMutationWithinRoomSize(
+            this.host,
+            measured.writtenBytes,
+          );
           movedNavigation = writeNavigation(
             this.host,
             measured,
             { pageId: result.firstPageId, pageNumber: result.firstPageNumber },
             userId,
-          );
-          assertMutationWithinRoomSize(
-            this.host,
-            measured.writtenBytes,
           );
         }
         measured.commit();

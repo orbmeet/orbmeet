@@ -68,4 +68,32 @@ describe("waitForDeparture", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(checkPresence.mock.calls.length).toBe(calls);
   });
+
+  it("unblocks cleanly when the shutdown signal aborts", async () => {
+    const lk = room();
+    const checkPresence = vi.fn(async () => true);
+    const abort = new AbortController();
+    const departed = waitForDeparture(lk as unknown as Room, "publisher", {
+      intervalMs: 1_000,
+      checkPresence,
+      signal: abort.signal,
+    });
+
+    abort.abort();
+    await expect(departed).resolves.toBe("job shutdown requested");
+    expect(lk.listenerCount("participantDisconnected")).toBe(0);
+    expect(lk.listenerCount("disconnected")).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(checkPresence).not.toHaveBeenCalled();
+  });
+
+  it("resolves immediately when the shutdown signal is already aborted", async () => {
+    const lk = room();
+    const abort = new AbortController();
+    abort.abort();
+    await expect(waitForDeparture(lk as unknown as Room, "publisher", { signal: abort.signal }))
+      .resolves.toBe("job shutdown requested");
+    expect(lk.listenerCount("participantDisconnected")).toBe(0);
+  });
 });

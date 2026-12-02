@@ -197,6 +197,60 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
     expect((await pinOf()).lastSharedSnapshotR2Key).toBe(pinned.lastSharedSnapshotR2Key);
   });
 
+  it("advances the shared pin after board failover even when the replacement node has a lower documentClock", async () => {
+    const { db, now } = await seedMeeting("open");
+    const beforeFailover = JSON.stringify({ documents: [{ id: "before-failover" }] });
+    const afterFailover = JSON.stringify({ documents: [{ id: "after-failover" }] });
+    const r2 = fakeR2();
+    rooms(r2).set("whiteboard_1", beforeFailover);
+    const seeded = await seedMeetingWhiteboard(db, {
+      whiteboardId: "whiteboard_1",
+      meetingId: "meeting_1",
+      spaceId: "user_host_space",
+      title: "Failover board",
+      now,
+    });
+    const env = syncEnv(r2);
+    const pinOf = async () => (await db.query.meetingWhiteboards.findFirst({
+      where: { id: seeded.meetingWhiteboardId },
+      columns: { lastSharedSnapshotR2Key: true, lastSharedDocumentClock: true },
+    }))!;
+
+    // First boundary pin before failover lands with a high clock.
+    await pinMeetingWhiteboardSharedState(db, env, {
+      meetingId: "meeting_1",
+      usageId: seeded.meetingWhiteboardId,
+      commandId: "wbpin-2-usage",
+      startBefore: inTime(),
+    }, new Date(now.getTime() + 1_000));
+    await db.update(meetingWhiteboards)
+      .set({ lastSharedDocumentClock: 1_000_000 })
+      .where(eq(meetingWhiteboards.id, seeded.meetingWhiteboardId));
+
+    // After failover, the replacement node has new content but a lower documentClock.
+    rooms(r2).set("whiteboard_1", afterFailover);
+    await pinMeetingWhiteboardSharedState(db, env, {
+      meetingId: "meeting_1",
+      usageId: seeded.meetingWhiteboardId,
+      commandId: "wbpin-4-usage",
+      startBefore: inTime(),
+    }, new Date(now.getTime() + 2_000));
+
+    const updated = await pinOf();
+    expect(updated.lastSharedSnapshotR2Key).toContain("wbpin-4-usage");
+    expect(updated.lastSharedDocumentClock).toBeLessThan(1_000_000);
+
+    // An out-of-order retry of an earlier boundary (wbpin-3) is still rejected.
+    rooms(r2).set("whiteboard_1", beforeFailover);
+    await pinMeetingWhiteboardSharedState(db, env, {
+      meetingId: "meeting_1",
+      usageId: seeded.meetingWhiteboardId,
+      commandId: "wbpin-3-usage",
+      startBefore: inTime(),
+    }, new Date(now.getTime() + 3_000));
+    expect((await pinOf()).lastSharedSnapshotR2Key).toContain("wbpin-4-usage");
+  });
+
   it("never moves the slot to a capture the cleanup queue is deleting", async () => {
     const { db, now } = await seedMeeting("open");
     const r2 = fakeR2();

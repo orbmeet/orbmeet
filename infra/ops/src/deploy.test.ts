@@ -144,6 +144,28 @@ describe("deploy", () => {
     ]);
   });
 
+  it("drains a node that becomes busy while weight 0 is being published", async () => {
+    f.state.plan = "livekit\n";
+    f.state.live = { rooms: 0, recording: false };
+    f.state.later = [{ rooms: 0, recording: false }];
+    const base = f.ctx();
+    let landedDuringPublish = false;
+    const context: Context = {
+      ...base,
+      activity: async () => {
+        if (!landedDuringPublish && f.state.steps.includes("publish sg1=2 my1=0")) {
+          landedDuringPublish = true;
+          f.state.live = { rooms: 1, recording: false };
+        }
+        return f.state.live;
+      },
+    };
+    await deploy(context, ["my1"]);
+    expect(f.nodeSteps()).toEqual([
+      "my1 plan", "publish sg1=2 my1=0", "wait", "my1 apply", "publish sg1=2 my1=1",
+    ]);
+  });
+
   it("restarts media on an idle node directly when it is the only active media node", async () => {
     f.inv.nodes.sg1.weight = 0;
     f.state.plan = "livekit\negress\n";

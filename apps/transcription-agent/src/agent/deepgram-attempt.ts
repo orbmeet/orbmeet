@@ -5,6 +5,7 @@ import type { TranscriptEvent } from "./transcript-assembler.js";
 import { logInfo } from "../log.js";
 
 const CONNECTION_OPEN_TIMEOUT_MS = 12_000;
+const GRACEFUL_DRAIN_TIMEOUT_MS = 5_000;
 const GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
 const KEEP_ALIVE_INTERVAL_MS = 5_000;
 const INBOUND_LIVENESS_TIMEOUT_MS = 20_000;
@@ -166,6 +167,7 @@ export class DeepgramAttempt {
     let failed = true;
     try {
       await this.pump(socket, timeline, liveness, () => closed, wake);
+      if (!closed) this.drainBuffered(socket, timeline, () => closed, now);
       failed = false;
     } finally {
       socketClosed.abort();
@@ -182,6 +184,33 @@ export class DeepgramAttempt {
       }
       if (!closed) socket.close();
       this.options.onEvent({ kind: "interrupt" });
+    }
+  }
+
+  /**
+   * Flush chunks already buffered in `AudioSource` to Deepgram before sending
+   * `CloseStream`, without catch-up pacing and bounded by a short deadline.
+   */
+  private drainBuffered(
+    socket: DeepgramSocket,
+    timeline: AudioTimeline,
+    isClosed: () => boolean,
+    now: () => number,
+  ): void {
+    const { source } = this.options;
+    const deadline = now() + GRACEFUL_DRAIN_TIMEOUT_MS;
+    let remaining = source.bufferedCount;
+    while (remaining > 0 && !isClosed() && now() < deadline) {
+      const chunk = source.peek();
+      if (!chunk) break;
+      try {
+        socket.sendAudio(chunk.samples);
+      } catch (error) {
+        throw new Error("Deepgram connection refused audio during drain", { cause: error });
+      }
+      timeline.record(chunk);
+      source.shift();
+      remaining -= 1;
     }
   }
 

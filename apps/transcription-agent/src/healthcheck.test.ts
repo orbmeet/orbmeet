@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { checkJournal, getTlsEndpoint } from "./healthcheck.js";
+import { AGENT_HEALTH_URL, checkJournal, checkWorkerHealth, getTlsEndpoint } from "./healthcheck.js";
 import { TranscriptJournal } from "./outbox/transcript-journal.js";
 import {
   isUnhealthyTranscriptionConnection,
@@ -31,6 +33,34 @@ describe("transcription health checks", () => {
     expect(() => getTlsEndpoint("http://api.example")).toThrow(
       "http: is not a TLS endpoint",
     );
+  });
+
+  it("probes the LiveKit agent root health endpoint and fails on 503", async () => {
+    expect(new URL(AGENT_HEALTH_URL).pathname).toBe("/");
+
+    let healthy = false;
+    const requestedPaths: string[] = [];
+    const server = createServer((req, res) => {
+      requestedPaths.push(req.url ?? "");
+      if (req.url === "/") {
+        res.writeHead(healthy ? 200 : 503);
+        res.end(healthy ? "OK" : "not connected to livekit");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ worker_type: "JT_PUBLISHER" }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}/`;
+    try {
+      await expect(checkWorkerHealth(url)).rejects.toThrow("503: not connected to livekit");
+      healthy = true;
+      await expect(checkWorkerHealth(url)).resolves.toBeUndefined();
+      expect(requestedPaths).toEqual(["/", "/"]);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    }
   });
 
   // The verdict itself; what a caller does with it is separate, and

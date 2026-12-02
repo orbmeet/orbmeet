@@ -49,6 +49,19 @@ const styles = stylex.create({
   },
   importSpinner: { color: neutral.n500 },
   importLabel: { fontFamily: "inherit", fontSize: text.xs, lineHeight: leading.xs, color: neutral.n600 },
+  importCancel: {
+    marginLeft: space.s1,
+    borderWidth: 0,
+    borderRadius: radii.control,
+    paddingInline: space.s1_5,
+    paddingBlock: space.s0_5,
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n200 } },
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    lineHeight: leading.xs,
+    color: neutral.n700,
+    cursor: "pointer",
+  },
 
   /** The Space's PDF list. */
   libraryScroll: { marginTop: space.s4, maxHeight: "16rem", overflowY: "auto" },
@@ -153,7 +166,7 @@ export function WhiteboardPdfImport() {
   useEffect(() => {
     tokenRef.current = whiteboardToken;
   }, [whiteboardToken]);
-  const runImport = useAbortableImport();
+  const { run: runImport, abort: abortImport } = useAbortableImport();
 
   // A response belongs to the exact permission/library generation that issued
   // it. Replacing the context or losing edit access invalidates both list and
@@ -162,6 +175,7 @@ export function WhiteboardPdfImport() {
   useEffect(() => {
     const requestGeneration = libraryRequestGenerationRef;
     libraryRequestGenerationRef.current++;
+    if (!editAccess) abortImport();
     setShowSourceDialog(false);
     setShowPlacementDialog(false);
     setPendingPdfSource(null);
@@ -172,7 +186,7 @@ export function WhiteboardPdfImport() {
     return () => {
       requestGeneration.current++;
     };
-  }, [editAccess, pdfLibrary]);
+  }, [abortImport, editAccess, pdfLibrary]);
 
   // The hidden input is the only entry point the toolbar knows about. With a
   // Space library wired up, opening it first would skip straight to the disk
@@ -315,6 +329,7 @@ export function WhiteboardPdfImport() {
       if (!source || !pageManager || !whiteboardUrl || !whiteboardToken) return;
 
       setIsImporting(true);
+      const importGeneration = libraryRequestGenerationRef.current;
 
       let importSource:
         | { file: File; sourceFileId?: never }
@@ -331,6 +346,11 @@ export function WhiteboardPdfImport() {
             title: "Could not save the PDF",
             description: error instanceof Error ? error.message : "Please try again.",
           });
+          return;
+        }
+        if (importGeneration !== libraryRequestGenerationRef.current) {
+          setIsImporting(false);
+          setImportProgress("");
           return;
         }
       } else {
@@ -433,6 +453,13 @@ export function WhiteboardPdfImport() {
         <div {...stylex.props(styles.importChip)}>
           <Loader2 size={12} {...stylex.props(progress.spin, styles.importSpinner)} />
           <span {...stylex.props(styles.importLabel)}>{importProgress}</span>
+          <button
+            type="button"
+            onClick={abortImport}
+            {...stylex.props(styles.importCancel)}
+          >
+            Cancel
+          </button>
         </div>
       )}
 

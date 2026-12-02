@@ -1,3 +1,4 @@
+import { atom, type Atom } from "@tldraw/state";
 import {
   TLSyncErrorCloseEventCode,
   TLSyncErrorCloseEventReason,
@@ -6,6 +7,7 @@ import {
 } from "@tldraw/sync-core";
 import { chunkMessage } from "@orbmeet/whiteboard-core/chunked-json";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
+import { decodeUnverifiedWhiteboardJwtPayload } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 
 type SyncQuery = {
   sessionId: string;
@@ -17,11 +19,24 @@ type SyncQuery = {
 const SOCKET_OPEN = 1;
 const MIN_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5_000;
+// How long a socket may stay in CONNECTING or awaiting the server's initial
+// `connect` handshake frame before we retire it and reconnect.
+export const CONNECT_HANDSHAKE_TIMEOUT_MS = 15_000;
 // How long a socket asked to close may stay in CLOSING before we give up
 // waiting for its `close` event and reconnect anyway.
 const CLOSE_HANDSHAKE_GRACE_MS = 3_000;
 const AUTH_PROTOCOL = "orbmeet-wb";
 const textEncoder = new TextEncoder();
+
+function readBoardGeneration(protocols: readonly string[]): number | null {
+  const token = protocols.length >= 2 ? protocols[0] : null;
+  if (!token) return null;
+  const payload = decodeUnverifiedWhiteboardJwtPayload(token);
+  const generation = payload?.generation;
+  return typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0
+    ? generation
+    : null;
+}
 
 // Reasons the sync server's /connect handler closes a socket with code 4099. A wifi blip
 // during token refresh surfaces here as NOT_AUTHENTICATED (stale/expired JWT)
@@ -121,30 +136,49 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
   private generation = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeCompleted = false;
+  private lastConnectedGeneration: number | null = null;
+  private pendingBoardGeneration: number | null = null;
   private reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
-  private connectionStatusValue: TLPersistentClientSocket["connectionStatus"] = "offline";
+  private readonly connectionStatusAtom: Atom<TLPersistentClientSocket["connectionStatus"]> =
+    atom("whiteboard-socket-connection-status", "offline");
   private readonly messageListeners = new Set<(msg: object) => void>();
   private readonly statusListeners = new Set<(event: TLSocketStatusChangeEvent) => void>();
 
   /** Whether the last socket closed as NOT_AUTHENTICATED, for the next `getUri`. */
   private tokenRejected = false;
 
+  private readonly handleOnline = () => {
+    this.recoverOnWake();
+  };
+
+  private readonly handleVisibilityChange = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      this.recoverOnWake();
+    }
+  };
+
   constructor(
     private readonly getUri: (attempt: WhiteboardConnectAttempt) => string | Promise<string>,
     private readonly query: SyncQuery,
   ) {
+    this.attachLifecycleListeners();
     void this.connect();
   }
 
   get connectionStatus(): TLPersistentClientSocket["connectionStatus"] {
-    return this.connectionStatusValue;
+    return this.connectionStatusAtom.get();
   }
 
   close(): void {
     this.disposed = true;
     this.generation++;
+    this.detachLifecycleListeners();
     this.clearReconnectTimer();
     this.clearCloseGraceTimer();
+    this.clearHandshakeTimer();
+    this.handshakeCompleted = false;
     closeQuietly(this.ws);
     this.ws = null;
   }
@@ -182,12 +216,27 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
     // unacknowledged push after the reconnect either way.
     if (
       !socket ||
-      this.connectionStatusValue !== "online" ||
+      this.connectionStatusAtom.get() !== "online" ||
       socket.readyState !== SOCKET_OPEN
     ) {
       return;
     }
-    const serialized = JSON.stringify(msg);
+    // After a board failover/move to a new generation, the replacement node
+    // can load an older R2 backup whose clock still reaches our previous
+    // `lastServerClock`, causing TLSyncRoom to reply with `wipe_presence` and
+    // leave the client silently diverged. Rewriting `lastServerClock: -1`
+    // forces a full `wipe_all` rehydration while keeping local speculative
+    // changes and without remounting the canvas.
+    let outbound: object = msg;
+    if (
+      (msg as { type?: unknown }).type === "connect" &&
+      this.pendingBoardGeneration !== null &&
+      this.lastConnectedGeneration !== null &&
+      this.pendingBoardGeneration !== this.lastConnectedGeneration
+    ) {
+      outbound = { ...msg, lastServerClock: -1 };
+    }
+    const serialized = JSON.stringify(outbound);
     if (textEncoder.encode(serialized).byteLength > WHITEBOARD_CONFIG.MAX_CLIENT_MESSAGE_BYTES) {
       // tldraw does not catch adapter send failures. Throwing here leaves its
       // unsent diff queued and schedules the same exception again. A terminal
@@ -235,6 +284,7 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
       return;
     }
 
+    const boardGeneration = readBoardGeneration(request.protocols);
     let socket: WebSocket;
     try {
       socket = new WebSocket(request.uri, request.protocols);
@@ -246,6 +296,9 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
     }
 
     this.ws = socket;
+    this.handshakeCompleted = false;
+    this.pendingBoardGeneration = boardGeneration;
+    this.scheduleHandshakeTimeout(socket, generation);
 
     socket.onopen = () => {
       if (!this.isCurrent(generation)) return;
@@ -286,6 +339,13 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
         this.retireSocket(socket, generation);
         return;
       }
+      if (isHandshake) {
+        this.handshakeCompleted = true;
+        this.clearHandshakeTimer();
+        if (this.pendingBoardGeneration !== null) {
+          this.lastConnectedGeneration = this.pendingBoardGeneration;
+        }
+      }
       // A 101 upgrade is not proof that admission succeeded: rejected sockets
       // also open before the server closes them with a sync error. Reset
       // backoff only once a real protocol message has been applied.
@@ -320,9 +380,20 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
    * lands; the grace timer covers a handshake that never does.
    */
   private retireSocket(socket: WebSocket, generation = this.generation): void {
+    this.clearHandshakeTimer();
+    this.handshakeCompleted = false;
     closeQuietly(socket);
     this.setStatus("offline");
     this.scheduleCloseGrace(generation);
+  }
+
+  private scheduleHandshakeTimeout(socket: WebSocket, generation: number): void {
+    this.clearHandshakeTimer();
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (!this.isCurrent(generation)) return;
+      this.retireSocket(socket, generation);
+    }, CONNECT_HANDSHAKE_TIMEOUT_MS);
   }
 
   private scheduleCloseGrace(generation: number): void {
@@ -336,6 +407,8 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
 
   private handleDisconnect(errorReason: string | null): void {
     this.clearCloseGraceTimer();
+    this.clearHandshakeTimer();
+    this.handshakeCompleted = false;
     // Retire this generation so the socket's own late events — the `close` that
     // follows the grace timer, or a duplicated `error` — cannot run teardown a
     // second time against whatever connection has since taken its place.
@@ -350,6 +423,7 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
     // Only a fatal sync reason (FORBIDDEN, CLIENT_TOO_OLD, …) goes terminal.
     // ROOM_FULL remains recoverable for compatibility with an older sync host.
     if (errorReason && !isTransientSyncErrorReason(errorReason)) {
+      this.detachLifecycleListeners();
       this.setStatus("error", errorReason);
       // Terminal: do not schedule a reconnect.
       return;
@@ -362,19 +436,53 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
     if (this.disposed) return;
     this.disposed = true;
     this.generation++;
+    this.detachLifecycleListeners();
     this.clearReconnectTimer();
     this.clearCloseGraceTimer();
+    this.clearHandshakeTimer();
+    this.handshakeCompleted = false;
     closeQuietly(this.ws);
     this.ws = null;
     this.setStatus("error", reason);
   }
 
   private setStatus(status: TLPersistentClientSocket["connectionStatus"], reason?: string): void {
-    if (this.connectionStatusValue === status && status !== "error") return;
-    this.connectionStatusValue = status;
+    if (this.connectionStatusAtom.get() === status && status !== "error") return;
+    this.connectionStatusAtom.set(status);
     this.statusListeners.forEach((cb) => {
       cb(status === "error" ? { status, reason: reason ?? TLSyncErrorCloseEventReason.UNKNOWN_ERROR } : { status });
     });
+  }
+
+  private recoverOnWake(): void {
+    if (this.disposed) return;
+    if (this.reconnectTimer) {
+      this.clearReconnectTimer();
+      this.reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
+      void this.connect();
+      return;
+    }
+    if (this.ws && (!this.handshakeCompleted || this.ws.readyState !== SOCKET_OPEN)) {
+      this.retireSocket(this.ws);
+    }
+  }
+
+  private attachLifecycleListeners(): void {
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", this.handleOnline);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private detachLifecycleListeners(): void {
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("online", this.handleOnline);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    }
   }
 
   private scheduleReconnect(): void {
@@ -397,6 +505,12 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
     if (!this.closeGraceTimer) return;
     clearTimeout(this.closeGraceTimer);
     this.closeGraceTimer = null;
+  }
+
+  private clearHandshakeTimer(): void {
+    if (!this.handshakeTimer) return;
+    clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
   }
 }
 

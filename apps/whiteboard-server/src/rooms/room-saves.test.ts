@@ -8,6 +8,7 @@ import { dispatchSyncCommand } from "../http/commands.ts";
 import { createMemoryObjectStore, type ObjectStore } from "../persistence/r2.ts";
 import { openSqliteDatabase } from "../persistence/sqlite.ts";
 import { RoomManager } from "./room-manager.ts";
+import { RoomManagerUnavailableError } from "./room-manager-types.ts";
 import { fakeAuthority } from "./room-test-support.ts";
 
 const ROOM = "meet-saves" as WhiteboardRoomId;
@@ -222,6 +223,62 @@ describe("saving rooms to R2", () => {
     await manager.closeAll();
 
     expect(puts).toBe(2);
+    expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(true);
+  });
+
+  it("keeps a room tracked for periodic save and closeAll when R2 fails during handoff", async () => {
+    const objects = createMemoryObjectStore();
+    let failFirstPut = true;
+    let puts = 0;
+    const flaky: ObjectStore = {
+      ...objects,
+      async put(key, body, metadata, expectedEtag) {
+        puts += 1;
+        if (failFirstPut) {
+          failFirstPut = false;
+          throw new Error("transient R2 outage during handoff");
+        }
+        await objects.put(key, body, metadata, expectedEtag);
+      },
+    };
+    const { dir, manager } = await openRoom(flaky);
+    touch(dir, "edited-before-failed-handoff");
+
+    // handoff closes the resident room before attempting R2 save; the transient
+    // failure removes the room from `this.rooms` but must keep it pending save.
+    const result = await manager.handoff(ROOM, "wb_saves", 1);
+    expect(result).toMatchObject({ ok: false, reason: "unavailable" });
+    expect(manager.roomCount).toBe(0);
+    expect(puts).toBe(1);
+    expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(false);
+
+    await manager.closeAll();
+
+    expect(puts).toBe(2);
+    expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(true);
+  });
+
+  it("flushes a room in closeAll when shutdown arrives mid-handoff while draining operations", async () => {
+    const objects = createMemoryObjectStore();
+    const { dir, manager } = await openRoom(objects);
+    const room = manager.openRoom(ROOM, "wb_saves")!;
+    touch(dir, "edited-before-mid-handoff-shutdown");
+
+    // Hold an in-flight operation so handoff pauses inside closeResidentRoom().
+    expect(room.connections.beginOperation()).toBe(true);
+    const handoff = manager.handoff(ROOM, "wb_saves", 1);
+
+    // Shutdown begins before handoff finishes draining; once the operation ends,
+    // closeResidentRoom() removes the room from `this.rooms` and handoff aborts
+    // at assertAcceptingWork() before calling saveRoom().
+    manager.beginShutdown();
+    room.connections.endOperation();
+    await expect(handoff).rejects.toBeInstanceOf(RoomManagerUnavailableError);
+    expect(manager.roomCount).toBe(0);
+    expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(false);
+
+    // closeAll() must still flush the dirty SQLite DB via pendingSaveRooms.
+    await manager.closeAll();
     expect(objects.objects.has(whiteboardRoomCopyKey(ROOM, 1))).toBe(true);
   });
 });

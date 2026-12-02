@@ -181,6 +181,47 @@ describe("Board", () => {
     expect(container.starts).toBe(1);
   });
 
+  it("gives concurrent runs the cold-start allowance while the container is still booting", async () => {
+    // start() marks the container running and setInactivityTimeout() resolves
+    // right away, while the ~3 GB image can take >EXEC_DEADLINE_MS (30s) before
+    // the first exec() connects. A second run arriving during that window must
+    // also get the cold-start allowance instead of destroying the booting container.
+    vi.useFakeTimers();
+    const { container, run } = setup();
+    const exec = container.exec.bind(container);
+    let booted!: () => void;
+    let bootComplete = false;
+    const boot = new Promise<void>((resolve) => void (booted = () => {
+      bootComplete = true;
+      resolve();
+    }));
+    container.exec = async (argv, options) => {
+      if (argv[1] !== "--probe" && !bootComplete) await boot;
+      return exec(argv, options);
+    };
+
+    const first = run("first");
+    // Let #ensureRunning() finish so #starting is already null while boot is still in flight.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(container.running).toBe(true);
+    const second = run("second");
+
+    // Past EXEC_DEADLINE_MS (30s): neither run times out and the container stays intact.
+    await vi.advanceTimersByTimeAsync(EXEC_DEADLINE_MS + 10_000);
+    expect(container.destroyed).toEqual([]);
+
+    booted();
+    await expect(Promise.all([first, second])).resolves.toMatchObject([{ kind: "result" }, { kind: "result" }]);
+    expect(container.starts).toBe(1);
+
+    // Once warm, a hung exec() still times out at EXEC_DEADLINE_MS.
+    container.exec = () => new Promise(() => {});
+    const warmHang = run("warm-hang").catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(EXEC_DEADLINE_MS);
+    expect(await warmHang).toBeInstanceOf(RunnerUnavailableError);
+    expect(container.destroyed).toEqual(["cellrun did not start"]);
+  });
+
   it("retries a container start that threw synchronously", async () => {
     // The start used to be remembered as failed for the life of the object.
     const { container, run } = setup();

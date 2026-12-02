@@ -170,7 +170,9 @@ function dispatch(
     case "tick":
       break;
     case "effectSucceeded":
-      delete state.retries[input.key];
+      if (!("placement" in input.result && input.result.placement && !isCurrentPlacement(state, input.result.placement))) {
+        delete state.retries[input.key];
+      }
       dispatch(state, input.result, now, outcome);
       break;
     case "participantJoined":
@@ -757,7 +759,6 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
   // What an effect saw or did on a placement the meeting has since left is
   // about a room it no longer uses.
   if ("placement" in input && input.placement && !isCurrentPlacement(state, input.placement)) {
-    if (input.kind === "effectFailed") recordFailure(state, input.key, now);
     return;
   }
   switch (input.kind) {

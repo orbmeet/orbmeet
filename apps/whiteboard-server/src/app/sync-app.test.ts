@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -9,12 +10,12 @@ import { TLSyncErrorCloseEventCode, TLSyncErrorCloseEventReason } from "@tldraw/
 import { whiteboardTLSchema } from "@orbmeet/whiteboard-core/room-schema";
 import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { SIGNATURE_HEADER, signRequest } from "@orbmeet/primitives";
-import { SYNC_PROTOCOL, SYNC_PROTOCOL_HEADER } from "@orbmeet/whiteboard-core/sync-commands";
+import { parseSyncCommandResult, SYNC_PROTOCOL, SYNC_PROTOCOL_HEADER } from "@orbmeet/whiteboard-core/sync-commands";
 import { whiteboardRevisionKey } from "@orbmeet/whiteboard-core/document-keys";
 import { WhiteboardSyncApp } from "./sync-app.ts";
 import type { WhiteboardServerConfig } from "../http/config.ts";
 import type { AuthorityValidator } from "../http/authority-client.ts";
-import { createMemoryObjectStore } from "../persistence/r2.ts";
+import { createMemoryObjectStore, type ObjectStore } from "../persistence/r2.ts";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { fakeAuthority } from "../rooms/room-test-support.ts";
@@ -90,7 +91,7 @@ const apps: WhiteboardSyncApp[] = [];
 
 function makeApp(
   authority: AuthorityValidator = fakeAuthority(),
-  objects = createMemoryObjectStore(),
+  objects: ObjectStore = createMemoryObjectStore(),
   overrides: Partial<WhiteboardServerConfig> = {},
 ): WhiteboardSyncApp {
   const dataDir = mkdtempSync(join(tmpdir(), "wb-sync-app-"));
@@ -366,6 +367,118 @@ describe("WhiteboardSyncApp sync sockets", () => {
     expect(outcome).toBe("open");
     await app.shutdown("test");
     expect(await closed).toEqual({ code: 1012, reason: "server restarting" });
+  });
+
+  it("does not crash when a rejected upgrade pipelines an unmasked frame", async () => {
+    const app = makeApp(fakeAuthority("denied"));
+    const origin = await originOf(app);
+    const [host, portText] = origin.split(":");
+    const token = await mintToken({ documentId: "wb_app" });
+
+    const uncaught: Error[] = [];
+    const onUncaught = (error: Error) => {
+      uncaught.push(error);
+    };
+    process.prependListener("uncaughtException", onUncaught);
+    try {
+      const socket = createConnection({ host, port: Number(portText) });
+      socket.on("error", () => {});
+      const received: Buffer[] = [];
+      socket.on("data", (chunk) => received.push(Buffer.from(chunk)));
+      await once(socket, "connect");
+      const upgradeHeaders = [
+        "GET /connect HTTP/1.1",
+        `Host: ${origin}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Origin: https://meet.example",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        `Sec-WebSocket-Protocol: ${token}, orbmeet-wb`,
+        "",
+        "",
+      ].join("\r\n");
+      // Client-to-server text frame with MASK bit unset (0x81, 0x05, "hello"):
+      // RFC 6455 forbids unmasked client frames, so ws@8 Receiver emits a RangeError.
+      const unmaskedFrame = Buffer.from([0x81, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f]);
+      socket.write(Buffer.concat([Buffer.from(upgradeHeaders, "utf8"), unmaskedFrame]));
+      await once(socket, "close");
+
+      // Confirm the upgrade actually completed (101) before ws.close/terminate ran.
+      expect(Buffer.concat(received).toString("utf8")).toContain("HTTP/1.1 101 Switching Protocols");
+      // Give any deferred error event a tick to surface, then confirm the app stays healthy.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(uncaught).toEqual([]);
+      const health = await fetchRequired(app, new Request("https://sync.example/health"));
+      expect(health.status).toBe(200);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+  });
+
+  it("answers structured JSON unavailable to Worker commands while closeAll flushes during shutdown", async () => {
+    const inner = createMemoryObjectStore();
+    let releasePut = () => {};
+    let putStarted = false;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    const objects: ObjectStore = {
+      ...inner,
+      async put(key, body, metadata, expectedEtag) {
+        putStarted = true;
+        await putGate;
+        await inner.put(key, body, metadata, expectedEtag);
+      },
+    };
+    const app = makeApp(fakeAuthority(), objects);
+    const opened = await fetchRequired(
+      app,
+      await signedCommand("/commands/open", {
+        whiteboardRoomId: ROOM,
+        whiteboardId: "wb_app",
+        commandId: "cmd-open-shutdown-test",
+        generation: 1,
+      }),
+    );
+    expect(opened.status).toBe(200);
+
+    let shutdownFinished = false;
+    const shutdownPromise = app.shutdown("SIGTERM").then(() => {
+      shutdownFinished = true;
+    });
+    await vi.waitFor(() => expect(putStarted).toBe(true));
+    expect(shutdownFinished).toBe(false);
+
+    // HTTP stays up while closeAll flushes dirty SQLite and answers structured JSON
+    // syncCommandFailure("unavailable"), so the Worker does not treat drain as unreachable.
+    const handoff = await fetchRequired(
+      app,
+      await signedCommand("/commands/handoff", {
+        whiteboardRoomId: ROOM,
+        whiteboardId: "wb_app",
+        generation: 1,
+      }),
+    );
+    expect(handoff.status).toBe(503);
+    const body = await handoff.json();
+    expect(parseSyncCommandResult(body)).toEqual({
+      ok: false,
+      reason: "unavailable",
+      message: "Whiteboard server is shutting down",
+    });
+
+    // New WebSocket upgrades are refused immediately during shutdown.
+    const ws = new WebSocket(`ws://${await originOf(app)}/connect`, [await mintToken({ documentId: "wb_app" }), "orbmeet-wb"], {
+      origin: "https://meet.example",
+    });
+    const [, upgradeResponse] = await once(ws, "unexpected-response");
+    expect(upgradeResponse.statusCode).toBe(503);
+
+    releasePut();
+    await shutdownPromise;
+    expect(shutdownFinished).toBe(true);
+    expect(app.server.listening).toBe(false);
   });
 });
 

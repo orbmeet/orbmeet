@@ -28,6 +28,7 @@ export type {
   UploadFileFn,
   AddWhiteboardPageFn,
 } from "./synced-whiteboard";
+export type { MathaticProblemSource } from "./mathatic/mathatic-source";
 export type { AssistantHost, AssistantPromptOptions, AssistantView } from "./assistant/use-assistant";
 export type { WhiteboardClientCapabilities } from "./editor/client-capabilities";
 export type { WhiteboardConnectAttempt } from "./sync/whiteboard-socket-adapter";

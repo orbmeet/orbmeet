@@ -17,6 +17,8 @@ export interface DepartureOptions {
   intervalMs?: number;
   disconnectedGraceMs?: number;
   now?: () => number;
+  /** Aborted when the job shuts down before the publisher leaves. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -29,6 +31,7 @@ export interface DepartureOptions {
  * participant list for a publisher who left unannounced.
  */
 export function waitForDeparture(room: Room, identity: string, options: DepartureOptions = {}): Promise<string> {
+  if (options.signal?.aborted) return Promise.resolve("job shutdown requested");
   const now = options.now ?? Date.now;
   return new Promise((resolve) => {
     let settled = false;
@@ -39,10 +42,12 @@ export function waitForDeparture(room: Room, identity: string, options: Departur
       if (settled) return;
       settled = true;
       clearInterval(watchdog);
+      options.signal?.removeEventListener("abort", onAbort);
       room.off(RoomEvent.ParticipantDisconnected, onParticipantDisconnected);
       room.off(RoomEvent.Disconnected, onRoomDisconnected);
       resolve(reason);
     };
+    const onAbort = () => finish("job shutdown requested");
     const onParticipantDisconnected = (participant: RemoteParticipant) => {
       if (participant.identity === identity) finish("publisher left the room");
     };
@@ -73,6 +78,7 @@ export function waitForDeparture(room: Room, identity: string, options: Departur
     const watchdog = setInterval(() => void check(), options.intervalMs ?? CHECK_INTERVAL_MS);
     watchdog.unref?.();
 
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     room.on(RoomEvent.ParticipantDisconnected, onParticipantDisconnected);
     room.on(RoomEvent.Disconnected, onRoomDisconnected);
     // Register first, then inspect, so a departure between the two is not missed.

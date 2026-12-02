@@ -1,48 +1,30 @@
 import "@tanstack/react-start/server-only";
 import type { JoinResult } from "@/modules/meetings/contract/types";
-import {
-  createWhiteboardJWT,
-  type WhiteboardCapabilities,
-  type WhiteboardRole,
-} from "@orbmeet/whiteboard-core/whiteboard-jwt";
-import type { WhiteboardGrantPrincipal } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
-import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
-import { setWhiteboardAssetCookies } from "@/platform/http/whiteboard-cookies.server";
 import { buildRecorderUrl } from "@/modules/whiteboards/server/recorder-url";
 import { createRecorderBootstrapToken } from "@/modules/whiteboards/server/recorder-bootstrap-token";
 import { isWhiteboardConfigured, whiteboardNodes } from "@/modules/whiteboards/server/config.server";
 import { mediaNodes } from "@/platform/realtime/nodes";
-import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
-import { createDb } from "@orbmeet/db";
-
-export {
-  whiteboardCapabilitiesForMeetingRole,
-  whiteboardRoleForMeetingIdentity,
-} from "@/modules/whiteboards/server/meeting/role";
 import { logInfo } from "@/lib/logger";
 
 export interface JoinAccessHookParams {
-  participantIdentity: string;
-  participantName: string;
-  participantRole: WhiteboardRole;
-  participantCapabilities: WhiteboardCapabilities;
-  grantPrincipal: WhiteboardGrantPrincipal;
-  meetingId: string;
-  /** The node hosting the Meeting's media: a board it shows moves there. */
-  mediaNodeId: string | null;
-  connectionId: string;
   whiteboardDocument?: {
     whiteboardId: string;
-    syncRoomId: string;
     title: string;
     surfaceOpen: boolean;
   };
 }
 
-export async function buildWhiteboardJoinAccessExtras(
+/**
+ * Reports whiteboard surface availability and open state directly from D1 on
+ * meeting join — deliberately without calling `placeBoard` or minting a JWT.
+ * Meeting join must never block or fail on whiteboard placement/handoff; the
+ * client's `WhiteboardSession` mints whiteboard credentials asynchronously once
+ * the meeting connects.
+ */
+export function buildWhiteboardJoinAccessExtras(
   env: Env,
   params: JoinAccessHookParams,
-): Promise<Partial<JoinResult>> {
+): Partial<JoinResult> {
   if (!isWhiteboardConfigured(env)) {
     return {
       surface: {
@@ -55,74 +37,16 @@ export async function buildWhiteboardJoinAccessExtras(
     };
   }
 
-  // NOTE: deliberately no live /health probe here. This runs on every token
-  // refresh, so a flaky probe (or its 30s negative cache) would demote an
-  // otherwise-healthy board to "unavailable" and strip its token — leaving the
-  // client nothing to reconnect with once the blip passes. A genuinely down
-  // server surfaces as the adapter retrying (a loading state), and a true
-  // version mismatch is still caught by the sync protocol at /connect time.
   const document = params.whiteboardDocument;
-  if (!document) {
-    return {
-      surface: {
-        availability: "available",
-        disabledReason: null,
-        surfaceOpen: false,
-        token: null,
-        url: null,
-        documentId: null,
-        documentTitle: null,
-      },
-    };
-  }
-
-  const closed = {
-    surface: {
-      availability: "available" as const,
-      disabledReason: null,
-      surfaceOpen: false,
-      token: null,
-      url: null,
-      documentId: document.whiteboardId,
-      documentTitle: document.title,
-    },
-  };
-  if (!document.surfaceOpen) return closed;
-  const placement = await placeBoard(createDb(env.DB), env, document.syncRoomId, {
-    kind: "meeting",
-    meetingId: params.meetingId,
-    mediaNodeId: params.mediaNodeId,
-  });
-  if (!placement) return closed;
-  const whiteboardRoomId = toWhiteboardRoomId(document.syncRoomId);
-
-  const whiteboardToken = await createWhiteboardJWT(placement.node.jwtKeyring, {
-    sub: params.participantIdentity,
-    name: params.participantName,
-    role: params.participantRole,
-    capabilities: params.participantCapabilities,
-    sid: whiteboardRoomId,
-    connectionId: params.connectionId,
-    grantPrincipal: params.grantPrincipal,
-    documentId: document.whiteboardId,
-    generation: placement.generation,
-  });
-
-  setWhiteboardAssetCookies(
-    [params.meetingId, document.syncRoomId, document.whiteboardId],
-    whiteboardToken,
-    { appUrl: env.APP_URL, environment: env.ENVIRONMENT },
-  );
-
   return {
     surface: {
       availability: "available",
       disabledReason: null,
-      surfaceOpen: true,
-      token: whiteboardToken,
-      url: placement.node.whiteboardUrl,
-      documentId: document.whiteboardId,
-      documentTitle: document.title,
+      surfaceOpen: document?.surfaceOpen ?? false,
+      token: null,
+      url: null,
+      documentId: document?.whiteboardId ?? null,
+      documentTitle: document?.title ?? null,
     },
   };
 }

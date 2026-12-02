@@ -122,6 +122,11 @@ export function observeEgress(
   switch (current.status) {
     case "starting":
     case "active": {
+      // Already cancelled, stopping, or reported failed: never resurrect to
+      // active or repeat failEgress() on every 2s poll while waiting for stop.
+      if (egress.desired === null || egress.lastFailure !== null || egress.status === "stopping") {
+        return;
+      }
       const ready =
         current.status === "active" && (egress.mode !== "streaming" || current.streamActive);
       const failure = current.streamFailure;

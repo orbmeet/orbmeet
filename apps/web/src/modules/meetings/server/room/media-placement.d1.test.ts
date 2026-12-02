@@ -20,6 +20,8 @@ const livekit = vi.hoisted(() => ({
   rooms: {} as Record<string, string[]>,
   removed: [] as string[],
   deleted: [] as string[],
+  listParticipants: null as ((node: MediaNode, room: string) => Promise<Array<{ identity: string }>>) | null,
+  removeParticipant: null as ((node: MediaNode, room: string, identity: string) => Promise<void>) | null,
 }));
 
 vi.mock("@/platform/realtime/livekit-clients.server", () => ({
@@ -28,8 +30,14 @@ vi.mock("@/platform/realtime/livekit-clients.server", () => ({
       if (!livekit.reachable.has(node.id)) throw new Error(`${node.id} unreachable`);
       return (livekit.rooms[node.id] ?? []).map((name) => ({ name }));
     },
-    listParticipants: async () => [{ identity: "stranded" }],
+    listParticipants: async (room: string) => {
+      if (livekit.listParticipants) return livekit.listParticipants(node, room);
+      return [{ identity: "stranded" }].filter(
+        (p) => !livekit.removed.includes(`${node.id}/${room}/${p.identity}`),
+      );
+    },
     removeParticipant: async (room: string, identity: string) => {
+      if (livekit.removeParticipant) return livekit.removeParticipant(node, room, identity);
       livekit.removed.push(`${node.id}/${room}/${identity}`);
     },
     deleteRoom: async (room: string) => {
@@ -79,6 +87,8 @@ beforeEach(async () => {
   livekit.rooms = {};
   livekit.removed = [];
   livekit.deleted = [];
+  livekit.listParticipants = null;
+  livekit.removeParticipant = null;
   db = await createTestDb();
   linkCount = 0;
   await db.insert(users).values({
@@ -474,6 +484,65 @@ describe("checkMediaNodes", () => {
     // `mtg_elsewhere` has no row here: possibly another deployment's room.
     expect(livekit.deleted).toEqual(["sg1/meet-mtg_drained"]);
     expect(livekit.removed).toEqual([]);
+  });
+
+  it("does not kick or delete a room if the Meeting moved back to this node before closeAbandonedRoom runs (S1-1)", async () => {
+    livekit.reachable = new Set(["sg1", "my1"]);
+    livekit.rooms = { sg1: ["meet-mtg_returned"] };
+    await insertMeeting("mtg_returned", { mediaNodeId: "my1" });
+
+    // Simulate the meeting moving back to sg1 mid-cleanup right after the first listParticipants.
+    livekit.listParticipants = async (node, room) => {
+      await db.update(meetings).set({ mediaNodeId: "sg1" }).where(eq(meetings.id, "mtg_returned"));
+      return [{ identity: `active-on-${node.id}-${room}` }];
+    };
+
+    await checkMediaNodes(db, env, NOW);
+
+    // The first pass removed the participant listed before the return, then re-checked D1 and aborted before deleteRoom!
+    expect(livekit.deleted).toEqual([]);
+  });
+
+  it("ignores 404/not_found when a participant leaves mid-cleanup and still deletes the room (N1-21)", async () => {
+    livekit.reachable = new Set(["sg1", "my1"]);
+    livekit.rooms = { sg1: ["meet-mtg_moved"] };
+    await insertMeeting("mtg_moved", { mediaNodeId: "my1" });
+
+    let listed = 0;
+    livekit.listParticipants = async () => (listed++ === 0 ? [{ identity: "gone" }, { identity: "present" }] : []);
+    livekit.removeParticipant = async (node, room, identity) => {
+      if (identity === "gone") {
+        throw Object.assign(new Error("participant not found"), { status: 404, code: "not_found" });
+      }
+      livekit.removed.push(`${node.id}/${room}/${identity}`);
+    };
+
+    await checkMediaNodes(db, env, NOW);
+
+    expect(livekit.removed).toEqual(["sg1/meet-mtg_moved/present"]);
+    expect(livekit.deleted).toEqual(["sg1/meet-mtg_moved"]);
+  });
+
+  it("drains a participant who reconnects between listParticipants and deleteRoom (O1-3)", async () => {
+    livekit.reachable = new Set(["sg1", "my1"]);
+    livekit.rooms = { sg1: ["meet-mtg_moved"] };
+    await insertMeeting("mtg_moved", { mediaNodeId: "my1" });
+
+    let pass = 0;
+    livekit.listParticipants = async () => {
+      pass += 1;
+      if (pass === 1) return [{ identity: "alice" }];
+      if (pass === 2) return [{ identity: "bob_reconnected" }];
+      return [];
+    };
+
+    await checkMediaNodes(db, env, NOW);
+
+    expect(livekit.removed).toEqual([
+      "sg1/meet-mtg_moved/alice",
+      "sg1/meet-mtg_moved/bob_reconnected",
+    ]);
+    expect(livekit.deleted).toEqual(["sg1/meet-mtg_moved"]);
   });
 });
 

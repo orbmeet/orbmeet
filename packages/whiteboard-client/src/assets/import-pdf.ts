@@ -77,7 +77,11 @@ interface ImportStatus {
 }
 
 const POLL_MS = 400;
+const POLL_REQUEST_TIMEOUT_MS = 15_000;
 const IMPORT_DEADLINE_MS = 5 * 60 * 1000;
+const TERMINAL_POLL_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 410]);
+
+class TerminalPollError extends Error {}
 
 /** How many more pages the board can take at `insertPosition`. */
 function getPdfImportPageCapacity(pageManager: PageManager, insertPosition?: PdfInsertPosition): number {
@@ -123,15 +127,69 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-async function readStatus(url: string, token: string, signal?: AbortSignal): Promise<ImportStatus | null> {
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Aborted", "AbortError");
+}
+
+function withAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function readStatus(
+  url: string,
+  token: string,
+  remainingMs: number,
+  signal?: AbortSignal,
+): Promise<ImportStatus | null> {
+  const timeoutController = new AbortController();
+  const timeoutMs = Math.min(POLL_REQUEST_TIMEOUT_MS, Math.max(1, remainingMs));
+  const timer = setTimeout(
+    () => timeoutController.abort(new DOMException("PDF status request timed out", "TimeoutError")),
+    timeoutMs,
+  );
+  const requestSignal = signal
+    ? AbortSignal.any([signal, timeoutController.signal])
+    : timeoutController.signal;
   try {
-    const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal });
+    const response = await withAbortSignal(
+      fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: requestSignal }),
+      requestSignal,
+    );
+    if (TERMINAL_POLL_STATUSES.has(response.status)) {
+      const body = await withAbortSignal(
+        response.json().catch(() => null),
+        requestSignal,
+      ) as { error?: unknown } | null;
+      const message = typeof body?.error === "string" && body.error
+        ? body.error
+        : `PDF import failed (${response.status})`;
+      throw new TerminalPollError(message);
+    }
     if (!response.ok) return null;
-    return await response.json() as ImportStatus;
+    return await withAbortSignal(response.json() as Promise<ImportStatus>, requestSignal);
   } catch (error) {
+    if (error instanceof TerminalPollError) throw error;
     if (signal?.aborted) throw error;
-    // A dropped poll is not a failed import; the next one asks again.
+    // A dropped or timed-out poll is not a failed import; the outer loop enforces the deadline.
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -192,8 +250,23 @@ export async function importPdfToWhiteboard(opts: PdfImportOptions): Promise<Pdf
   let timedOut = false;
   try {
     for (;;) {
-      await sleep(POLL_MS, signal);
-      const status = await readStatus(statusUrl, currentToken(), signal);
+      const sleepMs = Math.min(POLL_MS, Math.max(0, deadline - Date.now()));
+      if (sleepMs > 0) await sleep(sleepMs, signal);
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        timedOut = true;
+        const error = new Error("PDF import timed out.");
+        throw placed > 0 ? new PdfImportPartialError(placed, error) : error;
+      }
+      let status: ImportStatus | null;
+      try {
+        status = await readStatus(statusUrl, currentToken(), remainingMs, signal);
+      } catch (error) {
+        if (error instanceof TerminalPollError) {
+          throw placed > 0 ? new PdfImportPartialError(placed, error) : error;
+        }
+        throw error;
+      }
       if (status) {
         placed = status.placedCount;
         onProgress?.(placed, status.pageCount);
@@ -205,7 +278,7 @@ export async function importPdfToWhiteboard(opts: PdfImportOptions): Promise<Pdf
           throw placed > 0 ? new PdfImportPartialError(placed, error) : error;
         }
       }
-      if (Date.now() > deadline) {
+      if (Date.now() >= deadline) {
         timedOut = true;
         const error = new Error("PDF import timed out.");
         throw placed > 0 ? new PdfImportPartialError(placed, error) : error;
@@ -215,6 +288,9 @@ export async function importPdfToWhiteboard(opts: PdfImportOptions): Promise<Pdf
     if (signal?.aborted || timedOut) {
       // The server stops before its next batch; pages already placed stay.
       void fetch(statusUrl, { method: "DELETE", headers: { Authorization: `Bearer ${currentToken()}` } }).catch(() => {});
+    }
+    if (signal?.aborted && placed > 0 && !(error instanceof PdfImportPartialError)) {
+      throw new PdfImportPartialError(placed, error instanceof Error ? error : new DOMException("Aborted", "AbortError"));
     }
     throw error;
   }

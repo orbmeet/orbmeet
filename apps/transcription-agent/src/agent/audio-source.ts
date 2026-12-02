@@ -54,8 +54,10 @@ export class AudioSource {
   private bufferHead = 0;
   private bufferedDurationMs = 0;
   private attachment: Attachment | null = null;
+  private activeRead: Promise<void> = Promise.resolve();
   private waiters = new Set<() => void>();
   private closed = false;
+  private ended = false;
   private accepting = true;
   private droppedSinceWarningMs = 0;
   private lastDropWarningAt = 0;
@@ -78,16 +80,21 @@ export class AudioSource {
     return this.bufferedDurationMs;
   }
 
+  get bufferedCount(): number {
+    return this.buffer.length - this.bufferHead;
+  }
+
   /** Read `track` from now on, in place of whatever was read before. */
   attach(track: RemoteAudioTrack, trackSid: string): void {
     // A resubscription can deliver a new track under the same publication SID;
     // only the very same track is already being read.
-    if (this.closed || this.attachment?.track === track) return;
+    if (this.closed || this.ended || this.attachment?.track === track) return;
     this.stopReading();
     const reader = (this.options.openReader ?? openAudioStream)(track);
     const attachment: Attachment = { track, trackSid, reader, done: Promise.resolve() };
     this.attachment = attachment;
     attachment.done = this.read(attachment);
+    this.activeRead = attachment.done;
   }
 
   /**
@@ -97,12 +104,24 @@ export class AudioSource {
    * starts from that moment rather than sending the gap.
    */
   setAccepting(accepting: boolean): void {
+    if (this.ended && accepting) return;
     if (this.accepting === accepting) return;
     this.accepting = accepting;
     if (accepting) return;
     this.buffer.length = 0;
     this.bufferHead = 0;
     this.bufferedDurationMs = 0;
+  }
+
+  /**
+   * Stop reading or buffering new audio while keeping already-buffered chunks
+   * intact so a graceful shutdown can drain them to Deepgram before closing.
+   */
+  end(): void {
+    this.ended = true;
+    this.accepting = false;
+    this.stopReading();
+    for (const wake of this.waiters) wake();
   }
 
   /** Stop reading `trackSid`, if it is the track being read. Buffered audio stays. */
@@ -129,7 +148,7 @@ export class AudioSource {
    * accumulate a waiter per wait.
    */
   ready(signal: AbortSignal, timeoutMs?: number): Promise<void> {
-    if (this.bufferHead < this.buffer.length || signal.aborted || this.closed) return Promise.resolve();
+    if (this.bufferHead < this.buffer.length || signal.aborted || this.closed || this.ended) return Promise.resolve();
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
@@ -151,9 +170,10 @@ export class AudioSource {
 
   async close(): Promise<void> {
     this.closed = true;
-    const attachment = this.attachment;
+    this.ended = true;
+    this.accepting = false;
     this.stopReading();
-    await attachment?.done;
+    await this.activeRead;
     this.buffer.length = 0;
     this.bufferHead = 0;
     this.bufferedDurationMs = 0;
