@@ -12,6 +12,7 @@ function testEnv(overrides: Partial<Env> = {}): Env {
   return {
     ENVIRONMENT: "production",
     MATHATIC_ORIGIN_URL: "https://mathatic.com",
+    MATHATIC_API_SECRET: "test-mathatic-secret",
     RATE_LIMITER: {
       limit: vi.fn(async () => ({ success: true })),
     },
@@ -35,9 +36,10 @@ afterEach(() => {
 });
 
 describe("Mathatic proxy", () => {
-  it("forwards allowed olympiad JSON endpoints with query parameters", async () => {
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+  it("forwards allowed olympiad JSON endpoints with query parameters and bearer secret", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       expect(String(input)).toBe("https://mathatic.com/api/bdmo/search?q=triangle&level=junior&lang=en");
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer test-mathatic-secret");
       return Response.json({ total: 1, page: 1, totalPages: 1, results: [] });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -84,6 +86,20 @@ describe("Mathatic proxy", () => {
       const response = await handleMathaticProxyRequest(mathaticRequest(bad), testEnv(), bad);
       expect(response.status).toBe(404);
     }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when MATHATIC_API_SECRET is missing", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await handleMathaticProxyRequest(
+      mathaticRequest("bdmo/meta"),
+      testEnv({ MATHATIC_API_SECRET: "" }),
+      "bdmo/meta",
+    );
+
+    expect(response.status).toBe(503);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

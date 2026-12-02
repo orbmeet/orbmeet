@@ -46,6 +46,7 @@ MATHINK_ORIGIN_SECRET=development-only-mathink-secret
 
 # Mathatic problem archive (run ~/mathatic with `pnpm dev` on :5173, or point at https://mathatic.com)
 MATHATIC_ORIGIN_URL=http://localhost:5173
+MATHATIC_API_SECRET=development-only-mathatic-api-secret
 
 # tldraw license — leave blank for localhost development.
 # A real key is required for production deployments; obtain one from tldraw.dev.

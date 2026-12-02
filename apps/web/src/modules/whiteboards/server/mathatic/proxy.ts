@@ -21,9 +21,10 @@ const ORIGIN_TIMEOUT_MS = 15_000;
 const MAX_JSON_RESPONSE_BYTES = 1024 * 1024;
 const MAX_IMAGE_RESPONSE_BYTES = 10 * 1024 * 1024;
 
-function resolveOriginBase(env: Env): URL | null {
+function resolveOriginConfig(env: Env): { base: URL; secret: string } | null {
   const raw = env.MATHATIC_ORIGIN_URL?.trim();
-  if (!raw) return null;
+  const secret = env.MATHATIC_API_SECRET?.trim();
+  if (!raw || !secret) return null;
   try {
     const url = new URL(raw);
     if (!isLocalDevelopment(deploymentOf(env)) && url.protocol !== "https:") {
@@ -32,7 +33,7 @@ function resolveOriginBase(env: Env): URL | null {
     url.pathname = url.pathname.replace(/\/$/, "");
     url.search = "";
     url.hash = "";
-    return url;
+    return { base: url, secret };
   } catch {
     return null;
   }
@@ -101,24 +102,28 @@ export async function handleMathaticProxyRequest(
   );
   if (limited) return limited;
 
-  const originBase = resolveOriginBase(env);
-  if (!originBase) {
-    logWarn("[mathatic] MATHATIC_ORIGIN_URL unavailable or invalid");
+  const config = resolveOriginConfig(env);
+  if (!config) {
+    logWarn("[mathatic] MATHATIC_ORIGIN_URL or MATHATIC_API_SECRET unavailable");
     return noStoreJsonResponse({ error: "Mathatic service is unavailable" }, 503);
   }
 
   const incomingUrl = new URL(request.url);
-  const target = buildTarget(originBase, subPath, incomingUrl.search);
+  const target = buildTarget(config.base, subPath, incomingUrl.search);
   if (!target) {
     return noStoreJsonResponse({ error: "Not found" }, 404);
   }
 
   try {
+    const headers: Record<string, string> = {
+      Accept: target.kind === "json" ? "application/json" : "image/*",
+    };
+    if (target.kind === "json") {
+      headers.Authorization = `Bearer ${config.secret}`;
+    }
     const response = await fetch(target.url, {
       method: "GET",
-      headers: {
-        Accept: target.kind === "json" ? "application/json" : "image/*",
-      },
+      headers,
       signal: AbortSignal.timeout(ORIGIN_TIMEOUT_MS),
     });
 
