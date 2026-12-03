@@ -1111,12 +1111,20 @@ export function MathaticPickerModal({
 
   const handleSwitchMode = useCallback(
     (nextMode: PickerMode) => {
+      if (nextMode === mode) return;
+      randomAbortRef.current?.abort();
+      setRandomLoading(false);
       setMode(nextMode);
+      setSelectedKey(null);
+      setDetail(null);
+      setDetailError(null);
+      setShowAnswer(false);
+      setShowSolution(false);
       if (nextMode === "random") {
         handlePickRandom();
       }
     },
-    [handlePickRandom],
+    [handlePickRandom, mode],
   );
 
   const canPlace = Boolean(detail && !detailLoading && !isInserting && !reconnecting);

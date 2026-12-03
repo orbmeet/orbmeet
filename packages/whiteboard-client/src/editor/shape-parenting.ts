@@ -194,14 +194,12 @@ export function registerShapeParentingSideEffect(
 
   const processPendingShapes = () => {
     cancelScheduled();
+    if (pendingShapes.size === 0) return;
 
     const isDrawing =
       editor.inputs.getIsPointing() || editor.inputs.getIsDragging();
-
-    if (isDrawing) {
-      scheduleProcess();
-      return;
-    }
+    // Mid-stroke: wait for pointer_up/cancel/complete instead of polling rAF.
+    if (isDrawing) return;
 
     let rejectedCount = 0;
     for (const shapeId of pendingShapes) {
@@ -221,6 +219,16 @@ export function registerShapeParentingSideEffect(
     }
   };
 
+  const handleEditorEvent = (info: { name?: string }) => {
+    if (pendingShapes.size === 0) return;
+    if (info.name === "pointer_up" || info.name === "cancel" || info.name === "complete") {
+      scheduleProcess();
+    }
+  };
+  if (typeof editor.on === "function") {
+    editor.on("event", handleEditorEvent);
+  }
+
   const unregister = editor.sideEffects.registerAfterCreateHandler(
     "shape",
     (shape, source) => {
@@ -228,7 +236,9 @@ export function registerShapeParentingSideEffect(
       if (isPageFrameShape(shape)) return;
 
       pendingShapes.add(shape.id);
-      scheduleProcess();
+      if (!editor.inputs.getIsPointing() && !editor.inputs.getIsDragging()) {
+        scheduleProcess();
+      }
     }
   );
 
@@ -242,6 +252,9 @@ export function registerShapeParentingSideEffect(
   );
 
   return () => {
+    if (typeof editor.off === "function") {
+      editor.off("event", handleEditorEvent);
+    }
     cancelScheduled();
     // Process any remaining pending shapes synchronously before cleanup
     // so shapes created just before unmount are not left orphaned.

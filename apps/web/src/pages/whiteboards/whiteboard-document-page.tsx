@@ -435,7 +435,6 @@ export function WhiteboardDocumentPage() {
                 capabilities={getWhiteboardClientCapabilities()}
                 licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
                 whiteboardUrl={access.data.whiteboardUrl}
-                documentId={document.id}
                 token={access.data.token}
                 getWebSocketUri={getStandaloneWebSocketUri}
                 assetUrls={WHITEBOARD_ASSET_URLS}

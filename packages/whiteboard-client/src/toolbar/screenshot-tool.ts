@@ -1,5 +1,6 @@
 import {
   atom,
+  type Atom,
   Box,
   AssetRecordType,
   createShapeId,
@@ -12,14 +13,24 @@ import { isPageFrameShape } from "@orbmeet/whiteboard-core/page-frame-model";
 import { commitUploadBeforePublish } from "../assets/managed-upload";
 import { emitWhiteboardError } from "../chrome/whiteboard-error-event";
 
-// Reactive atom for the in-progress selection rectangle (page coordinates).
-// Read by ScreenshotBrushOverlay to draw the dashed selection rect.
-export const screenshotBrushAtom = atom<{
+export interface ScreenshotBrush {
   x: number;
   y: number;
   w: number;
   h: number;
-} | null>("screenshot-brush", null);
+}
+
+const brushAtoms = new WeakMap<object, Atom<ScreenshotBrush | null>>();
+
+/** Per-editor reactive atom for the in-progress selection rectangle (page coordinates). */
+export function getScreenshotBrushAtom(editor: object): Atom<ScreenshotBrush | null> {
+  let brushAtom = brushAtoms.get(editor);
+  if (!brushAtom) {
+    brushAtom = atom<ScreenshotBrush | null>("screenshot-brush", null);
+    brushAtoms.set(editor, brushAtom);
+  }
+  return brushAtom;
+}
 
 // Per-editor upload function registry so multiple whiteboard instances
 // don't share a single module-level _uploadFile variable.
@@ -68,7 +79,7 @@ class ScreenshotIdle extends StateNode {
 
   override onEnter() {
     this.editor.setCursor({ type: "cross", rotation: 0 });
-    screenshotBrushAtom.set(null);
+    getScreenshotBrushAtom(this.editor).set(null);
   }
 
   override onPointerDown(info: TLPointerEventInfo) {
@@ -108,12 +119,13 @@ class ScreenshotSelecting extends StateNode {
   }
 
   override onExit() {
-    screenshotBrushAtom.set(null);
+    getScreenshotBrushAtom(this.editor).set(null);
   }
 
   private _completeSelection() {
-    const brush = screenshotBrushAtom.get();
-    screenshotBrushAtom.set(null);
+    const brushAtom = getScreenshotBrushAtom(this.editor);
+    const brush = brushAtom.get();
+    brushAtom.set(null);
 
     // Ignore tiny drags (accidental clicks)
     if (!brush || brush.w < 4 || brush.h < 4) {
@@ -146,7 +158,7 @@ class ScreenshotSelecting extends StateNode {
   }
 
   private _cancelSelection() {
-    screenshotBrushAtom.set(null);
+    getScreenshotBrushAtom(this.editor).set(null);
     this.parent.transition("idle");
   }
 
@@ -155,7 +167,7 @@ class ScreenshotSelecting extends StateNode {
     const { x: sx, y: sy } = this.startPoint;
     const { x: cx, y: cy } = currentPagePoint;
 
-    screenshotBrushAtom.set({
+    getScreenshotBrushAtom(this.editor).set({
       x: Math.min(sx, cx),
       y: Math.min(sy, cy),
       w: Math.abs(cx - sx),

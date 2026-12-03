@@ -549,10 +549,16 @@ function textSizeFor(editor: Editor, fontSize: number): { size: TLDefaultSizeSty
   return { size: best.size, scale: fontSize / best.pixels };
 }
 
-function textSizePixels(editor: Editor, size: TLDefaultSizeStyle): number {
-  const util = editor.getShapeUtil<TextShapeUtil>("text");
-  const probe = { type: "text", props: { ...util.getDefaultProps(), size } } as TLTextShape;
-  return getDisplayValues<TLTextShape, TextShapeUtilDisplayValues>(util, probe).fontSize;
+/** tldraw's built-in text font sizes (px) per TLDefaultSizeStyle, avoiding forged shape probes. */
+const TEXT_SIZE_PIXELS: Record<TLDefaultSizeStyle, number> = {
+  s: 18,
+  m: 24,
+  l: 36,
+  xl: 44,
+};
+
+function textSizePixels(_editor: Editor, size: TLDefaultSizeStyle): number {
+  return TEXT_SIZE_PIXELS[size];
 }
 
 function textFontSize(editor: Editor, shape: TLTextShape): number {

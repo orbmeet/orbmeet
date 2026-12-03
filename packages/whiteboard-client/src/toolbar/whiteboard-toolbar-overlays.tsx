@@ -1,7 +1,7 @@
 import { useRef, useState, useEffect, useCallback } from "react";
 import type React from "react";
 import type { ImageImportPhase } from "../assets/import-image";
-import { screenshotBrushAtom } from "./screenshot-tool";
+import { getScreenshotBrushAtom } from "./screenshot-tool";
 import { useEditor, useValue, track } from "tldraw";
 import { Loader2, PencilOff } from "lucide-react";
 import { accent, neutral, warning } from "@orbmeet/ui/tokens/colors.stylex";
@@ -111,7 +111,7 @@ const styles = stylex.create({
  */
 const ScreenshotBrushOverlay = track(function ScreenshotBrushOverlay() {
   const editor = useEditor();
-  const brush = useValue("screenshot brush", () => screenshotBrushAtom.get(), []);
+  const brush = useValue("screenshot brush", () => getScreenshotBrushAtom(editor).get(), [editor]);
 
   if (!brush || brush.w < 1 || brush.h < 1) return null;
 

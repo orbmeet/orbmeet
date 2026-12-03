@@ -315,8 +315,6 @@ export interface SyncedWhiteboardProps {
   capabilities: WhiteboardClientCapabilities;
   licenseKey?: string;
   whiteboardUrl: string;
-  /** Stable board identity used for document-scoped local caches. */
-  documentId?: string;
   token: string;
   getWebSocketUri?: (attempt: WhiteboardConnectAttempt) => Promise<string>;
   assetUrls?: TLUiAssetUrlOverrides;
@@ -403,7 +401,6 @@ export function SyncedWhiteboard({
   capabilities,
   licenseKey,
   whiteboardUrl,
-  documentId,
   token,
   getWebSocketUri,
   assetUrls,
@@ -630,11 +627,6 @@ export function SyncedWhiteboard({
     pages: wb.pages,
     currentPage: wb.currentPage,
     enabled: canvasChrome.pageRailVisible,
-    // The board's identity, for the cross-session raster cache: reopening a
-    // 24-page document should show 24 pictures, not 24 empty rectangles while
-    // the render queue works through them one at a time.
-    whiteboardUrl,
-    documentId,
     resolveAssetUrl,
   });
 

@@ -3,7 +3,6 @@ import { Box, isPageId } from "tldraw";
 import type { WhiteboardPage } from "./page-manager";
 import {
   forceRenderSingleFrameLikeShape,
-  getDrawableShapeEntries,
   getFrameExportContent,
 } from "./export-page-membership";
 import {
@@ -133,7 +132,6 @@ export interface ThumbnailSchedulerInputs {
   pages: WhiteboardPage[];
   currentPage: number;
   enabled: boolean;
-  boardKey: string | null;
   resolveAssetUrl?: (src: string) => string;
 }
 
@@ -228,7 +226,6 @@ export class PageThumbnailScheduler {
   private pages: WhiteboardPage[] = [];
   private currentPage = 1;
   private enabled = false;
-  private boardKey: string | null = null;
   private resolveAssetUrl: ((src: string) => string) | undefined;
 
   private stopStoreListener: (() => void) | null = null;
@@ -245,7 +242,6 @@ export class PageThumbnailScheduler {
   sync(inputs: ThumbnailSchedulerInputs): void {
     const prevEditor = this.editor;
     const prevEnabled = this.enabled;
-    const prevBoardKey = this.boardKey;
     const prevPages = this.pages;
     const prevCurrentPage = this.currentPage;
 
@@ -253,25 +249,26 @@ export class PageThumbnailScheduler {
     this.pages = inputs.pages;
     this.currentPage = inputs.currentPage;
     this.enabled = inputs.enabled;
-    this.boardKey = inputs.boardKey;
     this.resolveAssetUrl = inputs.resolveAssetUrl;
 
     if (prevEnabled !== this.enabled) {
       this.syncObserver();
     }
 
-    if (prevEditor !== this.editor || prevEnabled !== this.enabled) {
+    if (prevEditor !== this.editor) {
+      if (this.entries.size > 0) {
+        for (const entry of this.entries.values()) {
+          if (entry.thumbnail) URL.revokeObjectURL(entry.thumbnail.url);
+        }
+        this.entries.clear();
+        this.dirty.clear();
+        this.publish();
+      }
       this.restartStoreListener();
       this.restartRenderLoop();
-    }
-
-    if (prevBoardKey !== this.boardKey && this.entries.size > 0) {
-      for (const entry of this.entries.values()) {
-        if (entry.thumbnail) URL.revokeObjectURL(entry.thumbnail.url);
-      }
-      this.entries.clear();
-      this.dirty.clear();
-      this.publish();
+    } else if (prevEnabled !== this.enabled) {
+      this.restartStoreListener();
+      this.restartRenderLoop();
     }
 
     if (prevPages !== this.pages) {
@@ -332,7 +329,6 @@ export class PageThumbnailScheduler {
     this.editor = null;
     this.pages = [];
     this.enabled = false;
-    this.boardKey = null;
   }
 
   private publish(): void {
@@ -586,10 +582,16 @@ export class PageThumbnailScheduler {
         }
         for (const record of Object.values(change.changes.removed)) {
           if (record.typeName !== "shape") continue;
-          // Read the parent off the record being removed: once the transaction
-          // lands there is nothing left to locate the shape by, short of
-          // guessing at the local current page.
-          removedParents.add(String(record.parentId));
+          // Read the parent off the record being removed. For a loose top-level
+          // shape (parentId is the tldraw page), invalidate the active/visible
+          // pages since its geometry is already gone from the store.
+          if (isPageId(record.parentId)) {
+            const activePage = this.pages[this.currentPage - 1];
+            if (activePage) removedParents.add(activePage.id);
+            for (const visibleId of this.visible) removedParents.add(visibleId);
+          } else {
+            removedParents.add(String(record.parentId));
+          }
           touchedShapeIds.add(record.id);
           sawSomething = true;
         }
@@ -629,12 +631,7 @@ export class PageThumbnailScheduler {
     const contentOf = (page: WhiteboardPage) => {
       const bounds = boundsOf(editor, page.id);
       if (!bounds || bounds.w <= 0 || bounds.h <= 0) return null;
-      const content = getFrameExportContent(
-        editor,
-        page.id,
-        bounds,
-        getDrawableShapeEntries(editor),
-      );
+      const content = getFrameExportContent(editor, page.id, bounds);
       return {
         bounds,
         shapeIds: content.shapeIds,

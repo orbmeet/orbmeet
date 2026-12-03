@@ -282,7 +282,6 @@ export function MeetingWhiteboard({
         licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
         ref={whiteboardRef}
         whiteboardUrl={whiteboardUrl}
-        documentId={whiteboardId}
         token={token}
         getWebSocketUri={getWebSocketUri}
         assetUrls={WHITEBOARD_ASSET_URLS}

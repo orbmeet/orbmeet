@@ -8,7 +8,7 @@ import {
   type SvgExportContext,
   type TLResizeInfo,
 } from "tldraw";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useShapeInteractionState } from "../use-shape-interaction-state";
 import {
   DEFAULT_TABLE_COLS,
@@ -341,11 +341,16 @@ function renderTableSvg(shape: TableShape) {
 
 // ─── Component ──────────────────────────────────────────────────────────────
 
+const CELL_SYNC_DEBOUNCE_MS = 150;
+
 function TableComponent({
   shape,
+  cells,
   isEditing,
   showControls,
   onCellChange,
+  onCellBlur,
+  onExitEdit,
   onAddRow,
   onAddCol,
   onRemoveRow,
@@ -354,9 +359,12 @@ function TableComponent({
   onEdit,
 }: {
   shape: TableShape;
+  cells: string[][];
   isEditing: boolean;
   showControls: boolean;
   onCellChange: (row: number, col: number, value: string) => void;
+  onCellBlur: () => void;
+  onExitEdit: () => void;
   onAddRow: () => void;
   onAddCol: () => void;
   onRemoveRow: () => void;
@@ -364,7 +372,7 @@ function TableComponent({
   onToggleHeader: () => void;
   onEdit: () => void;
 }) {
-  const { cells, headerRow, w, h } = shape.props;
+  const { headerRow, w, h } = shape.props;
   const { rows, cols } = getTableGridSize(cells);
   const cellRefs = useRef<(HTMLInputElement | null)[][]>([]);
 
@@ -379,6 +387,12 @@ function TableComponent({
     (e: React.KeyboardEvent, row: number, col: number) => {
       // Tab and the arrows move between an IME's candidates, not cells.
       if (isComposing(e.nativeEvent)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onExitEdit();
+        return;
+      }
       if (e.shiftKey && e.key.startsWith("Arrow")) return;
       const isHorizontalBoundary =
         e.currentTarget instanceof HTMLInputElement &&
@@ -406,7 +420,7 @@ function TableComponent({
         cellRefs.current[next.row]?.[next.col]?.focus();
       }
     },
-    [rows, cols]
+    [rows, cols, onExitEdit]
   );
 
   const colWidth = w / cols;
@@ -447,6 +461,7 @@ function TableComponent({
                         onChange={(e) =>
                           onCellChange(r, c, normalizeTableCellText(e.target.value))
                         }
+                        onBlur={onCellBlur}
                         onKeyDown={(e) => handleKeyDown(e, r, c)}
                       />
                     ) : (
@@ -546,15 +561,79 @@ function TableShapeComponent({
   } = useShapeInteractionState<TableShape>(editor, shape);
   const isInteractive = !isReadonly && (isEditing || isSelected);
 
+  const [draftCells, setDraftCells] = useState<string[][] | null>(null);
+  const pendingCellsRef = useRef<string[][] | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const updateTablePropsRef = useRef(updateTableProps);
+  useEffect(() => {
+    updateTablePropsRef.current = updateTableProps;
+  }, [updateTableProps]);
+
+  const flushPendingCells = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const pending = pendingCellsRef.current;
+    pendingCellsRef.current = null;
+    if (pending) {
+      updateTablePropsRef.current({ cells: pending });
+    }
+    setDraftCells(null);
+  }, []);
+
+  // Flush pending keystrokes when exiting edit mode or unmounting.
+  useEffect(() => {
+    if (!isEditing && pendingCellsRef.current) {
+      flushPendingCells();
+    }
+  }, [flushPendingCells, isEditing]);
+
+  useEffect(() => () => flushPendingCells(), [flushPendingCells]);
+
+  // If the remote/store cells change structurally while idle, drop stale draft.
+  const activeCells = draftCells ?? shape.props.cells;
+
   const handleCellChange = (row: number, col: number, value: string) => {
-    const newCells = shape.props.cells.map((r, ri) =>
+    const base = pendingCellsRef.current ?? shape.props.cells;
+    const newCells = base.map((r, ri) =>
       r.map((c, ci) => (ri === row && ci === col ? value : c))
     );
-    updateTableProps({ cells: newCells });
+    pendingCellsRef.current = newCells;
+    setDraftCells(newCells);
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      const pending = pendingCellsRef.current;
+      pendingCellsRef.current = null;
+      if (pending) {
+        updateTablePropsRef.current({ cells: pending });
+      }
+      setDraftCells(null);
+    }, CELL_SYNC_DEBOUNCE_MS);
+  };
+
+  const handleExitEdit = useCallback(() => {
+    flushPendingCells();
+    editor.setEditingShape(null);
+  }, [editor, flushPendingCells]);
+
+  const consumeLatestCells = () => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const latest = pendingCellsRef.current ?? shape.props.cells;
+    pendingCellsRef.current = null;
+    setDraftCells(null);
+    return latest;
   };
 
   const handleAddRow = () => {
-    const { cells, w, h, headerRow } = shape.props;
+    const cells = consumeLatestCells();
+    const { w, h, headerRow } = shape.props;
     const { rows, cols } = getTableGridSize(cells);
     const nextRows = clampRows(rows + 1);
     if (nextRows === rows) return;
@@ -565,7 +644,8 @@ function TableShapeComponent({
   };
 
   const handleAddCol = () => {
-    const { cells, w, h, headerRow } = shape.props;
+    const cells = consumeLatestCells();
+    const { w, h, headerRow } = shape.props;
     const { rows, cols } = getTableGridSize(cells);
     const nextCols = clampCols(cols + 1);
     if (nextCols === cols) return;
@@ -576,7 +656,8 @@ function TableShapeComponent({
   };
 
   const handleRemoveRow = () => {
-    const { cells, w, h, headerRow } = shape.props;
+    const cells = consumeLatestCells();
+    const { w, h, headerRow } = shape.props;
     const { rows, cols } = getTableGridSize(cells);
     if (rows <= 1) return;
     const nextRows = rows - 1;
@@ -587,7 +668,8 @@ function TableShapeComponent({
   };
 
   const handleRemoveCol = () => {
-    const { cells, w, h, headerRow } = shape.props;
+    const cells = consumeLatestCells();
+    const { w, h, headerRow } = shape.props;
     const { rows, cols } = getTableGridSize(cells);
     if (cols <= 1) return;
     const nextCols = cols - 1;
@@ -598,10 +680,12 @@ function TableShapeComponent({
   };
 
   const handleToggleHeader = () => {
-    const { cells, w, h, headerRow } = shape.props;
+    const cells = consumeLatestCells();
+    const { w, h, headerRow } = shape.props;
     const { rows, cols } = getTableGridSize(cells);
     const nextHeaderRow = !headerRow;
     updateTableProps({
+      cells,
       headerRow: nextHeaderRow,
       ...clampTableSize(w, h, rows, cols, nextHeaderRow),
     });
@@ -627,9 +711,12 @@ function TableShapeComponent({
     >
       <TableComponent
         shape={shape}
+        cells={activeCells}
         isEditing={isEditing}
         showControls={isInteractive}
         onCellChange={handleCellChange}
+        onCellBlur={flushPendingCells}
+        onExitEdit={handleExitEdit}
         onAddRow={handleAddRow}
         onAddCol={handleAddCol}
         onRemoveRow={handleRemoveRow}

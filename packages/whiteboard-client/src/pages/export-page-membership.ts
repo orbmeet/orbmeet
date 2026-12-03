@@ -3,7 +3,8 @@ import { isPageFrameShape } from "@orbmeet/whiteboard-core/page-frame-model";
 
 export interface DrawableShapeEntry {
   id: TLShapeId;
-  bounds: Box;
+  /** Only computed for top-level (unparented) shapes; frame children match by parentId. */
+  bounds: Box | null;
   parentId: TLParentId;
 }
 
@@ -12,16 +13,19 @@ export interface ExportFrameContent {
 }
 
 export function getDrawableShapeEntries(editor: Editor): DrawableShapeEntry[] {
-  return editor
-    .getCurrentPageShapesSorted()
-    .filter((shape) => !isPageFrameShape(shape))
-    .map((shape) => {
-      const bounds = editor.getShapePageBounds(shape.id);
-      return bounds
-        ? { id: shape.id, bounds, parentId: shape.parentId }
-        : null;
-    })
-    .filter((entry): entry is DrawableShapeEntry => Boolean(entry));
+  const entries: DrawableShapeEntry[] = [];
+  for (const shape of editor.getCurrentPageShapesSorted()) {
+    if (isPageFrameShape(shape)) continue;
+    if (editor.getShape(shape.parentId)) {
+      entries.push({ id: shape.id, bounds: null, parentId: shape.parentId });
+      continue;
+    }
+    const bounds = editor.getShapePageBounds(shape.id);
+    if (bounds) {
+      entries.push({ id: shape.id, bounds, parentId: shape.parentId });
+    }
+  }
+  return entries;
 }
 
 function boundsIntersect(a: Box, b: Box): boolean {
@@ -37,11 +41,30 @@ export function getFrameExportContent(
   editor: Editor,
   frameId: TLShapeId,
   frameBounds: Box,
-  entries: DrawableShapeEntry[],
+  entries?: DrawableShapeEntry[],
 ): ExportFrameContent {
   const shapeIds: TLShapeId[] = [];
 
-  for (const entry of entries) {
+  if (!entries && typeof editor.getSortedChildIdsForParent === "function") {
+    for (const childId of editor.getSortedChildIdsForParent(frameId)) {
+      shapeIds.push(childId);
+    }
+    const pageId = editor.getCurrentPageId?.();
+    if (pageId) {
+      for (const topId of editor.getSortedChildIdsForParent(pageId)) {
+        const shape = editor.getShape(topId);
+        if (!shape || isPageFrameShape(shape)) continue;
+        const bounds = editor.getShapePageBounds(topId);
+        if (bounds && boundsIntersect(bounds, frameBounds)) {
+          shapeIds.push(topId);
+        }
+      }
+    }
+    return { shapeIds };
+  }
+
+  const list = entries ?? getDrawableShapeEntries(editor);
+  for (const entry of list) {
     if (entry.parentId === frameId) {
       shapeIds.push(entry.id);
       continue;
@@ -49,7 +72,7 @@ export function getFrameExportContent(
 
     // Descendants render with their top-level parent. Including them again by
     // page overlap duplicates grouped/frame content in multi-page exports.
-    if (editor.getShape(entry.parentId)) continue;
+    if (!entry.bounds || editor.getShape(entry.parentId)) continue;
 
     if (boundsIntersect(entry.bounds, frameBounds)) {
       shapeIds.push(entry.id);

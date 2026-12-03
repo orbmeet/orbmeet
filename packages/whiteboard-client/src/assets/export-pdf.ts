@@ -122,102 +122,95 @@ export async function buildWhiteboardPdfBlob(
   },
 ): Promise<Blob> {
   const { capabilities, onProgress, setPrefetchOverride } = options;
+  if (typeof document !== "undefined" && document.fonts) {
+    await document.fonts.ready.catch(() => undefined);
+  }
   const { PDFDocument } = await import("pdf-lib");
   const pdfDoc = await PDFDocument.create();
 
   const drawableShapeEntries = getDrawableShapeEntries(editor);
 
-  const allDrawableIds = drawableShapeEntries.map((e) => e.id);
-  const prefetched = await prefetchImageAssets(editor, allDrawableIds);
-  setPrefetchOverride?.(prefetched);
-
   let exportedPageCount = 0;
-  const EXPORT_BATCH_SIZE = 5;
 
   const lowRasterMemory = capabilities.reduceRasterMemory;
   const exportPixelRatio =
     pageIds.length > 20 ? 1 : lowRasterMemory && pageIds.length > 10 ? 1.5 : 2;
 
   try {
-    for (
-      let batchStart = 0;
-      batchStart < pageIds.length;
-      batchStart += EXPORT_BATCH_SIZE
-    ) {
-      const batchEnd = Math.min(
-        batchStart + EXPORT_BATCH_SIZE,
-        pageIds.length,
+    for (let index = 0; index < pageIds.length; index += 1) {
+      const frameId = pageIds[index];
+      const frameBounds = editor.getShapePageBounds(frameId);
+      const frameShape = editor.getShape(frameId);
+      if (!frameBounds || !frameShape) continue;
+
+      const frameAspectRatio = isPageFrameShape(frameShape)
+        ? frameShape.props.h / frameShape.props.w
+        : WHITEBOARD_CONFIG.PAGE_HEIGHT / WHITEBOARD_CONFIG.PAGE_WIDTH;
+      const pdfPageWidth = PDF_A4_WIDTH_PT;
+      const pdfPageHeight = pdfPageWidth * frameAspectRatio;
+
+      if (pdfPageWidth <= 0 || pdfPageHeight <= 0) {
+        continue;
+      }
+
+      const exportBox = new Box(
+        frameBounds.x,
+        frameBounds.y,
+        frameBounds.w,
+        frameBounds.h,
       );
-
-      for (let index = batchStart; index < batchEnd; index += 1) {
-        const frameId = pageIds[index];
-        const frameBounds = editor.getShapePageBounds(frameId);
-        const frameShape = editor.getShape(frameId);
-        if (!frameBounds || !frameShape) continue;
-
-        const frameAspectRatio = isPageFrameShape(frameShape)
-          ? frameShape.props.h / frameShape.props.w
-          : WHITEBOARD_CONFIG.PAGE_HEIGHT / WHITEBOARD_CONFIG.PAGE_WIDTH;
-        const pdfPageWidth = PDF_A4_WIDTH_PT;
-        const pdfPageHeight = pdfPageWidth * frameAspectRatio;
-
-        if (pdfPageWidth <= 0 || pdfPageHeight <= 0) {
-          continue;
-        }
-
-        const exportBox = new Box(
-          frameBounds.x,
-          frameBounds.y,
-          frameBounds.w,
-          frameBounds.h,
-        );
-        const pageContent = getFrameExportContent(
-          editor,
-          frameId,
-          exportBox,
-          drawableShapeEntries,
-        );
-        const exportShapeIds = isPageFrameShape(frameShape)
-          ? [frameId, ...pageContent.shapeIds]
-          : pageContent.shapeIds;
-        if (exportShapeIds.length === 0) {
-          pdfDoc.addPage([pdfPageWidth, pdfPageHeight]);
-          exportedPageCount += 1;
-          onProgress?.(exportedPageCount, pageIds.length);
-          continue;
-        }
-
-        const image = await editor.toImage(forceRenderSingleFrameLikeShape(exportShapeIds), {
-          format: "png",
-          bounds: exportBox,
-          padding: 0,
-          background: true,
-          pixelRatio: exportPixelRatio,
-        });
-        if (!image) {
-          throw new Error(`Whiteboard page ${index + 1} export failed`);
-        }
-
-        const pngBytes = await image.blob.arrayBuffer();
-        const pngImage = await pdfDoc.embedPng(pngBytes);
-
-        const page = pdfDoc.addPage([pdfPageWidth, pdfPageHeight]);
-        drawImageContained(page, pngImage, pdfPageWidth, pdfPageHeight);
+      const pageContent = getFrameExportContent(
+        editor,
+        frameId,
+        exportBox,
+        drawableShapeEntries,
+      );
+      const exportShapeIds = isPageFrameShape(frameShape)
+        ? [frameId, ...pageContent.shapeIds]
+        : pageContent.shapeIds;
+      if (exportShapeIds.length === 0) {
+        pdfDoc.addPage([pdfPageWidth, pdfPageHeight]);
         exportedPageCount += 1;
         onProgress?.(exportedPageCount, pageIds.length);
+        continue;
       }
+
+      // Prefetch only this page's images so multi-page boards never hold
+      // every image's base64 data URL in memory simultaneously.
+      const pagePrefetched = await prefetchImageAssets(editor, exportShapeIds);
+      setPrefetchOverride?.(pagePrefetched);
+
+      const image = await editor.toImage(forceRenderSingleFrameLikeShape(exportShapeIds), {
+        format: "png",
+        bounds: exportBox,
+        padding: 0,
+        background: true,
+        pixelRatio: exportPixelRatio,
+      });
+      setPrefetchOverride?.(null);
+      if (!image) {
+        throw new Error(`Whiteboard page ${index + 1} export failed`);
+      }
+
+      const pngBytes = await image.blob.arrayBuffer();
+      const pngImage = await pdfDoc.embedPng(pngBytes);
+
+      const page = pdfDoc.addPage([pdfPageWidth, pdfPageHeight]);
+      drawImageContained(page, pngImage, pdfPageWidth, pdfPageHeight);
+      exportedPageCount += 1;
+      onProgress?.(exportedPageCount, pageIds.length);
     }
 
     if (exportedPageCount === 0 && drawableShapeEntries.length > 0) {
-      const boundsForUnion = drawableShapeEntries.map((entry) => ({
-        x: entry.bounds.x,
-        y: entry.bounds.y,
-        w: entry.bounds.w,
-        h: entry.bounds.h,
-      }));
+      const shapeIds = drawableShapeEntries.map((entry) => entry.id);
+      const fallbackPrefetched = await prefetchImageAssets(editor, shapeIds);
+      setPrefetchOverride?.(fallbackPrefetched);
+      const boundsForUnion = drawableShapeEntries.flatMap((entry) => {
+        const b = entry.bounds ?? editor.getShapePageBounds(entry.id);
+        return b ? [{ x: b.x, y: b.y, w: b.w, h: b.h }] : [];
+      });
       const fallbackBounds = unionBounds(boundsForUnion);
       if (fallbackBounds) {
-        const shapeIds = drawableShapeEntries.map((entry) => entry.id);
         const fallbackBox = new Box(
           fallbackBounds.x,
           fallbackBounds.y,

@@ -128,23 +128,17 @@ function Probe({
   pages,
   currentPage,
   enabled = true,
-  whiteboardUrl,
-  documentId,
 }: {
   editor: Editor;
   pages: WhiteboardPage[];
   currentPage: number;
   enabled?: boolean;
-  whiteboardUrl?: string;
-  documentId?: string;
 }) {
   const thumbnails = useWhiteboardPageThumbnails({
     editor,
     pages,
     currentPage,
     enabled,
-    whiteboardUrl,
-    documentId,
   });
   // Every card reports itself visible: the intersection observer is stubbed
   // out below, so this stands in for a rail scrolled to show everything.
@@ -475,13 +469,13 @@ describe("useWhiteboardPageThumbnails", () => {
       () => new Promise((resolve) => { finish = resolve; }),
     );
     const { rerender } = render(
-      <Probe editor={editor} pages={pages} currentPage={1} whiteboardUrl="https://board.test/one" />,
+      <Probe editor={editor} pages={pages} currentPage={1} />,
     );
     await vi.advanceTimersByTimeAsync(200);
     expect(toImage).toHaveBeenCalledOnce();
 
     rerender(
-      <Probe editor={editor} pages={[]} currentPage={1} whiteboardUrl="https://board.test/one" />,
+      <Probe editor={editor} pages={[]} currentPage={1} />,
     );
     finish({ blob: new Blob(["late"]), width: 176, height: 235 });
     await settle(2);

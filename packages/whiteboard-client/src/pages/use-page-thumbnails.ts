@@ -23,18 +23,12 @@ export function useWhiteboardPageThumbnails({
   pages,
   currentPage,
   enabled,
-  whiteboardUrl,
-  documentId,
   resolveAssetUrl,
 }: {
   editor: Editor | null;
   pages: WhiteboardPage[];
   currentPage: number;
   enabled: boolean;
-  /** Identifies the board for the cross-session raster cache. */
-  whiteboardUrl?: string;
-  /** Stable document identity; the sync endpoint is shared by many boards. */
-  documentId?: string;
   resolveAssetUrl?: (src: string) => string;
 }): PageThumbnails {
   const [byPageId, setByPageId] = useState<ReadonlyMap<string, PageThumbnail>>(
@@ -46,18 +40,15 @@ export function useWhiteboardPageThumbnails({
   // re-rendering, so cleanup stops the scheduler rather than replacing it.
   const [scheduler] = useState(() => new PageThumbnailScheduler(setByPageId));
 
-  const boardKey = documentId || whiteboardUrl ? `${whiteboardUrl ?? ""}::${documentId ?? ""}` : null;
-
   useEffect(() => {
     scheduler.sync({
       editor,
       pages,
       currentPage,
       enabled,
-      boardKey,
       resolveAssetUrl,
     });
-  }, [boardKey, currentPage, editor, enabled, pages, resolveAssetUrl, scheduler]);
+  }, [currentPage, editor, enabled, pages, resolveAssetUrl, scheduler]);
 
   useEffect(() => () => scheduler.dispose(), [scheduler]);
 

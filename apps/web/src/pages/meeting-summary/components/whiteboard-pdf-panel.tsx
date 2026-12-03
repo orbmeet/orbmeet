@@ -1,7 +1,7 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Button, buttonStyles, openExternalUrl } from "@orbmeet/ui/react";
+import { Button, buttonStyles, openExternalUrl, useCommittedRef } from "@orbmeet/ui/react";
 import { AlertTriangle, ChevronLeft, ChevronRight, Copy, Download, FileDown, Loader2, RefreshCw, SquarePen } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
 import type { Editor, TLAssetId, TLAssetStore, TLShapeId } from "tldraw";
@@ -660,48 +660,24 @@ export function MeetingWhiteboardPanel({
     resetCopyFeedback();
   }, [meeting.meetingId, resetCopyFeedback]);
 
-  const { isBusy: pdfIsBusy, startGenerate: startPdfGenerate } = actions;
-  const autoGenerateMeetingIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (
-      captureState !== "captured" ||
-      !meeting.canManageMeeting ||
-      !hasCapturedWhiteboards ||
-      whiteboards.length === 0 ||
-      hasGeneratedPdf ||
-      pdfIsBusy ||
-      autoGenerateMeetingIdRef.current === meeting.meetingId
-    ) return;
-    autoGenerateMeetingIdRef.current = meeting.meetingId;
-    void startPdfGenerate();
-  }, [
-    pdfIsBusy,
-    startPdfGenerate,
-    hasCapturedWhiteboards,
-    whiteboards.length,
-    captureState,
-    hasGeneratedPdf,
-    meeting.canManageMeeting,
-    meeting.meetingId,
-  ]);
-
   const viewerEditorRef = useRef<Editor | null>(null);
   const [viewerPages, setViewerPages] = useState<{ documentId: string; pageIds: TLShapeId[]; index: number }>({
     documentId: "",
     pageIds: [],
     index: 0,
   });
+  const viewerPagesRef = useCommittedRef(viewerPages);
 
   const jumpToViewerPage = useCallback((nextIndex: number) => {
     const editor = viewerEditorRef.current;
-    if (!editor) return;
-    setViewerPages((current) => {
-      if (nextIndex < 0 || nextIndex >= current.pageIds.length) return current;
-      const bounds = editor.getShapePageBounds(current.pageIds[nextIndex]);
-      if (bounds) editor.zoomToBounds(bounds, { inset: 16, animation: { duration: 220 } });
-      return { ...current, index: nextIndex };
-    });
-  }, []);
+    const current = viewerPagesRef.current;
+    if (!editor || nextIndex < 0 || nextIndex >= current.pageIds.length) return;
+    const bounds = editor.getShapePageBounds(current.pageIds[nextIndex]);
+    if (bounds) editor.zoomToBounds(bounds, { inset: 16, animation: { duration: 220 } });
+    setViewerPages((prev) =>
+      nextIndex >= 0 && nextIndex < prev.pageIds.length ? { ...prev, index: nextIndex } : prev,
+    );
+  }, [viewerPagesRef]);
 
   const viewerAssets = useMemo<TLAssetStore>(() => ({
     async upload() {

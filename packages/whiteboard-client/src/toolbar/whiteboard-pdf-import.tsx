@@ -123,10 +123,8 @@ const styles = stylex.create({
  * PDF import: file input + placement dialog + progress.
  */
 type PendingPdfSource =
-  | { type: "upload"; file: File }
-  | { type: "library"; fileId: string; filename: string }
-  /** Being filed in the Space while the range is chosen; resolves to its id. */
-  | { type: "saving"; file: File; fileId: Promise<string> };
+  | { type: "upload"; file: File; saveToLibrary: boolean }
+  | { type: "library"; fileId: string; filename: string };
 
 class PdfSaveError extends Error {
   constructor(cause: unknown) {
@@ -272,19 +270,13 @@ export function WhiteboardPdfImport() {
       void countPdfPages(file).then((count) => {
         if (countedFileRef.current === file) setPdfPageCount(count);
       });
-      if (!pdfLibrary || libraryUnreadable) {
-        setPendingPdfSource({ type: "upload", file });
-        setShowPlacementDialog(true);
-        return;
-      }
-      // File it in the Space before inserting it. That is what makes the source
-      // document reusable next week rather than surviving only as rasters. The
-      // filing runs while the range is chosen rather than before the question
-      // is asked: the two waits used to come one after the other.
-      const fileId = pdfLibrary.save(file).then((saved) => saved.fileId);
-      // Read when the import starts; until then a failure has nobody to tell.
-      fileId.catch(() => {});
-      setPendingPdfSource({ type: "saving", file, fileId });
+      // Wait until the user confirms placement before uploading to the Space's
+      // file library so cancelling the dialog never mutates server storage.
+      setPendingPdfSource({
+        type: "upload",
+        file,
+        saveToLibrary: Boolean(pdfLibrary && !libraryUnreadable),
+      });
       setShowPlacementDialog(true);
     },
     [canEditWhiteboard, libraryUnreadable, pageManager, pdfLibrary]
@@ -365,10 +357,11 @@ export function WhiteboardPdfImport() {
           let importSource:
             | { file: File; sourceFileId?: never }
             | { sourceFileId: string; file?: never };
-          if (source.type === "saving") {
+          if (source.type === "upload" && source.saveToLibrary && pdfLibrary) {
             setImportProgress("Adding to this Space's files…");
             try {
-              importSource = { sourceFileId: await awaitWithAbort(source.fileId, signal) };
+              const saved = await awaitWithAbort(pdfLibrary.save(source.file), signal);
+              importSource = { sourceFileId: saved.fileId };
             } catch (error) {
               if (isAbortError(error) || signal.aborted) {
                 throw new DOMException("Aborted", "AbortError");
@@ -466,6 +459,7 @@ export function WhiteboardPdfImport() {
       pageRangeStart,
       pageRangeEnd,
       pdfPageCount,
+      pdfLibrary,
     ]
   );
 

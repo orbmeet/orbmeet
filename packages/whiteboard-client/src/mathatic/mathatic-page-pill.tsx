@@ -359,7 +359,10 @@ export function MathaticPagePill({
     const left = Math.min(Math.max(12, rect.left), maxLeft);
     // Open below the capsule when in top bar, or above if the capsule is near the bottom
     const spaceBelow = window.innerHeight - rect.bottom;
-    const top = spaceBelow >= 220 ? rect.bottom + 8 : Math.max(12, rect.top - 280);
+    const maxPopoverHeight = Math.min(448, window.innerHeight - 24);
+    const top = spaceBelow >= 220
+      ? rect.bottom + 8
+      : Math.max(12, rect.top - maxPopoverHeight - 8);
     setPopoverCoords({ left, top });
   }, []);
 

@@ -12,6 +12,7 @@ import {
   type MathaticProblemDetail,
   type MathaticProblemSummary,
 } from "@orbmeet/whiteboard-core/mathatic-contract";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { isPageFrameShape } from "@orbmeet/whiteboard-core/page-frame-model";
 import type { PageTarget } from "@orbmeet/whiteboard-core/sync-commands";
 import type { PageManager } from "../pages/page-manager";
@@ -569,6 +570,13 @@ export async function placeMathaticPaperOnWhiteboard(
   const clampedCurrent = pages.length > 0 ? Math.min(Math.max(1, currentPage), pages.length) : 1;
   const currentFrame = pages.length > 0 ? pages[clampedCurrent - 1] : null;
   const reuseCurrentPage = currentFrame ? isPageFrameEmpty(editor, currentFrame.id) : true;
+  const newPagesNeeded = Math.max(0, problems.length - (reuseCurrentPage ? 1 : 0));
+  if (pages.length + newPagesNeeded > WHITEBOARD_CONFIG.MAX_PAGES) {
+    const remaining = Math.max(0, WHITEBOARD_CONFIG.MAX_PAGES - pages.length);
+    throw new Error(
+      `This paper needs ${newPagesNeeded} new page${newPagesNeeded === 1 ? "" : "s"}, but this board only has room for ${remaining} more (max ${WHITEBOARD_CONFIG.MAX_PAGES}).`,
+    );
+  }
 
   let cursorPage = clampedCurrent;
   let firstPageNumber = clampedCurrent;
