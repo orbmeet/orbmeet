@@ -1,8 +1,6 @@
 import "@tanstack/react-start/server-only";
 import {
   parseSyncCommandResult,
-  SYNC_PROTOCOL,
-  SYNC_PROTOCOL_HEADER,
   syncCommandFailure,
   syncCommandPath,
   type SyncCommandFailure,
@@ -36,8 +34,6 @@ const COMMAND_TIMEOUT_MS: Record<SyncCommandName, number> = {
   refreshAuthority: SHORT_TIMEOUT_MS,
   editRequest: SHORT_TIMEOUT_MS,
   editResolve: SHORT_TIMEOUT_MS,
-  pageEditValidate: SHORT_TIMEOUT_MS,
-  pagePresentValidate: SHORT_TIMEOUT_MS,
   navigationControllerSet: SHORT_TIMEOUT_MS,
   navigationControllerRelease: SHORT_TIMEOUT_MS,
 };
@@ -65,7 +61,6 @@ export async function postSyncCommand<C extends SyncCommandName>(
   try {
     response = await postSignedJson(`${node.whiteboardUrl}${syncCommandPath(name)}`, body, node.commandKeyring, {
       timeoutMs,
-      headers: { [SYNC_PROTOCOL_HEADER]: String(SYNC_PROTOCOL.speaks) },
     });
   } catch (error) {
     if (isTimeout(error)) {

@@ -483,44 +483,6 @@ export class Room {
     return (this.sync.getRecord(ROOM_NAVIGATION_ID) as RoomNavigationRecord | undefined) ?? null;
   }
 
-  /**
-   * Whether a client may record `pageId` as presented: it drives the room's
-   * navigation, from a live connection, and the page is on the board.
-   */
-  validatePresentedPageFromClient(
-    userId: string,
-    connectionId: string,
-    pageId: string,
-  ): SyncCommandResult<"pagePresentValidate"> {
-    const caller = this.connections.live().some(
-      ({ meta }) => meta.userId === userId && meta.connectionId === connectionId,
-    );
-    if (!caller || !this.navigation.isActiveNavigator(userId)) {
-      return syncCommandFailure("forbidden", "Only the presenter can record presented pages");
-    }
-    if (!this.messageGuard.hasPageFrame(pageId)) {
-      return syncCommandFailure("not_found", "Whiteboard page not found");
-    }
-    return { ok: true, status: "page_present_validated" };
-  }
-
-  validateEditedPageFromClient(
-    userId: string,
-    connectionId: string,
-    pageId: string,
-  ): SyncCommandResult<"pageEditValidate"> {
-    const caller = this.connections.live().find(
-      ({ meta }) => meta.userId === userId && meta.connectionId === connectionId,
-    );
-    if (!caller || !canEditWhiteboardForMeta(caller.meta)) {
-      return syncCommandFailure("forbidden", "Only a connected Whiteboard editor can record page edits");
-    }
-    if (!this.messageGuard.hasPageFrame(pageId)) {
-      return syncCommandFailure("not_found", "Whiteboard page not found");
-    }
-    return { ok: true, status: "page_edit_validated" };
-  }
-
   // Server-side PDF import application. Page frames are privileged mutations, and
   // the imported page image must never be separated from its frame; create both
   // in one authoritative storage transaction.

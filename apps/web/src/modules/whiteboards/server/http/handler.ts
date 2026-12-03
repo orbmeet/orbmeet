@@ -6,14 +6,7 @@ import {
 } from "@orbmeet/whiteboard-core/code-run-contract";
 import { WHITEBOARD_ASSET_API_PREFIX } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { AppError } from "@/lib/app-errors";
-import {
-  acceptsSyncProtocol,
-  ROOM_AUTHORITY_PATH,
-  SYNC_PROTOCOL,
-  SYNC_PROTOCOL_HEADER,
-  syncCommandFailure,
-  syncProtocolOf,
-} from "@orbmeet/whiteboard-core/sync-commands";
+import { ROOM_AUTHORITY_PATH } from "@orbmeet/whiteboard-core/sync-commands";
 import { MEETING_PREVIEW_PATH } from "@/modules/whiteboards/contract/meeting-preview";
 import { logError } from "@/lib/logger";
 import { validateCsrfOrigin } from "@/platform/http/origin-validation";
@@ -136,18 +129,6 @@ async function dispatchWhiteboardRoute(
     (candidate.prefix ? pathname.startsWith(candidate.path) : pathname === candidate.path)
     && (candidate.method === null || candidate.method === request.method));
   if (!route) return null;
-  // A sync server's call speaks the protocol its build does; one this Worker
-  // cannot read is refused as such, not misread (see SYNC_PROTOCOL).
-  if (route.auth === "signed") {
-    const spoken = syncProtocolOf(request.headers.get(SYNC_PROTOCOL_HEADER));
-    if (!acceptsSyncProtocol(SYNC_PROTOCOL, spoken)) {
-      logError("[whiteboard-api] A sync server called speaking another protocol", { protocol: spoken ?? "unreadable" });
-      return Response.json(
-        syncCommandFailure("incompatible", `This app accepts sync protocol ${SYNC_PROTOCOL.accepts.oldest}–${SYNC_PROTOCOL.accepts.newest}`),
-        { status: 426 },
-      );
-    }
-  }
   if (
     route.auth === "browser"
     && request.method !== "GET"

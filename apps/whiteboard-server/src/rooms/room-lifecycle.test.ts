@@ -243,26 +243,6 @@ describe("room idle reaping", () => {
     await vi.waitFor(() => expect(onEmpty).toHaveBeenCalledTimes(1));
   });
 
-  it("validates edited-page markers against the connected editor and live page frame", async () => {
-    const whiteboardRoomId = "meet-page-edit-validation" as WhiteboardRoomId;
-    const room = createTestRoom(whiteboardRoomId, makeDataDir(), vi.fn());
-    await room.document.open("cmd-open-1", BOARD);
-    room.handleConnect(makeSocket(), makeWsData(whiteboardRoomId));
-    const pageFrame = liveSnapshot(room).documents.find(
-      (document) =>
-        document.state.typeName === "shape" &&
-        (document.state as { type?: unknown }).type === "whiteboard-page",
-    );
-    if (!pageFrame) throw new Error("expected a page frame");
-
-    expect(commandStatus(room.validateEditedPageFromClient("user-1", "conn-1", pageFrame.state.id)))
-      .toBe(200);
-    expect(commandStatus(room.validateEditedPageFromClient("user-1", "conn-1", "shape:not-a-page")))
-      .toBe(404);
-    expect(commandStatus(room.validateEditedPageFromClient("user-2", "conn-2", pageFrame.state.id)))
-      .toBe(403);
-    room.close();
-  });
 });
 
 describe("document commands", () => {

@@ -14,7 +14,7 @@
  * job's outcome for a while, and answers with it.
  */
 import type { Database } from "@orbmeet/db";
-import type { SyncCommandFailure } from "@orbmeet/whiteboard-core/sync-commands";
+import type { SnapshotMeta, SyncCommandFailure } from "@orbmeet/whiteboard-core/sync-commands";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { whiteboardRevisionKey } from "@orbmeet/whiteboard-core/document-keys";
 import { AppError, Errors } from "@/lib/app-errors";
@@ -141,12 +141,15 @@ export async function runWhiteboardRestore(
   const answer = await restoreOnSyncServer(() => step.do("restore on the sync server", RESTORE_STEP, () =>
     runSerially(env, { kind: "restoreWhiteboardContent", board, job })));
 
-  // Whatever the answer, History is decided by what is stored: the restore
-  // point exists exactly when some run of this restore replaced different
-  // content. A run that found the board already showing the target stores
-  // none, and a refused run may still have stored one before failing — a real
-  // earlier state of the board, kept in History rather than thrown away.
-  const recorded = await recordHistory(step, db, env, board, job);
+  // Use the restorePoint metadata returned by `restore` directly so the normal
+  // path avoids a second 25 MiB R2 download/parse via `readSnapshot`. Fall back
+  // to `readSnapshot` only when `restore` failed (an earlier attempt may still
+  // have written a restore point before failing).
+  const recorded = answer.ok
+    ? answer.restorePointJson
+      ? await recordKnownHistory(step, db, env, board, job, JSON.parse(answer.restorePointJson) as SnapshotMeta)
+      : null
+    : await recordHistory(step, db, env, board, job);
   if (answer.ok) return { kind: "restored", restorePointRevisionId: recorded };
   if (recorded) {
     logWarn("[whiteboard-restore] Kept the restore point of a restore that did not finish", {
@@ -165,7 +168,10 @@ export async function runWhiteboardRestore(
 export async function restoreWhiteboardContent(
   env: Env,
   { board, job }: { board: Board; job: RestoreJob },
-): Promise<{ ok: true } | { ok: false; failure: Omit<SyncCommandFailure, "ok"> }> {
+): Promise<
+  | { ok: true; restorePointJson?: string }
+  | { ok: false; failure: Omit<SyncCommandFailure, "ok"> }
+> {
   const result = await sendSyncCommand(env, "restore", {
     whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
     whiteboardId: board.id,
@@ -174,10 +180,39 @@ export async function restoreWhiteboardContent(
     sourceKey: job.sourceR2Key,
     restorePointKey: whiteboardRevisionKey(board.id, job.restorePointRevisionId),
   });
-  if (result.ok) return { ok: true };
+  if (result.ok) {
+    return result.restorePoint
+      ? { ok: true, restorePointJson: JSON.stringify(result.restorePoint) }
+      : { ok: true };
+  }
   if (result.reason === "unavailable") throw new Error(`Sync server unavailable: ${result.message}`);
   const { ok: _ok, ...failure } = result;
   return { ok: false, failure };
+}
+
+async function recordKnownHistory(
+  step: JobStep,
+  db: Database,
+  env: Env,
+  board: Board,
+  job: RestoreJob,
+  stored: SnapshotMeta,
+): Promise<string | null> {
+  try {
+    return await step.do("record the restore point in history", HISTORY_STEP, async () => {
+      await recordRestorePointInHistory(db, env, {
+        board,
+        revisionId: job.restorePointRevisionId,
+        stored,
+        userId: job.userId,
+        now: new Date(job.requestedAt),
+      });
+      return job.restorePointRevisionId;
+    });
+  } catch (error) {
+    logError("[whiteboard-restore] Giving up on a restore's History entry", { restoreId: job.restoreId }, error);
+    return null;
+  }
 }
 
 /**

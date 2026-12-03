@@ -57,11 +57,9 @@ describe("live commands", () => {
     const { manager, restart } = setup();
     await dispatchSyncCommand("open", target("meet-a", "wb_a", "cmd-open-a"), manager);
     const restarted = await restart();
-    await expect(dispatchSyncCommand("pagePresentValidate", {
+    await expect(dispatchSyncCommand("pageAdd", {
       whiteboardRoomId: "meet-a",
       userId: "user_a",
-      connectionId: "connection_a",
-      pageId: "shape:page",
     }, restarted)).resolves.toMatchObject({ ok: false, reason: "unavailable" });
   });
 });

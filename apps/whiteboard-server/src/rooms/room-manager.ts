@@ -559,7 +559,25 @@ export class RoomManager {
   ): Room | null {
     const created = !roomDatabaseExists(this.dataDir, whiteboardRoomId);
     if (whiteboardId === undefined && created) return null;
-    if (this.rooms.size >= RoomManager.MAX_ROOMS) throw new RoomCapacityError();
+    if (this.rooms.size >= RoomManager.MAX_ROOMS) {
+      // Evict the oldest idle resident room (0 live sockets, 0 active operations)
+      // before refusing capacity so command-opened rooms waiting out the 15m idle
+      // timer cannot starve active meetings.
+      let evicted = false;
+      for (const [id, candidate] of this.rooms) {
+        if (candidate.connections.isIdle()) {
+          this.rooms.delete(id);
+          if (!this.purges.has(id) && roomDatabaseExists(this.dataDir, id)) {
+            this.pendingSaveRooms.add(id);
+          }
+          candidate.close();
+          if (this.servesLiveTraffic()) void this.saveRooms([id], { fresh: true });
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) throw new RoomCapacityError();
+    }
     let room: Room;
     try {
       room = new Room(whiteboardRoomId, this.dataDir, () => {

@@ -15,7 +15,6 @@ const ACCESS_FAILED_AFTER_MS = 8_000;
 /** How long an open RPC (`writeSurface(true)`) may stall before failing cleanly. */
 export const OPEN_TIMEOUT_MS = 10_000;
 const MINT_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
-const TEMPORARILY_DISABLED_REASON = "Whiteboard service is unavailable or being updated.";
 
 export type WhiteboardViewState = "idle" | "loading" | "reconnecting" | "ready" | "fatal";
 export type WhiteboardCanvasStatus = "loading" | "ready" | "fatal";
@@ -357,8 +356,7 @@ export class WhiteboardSession {
   }
 
   private get canAttemptOpen(): boolean {
-    return this.available
-      || (!this.joinAvailable && this.joinDisabledReason === TEMPORARILY_DISABLED_REASON);
+    return this.available;
   }
 
   private get accessReady(): boolean {

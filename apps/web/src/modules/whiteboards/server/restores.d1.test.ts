@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { users, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
-import { syncCommandFailure } from "@orbmeet/whiteboard-core/sync-commands";
 import { createTestDb } from "@/test/db";
 import { seedPersonalSpace } from "@/test/fixtures";
 import {
@@ -117,22 +116,24 @@ describe("whiteboard restores", () => {
   it("keeps the restore point from the cleanup queue while History may still record it", async () => {
     const { db, env, objects, rooms, emulated } = await seedBoard();
     let swept = false;
+    const readSnapshot = vi.fn(emulated.readSnapshot);
     installFakeSyncServer({
       ...emulated,
-      // History's first read of the restore point finds the sync server
-      // down, and the cleanup queue runs an hour later, long past its grace,
-      // before the retry records the entry.
-      readSnapshot: async (request) => {
-        if (swept) return emulated.readSnapshot(request);
+      restore: async (request) => {
+        const result = await emulated.restore(request);
+        // Simulate the cleanup queue running an hour later between `restore`
+        // and the History-recording step.
         swept = true;
         await cleanupQueuedR2Objects(db, env.R2_BUCKET, new Date(Date.now() + 60 * 60_000));
-        return syncCommandFailure("unavailable", "Sync server is restarting");
+        return result;
       },
+      readSnapshot,
     });
 
     const outcome = await restore(db, env);
 
     expect(swept).toBe(true);
+    expect(readSnapshot).not.toHaveBeenCalled();
     expect(rooms.get(BOARD)).toBe(OLD);
     const restorePointKey = `whiteboards/${BOARD}/revisions/${outcome.restorePointRevisionId}.json`;
     expect(objects.get(restorePointKey)).toBe(LIVE);

@@ -124,18 +124,8 @@ function run(command: Command, roomManager: RoomManager): AnyResult | Promise<An
       return withResidentRoom(roomManager, request.whiteboardRoomId, (room) =>
         room.editResolve(request.targetPrincipalKey, request.approverId, request.outcome));
     }
-    case "pageEditValidate": {
-      const { request } = command;
-      return withResidentRoom(roomManager, request.whiteboardRoomId, (room) =>
-        room.validateEditedPageFromClient(request.userId, request.connectionId, request.pageId));
-    }
-    case "pagePresentValidate": {
-      const { request } = command;
-      return withResidentRoom(roomManager, request.whiteboardRoomId, (room) =>
-        room.validatePresentedPageFromClient(request.userId, request.connectionId, request.pageId));
-    }
-    // Both need a live caller in the room, so a room that is not loaded can
-    // only refuse them; loading it from storage first would be wasted work.
+    // Needs a live caller in the room, so a room that is not loaded can
+    // only refuse it; loading it from storage first would be wasted work.
     case "pageAdd": {
       const { request } = command;
       return withResidentRoom(roomManager, request.whiteboardRoomId, (room) =>

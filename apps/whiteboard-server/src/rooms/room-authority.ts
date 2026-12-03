@@ -16,7 +16,7 @@ import { logError, logWarn } from "../lib/log.ts";
  * authority. Past it the room closes them transiently, and admission refuses
  * until the Worker is back.
  */
-const AUTHORITY_STALE_ALLOW_MS = 120_000;
+const AUTHORITY_STALE_ALLOW_MS = 30_000;
 
 /** Manages the board by its role. A suspended session manages nothing until its verdict lands. */
 export function isBaseManager(meta: Pick<SessionMeta, "capabilities" | "writesSuspended">): boolean {
@@ -66,6 +66,7 @@ export class RoomAuthority {
   private appliedSequence = 0;
   private unavailableSince: number | null = null;
   private checkRunning = false;
+  private rerunRequested = false;
   /**
    * Principals whose edit request was just approved in D1 while their socket is
    * still awaiting the authority refresh + reconnect with writable claims.
@@ -148,13 +149,26 @@ export class RoomAuthority {
   /** Room-manager tick: re-verify every socket's authority. Skips itself while a check runs. */
   tick(): void {
     if (this.host.isClosed() || this.checkRunning || this.host.liveConnections().length === 0) return;
+    this.runRevalidate("Authority check failed:");
+  }
+
+  private runRevalidate(errorLabel: string): void {
+    if (this.checkRunning) {
+      this.rerunRequested = true;
+      return;
+    }
     this.checkRunning = true;
+    this.rerunRequested = false;
     void this.revalidate()
       .catch((error) => {
-        logError(`[Room ${this.host.whiteboardRoomId}] Authority check failed:`, error);
+        logError(`[Room ${this.host.whiteboardRoomId}] ${errorLabel}`, error);
       })
       .finally(() => {
         this.checkRunning = false;
+        if (this.rerunRequested && !this.host.isClosed() && this.host.liveConnections().length > 0) {
+          this.rerunRequested = false;
+          this.runRevalidate("Authority refresh failed:");
+        }
       });
   }
 
@@ -243,9 +257,7 @@ export class RoomAuthority {
       }
       if (suspended) this.host.stateChanged();
     }
-    void this.revalidate().catch((error) => {
-      logError(`[Room ${this.host.whiteboardRoomId}] Authority refresh failed:`, error);
-    });
+    this.runRevalidate("Authority refresh failed:");
     return { ok: true, status: "scheduled" };
   }
 

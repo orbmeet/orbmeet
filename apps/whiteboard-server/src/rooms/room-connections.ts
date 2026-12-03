@@ -168,7 +168,7 @@ export class RoomConnections {
   }
 
   /** Nothing holds the room open: no socket and no management operation in flight. */
-  private isIdle(): boolean {
+  isIdle(): boolean {
     return !hasAnyLiveConnection(this.sockets) && this.activeOperations === 0;
   }
 

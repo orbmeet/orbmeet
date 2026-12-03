@@ -25,14 +25,14 @@ import { isWhiteboardRoomId, type WhiteboardRoomId } from "./whiteboard-room-id.
 export const SYNC_COMMAND_PATH_PREFIX = "/commands/";
 
 /** Where one stored snapshot landed, and what it references. */
-export interface SnapshotMeta {
+export type SnapshotMeta = {
   key: string;
   hash: string;
   documentClock: number;
   size: number;
   /** Asset objects the snapshot's asset records point at (see `snapshot-assets`). */
   assetKeys: string[];
-}
+};
 
 interface RoomTarget {
   whiteboardRoomId: WhiteboardRoomId;
@@ -173,15 +173,6 @@ export interface SyncCommands {
     };
     result: { status: "approved" | "denied" };
   };
-  pageEditValidate: {
-    request: RoomTarget & { userId: string; connectionId: string; pageId: string };
-    result: { status: "page_edit_validated" };
-  };
-  /** The caller drives the room's navigation and `pageId` is one of its pages: it may be recorded as presented. */
-  pagePresentValidate: {
-    request: RoomTarget & { userId: string; connectionId: string; pageId: string };
-    result: { status: "page_present_validated" };
-  };
   /**
    * Add a page. When the caller drives the room's navigation, the room moves
    * there with them, in the same write.
@@ -202,66 +193,6 @@ export interface SyncCommands {
 
 export type SyncCommandName = keyof SyncCommands;
 export type SyncCommandRequest<C extends SyncCommandName> = SyncCommands[C]["request"];
-
-// --- Protocol version --------------------------------------------------------
-
-/**
- * The version of this channel's contract, which both directions share: the
- * Worker's commands to a node and a node's calls back to the Worker (room
- * authority, PDF import grants). The two deploy separately, so each states the
- * version it speaks on every request (`SYNC_PROTOCOL_HEADER`) and on `/health`
- * the versions it accepts, and refuses a request outside them
- * (`incompatible`) rather than misreading it.
- *
- * A change one side cannot read takes three releases: both sides first accept
- * the new version (`accepts.newest`), then both speak it (`speaks`), then stop
- * accepting the old one (`accepts.oldest`). At every step each side speaks
- * what the other accepts, whichever deploys first.
- */
-export const SYNC_PROTOCOL = { speaks: 1, accepts: { oldest: 1, newest: 1 } } as const satisfies SyncProtocol;
-export const SYNC_PROTOCOL_HEADER = "X-Orbmeet-Sync-Protocol";
-
-export interface SyncProtocol {
-  speaks: number;
-  accepts: { oldest: number; newest: number };
-}
-
-/** The version a request speaks: one without the header predates it, and speaks 1. Null when unreadable. */
-export function syncProtocolOf(header: string | null): number | null {
-  if (header === null) return 1;
-  return /^[1-9][0-9]{0,5}$/.test(header) ? Number(header) : null;
-}
-
-/** Whether a side with `protocol` reads a request speaking `version`. */
-export function acceptsSyncProtocol(protocol: SyncProtocol, version: number | null): boolean {
-  return version !== null && version >= protocol.accepts.oldest && version <= protocol.accepts.newest;
-}
-
-/** Whether two sides read each other: each speaks a version the other accepts. */
-export function speaksWith(ours: SyncProtocol, theirs: SyncProtocol): boolean {
-  return acceptsSyncProtocol(theirs, ours.speaks) && acceptsSyncProtocol(ours, theirs.speaks);
-}
-
-/** What a sync server's `/health` answers. */
-export interface SyncHealth {
-  ok: true;
-  protocol: SyncProtocol;
-}
-
-/** A `/health` answer, if it is one. One without a protocol predates it: it speaks and accepts only 1. */
-export function parseSyncHealth(value: unknown): SyncHealth | null {
-  if (typeof value !== "object" || value === null || (value as { ok?: unknown }).ok !== true) return null;
-  const protocol = (value as { protocol?: unknown }).protocol;
-  if (protocol === undefined) return { ok: true, protocol: { speaks: 1, accepts: { oldest: 1, newest: 1 } } };
-  const parsed = v.safeParse(protocolSchema, protocol);
-  return parsed.success ? { ok: true, protocol: parsed.output } : null;
-}
-
-const version = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
-const protocolSchema = v.pipe(
-  v.object({ speaks: version, accepts: v.object({ oldest: version, newest: version }) }),
-  v.check(({ speaks, accepts }) => accepts.oldest <= speaks && speaks <= accepts.newest),
-);
 
 // --- Request schemas ---------------------------------------------------------
 
@@ -285,9 +216,6 @@ const principalKey = v.pipe(
   v.string(),
   v.check((value) => parseWhiteboardGrantPrincipalKey(value) !== null, "Invalid principal key"),
 );
-const connectionId = v.pipe(v.string(), v.minLength(1), v.maxLength(256));
-/** Pages are page-frame shapes, so a page is named by its shape id. */
-const pageId = v.pipe(v.string(), v.startsWith("shape:"), v.maxLength(128));
 /** Control characters dropped and the rest cut to fit: a name is shown, never refused. */
 const userName = v.pipe(
   v.unknown(),
@@ -332,8 +260,6 @@ export const SYNC_COMMAND_REQUESTS = {
     approverId: userId,
     outcome: v.picklist(["approved", "denied"]),
   }),
-  pageEditValidate: v.object({ ...roomTarget, userId, connectionId, pageId }),
-  pagePresentValidate: v.object({ ...roomTarget, userId, connectionId, pageId }),
   pageAdd: v.object({ ...roomTarget, userId, afterPageNumber: v.optional(finiteNumber) }),
   navigationControllerSet: v.object({ ...roomTarget, targetUserId: userId, approverId: userId }),
   navigationControllerRelease: v.object({ ...roomTarget, requesterId: userId }),
@@ -426,8 +352,6 @@ const COMMAND_NAMES: Record<SyncCommandName, true> = {
   refreshAuthority: true,
   editRequest: true,
   editResolve: true,
-  pageEditValidate: true,
-  pagePresentValidate: true,
   pageAdd: true,
   navigationControllerSet: true,
   navigationControllerRelease: true,

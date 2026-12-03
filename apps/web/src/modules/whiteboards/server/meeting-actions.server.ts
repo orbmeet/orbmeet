@@ -384,19 +384,11 @@ export async function recordWhiteboardPagePresentedImpl({
   data: RecordWhiteboardPagePresentedInput;
   context: RequestFnContext;
 }) {
-  const { db, env, whiteboardDocument, whiteboardRoomId, callerIdentity } =
+  const { db, whiteboardDocument, callerIdentity } =
     await resolveWhiteboardDocumentCaller("whiteboard:page-presented", data, context);
-  // Only someone who can edit the board can drive its navigation; the room
-  // decides whether this caller is the one driving.
   if (!callerIdentity.capabilities.canControlSurface && !callerIdentity.capabilities.canEditWhiteboard) {
     throw Errors.FORBIDDEN();
   }
-  await runSyncCommand(env, "pagePresentValidate", {
-    whiteboardRoomId,
-    userId: callerIdentity.identity,
-    connectionId: callerIdentity.connectionId,
-    pageId: data.pageId,
-  });
   await recordMeetingWhiteboardPage(db, whiteboardDocument.meetingWhiteboardId, data.pageId, "presented");
   return { recorded: true };
 }
@@ -409,7 +401,7 @@ export async function recordWhiteboardPageEditImpl({
   data: RecordWhiteboardPageEditInput;
   context: RequestFnContext;
 }) {
-  const { db, env, whiteboardDocument, whiteboardRoomId, callerIdentity } =
+  const { db, whiteboardDocument, callerIdentity } =
     await resolveWhiteboardDocumentCaller("whiteboard:page-edit", data, context);
   // "This page was edited" is only true of someone who can edit the whiteboard.
   // View-only participants reach this server fn like any other active
@@ -417,12 +409,6 @@ export async function recordWhiteboardPageEditImpl({
   if (!callerIdentity.canEditWhiteboard) {
     throw Errors.FORBIDDEN();
   }
-  await runSyncCommand(env, "pageEditValidate", {
-    whiteboardRoomId,
-    userId: callerIdentity.identity,
-    connectionId: callerIdentity.connectionId,
-    pageId: data.pageId,
-  });
   await recordMeetingWhiteboardPage(
     db,
     whiteboardDocument.meetingWhiteboardId,

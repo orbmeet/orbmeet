@@ -3,12 +3,8 @@ import {
   parseSyncCommandPath,
   parseSyncCommandRequest,
   parseSyncCommandResult,
-  parseSyncHealth,
   readPageTarget,
-  speaksWith,
-  SYNC_PROTOCOL,
   syncCommandPath,
-  syncProtocolOf,
   type SyncCommandName,
   type SyncCommandRequest,
 } from "./sync-commands.ts";
@@ -65,8 +61,6 @@ describe("parseSyncCommandRequest", () => {
     readSnapshot: { key: "a.json" },
     editRequest: { ...room, principalKey: "user:user_1", userId: "user_1", userName: "Ada" },
     editResolve: { ...room, targetPrincipalKey: "user:user_1", approverId: "user_2", outcome: "approved" },
-    pageEditValidate: { ...room, userId: "user_1", connectionId: "c1", pageId: "shape:page_1" },
-    pagePresentValidate: { ...room, userId: "user_1", connectionId: "c1", pageId: "shape:page_1" },
     pageAdd: { ...room, userId: "user_1", afterPageNumber: 2 },
     navigationControllerSet: { ...room, targetUserId: "user_1", approverId: "user_2" },
     navigationControllerRelease: { ...room, requesterId: "user_1" },
@@ -87,45 +81,11 @@ describe("parseSyncCommandRequest", () => {
       .toMatchObject({ ok: false, reason: "invalid" });
   });
 
-  it("refuses a presented page that is not a page frame's id", () => {
-    expect(parseSyncCommandRequest("pagePresentValidate", { ...room, userId: "user_1", connectionId: "c1", pageId: "page:page" }))
-      .toMatchObject({ ok: false, reason: "invalid" });
-  });
-
   it("cuts a requester's name to fit and drops control characters", () => {
     const parsed = parseSyncCommandRequest("editRequest", {
       ...room, principalKey: "user:user_1", userId: "user_1", userName: `A\u0007${"é".repeat(200)}`,
     });
     expect(parsed).toMatchObject({ userName: `A${"é".repeat(127)}` });
-  });
-});
-
-describe("sync protocol", () => {
-  it("reads a request without the header as the version before it existed", () => {
-    expect(syncProtocolOf(null)).toBe(1);
-    expect(syncProtocolOf("2")).toBe(2);
-    expect(syncProtocolOf("two")).toBeNull();
-  });
-
-  it("speaks with a side only when each speaks what the other accepts", () => {
-    const v1 = { speaks: 1, accepts: { oldest: 1, newest: 1 } };
-    const accepting2 = { speaks: 1, accepts: { oldest: 1, newest: 2 } };
-    const speaking2 = { speaks: 2, accepts: { oldest: 1, newest: 2 } };
-    const only2 = { speaks: 2, accepts: { oldest: 2, newest: 2 } };
-    // Each step of a change, against the step before and after it.
-    expect(speaksWith(v1, accepting2)).toBe(true);
-    expect(speaksWith(accepting2, speaking2)).toBe(true);
-    expect(speaksWith(speaking2, only2)).toBe(true);
-    // Skipping a step does not work.
-    expect(speaksWith(v1, speaking2)).toBe(false);
-    expect(speaksWith(accepting2, only2)).toBe(false);
-  });
-
-  it("reads a health answer from before protocols as speaking only the first", () => {
-    expect(parseSyncHealth({ ok: true })).toEqual({ ok: true, protocol: { speaks: 1, accepts: { oldest: 1, newest: 1 } } });
-    expect(parseSyncHealth({ ok: true, protocol: SYNC_PROTOCOL })).toEqual({ ok: true, protocol: SYNC_PROTOCOL });
-    expect(parseSyncHealth({ ok: true, protocol: { speaks: 3, accepts: { oldest: 1, newest: 2 } } })).toBeNull();
-    expect(parseSyncHealth({ ok: false })).toBeNull();
   });
 });
 

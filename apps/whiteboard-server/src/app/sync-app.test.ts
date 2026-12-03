@@ -10,7 +10,7 @@ import { TLSyncErrorCloseEventCode, TLSyncErrorCloseEventReason } from "@tldraw/
 import { whiteboardTLSchema } from "@orbmeet/whiteboard-core/room-schema";
 import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { SIGNATURE_HEADER, signRequest } from "@orbmeet/primitives";
-import { parseSyncCommandResult, SYNC_PROTOCOL, SYNC_PROTOCOL_HEADER } from "@orbmeet/whiteboard-core/sync-commands";
+import { parseSyncCommandResult } from "@orbmeet/whiteboard-core/sync-commands";
 import { whiteboardRevisionKey } from "@orbmeet/whiteboard-core/document-keys";
 import { WhiteboardSyncApp } from "./sync-app.ts";
 import type { WhiteboardServerConfig } from "../http/config.ts";
@@ -136,7 +136,7 @@ describe("WhiteboardSyncApp request handler", () => {
       new Request("https://sync.example/health"),
     );
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, protocol: SYNC_PROTOCOL });
+    expect(await response.json()).toEqual({ ok: true });
   });
 
   it("preflights CORS and applies security headers", async () => {
@@ -240,21 +240,6 @@ describe("WhiteboardSyncApp request handler", () => {
 
     const unknown = await fetchRequired(app, await signedCommand("/commands/nope", {}));
     expect(unknown.status).toBe(404);
-  });
-
-  it("refuses a command speaking a protocol version it does not accept", async () => {
-    const app = makeApp();
-    const open = { whiteboardRoomId: "meet-a", whiteboardId: "wb_a", commandId: "cmd-open-protocol" };
-
-    const future = await fetchRequired(app, await signedCommand("/commands/open", open, TEST_COMMAND_KEYRING, {
-      [SYNC_PROTOCOL_HEADER]: String(SYNC_PROTOCOL.accepts.newest + 1),
-    }));
-    expect(future.status).toBe(426);
-    expect(await future.json()).toMatchObject({ ok: false, reason: "incompatible" });
-
-    // A Worker from before the header speaks the first version.
-    const unversioned = await fetchRequired(app, await signedCommand("/commands/open", open));
-    expect(unversioned.status).toBe(200);
   });
 
   it("opens a board end to end and captures it", async () => {

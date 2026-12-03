@@ -11,13 +11,8 @@ import { checkRequestOrigin, type OriginPolicy } from "../http/config.ts";
 import { handleUnfurl } from "../http/unfurl.ts";
 import { dispatchSyncCommand, syncCommandReply } from "../http/commands.ts";
 import {
-  acceptsSyncProtocol,
   parseSyncCommandPath,
-  SYNC_PROTOCOL,
-  SYNC_PROTOCOL_HEADER,
   syncCommandFailure,
-  syncProtocolOf,
-  type SyncHealth,
 } from "@orbmeet/whiteboard-core/sync-commands";
 import type { Keyring } from "@orbmeet/primitives";
 import { resolveRateLimitIp } from "../http/socket-admission.ts";
@@ -111,6 +106,18 @@ export function createHttpRequestHandler(deps: HttpRouterDeps) {
 
   return async function handleHttpRequest(req: IncomingMessage): Promise<Reply> {
     const url = new URL(req.url ?? "/", "http://localhost");
+
+    // Health check stays 200 with `{ draining: true }` during graceful shutdown
+    // so minutely probes do not fail boards over to a stale R2 copy while
+    // `closeAll()` is still flushing dirty rooms.
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
+      const clientIp = resolveRateLimitIp(req, deps.trustedProxyIps);
+      if (!deps.rateLimiters.health.check(clientIp)) {
+        return Reply.text("Too many requests", 429);
+      }
+      return Reply.json(deps.isShuttingDown() ? { ok: true, draining: true } : { ok: true });
+    }
+
     if (deps.isShuttingDown()) {
       if (req.method === "POST" && parseSyncCommandPath(url.pathname)) {
         return syncCommandReply(syncCommandFailure("unavailable", "Whiteboard server is shutting down"));
@@ -126,17 +133,6 @@ export function createHttpRequestHandler(deps: HttpRouterDeps) {
     // Only reached without an upgrade: the gateway answers every upgrade.
     if (url.pathname === WHITEBOARD_SYNC_ROUTES.connect) {
       return Reply.text("Upgrade Required", 426, { Upgrade: "websocket" });
-    }
-
-    // Health check — only expose basic status, not room count
-    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-      const clientIp = resolveRateLimitIp(req, deps.trustedProxyIps);
-      if (!deps.rateLimiters.health.check(clientIp)) {
-        return Reply.text("Too many requests", 429);
-      }
-      // HEAD gets the same headers, without the body. The protocol range is
-      // how the Worker knows it can send this node commands at all.
-      return Reply.json({ ok: true, protocol: SYNC_PROTOCOL } satisfies SyncHealth);
     }
 
     const pdfRoute = parsePdfImportPath(url.pathname);
@@ -217,13 +213,6 @@ export function createHttpRequestHandler(deps: HttpRouterDeps) {
     if (command) {
       const read = await auth.readCommand(req, url);
       if (!read.ok) return read.reply;
-      const spoken = syncProtocolOf(header(req, SYNC_PROTOCOL_HEADER));
-      if (!acceptsSyncProtocol(SYNC_PROTOCOL, spoken)) {
-        return syncCommandReply(syncCommandFailure(
-          "incompatible",
-          `This node accepts sync protocol ${SYNC_PROTOCOL.accepts.oldest}–${SYNC_PROTOCOL.accepts.newest}, not ${spoken ?? "an unreadable version"}`,
-        ));
-      }
       return syncCommandReply(await dispatchSyncCommand(command, read.body, deps.roomManager));
     }
 

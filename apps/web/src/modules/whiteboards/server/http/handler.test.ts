@@ -1,5 +1,4 @@
 import { CODE_RUN_PATH } from "@orbmeet/whiteboard-core/code-run-contract";
-import { ROOM_AUTHORITY_PATH, SYNC_PROTOCOL, SYNC_PROTOCOL_HEADER } from "@orbmeet/whiteboard-core/sync-commands";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Errors } from "@/lib/app-errors";
 
@@ -44,20 +43,6 @@ describe("whiteboardFetchHandler", () => {
 
     expect(response?.status).toBe(403);
     expect(handle).not.toHaveBeenCalled();
-  });
-
-  it("hands a sync server's call on only when it speaks a protocol this Worker reads", async () => {
-    const call = (headers: Record<string, string>) =>
-      whiteboardFetchHandler(new Request(`https://app.example${ROOM_AUTHORITY_PATH}`, { method: "POST", headers }), env, ROOM_AUTHORITY_PATH);
-
-    const newer = await call({ [SYNC_PROTOCOL_HEADER]: String(SYNC_PROTOCOL.accepts.newest + 1) });
-    expect(newer?.status).toBe(426);
-    expect(await newer?.json()).toMatchObject({ ok: false, reason: "incompatible" });
-    expect(handleRoomAuthorityMock).not.toHaveBeenCalled();
-
-    expect((await call({ [SYNC_PROTOCOL_HEADER]: String(SYNC_PROTOCOL.speaks) }))?.status).toBe(200);
-    // A sync server from before the header speaks the first version.
-    expect((await call({}))?.status).toBe(200);
   });
 
   it("passes a browser POST from the app's own origin", async () => {

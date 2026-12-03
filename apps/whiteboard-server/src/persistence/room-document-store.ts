@@ -78,7 +78,7 @@ export function openRoomDocumentStore(dbPath: string, initialSnapshot: unknown):
     // failing the write. It is a wait on the event loop every room shares, so
     // it stays far below anything a client would notice.
     db.exec("PRAGMA journal_mode = WAL");
-    db.exec("PRAGMA busy_timeout = 100");
+    db.exec("PRAGMA busy_timeout = 500");
     db.exec(META_TABLE_DDL);
 
     // `query` rather than `prepare`: it returns the statement compiled once for

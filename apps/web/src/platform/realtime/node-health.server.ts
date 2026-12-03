@@ -2,8 +2,7 @@ import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
 import { nodeHealth, type NODE_SERVICES } from "@orbmeet/db/schema";
 import { eq, sql } from "drizzle-orm";
-import { parseSyncHealth, speaksWith, SYNC_PROTOCOL } from "@orbmeet/whiteboard-core/sync-commands";
-import { logError, logWarn } from "@/lib/logger";
+import { logWarn } from "@/lib/logger";
 import { createRoomServiceClient } from "./livekit-clients.server";
 import type { MediaNode, WhiteboardNode } from "./nodes";
 
@@ -52,21 +51,16 @@ export async function probeMediaNode(node: MediaNode): Promise<string[] | null> 
   }
 }
 
-/**
- * Whether the node's sync server answers its health check at its public URL,
- * the way clients reach it, and speaks a sync protocol this Worker reads (and
- * reads the one this Worker speaks). A node a deploy left on an incompatible
- * protocol is as unusable as one that is down, and boards move off it.
- */
+/** Whether the node's sync server answers its health check at its public URL. */
 export async function probeWhiteboardNode(node: WhiteboardNode): Promise<boolean> {
   try {
     const response = await fetch(`${node.whiteboardUrl}/health`, {
       signal: AbortSignal.timeout(PROBE_TIMEOUT_SECONDS * 1000),
     });
     if (response.ok) {
-      const health = parseSyncHealth(await response.json().catch(() => null));
-      if (health && speaksWith(SYNC_PROTOCOL, health.protocol)) return true;
-      logError("[nodes] Whiteboard speaks a sync protocol this Worker cannot use", { node: node.id, protocol: health?.protocol ?? "unreadable" });
+      const body = await response.json().catch(() => null) as { ok?: unknown } | null;
+      if (body?.ok === true) return true;
+      logWarn("[nodes] Whiteboard probe returned unexpected body", { node: node.id });
       return false;
     }
     logWarn("[nodes] Whiteboard probe answered an error", { node: node.id, status: response.status });
