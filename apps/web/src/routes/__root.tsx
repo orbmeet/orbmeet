@@ -37,7 +37,6 @@ import {
   reportBoundaryError,
   setClientErrorRoute,
 } from "@/lib/telemetry/client-errors";
-import { installTelemetryOutbox } from "@/lib/telemetry/outbox";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { resolveCspNonce } from "@/lib/csp-nonce";
 import { APPEARANCE_SCRIPT, THEME_COLOR, applyThemeColor, readAppearance } from "@/app/appearance/appearance";
@@ -365,12 +364,7 @@ function RootComponent() {
   const router = useRouter();
   useEffect(() => {
     setClientErrorRoute(() => router.state.matches.at(-1)?.routeId);
-    const uninstallOutbox = installTelemetryOutbox();
-    const uninstallErrorReporting = installClientErrorReporting();
-    return () => {
-      uninstallErrorReporting();
-      uninstallOutbox();
-    };
+    return installClientErrorReporting();
   }, [router]);
 
   return (

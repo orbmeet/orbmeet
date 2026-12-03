@@ -20,7 +20,6 @@ import {
   MicrophoneInterruption,
   type AudioSessionState,
 } from "@/modules/meetings/client/audio/microphone-interruption";
-import { onNextUserGesture } from "@/modules/meetings/client/audio/user-gesture";
 import { emitMeetingEntryDiagnostic } from "@/modules/meetings/client/entry/diagnostics";
 import { useCommittedRef } from "@orbmeet/ui/react";
 import { watchLocalDeviceLoss } from "@/modules/meetings/client/local-device-loss";
@@ -328,13 +327,8 @@ export function useMeetingMicrophone({
             audioSession: readAudioSessionState(),
           };
         },
-        packetsSent: async () => {
-          const stats = await microphoneTrack()?.getSenderStats();
-          return stats?.packetsSent ?? null;
-        },
         pageVisible: isPageVisible,
         restart: () => controller.restartCapture(),
-        onNextUserGesture,
       },
       {
         onStateChange: bumpRenderVersion,
@@ -374,7 +368,28 @@ export function useMeetingMicrophone({
       },
     );
 
-    const check = () => next.check();
+    let boundMediaTrack: MediaStreamTrack | null = null;
+    const unbindMediaTrack = () => {
+      if (!boundMediaTrack) return;
+      boundMediaTrack.removeEventListener("mute", check);
+      boundMediaTrack.removeEventListener("unmute", check);
+      boundMediaTrack = null;
+    };
+    const bindMediaTrack = () => {
+      const current = microphoneTrack()?.mediaStreamTrack ?? null;
+      if (current === boundMediaTrack) return;
+      unbindMediaTrack();
+      boundMediaTrack = current;
+      if (boundMediaTrack) {
+        boundMediaTrack.addEventListener("mute", check);
+        boundMediaTrack.addEventListener("unmute", check);
+      }
+    };
+
+    const check = () => {
+      bindMediaTrack();
+      next.check();
+    };
     const handleLocalTrackChanged = (publication: TrackPublication, owner?: Participant) => {
       if (owner && owner !== participant) return;
       if (publication.source === Track.Source.Microphone) check();
@@ -393,9 +408,10 @@ export function useMeetingMicrophone({
       .on(RoomEvent.LocalTrackUnpublished, handleLocalPublication)
       .on(RoomEvent.Reconnected, check);
     setInterruption(next);
-    next.start();
+    check();
 
     return () => {
+      unbindMediaTrack();
       audioSession?.removeEventListener("statechange", check);
       document.removeEventListener("visibilitychange", check);
       roomInstance

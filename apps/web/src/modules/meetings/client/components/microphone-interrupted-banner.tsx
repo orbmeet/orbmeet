@@ -25,11 +25,9 @@ export function MicrophoneInterruptedBanner({
   if (!cause) return null;
 
   const body =
-    cause === "silent"
-      ? "Your microphone stopped sending sound, so nobody can hear you."
-      : cause === "session"
-        ? "Your device paused it, often for a call, so nobody can hear you."
-        : "Your microphone is paused, so nobody can hear you.";
+    cause === "session"
+      ? "Your device paused it, often for a call, so nobody can hear you."
+      : "Your microphone is paused, so nobody can hear you.";
 
   return (
     <div role="alert" {...stylex.props(banner.slot, bannerLayer.abovePip)}>
