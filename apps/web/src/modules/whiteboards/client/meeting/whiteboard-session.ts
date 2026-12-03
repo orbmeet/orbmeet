@@ -33,7 +33,6 @@ export interface WhiteboardSessionSnapshot {
   canMount: boolean;
   view: WhiteboardViewState;
   canAttemptOpen: boolean;
-  disabledReason: string | null;
   /** The board the meeting presents. */
   whiteboardId: string | null;
   /** The board this participant's credential is for; the canvas mounts it. */
@@ -58,8 +57,6 @@ export interface WhiteboardSessionApi {
 export interface WhiteboardSessionOptions {
   connectionId: string;
   surface: MeetingSurfaceAccess | undefined;
-  /** When the join response carrying `surface` arrived, on `now`'s clock. */
-  surfaceReceivedAt: number;
   canModerate: boolean;
   api: WhiteboardSessionApi;
   /**
@@ -95,7 +92,6 @@ export class WhiteboardSession {
   private snapshot: WhiteboardSessionSnapshot;
 
   private readonly joinAvailable: boolean;
-  private readonly joinDisabledReason: string | null;
   private canModerate: boolean;
   private room: SessionRoom | null = null;
   private stopWatchingRoom: (() => void) | null = null;
@@ -131,7 +127,6 @@ export class WhiteboardSession {
     const { surface } = options;
     this.now = options.now ?? Date.now;
     this.joinAvailable = surface?.availability === "available";
-    this.joinDisabledReason = surface?.disabledReason ?? null;
     this.canModerate = options.canModerate;
     // What the join saw, until room metadata says more. A negative revision
     // loses to anything the room reports.
@@ -143,13 +138,6 @@ export class WhiteboardSession {
     };
     this.credentials = new WhiteboardCredentials({
       connectionId: options.connectionId,
-      initial: {
-        token: surface?.token ?? null,
-        url: surface?.url ?? null,
-        documentId: surface?.documentId ?? null,
-        documentTitle: surface?.documentTitle ?? null,
-        receivedAt: options.surfaceReceivedAt,
-      },
       mint: () => options.api.mintAccess(),
       onChange: () => this.changed(),
       now: this.now,
@@ -582,7 +570,6 @@ export class WhiteboardSession {
       canMount,
       view: this.viewFor(visible, accessReady),
       canAttemptOpen,
-      disabledReason: canAttemptOpen ? null : this.joinDisabledReason,
       whiteboardId: this.surface.whiteboardId,
       documentId: accessReady ? credential?.documentId ?? null : null,
       documentTitle: credential?.documentTitle ?? null,

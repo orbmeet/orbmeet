@@ -20,8 +20,6 @@ import { logError, logWarn } from "../lib/log.ts";
 
 /** The board a room database holds; a room never changes boards. */
 export const WHITEBOARD_ID_META_KEY = "whiteboardId";
-/** `archived` refuses every write until a reopen; absent means writable. */
-export const LIFECYCLE_META_KEY = "lifecycle";
 /**
  * The generation this node holds the board at, as D1 numbers it; absent (0)
  * for a database written before boards moved between nodes.
@@ -37,7 +35,8 @@ export interface RestoreRecord {
   restorePoint: SnapshotMeta | null;
 }
 
-const restoreMetaKey = (commandId: string) => `restore:${commandId}`;
+const RESTORE_META_PREFIX = "restore:";
+const restoreMetaKey = (commandId: string) => `${RESTORE_META_PREFIX}${commandId}`;
 
 export function readRestoreRecord(store: Pick<RoomDocumentStore, "getMeta">, commandId: string): RestoreRecord | null {
   const value = store.getMeta(restoreMetaKey(commandId));
@@ -45,10 +44,13 @@ export function readRestoreRecord(store: Pick<RoomDocumentStore, "getMeta">, com
 }
 
 export function writeRestoreRecord(
-  store: Pick<RoomDocumentStore, "setMeta">,
+  store: Pick<RoomDocumentStore, "setMeta" | "deleteMetaPrefix">,
   commandId: string,
   record: RestoreRecord,
 ): void {
+  // Commands run sequentially per board, so only the latest restore command
+  // can ever be retried; pruning older keys keeps whiteboard_meta bounded.
+  store.deleteMetaPrefix(RESTORE_META_PREFIX);
   store.setMeta(restoreMetaKey(commandId), JSON.stringify(record));
 }
 
@@ -62,6 +64,7 @@ export interface RoomDocumentStore {
   readonly seeded: boolean;
   getMeta(key: string): string | null;
   setMeta(key: string, value: string | null): void;
+  deleteMetaPrefix(prefix: string): void;
   close(): void;
 }
 
@@ -102,6 +105,9 @@ export function openRoomDocumentStore(dbPath: string, initialSnapshot: unknown):
         );
       }
     };
+    const deleteMetaPrefix = (prefix: string): void => {
+      db.query("DELETE FROM whiteboard_meta WHERE key LIKE ?").run(`${prefix}%`);
+    };
 
     const sql = new NodeSqliteWrapper(db);
     const hasStorageData = SQLiteSyncStorage.hasBeenInitialized(sql);
@@ -115,6 +121,7 @@ export function openRoomDocumentStore(dbPath: string, initialSnapshot: unknown):
       seeded: !hasStorageData,
       getMeta,
       setMeta,
+      deleteMetaPrefix,
       close: () => {
         // Fold the WAL back in, so a closed room's `.db` file alone is the
         // whole board. A reader mid-copy can keep this from finishing; the

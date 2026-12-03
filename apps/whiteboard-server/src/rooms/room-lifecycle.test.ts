@@ -333,49 +333,6 @@ describe("document commands", () => {
     });
     room.close();
   });
-
-  it("archives: stops writes, closes sockets, and stays archived after a restart until reopened", async () => {
-    const whiteboardRoomId = "meet-archive" as WhiteboardRoomId;
-    const dataDir = makeDataDir();
-    const room = createTestRoom(whiteboardRoomId, dataDir, vi.fn());
-    await room.document.open("cmd-open", BOARD);
-    const socket = makeSocket();
-    room.handleConnect(socket, makeWsData(whiteboardRoomId));
-
-    await expect(room.document.archive("cmd-archive-1", BOARD)).resolves.toMatchObject({ ok: true });
-    expect(socket.closed.at(-1)?.[1]).toBe(TLSyncErrorCloseEventReason.FORBIDDEN);
-    expect(room.canUserAddPages("user-1")).toBe(false);
-    // Idempotent under a new command id.
-    await expect(room.document.archive("cmd-archive-2", BOARD)).resolves.toMatchObject({ ok: true });
-    room.close();
-
-    // A restarted process, with only the room's database.
-    const rooms = new RoomManager(dataDir, { objects: createMemoryObjectStore(), authority: fakeAuthority() });
-    const restarted = rooms.openRoom(whiteboardRoomId, BOARD)!;
-    const refused = makeSocket();
-    restarted.handleConnect(refused, makeWsData(whiteboardRoomId));
-    expect(refused.closed).toHaveLength(1);
-    await expect(restarted.document.open("cmd-open-archived", BOARD)).resolves.toMatchObject({
-      ok: false,
-      reason: "archived",
-    });
-
-    await expect(restarted.document.reopen("cmd-reopen", BOARD)).resolves.toMatchObject({ ok: true });
-    await expect(restarted.document.open("cmd-open-reopened", BOARD)).resolves.toMatchObject({ ok: true });
-    await rooms.closeAll();
-  });
-
-  it("runs a reopen sent during an archive after it, so the board ends writable", async () => {
-    const room = createTestRoom("meet-archive-race", makeDataDir(), vi.fn());
-    await room.document.open("cmd-open", BOARD);
-    const archiving = room.document.archive("cmd-archive", BOARD);
-    const reopening = room.document.reopen("cmd-reopen", BOARD);
-    await expect(archiving).resolves.toMatchObject({ ok: true });
-    await expect(reopening).resolves.toMatchObject({ ok: true });
-    await expect(room.document.open("cmd-open-again", BOARD)).resolves.toMatchObject({ ok: true });
-    room.close();
-  });
-
 });
 
 describe("whiteboard binding", () => {

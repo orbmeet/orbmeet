@@ -17,7 +17,6 @@ import {
   canAccessWhiteboardAsRecorder,
   getActiveWhiteboardParticipantAccess,
   lookupWhiteboardParticipantAccess,
-  lookupWhiteboardSocketAccess,
   lookupWhiteboardSocketAccesses,
 } from "@/modules/whiteboards/server/meeting/access";
 import {
@@ -228,8 +227,8 @@ describe("whiteboard active participant access", () => {
     });
 
     await expect(
-      lookupWhiteboardSocketAccess(db, "board_a", "host_conn"),
-    ).resolves.toMatchObject({
+      lookupWhiteboardSocketAccesses(db, "board_a", [{ connectionId: "host_conn" }]),
+    ).resolves.toMatchObject([{
       status: "seated",
       documentChanged: false,
       access: {
@@ -241,10 +240,10 @@ describe("whiteboard active participant access", () => {
           canManageWhiteboard: true,
         },
       },
-    });
+    }]);
     await expect(
-      lookupWhiteboardSocketAccess(db, "board_a", "host_conn", "board_other"),
-    ).resolves.toMatchObject({ status: "seated", documentChanged: true });
+      lookupWhiteboardSocketAccesses(db, "board_a", [{ connectionId: "host_conn", documentId: "board_other" }]),
+    ).resolves.toMatchObject([{ status: "seated", documentChanged: true }]);
   });
 
   it("answers every socket of a room in one batch, in request order", async () => {
@@ -306,16 +305,16 @@ describe("whiteboard active participant access", () => {
     });
 
     await expect(
-      lookupWhiteboardSocketAccess(db, "board_a", "host_conn"),
-    ).resolves.toMatchObject({ status: "seated", documentChanged: true });
+      lookupWhiteboardSocketAccesses(db, "board_a", [{ connectionId: "host_conn" }]),
+    ).resolves.toMatchObject([{ status: "seated", documentChanged: true }]);
 
     await db
       .update(meetingConnections)
       .set({ connectionStatus: "ended", disconnectedAt: new Date() })
       .where(eq(meetingConnections.id, "host_conn"));
     await expect(
-      lookupWhiteboardSocketAccess(db, "board_a", "host_conn"),
-    ).resolves.toEqual({ status: "retired" });
+      lookupWhiteboardSocketAccesses(db, "board_a", [{ connectionId: "host_conn" }]),
+    ).resolves.toEqual([{ status: "retired" }]);
   });
 
   it("allows an active participant to read an asset without resolving moderator authority", async () => {

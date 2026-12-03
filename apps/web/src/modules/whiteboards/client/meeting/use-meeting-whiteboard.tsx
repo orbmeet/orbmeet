@@ -161,7 +161,6 @@ export function useMeetingWhiteboard({
   const addToast = meeting.addToast;
   const { session, state: whiteboardState } = useWhiteboardSession(
     joinResult,
-    meetingClock.receivedAtMs,
     meeting.roomInstance,
     meeting.canModerate,
   );
@@ -171,7 +170,6 @@ export function useMeetingWhiteboard({
     documentId: whiteboardDocumentId,
     documentTitle: whiteboardDocumentTitle,
     canAttemptOpen: whiteboardCanAttemptOpen,
-    disabledReason: whiteboardDisabledReason,
   } = whiteboardState;
   const handleWhiteboardStatusChange = session.canvasStatusChanged;
   const followPresentedWhiteboard = React.useCallback(
@@ -387,7 +385,7 @@ export function useMeetingWhiteboard({
       reconnecting: whiteboardReconnecting,
       error: whiteboardError,
       disabledByConfig: whiteboardDisabledByConfig,
-      disabledReason: whiteboardDisabledReason,
+      disabledReason: null,
       onClose: dismissWhiteboard,
       content: (
         <React.Suspense
@@ -483,7 +481,7 @@ export function useMeetingWhiteboard({
             }
           : undefined,
       disabled: !whiteboardCanAttemptOpen,
-      disabledReason: whiteboardDisabledReason,
+      disabledReason: null,
     },
     extraPermissions: [
       ...boardRequests.requests.map((request) => ({

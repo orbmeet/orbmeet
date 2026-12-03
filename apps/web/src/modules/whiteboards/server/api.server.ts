@@ -23,8 +23,7 @@ import type { CreateMeetingWhiteboardInput, CreateSpaceWhiteboardInput, ListMyWh
 import { presentOnMeetingSurface } from "@/modules/whiteboards/server/surface-state.server";
 import { authorizeInMeeting, userSubject } from "@/modules/meetings/server/runtime/client.server";
 import { ensurePersonalSpace } from "@/modules/spaces/server/personal";
-import { newCommandId, runSyncCommand } from "@/modules/whiteboards/server/sync-commands.server";
-import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
+import { refreshBoardAuthority } from "./meeting/authority.server";
 import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { runSerially } from "@/app/serial/serial";
 
@@ -671,61 +670,41 @@ export async function archiveWhiteboard(
   if (openUse.length > 0) {
     throw Errors.CONFLICT("End the Meeting using this Whiteboard before archiving it");
   }
-  const target = {
-    whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
-    whiteboardId: board.id,
-  };
-  let archived = false;
-  try {
-    // The sync room closes its sockets and refuses writes before D1 says
-    // "archived", so the board's state is final from here.
-    // Inside the try: a failure here may still have archived the room (a
-    // lost response, a timeout while it runs), so it is compensated like any
-    // later failure. The room runs the reopen after an archive in progress.
-    await runSyncCommand(env, "archive", {
-      ...target,
-      commandId: newCommandId(),
-    });
 
-    const now = new Date();
-    const updated = await db
-      .update(whiteboards)
-      .set({
-        status: "archived",
-        archivedAt: now,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(whiteboards.id, board.id),
-          eq(whiteboards.status, "active"),
-          // A meeting may have started using the board since the check above.
-          sql`not exists (
-            select 1
-            from ${meetingWhiteboards}
-            inner join ${meetings}
-              on ${meetings.id} = ${meetingWhiteboards.meetingId}
-            where ${meetingWhiteboards.whiteboardId} = ${board.id}
-              and ${meetings.status} = 'open'
-          )`,
-        ),
-      )
-      .returning({ id: whiteboards.id });
-    if (updated.length === 0) {
-      throw Errors.CONFLICT("This Whiteboard changed. Refresh and try again.");
-    }
-    archived = true;
-    return { archivedAt: now.toISOString() };
-  } finally {
-    if (!archived) {
-      // D1 still says active: make sure the room is open, so the board stays usable.
-      await runSyncCommand(env, "reopen", { ...target, commandId: newCommandId() }).catch(
-        (error) => {
-          logWarn("[whiteboard] archive rollback reopen failed", { whiteboardId: board.id }, error);
-        },
-      );
-    }
+  const now = new Date();
+  const updated = await db
+    .update(whiteboards)
+    .set({
+      status: "archived",
+      archivedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(whiteboards.id, board.id),
+        eq(whiteboards.status, "active"),
+        // A meeting may have started using the board since the check above.
+        sql`not exists (
+          select 1
+          from ${meetingWhiteboards}
+          inner join ${meetings}
+            on ${meetings.id} = ${meetingWhiteboards.meetingId}
+          where ${meetingWhiteboards.whiteboardId} = ${board.id}
+            and ${meetings.status} = 'open'
+        )`,
+      ),
+    )
+    .returning({ id: whiteboards.id });
+  if (updated.length === 0) {
+    throw Errors.CONFLICT("This Whiteboard changed. Refresh and try again.");
   }
+
+  // D1 `status = 'archived'` is the source of truth; nudge the room so any live
+  // solo sockets disconnect immediately instead of waiting for the next sweep.
+  await refreshBoardAuthority(env, board.syncRoomId).catch((error) => {
+    logWarn("[whiteboard] archive authority refresh failed", { whiteboardId: board.id }, error);
+  });
+  return { archivedAt: now.toISOString() };
 }
 
 export async function restoreArchivedWhiteboardImpl({
@@ -745,7 +724,7 @@ export async function restoreArchivedWhiteboardImpl({
 /** Bring an archived board back; runs in its serial scope. */
 export async function restoreArchivedWhiteboard(
   db: Database,
-  env: Env,
+  _env: Env,
   { whiteboardId, actorUserId }: { whiteboardId: string; actorUserId: string },
 ): Promise<{ restoredAt: string }> {
   const board = await db.query.whiteboards.findFirst({
@@ -773,26 +752,6 @@ export async function restoreArchivedWhiteboard(
     .returning({ id: whiteboards.id });
   if (restored.length === 0) {
     throw Errors.CONFLICT("This Whiteboard is no longer archived");
-  }
-  try {
-    await runSyncCommand(env, "reopen", {
-      whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
-      whiteboardId: board.id,
-      commandId: newCommandId(),
-    });
-  } catch (error) {
-    // Do not expose an active document while its sync room still refuses
-    // writes as archived. Put the durable lifecycle back exactly
-    // where it was; a retry can safely attempt the reopen again.
-    await db
-      .update(whiteboards)
-      .set({
-        status: "archived",
-        archivedAt: board.archivedAt,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(whiteboards.id, board.id), eq(whiteboards.status, "active")));
-    throw error;
   }
   return { restoredAt: now.toISOString() };
 }

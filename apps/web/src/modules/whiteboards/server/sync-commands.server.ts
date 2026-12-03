@@ -10,7 +10,6 @@ import {
 import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { AppError, Errors } from "@/lib/app-errors";
 import { generateId } from "@/lib/ids";
-import { logError } from "@/lib/logger";
 import { nodeForNewBoard, placeBoard, type BoardPlacement } from "./board-placement.server";
 import { isWhiteboardConfigured, whiteboardNodes, type WhiteboardNode } from "./config.server";
 import { postSyncCommand } from "./sync-command-transport.server";
@@ -76,11 +75,6 @@ export function expectSyncCommand<C extends SyncCommandName>(
   switch (result.reason) {
     case "unavailable":
       throw new AppError("WHITEBOARD_UNAVAILABLE", "Whiteboard service unavailable", 503);
-    case "incompatible":
-      // A deploy left this Worker and the node speaking versions the other
-      // cannot read: an outage until the other side ships, not a bad request.
-      logError("[whiteboard] node refused the Worker's sync protocol:", result.message);
-      throw new AppError("WHITEBOARD_UNAVAILABLE", "Whiteboard service unavailable", 503);
     case "forbidden":
       throw Errors.FORBIDDEN(result.message);
     case "not_found":
@@ -91,7 +85,6 @@ export function expectSyncCommand<C extends SyncCommandName>(
       throw Errors.VALIDATION(result.message);
     case "too_large":
       throw new AppError("WHITEBOARD_TOO_LARGE", result.message, 413, result.details);
-    case "archived":
     case "busy":
     case "conflict":
     case "expired":

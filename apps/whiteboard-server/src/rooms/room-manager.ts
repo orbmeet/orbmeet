@@ -27,7 +27,6 @@ import {
   isRoomCopyCurrent,
   loadRoomCopy,
   newestRoomCopy,
-  removeLegacyCopyMarker,
   roomGenerationOnDisk,
   roomIds,
   saveRoomCopy,
@@ -114,7 +113,6 @@ export class RoomManager {
     this.options = options;
     this.snapshots = new SnapshotStore(options.objects);
     ensureRoomDataDir(this.dataDir);
-    removeLegacyCopyMarker(this.dataDir);
     this.writerLock = acquireSingleWriterLock(this.dataDir, {
       onLost: () => this.handleWriterLockLost(),
     });

@@ -29,10 +29,7 @@ export function buildWhiteboardJoinAccessExtras(
     return {
       surface: {
         availability: "unavailable",
-        disabledReason: null,
         surfaceOpen: false,
-        token: null,
-        url: null,
       },
     };
   }
@@ -41,10 +38,7 @@ export function buildWhiteboardJoinAccessExtras(
   return {
     surface: {
       availability: "available",
-      disabledReason: null,
       surfaceOpen: document?.surfaceOpen ?? false,
-      token: null,
-      url: null,
       documentId: document?.whiteboardId ?? null,
       documentTitle: document?.title ?? null,
     },

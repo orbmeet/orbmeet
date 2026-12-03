@@ -79,10 +79,7 @@ function fakeServer(initial: MeetingSurfaceState = surfaceState({ open: false, w
 function joinSurface(overrides: Partial<Extract<MeetingSurfaceAccess, { availability: "available" }>> = {}): MeetingSurfaceAccess {
   return {
     availability: "available",
-    disabledReason: null,
     surfaceOpen: false,
-    token: null,
-    url: URL_BASE,
     documentId: null,
     documentTitle: null,
     ...overrides,
@@ -99,7 +96,6 @@ async function createSession(options: {
   const session = new WhiteboardSession({
     connectionId: CONNECTION,
     surface: options.surface ?? joinSurface(),
-    surfaceReceivedAt: Date.now(),
     canModerate: options.canModerate ?? true,
     openOnStart: options.openOnStart,
     api: options.api,
@@ -120,11 +116,11 @@ afterEach(() => {
 });
 
 describe("WhiteboardSession", () => {
-  it("starts from the join: a board open at join is shown and its token is usable", async () => {
+  it("starts from the join: a board open at join is shown and mints its token asynchronously", async () => {
     const server = fakeServer(surfaceState());
     const session = await createSession({
       api: server,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_1" }),
     });
     expect(session.getSnapshot()).toMatchObject({
       sharedSurfaceOpen: true,
@@ -133,7 +129,7 @@ describe("WhiteboardSession", () => {
       accessReady: true,
       documentId: "wb_1",
     });
-    expect(server.mintAccess).not.toHaveBeenCalled();
+    expect(server.mintAccess).toHaveBeenCalledTimes(1);
     session.deactivate();
   });
 
@@ -256,7 +252,7 @@ describe("WhiteboardSession", () => {
     const session = await createSession({
       api: server,
       canModerate: false,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_1" }),
     });
     session.setSurface(surfaceState());
     session.canvasStatusChanged("ready");
@@ -399,9 +395,10 @@ describe("WhiteboardSession", () => {
     const server = fakeServer(surfaceState());
     const session = await createSession({
       api: server,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_1" }),
     });
     session.setSurface(surfaceState());
+    server.mintAccess.mockClear();
 
     await session.webSocketUri();
     expect(server.mintAccess).not.toHaveBeenCalled();
@@ -428,9 +425,10 @@ describe("WhiteboardSession", () => {
     const server = fakeServer(surfaceState());
     const session = await createSession({
       api: server,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_1" }),
     });
     session.setSurface(surfaceState());
+    server.mintAccess.mockClear();
 
     await session.webSocketUri({ tokenRejected: false });
     expect(server.mintAccess).not.toHaveBeenCalled();
@@ -444,7 +442,7 @@ describe("WhiteboardSession", () => {
     const server = fakeServer(surfaceState());
     const session = await createSession({
       api: server,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_1" }),
     });
     session.setSurface(surfaceState());
     session.canvasStatusChanged("ready");
@@ -483,7 +481,7 @@ describe("WhiteboardSession", () => {
     const server = fakeServer(surfaceState({ whiteboardId: "wb_2", revision: 2 }));
     const session = await createSession({
       api: server,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_1" }),
     });
     session.setSurface(surfaceState({ whiteboardId: "wb_1", revision: 1 }));
 
@@ -498,9 +496,10 @@ describe("WhiteboardSession", () => {
     const server = fakeServer(surfaceState());
     const session = await createSession({
       api: server,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_1"), documentId: "wb_1" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_1" }),
     });
     session.setSurface(surfaceState());
+    server.mintAccess.mockClear();
     session.canvasStatusChanged("ready");
     expect(session.getSnapshot()).toMatchObject({
       locallyVisible: true,
@@ -583,20 +582,20 @@ describe("WhiteboardSession", () => {
 
   it("resets canvas state on rapid A -> B -> A switches so a remounting or expired canvas A never claims ready (N3-9)", async () => {
     const server = fakeServer(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
-    // Hold B's mint so it doesn't finish before switching back to A.
-    let resolveMint!: (value: Awaited<ReturnType<WhiteboardSessionApi["mintAccess"]>>) => void;
-    server.mintAccess.mockImplementationOnce(
-      () => new Promise((resolve) => { resolveMint = resolve; }),
-    );
     const session = await createSession({
       api: server,
       canModerate: false,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_A"), documentId: "wb_A" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_A" }),
     });
     session.setSurface(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
     session.canvasStatusChanged("ready");
     expect(session.getSnapshot()).toMatchObject({ view: "ready", documentId: "wb_A" });
 
+    // Hold B's mint so it doesn't finish before switching back to A.
+    let resolveMint!: (value: Awaited<ReturnType<WhiteboardSessionApi["mintAccess"]>>) => void;
+    server.mintAccess.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveMint = resolve; }),
+    );
     // Rapid switch A -> B -> A while B's mint is still in flight.
     session.setSurface(surfaceState({ whiteboardId: "wb_B", revision: 2 }));
     expect(session.getSnapshot()).toMatchObject({ accessReady: false, canMount: false });
@@ -617,14 +616,14 @@ describe("WhiteboardSession", () => {
 
   it("does not reuse an expired token for A via stale canvasDocumentId after A -> B -> A (N3-9)", async () => {
     const server = fakeServer(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
-    server.failMints = Number.POSITIVE_INFINITY;
     const session = await createSession({
       api: server,
       canModerate: false,
-      surface: joinSurface({ surfaceOpen: true, token: token("wb_A"), documentId: "wb_A" }),
+      surface: joinSurface({ surfaceOpen: true, documentId: "wb_A" }),
     });
     session.setSurface(surfaceState({ whiteboardId: "wb_A", revision: 1 }));
     session.canvasStatusChanged("ready");
+    server.failMints = Number.POSITIVE_INFINITY;
 
     // Let A's token expire while A is mounted (proactive refresh fails).
     await vi.advanceTimersByTimeAsync(65 * 60_000);

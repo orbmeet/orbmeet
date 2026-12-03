@@ -17,7 +17,6 @@ import { extractSnapshotAssetKeys } from "@orbmeet/whiteboard-core/snapshot-asse
 import {
   openRoomDocumentStore,
   GENERATION_META_KEY,
-  LIFECYCLE_META_KEY,
   readRestoreRecord,
   WHITEBOARD_ID_META_KEY,
   writeRestoreRecord,
@@ -31,8 +30,6 @@ import { logError, logWarn } from "../lib/log.ts";
 /** The seed command that gave this board its first state. */
 const SEED_META_KEY = "seedCommandId";
 
-type DocumentLifecycle = "writable" | "archived";
-
 export interface DocumentCommandOptions {
   /** Epoch milliseconds after which the command must not start. */
   startBefore?: number;
@@ -43,8 +40,6 @@ export interface RoomDocumentHost {
   /** Hold the room open while a command runs; false once it is closing. */
   beginOperation(): boolean;
   endOperation(): void;
-  /** The board was archived: every socket leaves. */
-  disconnectAll(): void;
   /** A restore replaced the document wholesale. */
   documentReplaced(): void;
   ensureInitialPage(): ReturnType<RoomPageCommands["ensureInitialPage"]>;
@@ -69,8 +64,6 @@ export class RoomDocument {
   readonly store: RoomDocumentStore;
   readonly sync: TLSocketRoom<TLRecord, SessionMeta>;
   private whiteboardIdValue: string | null;
-  /** Persisted in the room database (`LIFECYCLE_META_KEY`); read once at open. */
-  private lifecycle: DocumentLifecycle;
   /** Held while a restore replaces the document; pushes are refused meanwhile. */
   private restoring = false;
   private closed = false;
@@ -97,7 +90,6 @@ export class RoomDocument {
     // A corrupt or incompatible database throws from here on; release the
     // handle rather than leak it for the process lifetime.
     try {
-      this.lifecycle = this.store.getMeta(LIFECYCLE_META_KEY) === "archived" ? "archived" : "writable";
       this.whiteboardIdValue = this.store.getMeta(WHITEBOARD_ID_META_KEY);
       this.sync = new TLSocketRoom<TLRecord, SessionMeta>({
         schema: whiteboardTLSchema,
@@ -131,12 +123,8 @@ export class RoomDocument {
     this.store.setMeta(GENERATION_META_KEY, String(generation));
   }
 
-  get isWritable(): boolean {
-    return this.lifecycle === "writable";
-  }
-
   canAcceptMutations(): boolean {
-    return this.lifecycle === "writable" && !this.restoring;
+    return !this.restoring;
   }
 
   /** Bind this room to the whiteboard it hosts; a room never changes documents. */
@@ -205,9 +193,6 @@ export class RoomDocument {
   ): Promise<SyncCommandResult<"open">> {
     return this.run(commandId, whiteboardId, options, {
       run: () => {
-        if (this.lifecycle === "archived") {
-          return syncCommandFailure("archived", "Whiteboard is archived");
-        }
         const initialization = this.host.ensureInitialPage();
         if (!initialization.ok) return initialization;
         return {
@@ -242,39 +227,6 @@ export class RoomDocument {
       },
       run: async () => ({ ok: true, copy: await this.snapshots.writeAt(toKey, this.sync.getCurrentSnapshot()) }),
     });
-  }
-
-  /** Refuse writes and close every socket until `reopen`. */
-  archive(
-    commandId: string,
-    whiteboardId: string,
-    options: DocumentCommandOptions = {},
-  ): Promise<SyncCommandResult<"archive">> {
-    return this.run(commandId, whiteboardId, options, {
-      run: () => {
-        this.setLifecycle("archived");
-        this.host.disconnectAll();
-        return { ok: true, status: "archived" };
-      },
-    });
-  }
-
-  reopen(
-    commandId: string,
-    whiteboardId: string,
-    options: DocumentCommandOptions = {},
-  ): Promise<SyncCommandResult<"reopen">> {
-    return this.run(commandId, whiteboardId, options, {
-      run: () => {
-        this.setLifecycle("writable");
-        return { ok: true, status: "reopened" };
-      },
-    });
-  }
-
-  private setLifecycle(lifecycle: DocumentLifecycle): void {
-    this.store.setMeta(LIFECYCLE_META_KEY, lifecycle === "archived" ? "archived" : null);
-    this.lifecycle = lifecycle;
   }
 
   /**
@@ -318,9 +270,6 @@ export class RoomDocument {
     sourceKey: string,
     restorePointKey: string,
   ): Promise<SyncCommandResult<"restore">> {
-    if (this.lifecycle === "archived") {
-      return syncCommandFailure("archived", "Whiteboard is archived");
-    }
     let source;
     try {
       source = await this.snapshots.load(sourceKey);

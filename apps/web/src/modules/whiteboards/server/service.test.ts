@@ -61,10 +61,7 @@ describe("buildWhiteboardJoinAccessExtras", () => {
     expect(placeBoard).not.toHaveBeenCalled();
     expect(result.surface).toEqual({
       availability: "available",
-      disabledReason: null,
       surfaceOpen: true,
-      token: null,
-      url: null,
       documentId: "whiteboard_1",
       documentTitle: "Planning",
     });
@@ -90,10 +87,7 @@ describe("buildWhiteboardJoinAccessExtras", () => {
 
     expect(result.surface).toEqual({
       availability: "available",
-      disabledReason: null,
       surfaceOpen: false,
-      token: null,
-      url: null,
       documentId: "whiteboard_1",
       documentTitle: "Planning",
     });
@@ -113,10 +107,7 @@ describe("buildWhiteboardJoinAccessExtras", () => {
 
     expect(result.surface).toEqual({
       availability: "available",
-      disabledReason: null,
       surfaceOpen: false,
-      token: null,
-      url: null,
       documentId: null,
       documentTitle: null,
     });
@@ -135,8 +126,6 @@ describe("buildWhiteboardJoinAccessExtras", () => {
     );
 
     expect(result.surface?.availability).toBe("unavailable");
-    expect(result.surface?.disabledReason).toBeNull();
-    expect(result.surface?.token).toBeNull();
   });
 
 });
@@ -153,7 +142,7 @@ describe("sync command channel", () => {
   it("sends each command to the board's node, at its generation, signed, and returns its typed result", async () => {
     const { runSyncCommand } = await import("@/modules/whiteboards/server/sync-commands.server");
     const { commands } = installFakeSyncServer({
-      reopen: () => ({ ok: true, status: "reopened" }),
+      open: () => ({ ok: true, status: "initialized" }),
     });
 
     const request = {
@@ -161,11 +150,11 @@ describe("sync command channel", () => {
       whiteboardId: "wb_1",
       commandId: "cmd_1",
     };
-    await expect(runSyncCommand(env, "reopen", request)).resolves.toEqual({
+    await expect(runSyncCommand(env, "open", request)).resolves.toEqual({
       ok: true,
-      status: "reopened",
+      status: "initialized",
     });
-    expect(commands).toEqual([{ name: "reopen", request: { ...request, generation: 4 } }]);
+    expect(commands).toEqual([{ name: "open", request: { ...request, generation: 4 } }]);
   });
 
   it("sends a command for a board not created yet to a node, with no generation", async () => {

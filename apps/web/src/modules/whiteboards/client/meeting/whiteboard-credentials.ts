@@ -70,18 +70,6 @@ export interface WhiteboardCredential {
 
 export interface WhiteboardCredentialsOptions {
   connectionId: string;
-  /**
-   * The document credential the join handed over, if the surface was open,
-   * and when the join response arrived: the token has been ageing since then,
-   * however much later this is built.
-   */
-  initial: {
-    token: string | null;
-    url: string | null;
-    documentId: string | null;
-    documentTitle: string | null;
-    receivedAt: number;
-  };
   mint: () => Promise<MintedWhiteboardAccess>;
   onChange: () => void;
   now?: () => number;
@@ -96,7 +84,7 @@ export interface WhiteboardCredentialsOptions {
  * remembering which request came last.
  */
 export class WhiteboardCredentials {
-  private currentValue: WhiteboardCredential | null;
+  private currentValue: WhiteboardCredential | null = null;
   private inFlight: Promise<WhiteboardCredential> | null = null;
   /** A healthy socket dropped since the last mint; its authority may have changed. */
   private droppedSinceMint = false;
@@ -106,10 +94,6 @@ export class WhiteboardCredentials {
 
   constructor(private readonly options: WhiteboardCredentialsOptions) {
     this.now = options.now ?? Date.now;
-    const { token, url, documentId, documentTitle, receivedAt } = options.initial;
-    this.currentValue = token && url && documentId
-      ? { access: accessFromToken(token, url, receivedAt), documentId, documentTitle, revision: -1, mintedAt: receivedAt }
-      : null;
   }
 
   get current(): WhiteboardCredential | null {

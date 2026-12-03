@@ -77,18 +77,6 @@ describe("document commands", () => {
     expect(pageCount(next, "meet-a", "wb_a")).toBe(1);
   });
 
-  it("keeps an archived board archived across a restart", async () => {
-    const { manager, restart } = setup();
-    await dispatchSyncCommand("archive", target("meet-a", "wb_a", "cmd-archive-a"), manager);
-
-    const next = await restart();
-    await expect(dispatchSyncCommand("open", target("meet-a", "wb_a", "cmd-open-a"), next))
-      .resolves.toMatchObject({ ok: false, reason: "archived" });
-    await dispatchSyncCommand("reopen", target("meet-a", "wb_a", "cmd-reopen-a"), next);
-    await expect(dispatchSyncCommand("open", target("meet-a", "wb_a", "cmd-open-a2"), next))
-      .resolves.toMatchObject({ ok: true });
-  });
-
   it("returns a restore's first outcome to a retry after a restart", async () => {
     const { manager, restart } = setup();
     const empty = whiteboardRevisionKey("wb_a", "rev_empty");
@@ -256,14 +244,14 @@ describe("document commands", () => {
     const { manager } = setup();
     await expect(
       dispatchSyncCommand(
-        "archive",
-        { whiteboardRoomId: "meet-x", whiteboardId: "../escape", commandId: "cmd-archive-x" },
+        "open",
+        { whiteboardRoomId: "meet-x", whiteboardId: "../escape", commandId: "cmd-open-x" },
         manager,
       ),
     ).resolves.toMatchObject({ ok: false, reason: "invalid" });
     await expect(
       dispatchSyncCommand(
-        "archive",
+        "open",
         { whiteboardRoomId: "meet-x", whiteboardId: "wb_x", commandId: "short" },
         manager,
       ),

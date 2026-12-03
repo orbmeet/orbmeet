@@ -23,8 +23,6 @@ const LONG_TIMEOUT_MS = 60_000;
 const COMMAND_TIMEOUT_MS: Record<SyncCommandName, number> = {
   open: LONG_TIMEOUT_MS,
   capture: LONG_TIMEOUT_MS,
-  archive: LONG_TIMEOUT_MS,
-  reopen: LONG_TIMEOUT_MS,
   restore: LONG_TIMEOUT_MS,
   seed: LONG_TIMEOUT_MS,
   purge: LONG_TIMEOUT_MS,

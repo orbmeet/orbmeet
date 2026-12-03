@@ -87,7 +87,6 @@ export class Room {
       {
         beginOperation: () => this.connections.beginOperation(),
         endOperation: () => this.connections.endOperation(),
-        disconnectAll: () => this.connections.revokeAll(TLSyncErrorCloseEventReason.FORBIDDEN),
         documentReplaced: () => {
           this.rememberDocumentAssetKeys();
           this.attachLoosePageContent();
@@ -296,7 +295,6 @@ export class Room {
    * refusing the whole move would leave the board unable to open.
    */
   private attachLoosePageContent(): void {
-    if (!this.document.isWritable) return;
     const { attached, refused } = this.sync.storage.transaction((transaction) => {
       const shapes = attachLooseShapesToPages([...transaction.values()] as TLRecord[]);
       const valid = shapes.filter(isValidRoomRecord);
@@ -324,10 +322,6 @@ export class Room {
   }
 
   handleConnect(ws: TldrawSocket, data: SocketSession): void {
-    if (!this.document.isWritable) {
-      ws.close(1012, "whiteboard document lifecycle changing");
-      return;
-    }
     // A token for another whiteboard is refused, or the session would carry
     // the wrong document id into every asset check.
     if (data.documentId && !this.document.bindWhiteboard(data.documentId)) {
@@ -500,7 +494,7 @@ export class Room {
     // reaper may close the captured room during that await; return a retryable
     // verdict instead of touching a closed SQLite transaction and surfacing an
     // opaque 500.
-    if (this.closed) {
+    if (this.closed || !this.connections.beginOperation()) {
       return {
         reply: Reply.json(
           { error: "Whiteboard room is no longer available" },
@@ -509,14 +503,18 @@ export class Room {
         placedPageIndices: [],
       };
     }
-    // The import request names only the user; their display name is on the
-    // connection they imported from. If every one of their tabs has closed
-    // since, the pages go in without an author rather than a made-up name.
-    const importer = [...this.connections.allMetas()].find((meta) => meta.userId === userId);
-    return this.pageCommands.insertImportedPages(userId, {
-      ...spec,
-      author: importer ? shapeAuthorOf(importer.userId, importer.userName) : null,
-    });
+    try {
+      // The import request names only the user; their display name is on the
+      // connection they imported from. If every one of their tabs has closed
+      // since, the pages go in without an author rather than a made-up name.
+      const importer = [...this.connections.allMetas()].find((meta) => meta.userId === userId);
+      return this.pageCommands.insertImportedPages(userId, {
+        ...spec,
+        author: importer ? shapeAuthorOf(importer.userId, importer.userName) : null,
+      });
+    } finally {
+      this.connections.endOperation();
+    }
   }
 
   canUserEditWhiteboard(userId: string): boolean {

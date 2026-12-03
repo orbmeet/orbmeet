@@ -9,25 +9,15 @@ import type { MeetingRole } from "./constants";
 export type MeetingSurfaceAccess =
   | {
       availability: "available";
-      disabledReason: null;
       /** Authoritative surface visibility at the time join access was issued. */
       surfaceOpen: boolean;
-      // Closed surfaces deliberately carry no document credential. Opening
-      // the shared surface establishes the Meeting's Whiteboard first, then
-      // mints participant-bound access to that document.
-      token: string | null;
-      /** The sync server of the node holding the board, issued with its token; null without one. */
-      url: string | null;
       /** Durable document identity; independent from the Meeting occurrence. */
       documentId: string | null;
       documentTitle: string | null;
     }
   | {
       availability: "unavailable";
-      disabledReason: string | null;
       surfaceOpen: false;
-      token: null;
-      url: null;
       documentId?: null;
       documentTitle?: null;
     };

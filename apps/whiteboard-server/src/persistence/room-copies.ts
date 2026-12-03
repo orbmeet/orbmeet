@@ -34,8 +34,6 @@ import { openSqliteDatabase } from "./sqlite.ts";
 const ROOM_FILE = /^(meet-[A-Za-z0-9_-]+)\.db$/;
 /** One file per room, holding its fingerprint as of its last saved copy. */
 const MARKER_DIR = ".copy-state";
-/** The single marker file every room once shared; see `removeLegacyCopyMarker`. */
-const LEGACY_MARKER_FILE = ".copy-state.json";
 const STAGING_DIR = ".copy-staging";
 
 const gzipAsync = promisify(gzip);
@@ -61,14 +59,6 @@ function writeMarker(dataDir: string, whiteboardRoomId: string, fingerprint: str
   const path = join(dir, whiteboardRoomId);
   writeFileSync(`${path}.new`, fingerprint);
   renameSync(`${path}.new`, path);
-}
-
-/**
- * Drop the marker file every room shared before each got its own. Without it
- * each room is saved once more on its next change check, which is harmless.
- */
-export function removeLegacyCopyMarker(dataDir: string): void {
-  rmSync(join(dataDir, LEGACY_MARKER_FILE), { force: true });
 }
 
 /**

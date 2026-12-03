@@ -55,44 +55,24 @@ async function boardRow() {
 }
 
 describe("archiving a Whiteboard", () => {
-  it("archives the sync room first, then records the archive", async () => {
+  it("records the archive in D1 and notifies the sync room to refresh authority", async () => {
     const { commands } = installFakeSyncServer({
-      archive: () => ({ ok: true, status: "archived" }),
+      refreshAuthority: () => ({ ok: true, status: "scheduled" }),
     });
 
     await archiveWhiteboardImpl({ data: { whiteboardId: "whiteboard_1" }, context });
 
-    expect(commands.map((command) => command.name)).toEqual(["archive"]);
+    expect(commands.map((command) => command.name)).toEqual(["refreshAuthority"]);
     await expect(boardRow()).resolves.toEqual({ status: "archived" });
   });
 
-  it("reopens the sync room when D1 cannot record the archive", async () => {
-    const { commands } = installFakeSyncServer({
-      archive: async () => {
-        // Somebody else archived the board while the room was archiving.
-        await db.update(whiteboards)
-          .set({ status: "archived", archivedAt: new Date("2026-07-19T00:00:01.000Z") })
-          .where(eq(whiteboards.id, "whiteboard_1"));
-        return { ok: true, status: "archived" };
-      },
-      reopen: () => ({ ok: true, status: "reopened" }),
-    });
-
-    await expect(
-      archiveWhiteboardImpl({ data: { whiteboardId: "whiteboard_1" }, context }),
-    ).rejects.toMatchObject({ code: "CONFLICT" });
-    expect(commands.map((command) => command.name)).toEqual(["archive", "reopen"]);
-  });
-
-  it("leaves the board active when the sync room refuses to archive", async () => {
+  it("still archives in D1 when the sync room authority nudge fails", async () => {
     installFakeSyncServer({
-      archive: () => ({ ok: false, reason: "unavailable", message: "down" }),
+      refreshAuthority: () => ({ ok: false, reason: "unavailable", message: "down" }),
     });
 
-    await expect(
-      archiveWhiteboardImpl({ data: { whiteboardId: "whiteboard_1" }, context }),
-    ).rejects.toMatchObject({ statusCode: 503 });
-    await expect(boardRow()).resolves.toMatchObject({ status: "active" });
+    await archiveWhiteboardImpl({ data: { whiteboardId: "whiteboard_1" }, context });
+    await expect(boardRow()).resolves.toMatchObject({ status: "archived" });
   });
 });
 
@@ -115,7 +95,7 @@ describe("lifecycle authority", () => {
     });
     await db.update(whiteboards).set({ spaceId: "team" }).where(eq(whiteboards.id, "whiteboard_1"));
     const { commands } = installFakeSyncServer({
-      archive: () => ({ ok: true, status: "archived" }),
+      refreshAuthority: () => ({ ok: true, status: "scheduled" }),
     });
 
     await expect(
@@ -133,25 +113,12 @@ describe("restoring an archived Whiteboard", () => {
       .where(eq(whiteboards.id, "whiteboard_1"));
   });
 
-  it("reopens the sync room once D1 has it active again", async () => {
-    const { commands } = installFakeSyncServer({
-      reopen: () => ({ ok: true, status: "reopened" }),
-    });
+  it("marks the archived board active again in D1 without a sync RPC", async () => {
+    const { commands } = installFakeSyncServer({});
 
     await restoreArchivedWhiteboardImpl({ data: { whiteboardId: "whiteboard_1" }, context });
 
-    expect(commands.map((command) => command.name)).toEqual(["reopen"]);
+    expect(commands).toEqual([]);
     await expect(boardRow()).resolves.toMatchObject({ status: "active" });
-  });
-
-  it("puts D1 back to archived when the sync room cannot reopen", async () => {
-    installFakeSyncServer({
-      reopen: () => ({ ok: false, reason: "unavailable", message: "down" }),
-    });
-
-    await expect(
-      restoreArchivedWhiteboardImpl({ data: { whiteboardId: "whiteboard_1" }, context }),
-    ).rejects.toMatchObject({ statusCode: 503 });
-    await expect(boardRow()).resolves.toMatchObject({ status: "archived" });
   });
 });

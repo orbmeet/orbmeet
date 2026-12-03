@@ -162,27 +162,9 @@ export type WhiteboardSocketAccessLookup =
  * Validate one participant socket with one D1 statement.
  *
  * Generic meeting actions compose the domain queries below because they need
- * their intermediate values. The high-frequency revalidator needs only one
- * immutable answer, so it projects connection, admission, Meeting, current
- * document, Space authority, and edit grant together. The token document is
- * still joined separately: it proves this Meeting actually presented the room
- * named by the credential.
- */
-export async function lookupWhiteboardSocketAccess(
-  db: Database,
-  syncRoomId: string,
-  connectionId: string,
-  documentId?: string,
-): Promise<WhiteboardSocketAccessLookup> {
-  const [lookup] = await lookupWhiteboardSocketAccesses(db, syncRoomId, [{ connectionId, documentId }]);
-  return lookup;
-}
-
-/**
- * {@link lookupWhiteboardSocketAccess} for many sockets of one room, one
- * statement per chunk of connections rather than one per socket: a large room
- * revalidates hundreds of sockets on every authority sweep. Answers come back
- * in request order.
+ * Resolve socket access for many sockets of one room, one statement per chunk
+ * of connections rather than one per socket: a large room revalidates hundreds
+ * of sockets on every authority sweep. Answers come back in request order.
  */
 export async function lookupWhiteboardSocketAccesses(
   db: Database,

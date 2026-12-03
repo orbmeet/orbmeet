@@ -68,18 +68,11 @@ type Command = { [C in SyncCommandName]: { name: C; request: SyncCommandRequest<
 
 function run(command: Command, roomManager: RoomManager): AnyResult | Promise<AnyResult> {
   switch (command.name) {
-    case "open":
-    case "archive":
-    case "reopen": {
-      const { name, request } = command;
-      return roomManager.withRoom(request.whiteboardRoomId, request.whiteboardId, (room): Promise<AnyResult> => {
-        const options = documentOptions(request);
-        return name === "open"
-          ? room.document.open(request.commandId, request.whiteboardId, options)
-          : name === "archive"
-            ? room.document.archive(request.commandId, request.whiteboardId, options)
-            : room.document.reopen(request.commandId, request.whiteboardId, options);
-      });
+    case "open": {
+      const { request } = command;
+      return roomManager.withRoom(request.whiteboardRoomId, request.whiteboardId, (room): Promise<AnyResult> =>
+        room.document.open(request.commandId, request.whiteboardId, documentOptions(request)),
+      );
     }
     case "capture": {
       const { request } = command;

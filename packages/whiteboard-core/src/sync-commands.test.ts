@@ -51,8 +51,6 @@ describe("parseSyncCommandRequest", () => {
   const requests: { [C in SyncCommandName]: SyncCommandRequest<C> } = {
     open: document,
     capture: { ...document, toKey: "whiteboards/wb_1/revisions/r.json" },
-    archive: document,
-    reopen: document,
     restore: { ...document, sourceKey: "a.json", restorePointKey: "b.json" },
     seed: { ...document, source: { whiteboardRoomId: "meet-room_2", whiteboardId: "wb_2" } },
     purge: { ...room, whiteboardId: "wb_1" },

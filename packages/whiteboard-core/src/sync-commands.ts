@@ -96,19 +96,6 @@ export interface SyncCommands {
     result: { copy: SnapshotMeta };
   };
   /**
-   * Close every socket and refuse writes until `reopen`. Idempotent, and
-   * serialized with `reopen`: a reopen sent while an archive is still running
-   * takes effect after it.
-   */
-  archive: {
-    request: DocumentTarget;
-    result: { status: "archived" };
-  };
-  reopen: {
-    request: DocumentTarget;
-    result: { status: "reopened" };
-  };
-  /**
    * Replace the document with the snapshot at `sourceKey`. The state being
    * replaced is first written to `restorePointKey`, unless it already has the
    * target's content, in which case `restorePoint` is null.
@@ -236,8 +223,6 @@ const documentTarget = { ...roomTarget, whiteboardId, commandId, startBefore: v.
 export const SYNC_COMMAND_REQUESTS = {
   open: v.object(documentTarget),
   capture: v.object({ ...documentTarget, toKey: objectKey }),
-  archive: v.object(documentTarget),
-  reopen: v.object(documentTarget),
   restore: v.object({ ...documentTarget, sourceKey: objectKey, restorePointKey: objectKey }),
   seed: v.object({
     ...documentTarget,
@@ -279,13 +264,10 @@ export function parseSyncCommandRequest<C extends SyncCommandName>(
 
 export const SYNC_COMMAND_FAILURES = {
   invalid: 400,
-  /** The request speaks a protocol version the receiver does not accept (see `SYNC_PROTOCOL`). */
-  incompatible: 426,
   forbidden: 403,
   not_found: 404,
   expired: 410,
   conflict: 409,
-  archived: 409,
   busy: 409,
   too_large: 413,
   rate_limited: 429,
@@ -342,8 +324,6 @@ export function syncCommandPath(name: SyncCommandName): string {
 const COMMAND_NAMES: Record<SyncCommandName, true> = {
   open: true,
   capture: true,
-  archive: true,
-  reopen: true,
   restore: true,
   seed: true,
   purge: true,
