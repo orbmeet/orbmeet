@@ -125,8 +125,31 @@ export async function summarizeEndedMeeting(step: JobStep, db: Database, env: En
  * jobs came before it. If starting it fails, this throws and the caller's
  * retry numbers a fresh request.
  */
-export async function requestMeetingSummary(db: Database, env: Env, meetingId: string): Promise<void> {
+export async function requestMeetingSummary(
+  db: Database,
+  env: Env,
+  meetingId: string,
+  options?: { respectGraceWindow?: boolean },
+): Promise<void> {
   if (!isSummaryGenerationConfigured(env)) return;
+  if (options?.respectGraceWindow) {
+    // During the initial post-end flush grace window, `summarizeEndedMeeting`
+    // is already scheduled to owe the summary once all speakers finish flushing.
+    // Don't bypass the grace window or spawn a workflow per late speaker batch.
+    const current = await db.query.meetings.findFirst({
+      where: { id: meetingId, status: "ended" },
+      columns: { endedAt: true, summaryStatus: true, summaryRequestSeq: true },
+    });
+    if (!current) return;
+    if (
+      current.summaryStatus === "pending" &&
+      current.summaryRequestSeq === 0 &&
+      current.endedAt &&
+      Date.now() < current.endedAt.getTime() + DISCONNECTED_TRANSCRIPT_GRACE_MS
+    ) {
+      return;
+    }
+  }
   // Retrying the update may number a request twice. Only the last number
   // gets a job, and it supersedes the other.
   const [meeting] = await withD1Retry(
@@ -149,20 +172,24 @@ export async function requestMeetingSummary(db: Database, env: Env, meetingId: s
  * Whether the Summary is missing transcript segments that are already
  * committed: the state a replayed transcript delivery has to repair, when the
  * request that wrote its rows failed before it could start the Summary's job.
- * A Summary already `pending` counts too — its job may be the one that never
- * started.
+ * A meeting already settled with a skip reason (e.g. `no_transcript` or
+ * `transcript_too_large`) is already covered and must not loop on replay.
  */
 export async function summaryMissesCommittedTranscript(db: Database, meetingId: string): Promise<boolean> {
   const [row] = await db
     .select({
       committedSegments: meetings.transcriptSegmentCount,
+      summaryStatus: meetings.summaryStatus,
+      summarySkipReason: meetings.summarySkipReason,
       summarizedSegments: sql<number>`coalesce(${meetingSummaries.transcriptSegmentCount}, 0)`,
     })
     .from(meetings)
     .leftJoin(meetingSummaries, eq(meetingSummaries.meetingId, meetings.id))
     .where(eq(meetings.id, meetingId))
     .limit(1);
-  return Boolean(row && row.committedSegments > row.summarizedSegments);
+  if (!row) return false;
+  if (row.summaryStatus === "settled" && row.summarySkipReason !== null) return false;
+  return row.committedSegments > row.summarizedSegments;
 }
 
 /** The transcript's segment count, while request `seq` is the one owed a Summary; otherwise null. */

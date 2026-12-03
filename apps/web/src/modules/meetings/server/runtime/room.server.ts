@@ -305,15 +305,21 @@ export class MeetingRoomHost {
       this.state = draft;
     }
     if (release) this.running.delete(release);
+    const state = this.state;
+    // Start non-idempotent `once` effects (such as `livekit.startEgress`) before
+    // `project()` so a transient D1 batch error never discards a persisted
+    // `egress.op` start while leaving `egress.op` stuck in storage.
+    if (once.length > 0 && state.meta.phase !== "drained") {
+      this.start(state, once);
+    }
     await this.project(now);
 
-    const state = this.state;
     if (state.meta.phase === "drained") {
       await this.storage.clear();
       this.state = null;
       this.alarmAt = null;
     } else {
-      this.start(state, once);
+      this.start(state, []);
       await this.schedule(state, now);
     }
     if (refusal !== undefined) throw refusal;

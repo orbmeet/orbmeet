@@ -51,7 +51,7 @@ export async function createMeetingScheduleRecord(
   const idempotencyFingerprint = input.idempotencyKey
     ? (input.idempotencyFingerprint ?? (await meetingScheduleCreateFingerprint(input)))
     : undefined;
-  const attendees = prepareAttendees(input.attendees, organizer);
+  const attendees = input.spaceId ? [] : prepareAttendees(input.attendees, organizer);
   const prior = await loadIdempotentMeetingScheduleCreate(
     db,
     organizer.id,
@@ -67,14 +67,16 @@ export async function createMeetingScheduleRecord(
       `A Meeting can notify at most ${MAX_PERSONAL_ATTENDEES} people by email`,
     );
   }
-  const normalizedEmails = attendees.map((attendee) => attendee.normalizedEmail);
   const registeredUsers: { id: string; name: string; normalizedEmail: string }[] = [];
-  for (const lookup of boundedStatements(normalizedEmails, (emails) =>
-    db
-      .select({ id: users.id, name: users.name, normalizedEmail: users.normalizedEmail })
-      .from(users)
-      .where(inArray(users.normalizedEmail, emails)))) {
-    registeredUsers.push(...await lookup);
+  if (!input.spaceId) {
+    const normalizedEmails = attendees.map((attendee) => attendee.normalizedEmail);
+    for (const lookup of boundedStatements(normalizedEmails, (emails) =>
+      db
+        .select({ id: users.id, name: users.name, normalizedEmail: users.normalizedEmail })
+        .from(users)
+        .where(inArray(users.normalizedEmail, emails)))) {
+      registeredUsers.push(...await lookup);
+    }
   }
   const registeredByEmail = new Map(registeredUsers.map((user) => [user.normalizedEmail, user]));
 

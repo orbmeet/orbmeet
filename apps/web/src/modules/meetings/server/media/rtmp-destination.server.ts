@@ -2,12 +2,6 @@ import "@tanstack/react-start/server-only";
 import { Errors } from "@/lib/app-errors";
 import { FIXED_RTMP_STREAM_KEY_REGEX, type StreamingPlatform } from "@/modules/meetings/contract/schemas";
 
-
-type ResolvedRtmpAddress = { address: string; family: 4 | 6 };
-export type RtmpHostnameResolver = (hostname: string) => Promise<ResolvedRtmpAddress[]>;
-
-const RTMP_DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
-
 function parseIntegerLiteral(value: string): bigint | null {
   const normalized = value.toLowerCase();
   if (/^0x[0-9a-f]+$/.test(normalized)) return BigInt(normalized);
@@ -191,11 +185,6 @@ function isUnsafeIpAddress(value: string): boolean {
   return false;
 }
 
-function isLiteralIpAddress(value: string): boolean {
-  const normalized = normalizeRtmpHostname(value);
-  return Boolean(parseIpv4Address(normalized) || normalized.includes(":"));
-}
-
 function isUnsafeRtmpHostname(hostname: string): boolean {
   const normalized = normalizeRtmpHostname(hostname);
 
@@ -210,6 +199,12 @@ function isUnsafeRtmpHostname(hostname: string): boolean {
   return isUnsafeIpAddress(normalized);
 }
 
+/**
+ * First-line SSRF filter for user-supplied RTMP URLs: enforces `rtmps://`,
+ * no embedded credentials, and rejects literal private/reserved/link-local
+ * IPv4/IPv6 addresses and `.local`/localhost names. The authoritative SSRF
+ * boundary against DNS rebinding is the egress host's network firewall.
+ */
 export function validateCustomRtmpUrl(value: string): string {
   let parsed: URL;
   try {
@@ -229,62 +224,6 @@ export function validateCustomRtmpUrl(value: string): string {
   }
 
   return parsed.toString();
-}
-
-async function resolveRtmpHostname(hostname: string): Promise<ResolvedRtmpAddress[]> {
-  const records: ResolvedRtmpAddress[] = [];
-
-  for (const [type, family] of [["A", 4], ["AAAA", 6]] as const) {
-    const url = new URL(RTMP_DOH_ENDPOINT);
-    url.searchParams.set("name", hostname);
-    url.searchParams.set("type", type);
-    const response = await fetch(url, {
-      headers: { Accept: "application/dns-json" },
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!response.ok) {
-      throw Errors.VALIDATION("Could not verify the custom stream host");
-    }
-    const data = await response.json() as {
-      Answer?: Array<{ type?: number; data?: unknown }>;
-    };
-    const expectedType = family === 4 ? 1 : 28;
-    for (const answer of data.Answer ?? []) {
-      if (answer.type !== expectedType || typeof answer.data !== "string") continue;
-      records.push({ address: answer.data, family });
-    }
-  }
-
-  return records;
-}
-
-/**
- * Best-effort SSRF first line for user-supplied RTMP destinations: rejects
- * private/reserved/link-local literals and DNS names that currently resolve to
- * them. This does NOT fully close SSRF — it resolves the hostname then hands the
- * *hostname* URL to LiveKit egress (StreamOutput has no resolved-IP field), so a
- * DNS-rebind between this check and the egress server's own resolution can still
- * point egress at an internal address. The authoritative control is network-
- * layer egress isolation on the egress host (block RFC1918 / 169.254.0.0/16 /
- * fc00::/7 / fe80::/10), applied by infra/ops (render.ts firewallRules). Keep both layers.
- */
-export async function validatePublicRtmpDestination(
-  value: string,
-  resolver: RtmpHostnameResolver = resolveRtmpHostname,
-): Promise<string> {
-  const normalizedUrl = validateCustomRtmpUrl(value);
-  const hostname = normalizeRtmpHostname(new URL(normalizedUrl).hostname);
-  if (isLiteralIpAddress(hostname)) return normalizedUrl;
-
-  const records = await resolver(hostname);
-  if (records.length === 0) {
-    throw Errors.VALIDATION("Custom stream URL must resolve to a public streaming host");
-  }
-  if (records.some((record) => isUnsafeIpAddress(record.address))) {
-    throw Errors.VALIDATION("Custom stream URL must resolve to a public streaming host");
-  }
-
-  return normalizedUrl;
 }
 
 export async function buildRtmpUrl(platform: StreamingPlatform, streamKey: string): Promise<string> {
@@ -309,6 +248,6 @@ export async function buildRtmpUrl(platform: StreamingPlatform, streamKey: strin
     case "tiktok":
     case "x":
     case "custom":
-      return validatePublicRtmpDestination(trimmed);
+      return validateCustomRtmpUrl(trimmed);
   }
 }

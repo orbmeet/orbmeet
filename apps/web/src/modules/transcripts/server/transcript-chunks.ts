@@ -10,9 +10,6 @@ const TRANSCRIPT_CHUNK_MAX_CHARS = 24_000;
 const TRANSCRIPT_CHUNK_MAX_COUNT = 12;
 const TRANSCRIPT_CHUNK_FETCH_SIZE = 500;
 const TRANSCRIPT_TOTAL_MAX_CHARS = TRANSCRIPT_CHUNK_MAX_CHARS * TRANSCRIPT_CHUNK_MAX_COUNT;
-const TRANSCRIPT_SETTLE_QUIET_MS = 3_000;
-const TRANSCRIPT_SETTLE_MAX_MS = 10_000;
-const TRANSCRIPT_SETTLE_POLL_MS = 500;
 
 interface ResolvedTranscriptRow {
   speakerLabel: string;
@@ -71,43 +68,6 @@ export function summaryMatchesTranscriptSnapshot(
     (summary.transcriptLastUpdatedAt?.getTime() ?? null) ===
       (snapshot.lastUpdatedAt?.getTime() ?? null)
   );
-}
-
-export async function waitForTranscriptSettlement(
-  db: Database,
-  meetingId: string,
-  initialSnapshot?: TranscriptSnapshot,
-): Promise<TranscriptSnapshot> {
-  const startedAt = Date.now();
-  let previous = initialSnapshot ?? (await getTranscriptSnapshot(db, meetingId));
-
-  // Fast path: when the newest transcript write is already older than the quiet
-  // threshold, the transcript has demonstrably settled and polling would only
-  // re-read an unchanging snapshot.
-  if (
-    previous.lastUpdatedAt &&
-    startedAt - previous.lastUpdatedAt.getTime() >= TRANSCRIPT_SETTLE_QUIET_MS
-  ) {
-    return previous;
-  }
-
-  let lastChangedAt = startedAt;
-  while (
-    Date.now() - lastChangedAt < TRANSCRIPT_SETTLE_QUIET_MS &&
-    Date.now() - startedAt < TRANSCRIPT_SETTLE_MAX_MS
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, TRANSCRIPT_SETTLE_POLL_MS));
-    const current = await getTranscriptSnapshot(db, meetingId);
-    if (
-      current.segmentCount !== previous.segmentCount ||
-      (current.lastUpdatedAt?.getTime() ?? null) !== (previous.lastUpdatedAt?.getTime() ?? null)
-    ) {
-      previous = current;
-      lastChangedAt = Date.now();
-    }
-  }
-
-  return previous;
 }
 
 function formatTranscriptLine(row: ResolvedTranscriptRow, origin: Date): string {

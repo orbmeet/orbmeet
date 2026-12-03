@@ -27,7 +27,6 @@ import {
   getTranscriptSnapshot,
   MIN_TRANSCRIPT_CHARS,
   summaryMatchesTranscriptSnapshot,
-  waitForTranscriptSettlement,
 } from "./transcript-chunks";
 
 const SUMMARY_PROVIDER_TIMEOUT_MS = 90_000;
@@ -124,7 +123,6 @@ export async function generateMeetingSummaryForMeeting(
     return { summary: null, generated: false, error: "no_transcript" as const };
   }
 
-  const settledSnapshot = await waitForTranscriptSettlement(db, meetingId, initialSnapshot);
   const transcript = await buildTranscriptChunks(db, meetingId, meeting.startedAt ?? null);
   if (transcript.tooLarge) {
     return { summary: null, generated: false, error: "transcript_too_large" as const };
@@ -133,9 +131,9 @@ export async function generateMeetingSummaryForMeeting(
     return { summary: null, generated: false, error: "no_transcript" as const };
   }
   if (
-    transcript.segmentCount !== settledSnapshot.segmentCount ||
+    transcript.segmentCount !== initialSnapshot.segmentCount ||
     (transcript.lastUpdatedAt?.getTime() ?? null) !==
-      (settledSnapshot.lastUpdatedAt?.getTime() ?? null)
+      (initialSnapshot.lastUpdatedAt?.getTime() ?? null)
   ) {
     return { summary: null, generated: false, error: "transcript_changing" as const };
   }

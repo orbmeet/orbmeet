@@ -23,7 +23,7 @@ import { buildUnsubscribeHeaders } from "@/platform/email/unsubscribe-token";
  * or reminders have to clear within a few minutes, or a reminder is still
  * queued when its meeting starts and is dropped as late.
  */
-const DELIVERY_BATCH_SIZE = 100;
+const DELIVERY_BATCH_SIZE = 40;
 const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 const DELIVERY_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const MAX_DELIVERY_ATTEMPTS = 8;
@@ -206,6 +206,27 @@ export async function runMeetingScheduleNotificationMaintenance(
 
   let sent = 0;
   for (const item of due) {
+    // Reject known-suppressed recipients before claiming `deliveryStartedAt` so
+    // they never burn a delivery claim, re-SELECT schedule state, or fail as
+    // OUTCOME_UNKNOWN on a crash.
+    if (suppressed.has(normalizeEmailAddress(item.attendeeEmail))) {
+      await db
+        .update(meetingScheduleNotifications)
+        .set({
+          status: "failed",
+          sentAt: null,
+          lastError: "Suppressed because the recipient no longer accepts mail from us",
+        })
+        .where(
+          and(
+            eq(meetingScheduleNotifications.id, item.notification.id),
+            eq(meetingScheduleNotifications.status, "pending"),
+            isNull(meetingScheduleNotifications.deliveryStartedAt),
+          ),
+        );
+      continue;
+    }
+
     // The claim pushes `nextAttemptAt` out by one lease, and that exact value
     // is this attempt's identity. Every settlement below is fenced on it:
     // delivery can outlive the lease, and once it expires another worker
@@ -282,18 +303,6 @@ export async function runMeetingScheduleNotificationMaintenance(
             : invalidNonCancellation
               ? "Suppressed because the meeting is no longer available"
               : "Superseded by a newer revision",
-        })
-        .where(ownsClaim);
-      continue;
-    }
-
-    if (suppressed.has(normalizeEmailAddress(item.attendeeEmail))) {
-      await db
-        .update(meetingScheduleNotifications)
-        .set({
-          status: "failed",
-          sentAt: null,
-          lastError: "Suppressed because the recipient no longer accepts mail from us",
         })
         .where(ownsClaim);
       continue;

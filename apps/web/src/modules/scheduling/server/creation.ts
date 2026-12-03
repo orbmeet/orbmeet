@@ -1,5 +1,5 @@
 import type { Database } from "@orbmeet/db";
-import { meetingLinks, spaceMembers, spaces, users } from "@orbmeet/db/schema";
+import { meetingLinks, spaces } from "@orbmeet/db/schema";
 import { and, eq, isNull } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import type { AuthenticatedUser } from "@/modules/identity/contract/auth/session-user";
@@ -60,12 +60,8 @@ export async function createMeetingScheduleForUser(
       columns: { id: true, name: true },
     });
     if (!space) throw Errors.NOT_FOUND("Space");
-    attendees = await db
-      .select({ email: users.email, displayName: users.name })
-      .from(spaceMembers)
-      .innerJoin(users, eq(users.id, spaceMembers.userId))
-      .innerJoin(spaces, eq(spaces.id, spaceMembers.spaceId))
-      .where(and(eq(spaceMembers.spaceId, space.id), isNull(spaces.archivedAt)));
+    // Space schedules resolve Space members directly inside the atomic SQL
+    // insert in `createMeetingScheduleRecord`, so skip pre-fetching them here.
     // Space names and schedule titles share the same 200-character DB bound;
     // reserve room for the generated suffix instead of producing an invalid
     // row for a valid long Space name.

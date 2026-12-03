@@ -6,7 +6,7 @@ import { and, asc, eq, gt, inArray, isNotNull, isNull, lte } from "drizzle-orm";
 import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { withD1Retry } from "@/platform/database/db-utils";
-import { logError, logInfo } from "@/lib/logger";
+import { logInfo } from "@/lib/logger";
 import { settleAllOrThrow } from "@/lib/settle-all-or-throw";
 import { closeUserBilling } from "@/modules/billing/server/account-closure.server";
 import { revokeAccountAuthenticationExceptCurrent } from "@/modules/identity/server/account-deletion-auth.server";
@@ -122,17 +122,13 @@ export async function deleteAccount(
         openMeetings.push(...await lookup);
       }
 
-      // Each coordinator ends its meeting and tears down its room. It keeps
-      // working after the rows below are deleted: finishing an end is a no-op
-      // on a missing row, and a recording that lands late fails the quota
-      // insert and is deleted from R2.
+      // Each coordinator ends its meeting and tears down its room. Propagate
+      // failures so the workflow retries before hard-deleting `meetings` rows.
       await Promise.all(openMeetings.map((meeting) =>
         callCoordinator(env, {
           kind: "command",
           meetingId: meeting.id,
           command: { kind: "end", subject: { kind: "system" }, reason: "system" },
-        }).catch((error: unknown) => {
-          logError("[account-deletion] Could not end a meeting", { meetingId: meeting.id, userId }, error);
         }),
       ));
     });
@@ -157,8 +153,32 @@ export async function deleteAccount(
       requestedAt: deletionStartedAt.getTime(),
     }));
 
-  await step.do("release stored files", () =>
-    cleanupAccountR2Objects(db, env, userId, { ...storageScope, personalSpaceId }));
+  // Chunk personal meeting & whiteboard R2/DB cleanup across bounded workflow
+  // steps so large accounts never blow Cloudflare Workers' 1,000-subrequest
+  // ceiling in a single step and strand behind `deletionStartedAt`.
+  const ACCOUNT_CLEANUP_CHUNK = 25;
+  const totalChunks = Math.max(
+    1,
+    Math.ceil(storageScope.meetingIds.length / ACCOUNT_CLEANUP_CHUNK),
+    Math.ceil(storageScope.whiteboardIds.length / ACCOUNT_CLEANUP_CHUNK),
+  );
+  for (let i = 0; i < totalChunks; i += 1) {
+    const meetingChunk = storageScope.meetingIds.slice(
+      i * ACCOUNT_CLEANUP_CHUNK,
+      (i + 1) * ACCOUNT_CLEANUP_CHUNK,
+    );
+    const whiteboardChunk = storageScope.whiteboardIds.slice(
+      i * ACCOUNT_CLEANUP_CHUNK,
+      (i + 1) * ACCOUNT_CLEANUP_CHUNK,
+    );
+    const stepName = totalChunks === 1 ? "release stored files" : `release stored files (${i + 1}/${totalChunks})`;
+    await step.do(stepName, () =>
+      cleanupAccountR2Objects(db, env, userId, {
+        meetingIds: meetingChunk,
+        whiteboardIds: whiteboardChunk,
+        personalSpaceId,
+      }));
+  }
 
   await step.do("erase", async () => {
     for (const deletion of boundedStatements(meetingLinkIds, (ids) =>

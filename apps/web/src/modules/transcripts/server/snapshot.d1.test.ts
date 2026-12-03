@@ -8,7 +8,6 @@ import {
   buildTranscriptChunks,
   getTranscriptSnapshot,
   summaryMatchesTranscriptSnapshot,
-  waitForTranscriptSettlement,
 } from "@/modules/transcripts/server/transcript-chunks";
 
 async function seedMeeting(db: Database, baseTime: Date) {
@@ -187,46 +186,5 @@ describe("Transcript Summary preparation", () => {
 
     expect(prepared.participantNames).toEqual(["Alice"]);
     expect(prepared.chunks.join("\n")).toContain("[00:01 Alice]: And send them tonight.");
-  });
-});
-
-describe("waitForTranscriptSettlement", () => {
-  it("returns immediately without polling when the transcript is already quiet", async () => {
-    const db = await createTestDb();
-    const baseTime = new Date(Date.now() - 60_000);
-    await seedMeeting(db, baseTime);
-    // Newest ingest is well past the quiet threshold, so settlement is satisfied
-    // and the poll loop must be skipped entirely.
-    const quietAt = new Date(Date.now() - 30_000);
-    await db
-      .update(meetings)
-      .set({ transcriptSegmentCount: 1, transcriptLastIngestedAt: quietAt })
-      .where(eq(meetings.id, "meeting_1"));
-
-    const startedAt = Date.now();
-    const settled = await waitForTranscriptSettlement(db, "meeting_1");
-    const elapsed = Date.now() - startedAt;
-
-    // The poll loop sleeps for at least one 500ms interval; the fast path does
-    // not. A small elapsed time proves the loop was bypassed.
-    expect(elapsed).toBeLessThan(250);
-    expect(settled.segmentCount).toBe(1);
-    expect(settled.lastUpdatedAt).not.toBeNull();
-  });
-
-  it("returns the provided initial snapshot without re-reading when already quiet", async () => {
-    const db = await createTestDb();
-    const baseTime = new Date(Date.now() - 60_000);
-    await seedMeeting(db, baseTime);
-    const quietAt = new Date(Date.now() - 30_000);
-    await db
-      .update(meetings)
-      .set({ transcriptSegmentCount: 1, transcriptLastIngestedAt: quietAt })
-      .where(eq(meetings.id, "meeting_1"));
-
-    const initialSnapshot = await getTranscriptSnapshot(db, "meeting_1");
-    const settled = await waitForTranscriptSettlement(db, "meeting_1", initialSnapshot);
-
-    expect(settled).toBe(initialSnapshot);
   });
 });

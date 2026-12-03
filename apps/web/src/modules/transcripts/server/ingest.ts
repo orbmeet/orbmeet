@@ -166,7 +166,7 @@ export async function ingestDeepgramTranscripts(
   const needsSummary = insertedSegments > 0
     || await summaryMissesCommittedTranscript(db, input.meetingId);
   if (needsSummary) {
-    await requestMeetingSummary(db, env, input.meetingId);
+    await requestMeetingSummary(db, env, input.meetingId, { respectGraceWindow: true });
   }
   return { submitted: rows.length };
 }
