@@ -15,8 +15,7 @@ import { MEETING_DOCK_SELECTOR } from "./meeting-shell";
 import { MeetingStageLayout } from "./meeting-stage-layout";
 import { MeetingTopBar } from "./meeting-top-bar";
 import { type HostPermissionRequest, type LiveMeetingState } from "@/modules/meetings/client/use-live-meeting";
-import { selectContentPanel, selectRoomLayout, type MeetingSideColumnTab } from "@/modules/meetings/client/room-layout";
-import { useContentPanel } from "@/modules/meetings/client/use-content-panel";
+import { selectRoomLayout, type MeetingSideColumnTab } from "@/modules/meetings/client/room-layout";
 import { MeetingPhoneHeader } from "./meeting-phone-header";
 import { CHROME_GAP_PX, PHONE_DOCK_CLEARANCE_PX, PHONE_RAIL_WIDTH_PX } from "@/modules/meetings/client/chrome";
 import { HostPermissionDock } from "./host-permission-dock";
@@ -356,13 +355,6 @@ export function LiveMeetingLayout({
     isLandscape: meeting.isLandscape,
     contentOnStage: hasContent,
     panel: openPanel,
-  });
-  // A board or a shared screen opens the panel that belongs beside it: the
-  // Conversation under a wide screen's faces, People under an upright board.
-  useContentPanel({
-    contentOnStage: hasContent,
-    contentPanel: selectContentPanel({ isPhone: meeting.isPhone, usesBottomSheets: meeting.useBottomSheet }),
-    ui: meeting.ui,
   });
 
   const speechArriving =

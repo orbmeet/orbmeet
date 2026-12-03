@@ -102,6 +102,7 @@ const initialMicrophoneOutcomes = new WeakMap<Promise<InitialMeetingMediaResult>
 function reportInitialMicrophoneFailure(
   error: Error,
   callbacks: Pick<UseMeetingMicrophoneParams, "addToast" | "code">,
+  wasHidden: boolean,
 ): "answered" | "retry-owed" {
   const failure = getDeviceFailure(error);
   emitMeetingEntryDiagnostic("initial_microphone_publish_failed", {
@@ -109,15 +110,14 @@ function reportInitialMicrophoneFailure(
     failure,
     errorName: error.name,
     errorMessage: error.message,
-    pageVisible: isPageVisible(),
+    pageVisible: !wasHidden,
   });
 
   // A browser refuses capture to a page that is not showing: Chrome on
   // Android denies a backgrounded tab, and that is exactly when an automatic
-  // rejoin runs. The joiner asked for their microphone, so ask once more
-  // when the page shows; a refusal that stands then surfaces as the
-  // controller's own unmute failure.
-  if (failure === MediaDeviceFailure.PermissionDenied) return "retry-owed";
+  // rejoin runs. Only retry when the page was actually hidden when capture ran;
+  // a PermissionDenied on a visible tab is a real refusal, not a background block.
+  if (failure === MediaDeviceFailure.PermissionDenied && wasHidden) return "retry-owed";
 
   callbacks.addToast({
     title: "Joined with microphone off",
@@ -277,13 +277,12 @@ export function useMeetingMicrophone({
       const microphoneError = roomInstance.localParticipant.lastMicrophoneError;
       const isLikelyMicrophone =
         kind === "audioinput" ||
-        Boolean(microphoneError && microphoneError === error) ||
-        (controller.intentOn && !roomInstance.localParticipant.lastCameraError);
+        Boolean(microphoneError && microphoneError === error);
 
       emitMeetingEntryDiagnostic("media_devices_error", {
         code,
         failure: getDeviceFailure(error),
-        kind: isLikelyMicrophone ? "audioinput" : "unknown",
+        kind: isLikelyMicrophone ? "audioinput" : kind ?? "unknown",
         errorName: error.name,
         errorMessage: error.message,
       });
@@ -424,12 +423,12 @@ export function useMeetingMicrophone({
     if (!roomInstance || !controller || !initialMedia) return;
     let disposed = false;
     let cleanup = () => {};
-    void initialMedia.then(({ audioError }) => {
+    void initialMedia.then(({ audioError, wasHidden }) => {
       if (disposed) return;
       let outcome = initialMicrophoneOutcomes.get(initialMedia);
       if (outcome === undefined) {
         outcome = audioError instanceof Error && !roomInstance.localParticipant.isMicrophoneEnabled
-          ? reportInitialMicrophoneFailure(audioError, callbacksRef.current)
+          ? reportInitialMicrophoneFailure(audioError, callbacksRef.current, wasHidden ?? !isPageVisible())
           : "answered";
         initialMicrophoneOutcomes.set(initialMedia, outcome);
       }

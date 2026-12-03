@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PlatformEnvironment } from "@/lib/browser-capabilities";
-import {
-  readAudioPolicyOverrides,
-  resolveAudioPolicy,
-} from "./audio-policy";
+import { resolveAudioPolicy } from "./audio-policy";
 
 const CHROME_ON_WINDOWS: PlatformEnvironment = {
   userAgent:
@@ -55,38 +52,5 @@ describe("resolveAudioPolicy", () => {
   it("records why each choice was made", () => {
     expect(resolveAudioPolicy(CHROME_ON_WINDOWS).reasons).toEqual([]);
     expect(resolveAudioPolicy(SAFARI_ON_IPADOS).reasons.length).toBeGreaterThan(0);
-  });
-
-  it("applies overrides and reports them", () => {
-    const policy = resolveAudioPolicy(SAFARI_ON_IPADOS, {
-      echoCancellation: false,
-      audioSessionType: "playback",
-    });
-
-    expect(policy.echoCancellation).toBe(false);
-    expect(policy.audioSessionType).toBe("playback");
-    expect(policy.reasons).toContain("override: echoCancellation=false");
-    expect(policy.reasons).toContain("override: audioSessionType=playback");
-  });
-});
-
-describe("readAudioPolicyOverrides", () => {
-  it("reads nothing from an empty query string", () => {
-    expect(readAudioPolicyOverrides("")).toEqual({});
-  });
-
-  it("parses the device-testing switches", () => {
-    expect(readAudioPolicyOverrides("?aec=off&stopOnMute=off&audioSession=playback")).toEqual({
-      echoCancellation: false,
-      stopMicTrackOnMute: false,
-      audioSessionType: "playback",
-    });
-  });
-
-  it("distinguishes disabling the session type from not specifying one", () => {
-    expect(readAudioPolicyOverrides("?audioSession=off")).toEqual({
-      audioSessionType: null,
-    });
-    expect(readAudioPolicyOverrides("?audioSession=nonsense")).toEqual({});
   });
 });

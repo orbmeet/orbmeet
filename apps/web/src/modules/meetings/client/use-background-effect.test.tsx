@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { EventEmitter } from "events";
-import { RoomEvent, Track, TrackEvent, type Room } from "livekit-client";
+import { ConnectionState, RoomEvent, Track, TrackEvent, type Room } from "livekit-client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { useBackgroundEffect } from "./use-background-effect";
 
@@ -42,8 +42,9 @@ class FakeCameraTrack extends EventEmitter {
   });
 }
 
-function fakeRoom(track: FakeCameraTrack): Room {
-  const room = new EventEmitter() as EventEmitter & { localParticipant: unknown };
+function fakeRoom(track: FakeCameraTrack, state: ConnectionState = ConnectionState.Connected): Room {
+  const room = new EventEmitter() as EventEmitter & { localParticipant: unknown; state: ConnectionState };
+  room.state = state;
   room.localParticipant = {
     setCameraEnabled: vi.fn(async (enabled: boolean) => {
       track.isMuted = !enabled;
@@ -158,11 +159,38 @@ describe("useBackgroundEffect when the choice changes while an effect is startin
 });
 
 describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () => {
-  it("detaches the processor via cameraTrack.stopProcessor() on unmount instead of stranding a destroyed processedTrack", async () => {
+  it("keeps the processor attached on unmount while the room stays connected (MeetingViewBoundary privacy)", async () => {
     const track = await mountWithBlur();
     const [processor] = created;
     expect(track.processor).toBe(processor);
 
+    await act(async () => {
+      root!.unmount();
+    });
+    root = null;
+
+    expect(track.stopProcessor).not.toHaveBeenCalled();
+    expect(track.processor).toBe(processor);
+    expect(processor.destroy).not.toHaveBeenCalled();
+  });
+
+  it("detaches the processor via cameraTrack.stopProcessor() on unmount once the room is disconnected", async () => {
+    const track = new FakeCameraTrack();
+    const room = fakeRoom(track, ConnectionState.Connected);
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+    await act(async () => {
+      await effect!.setBlur();
+    });
+    const [processor] = created;
+    expect(track.processor).toBe(processor);
+
+    (room as unknown as { state: ConnectionState }).state = ConnectionState.Disconnected;
     await act(async () => {
       root!.unmount();
     });

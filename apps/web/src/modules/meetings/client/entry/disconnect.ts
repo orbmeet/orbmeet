@@ -8,10 +8,7 @@ export type MeetingDisconnectDisposition =
   // access vs. moderator removal vs. a media-node move) isn't carried on the
   // disconnect, so the client re-asks the join endpoint to surface it.
   | { kind: "removed" }
-  // `nodeLost`: the link to the media node failed, so the rejoin names that
-  // node and the Worker checks it. A page-lifecycle disconnect says nothing
-  // about the node.
-  | { kind: "rejoin"; nodeLost: boolean };
+  | { kind: "rejoin" };
 
 /**
  * What an unrequested disconnect of an established connection means. A
@@ -47,8 +44,7 @@ export function getMeetingDisconnectDisposition(
     case DisconnectReason.PARTICIPANT_REMOVED:
       return { kind: "removed" };
     case DisconnectReason.CLIENT_INITIATED:
-      return { kind: "rejoin", nodeLost: false };
     default:
-      return { kind: "rejoin", nodeLost: true };
+      return { kind: "rejoin" };
   }
 }

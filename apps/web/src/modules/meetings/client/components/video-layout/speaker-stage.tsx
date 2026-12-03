@@ -21,13 +21,14 @@ import { useResponsive } from "@/lib/hooks/use-responsive";
 import { scrim, scrimBase } from "@orbmeet/ui/tokens/wash.stylex";
 import { type VideoTrackRef, useActiveScreenShareTracks, useActiveVideoTracks } from "./tracks";
 import { CameraSwitchButton } from "./camera-switch-button";
-import { VIDEO_TILE_BASE_SHADOW, useVoiceGlow, voiceHaloBoxShadow } from "./tiles";
 import { VideoGrid } from "./video-grid";
 import { ParticipantRail, orderParticipants } from "./video-sidebar";
 import { shared } from "./shared-styles";
 
 const styles = stylex.create({
-  voiceHalo: (boxShadow: string) => ({ boxShadow }),
+  speakerStageSpeaking: {
+    boxShadow: `0 0 0 1px ${accent.a500}, 0 0 22px 4px color-mix(in oklab, ${accent.a500} 34%, transparent)`,
+  },
   /** The spotlight stage: the stage holder plus its rail, either way round. */
   speakerRow: {
     display: "flex",
@@ -223,7 +224,6 @@ export function SpeakerStage({
   );
 
   const { stageId, pinnedId, togglePin } = useActiveSpeakerStage(allParticipants);
-  const registerVoiceTile = useVoiceGlow(allParticipants, !isPhone);
 
   const cameraTracks = useActiveVideoTracks({ includeScreenShare: false });
   const cameraByIdentity = useMemo(() => {
@@ -258,8 +258,6 @@ export function SpeakerStage({
   const stageName = stageParticipant.name || stageParticipant.identity;
   const isVertical = railOrientation === "vertical";
   const railTileCount = isVertical ? 8 : 5;
-  const setStageRoot = (el: HTMLDivElement | null) =>
-    registerVoiceTile(stageParticipant.identity, el);
 
   return (
     <div
@@ -270,11 +268,10 @@ export function SpeakerStage({
       )}
     >
       <div
-        ref={setStageRoot}
         {...stylex.props(
           styles.speakerStage,
           shared.haloTransition,
-          styles.voiceHalo(voiceHaloBoxShadow(VIDEO_TILE_BASE_SHADOW)),
+          !isPhone && stageParticipant.isSpeaking && stageParticipant.isMicrophoneEnabled && styles.speakerStageSpeaking,
         )}
       >
         {stageTrack ? (

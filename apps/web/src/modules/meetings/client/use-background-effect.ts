@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useCommittedRef } from "@orbmeet/ui/react";
 import {
+  ConnectionState,
   Track,
   RoomEvent,
   TrackEvent,
@@ -240,8 +241,8 @@ async function applyProcessorToTrack(options: {
 export function useBackgroundEffect(
   room: Room | undefined,
   initialPreference?: { mode: BackgroundMode; imagePath: string | null },
-  /** The background the participant now has, whenever it changes. */
-  onChoice?: (choice: { bgMode: BackgroundMode; bgImagePath: string | null }) => void,
+  /** The background or camera choice whenever it changes (including privacy pause on context loss). */
+  onChoice?: (choice: { bgMode?: BackgroundMode; bgImagePath?: string | null; videoEnabled?: boolean }) => void,
 ) {
   const onChoiceRef = useCommittedRef(onChoice);
   const recordPreference = useCallback((mode: BackgroundMode, imagePath: string | null) => {
@@ -286,8 +287,6 @@ export function useBackgroundEffect(
     }
     void destroyBackgroundProcessor(processor);
   }, [dropProcessor]);
-  // Store the timer ID so it can be cleared on unmount or track churn
-  const reapplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unmountedRef = useRef(false);
   // Monotonically increasing ID — each applyEffect call captures the current
   // value.  When the async work finishes, if the ID has moved on it means a
@@ -372,6 +371,7 @@ export function useBackgroundEffect(
           if (isCapturing(cameraTrack)) {
             await room?.localParticipant.setCameraEnabled?.(false).catch(() => undefined);
             if (!cameraTrack.isMuted) await cameraTrack.mute?.().catch(() => undefined);
+            onChoiceRef.current?.({ videoEnabled: false });
           }
           if (cameraTrack.getProcessor() === deadProcessor) {
             await cameraTrack.stopProcessor().catch(() => undefined);
@@ -398,6 +398,7 @@ export function useBackgroundEffect(
           // processor so the user's unfiltered background is never broadcast.
           await room?.localParticipant.setCameraEnabled?.(false).catch(() => undefined);
           if (!cameraTrack.isMuted) await cameraTrack.mute?.().catch(() => undefined);
+          onChoiceRef.current?.({ videoEnabled: false });
           if (cameraTrack.getProcessor() === deadProcessor) {
             await cameraTrack.stopProcessor().catch(() => undefined);
           } else {
@@ -415,11 +416,12 @@ export function useBackgroundEffect(
         logError("[BackgroundEffect] Failed to rebuild effect after GPU context loss:", err);
         setLastError(describeProcessorError(err));
         setMode("none");
+        recordPreference("none", null);
       } finally {
         if (!superseded()) setIsProcessing(false);
       }
     },
-    [applyToTrack, dropProcessor, room, setMode],
+    [applyToTrack, dropProcessor, onChoiceRef, recordPreference, room, setMode],
   );
   useLayoutEffect(() => {
     recoverFromContextLossRef.current = recoverFromContextLoss;
@@ -479,7 +481,10 @@ export function useBackgroundEffect(
       // stripped the effect off a camera a newer choice had just switched.
       const work = trackWorkRef.current.then(async () => {
         if (superseded()) return;
-        await applyToTrack(cameraTrack, newMode, newImagePath);
+        // Re-read the active camera track inside the queue so a device switch
+        // or republish while waiting does not mutate the replaced track.
+        const currentTrack = getCameraTrackRef.current() ?? cameraTrack;
+        await applyToTrack(currentTrack, newMode, newImagePath);
       });
       trackWorkRef.current = work.catch(() => undefined);
       try {
@@ -500,7 +505,7 @@ export function useBackgroundEffect(
         if (!superseded()) setIsProcessing(false);
       }
     },
-    [room, getCameraTrack, setMode, setImagePath, recordPreference, applyToTrack],
+    [room, getCameraTrack, getCameraTrackRef, setMode, setImagePath, recordPreference, applyToTrack],
   );
 
   // When camera is toggled on, re-apply the saved background effect.
@@ -509,27 +514,21 @@ export function useBackgroundEffect(
   useEffect(() => {
     if (!room) return;
 
-    const scheduleReapply = () => {
-      // The old processor is tied to the old track; release its worker/WASM
-      // resources before constructing one for the replacement capture.
-      const previous = dropProcessor();
-      if (previous) {
-        const currentTrack = getCameraTrackRef.current();
-        if (currentTrack?.getProcessor() === previous) {
-          void currentTrack.stopProcessor().catch(() => undefined);
-        } else {
-          void destroyBackgroundProcessor(previous);
-        }
-      }
-      // Clear any pending re-apply timer before scheduling a new one
-      if (reapplyTimerRef.current !== null) {
-        clearTimeout(reapplyTimerRef.current);
-      }
-      // Delay to ensure track is fully ready; store ID so it can be cleared on unmount
-      reapplyTimerRef.current = setTimeout(() => {
-        reapplyTimerRef.current = null;
-        void applyEffect(modeRef.current, imagePathRef.current);
-      }, 300);
+    const reapplyImmediately = () => {
+      // Release any detached processor inside the serialized track queue so we
+      // never race an in-flight apply or context-loss recovery, and start
+      // applying the desired effect immediately without a 300ms raw-video gap.
+      trackWorkRef.current = trackWorkRef.current
+        .then(async () => {
+          const previous = processorRef.current;
+          if (!previous) return;
+          const currentTrack = getCameraTrackRef.current();
+          if (currentTrack?.getProcessor() === previous) return;
+          dropProcessor();
+          await destroyBackgroundProcessor(previous);
+        })
+        .catch(() => undefined);
+      void applyEffect(modeRef.current, imagePathRef.current);
     };
 
     const handleTrackPublished = (pub: LocalTrackPublication) => {
@@ -540,7 +539,7 @@ export function useBackgroundEffect(
       if ((pub.track as LocalVideoTrack | undefined)?.getProcessor()) return;
 
       logInfo("[BackgroundEffect] Camera published, applying effect");
-      scheduleReapply();
+      reapplyImmediately();
     };
 
     // A camera turned back on is the same publication, so no publish event:
@@ -550,36 +549,38 @@ export function useBackgroundEffect(
       if (modeRef.current === "none" || processorRef.current) return;
 
       logInfo("[BackgroundEffect] Camera back on, applying pending effect");
-      scheduleReapply();
+      reapplyImmediately();
     };
 
     room.on(RoomEvent.LocalTrackPublished, handleTrackPublished);
     room.on(RoomEvent.TrackUnmuted, handleTrackUnmuted);
 
-    // The initial camera publish races the meeting UI mount (it starts on
-    // SignalConnected; this hook only sees the room after Connected), so a
-    // pending effect — e.g. the pre-join selection — must also be applied to a
-    // track that was already live before this subscription attached.
     const existingCameraPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
-    if (
-      existingCameraPub?.track &&
-      isCapturing(existingCameraPub.track as LocalVideoTrack) &&
+    const existingTrack = existingCameraPub?.track as LocalVideoTrack | undefined;
+    const attachedProcessor = existingTrack?.getProcessor() as BackgroundProcessorWrapper | undefined;
+    if (existingTrack && attachedProcessor && !processorRef.current) {
+      // View remounted (e.g. after MeetingViewBoundary recovery) while the room
+      // stayed live: adopt the still-attached processor instead of recreating it.
+      processorRef.current = attachedProcessor;
+      stopWatchingContextRef.current = onContextLost(existingTrack, attachedProcessor, () => {
+        void recoverFromContextLossRef.current?.(existingTrack, attachedProcessor);
+      });
+    } else if (
+      existingTrack &&
+      isCapturing(existingTrack) &&
       modeRef.current !== "none" &&
       !processorRef.current &&
-      !(existingCameraPub.track as LocalVideoTrack).getProcessor()
+      !attachedProcessor
     ) {
+      // The initial camera publish races the meeting UI mount (it starts on
+      // SignalConnected; this hook only sees the room after Connected).
       logInfo("[BackgroundEffect] Camera already live, applying pending effect");
-      scheduleReapply();
+      reapplyImmediately();
     }
 
     return () => {
       room.off(RoomEvent.LocalTrackPublished, handleTrackPublished);
       room.off(RoomEvent.TrackUnmuted, handleTrackUnmuted);
-      // Clear any pending re-apply timer when the effect re-runs or unmounts
-      if (reapplyTimerRef.current !== null) {
-        clearTimeout(reapplyTimerRef.current);
-        reapplyTimerRef.current = null;
-      }
     };
   }, [room, applyEffect, dropProcessor, getCameraTrackRef]);
 
@@ -587,21 +588,28 @@ export function useBackgroundEffect(
     applyIdRef.current++;
   }, []);
 
-  // Cleanup on unmount
+  const roomRef = useCommittedRef(room);
+  const cleanupOnUnmount = useCallback(() => {
+    const activeRoom = roomRef.current;
+    if (activeRoom && activeRoom.state !== ConnectionState.Disconnected) {
+      dropProcessor();
+    } else {
+      releaseCurrentProcessor();
+    }
+  }, [dropProcessor, releaseCurrentProcessor, roomRef]);
+
+  // Cleanup on unmount: if the room is still connected (e.g. MeetingViewBoundary
+  // crash recovery), keep the processor attached to the live published camera so
+  // unfiltered video is never leaked while the view rebuilds. Only detach/destroy
+  // when leaving or when the room is already disconnected.
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      // Bump the live generation counter to invalidate in-flight apply work;
-      // reading the current ref at teardown is intentional, not a stale capture.
       invalidateApplyWork();
-      releaseCurrentProcessor();
-      if (reapplyTimerRef.current !== null) {
-        clearTimeout(reapplyTimerRef.current);
-        reapplyTimerRef.current = null;
-      }
+      cleanupOnUnmount();
     };
-  }, [invalidateApplyWork, releaseCurrentProcessor]);
+  }, [cleanupOnUnmount, invalidateApplyWork]);
 
   const setBlur = useCallback(() => applyEffect("blur", imagePathRef.current), [applyEffect]);
   const setImage = useCallback(

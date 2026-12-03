@@ -26,10 +26,10 @@ describe("getMeetingDisconnectDisposition", () => {
   });
 
   it("rejoins after LiveKit disconnected a frozen or hidden page itself", () => {
-    expect(getMeetingDisconnectDisposition(DisconnectReason.CLIENT_INITIATED, true)).toEqual({ kind: "rejoin", nodeLost: false });
+    expect(getMeetingDisconnectDisposition(DisconnectReason.CLIENT_INITIATED, true)).toEqual({ kind: "rejoin" });
   });
 
   it("rejoins after an unclassified transport disconnect", () => {
-    expect(getMeetingDisconnectDisposition(undefined, true)).toEqual({ kind: "rejoin", nodeLost: true });
+    expect(getMeetingDisconnectDisposition(undefined, true)).toEqual({ kind: "rejoin" });
   });
 });

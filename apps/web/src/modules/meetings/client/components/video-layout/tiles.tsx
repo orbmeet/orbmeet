@@ -1,7 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
-import { memo, useCallback, useEffect, useRef, type ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { MeetingVideoTrack } from "../meeting-video-track";
-import { type Participant, Track } from "livekit-client";
+import { Track } from "livekit-client";
 import { MicOff, Monitor } from "lucide-react";
 import { eqByIndex, stagger } from "@orbmeet/ui/styles/animations";
 import { layout } from "@orbmeet/ui/styles/atoms";
@@ -17,7 +17,6 @@ import { type StyleXStyles } from "@stylexjs/stylex";
 import { Avatar } from "@orbmeet/ui/react";
 import { videoTrack } from "@/modules/meetings/client/meeting-styles";
 import { getAvatarTileScale } from "@/modules/meetings/client/gallery-fit";
-import { useCommittedRef } from "@orbmeet/ui/react";
 import { glass, scrimBase } from "@orbmeet/ui/tokens/wash.stylex";
 import { type VideoTrackRef } from "./tracks";
 import { CameraSwitchButton } from "./camera-switch-button";
@@ -36,7 +35,6 @@ const styles = stylex.create({
   barsOnDark: { color: accent.a300 },
   bar: { width: 2, borderRadius: radii.pill, backgroundColor: "currentColor" },
   barHeight: (height: string) => ({ height }),
-  voiceHalo: (boxShadow: string) => ({ boxShadow }),
   scaledFont: (fontSize: number) => ({ fontSize }),
   /**
    * A tile, either viewport. The phone tile carries a lighter corner and a
@@ -67,6 +65,7 @@ const styles = stylex.create({
     borderWidth: 1,
     borderStyle: "solid",
     borderColor: neutral.n150,
+    boxShadow: shadows.hairline,
   },
   /**
    * Video tiles sit on black while frames load, not on a grey that flashes.
@@ -78,12 +77,11 @@ const styles = stylex.create({
     backgroundClip: "padding-box",
     borderColor: `color-mix(in oklab, ${scrimBase.black} 8%, transparent)`,
   },
-  /**
-   * Speaking: a crisp accent edge. The ring itself is drawn in the inline
-   * box-shadow (see `speakingRing`), because the voice halo is an inline
-   * box-shadow on the same element and would win over any class.
-   */
-  tileSpeakingDesktop: { borderColor: accent.a500 },
+  /** Speaking on desktop: crisp accent ring + soft halo transitioned via CSS. */
+  tileSpeakingDesktop: {
+    borderColor: accent.a500,
+    boxShadow: `0 0 0 1px ${accent.a500}, 0 0 22px 4px color-mix(in oklab, ${accent.a500} 34%, transparent)`,
+  },
   tileSpeakingPhone: {
     borderColor: live.l400,
     boxShadow: `0 0 0 1px color-mix(in oklab, ${live.l400} 40%, transparent)`,
@@ -223,15 +221,6 @@ const styles = stylex.create({
   avatarTileMuted: { color: ink.muted },
 });
 
-export type RegisterVoiceTile = (
-  identity: string,
-  el: HTMLElement | null,
-) => void | (() => void);
-
-// Base (non-reactive) shadow for each tile shape. The live voice halo is
-// appended to the same box-shadow without a second wrapper element.
-export const VIDEO_TILE_BASE_SHADOW = shadows.hairline;
-
 const SPEAKING_BAR_HEIGHTS = ["45%", "100%", "65%"] as const;
 
 /**
@@ -257,88 +246,13 @@ function SpeakingBars({ sx }: { sx?: StyleXStyles }) {
   );
 }
 
-export function voiceHaloBoxShadow(base: string): string {
-  return `${base}, 0 0 calc(var(--voice, 0) * 30px) calc(var(--voice, 0) * 7px) color-mix(in oklab, ${accent.a500} calc(var(--voice, 0) * 50%), transparent)`;
-}
-
-/**
- * Drives the voice-reactive halo for every tile from a single requestAnimationFrame
- * loop. We read each participant's server-reported `audioLevel` (no per-tile
- * AudioContext — those are capped at ~6 per page) and write a shaped value to a
- * `--voice` CSS variable on the tile element. Writing CSS variables via refs
- * keeps this off React's render path entirely, so it scales to large meetings.
- */
-export function useVoiceGlow(
-  participants: Participant[],
-  enabled: boolean,
-): RegisterVoiceTile {
-  const tilesRef = useRef(new Map<string, Set<HTMLElement>>());
-  const participantsRef = useCommittedRef(participants);
-
-  const registerVoiceTile = useCallback<RegisterVoiceTile>((identity, el) => {
-    if (!el) return;
-    const elements = tilesRef.current.get(identity) ?? new Set<HTMLElement>();
-    elements.add(el);
-    tilesRef.current.set(identity, elements);
-    return () => {
-      el.style.setProperty("--voice", "0");
-      elements.delete(el);
-      if (elements.size === 0) tilesRef.current.delete(identity);
-    };
-  }, []);
-
-  useEffect(() => {
-    // Phone tiles don't render the halo (see the `isPhone` guard on the tile's
-    // boxShadow), so the loop there wrote a CSS variable nothing consumed while
-    // waking the main thread 60×/s for the entire call. A permanently-scheduled
-    // rAF also stops the browser ever coalescing frames or idling the CPU,
-    // which on a handset is paid for in battery and heat rather than in jank.
-    if (!enabled) return;
-
-    let raf = 0;
-    const tiles = tilesRef.current;
-    const lastWritten = new WeakMap<HTMLElement, number>();
-
-    const tick = () => {
-      for (const participant of participantsRef.current) {
-        const elements = tiles.get(participant.identity);
-        if (!elements) continue;
-        const raw = participant.isMicrophoneEnabled
-          ? participant.audioLevel
-          : 0;
-        // sqrt curve lifts normal speech into a visible range; clamp to 1.
-        const shaped = Math.min(1, Math.sqrt(Math.max(0, raw)) * 1.4);
-        const rounded = Math.round(shaped * 100) / 100;
-        for (const el of elements) {
-          if (lastWritten.get(el) === rounded) continue;
-          el.style.setProperty("--voice", String(rounded));
-          lastWritten.set(el, rounded);
-        }
-      }
-      raf = requestAnimationFrame(tick);
-    };
-
-    raf = requestAnimationFrame(tick);
-    return () => {
-      cancelAnimationFrame(raf);
-      for (const elements of tiles.values()) {
-        for (const el of elements) el.style.setProperty("--voice", "0");
-      }
-    };
-  }, [enabled, participantsRef]);
-
-  return registerVoiceTile;
-}
-
 interface ParticipantVideoTileProps {
   track: VideoTrackRef;
-  identity: string;
   participantName: string;
   isSpeaking: boolean;
   isLocal: boolean;
   isMicrophoneEnabled: boolean;
   isPhone: boolean;
-  registerVoiceTile: RegisterVoiceTile;
   videoDevices: MediaDeviceInfo[];
   currentVideoDeviceId?: string;
   onSelectVideoDevice?: (deviceId: string | undefined) => void;
@@ -351,13 +265,11 @@ interface ParticipantVideoTileProps {
 
 export function ParticipantVideoTile({
   track,
-  identity,
   participantName,
   isSpeaking,
   isLocal,
   isMicrophoneEnabled,
   isPhone,
-  registerVoiceTile,
   videoDevices,
   currentVideoDeviceId,
   onSelectVideoDevice,
@@ -365,14 +277,10 @@ export function ParticipantVideoTile({
   actions,
   clearsCorner = false,
 }: ParticipantVideoTileProps) {
-  const setRoot = useCallback(
-    (el: HTMLDivElement | null) => registerVoiceTile(identity, el),
-    [identity, registerVoiceTile],
-  );
   const isScreen = track.source === Track.Source.ScreenShare;
+  const showSpeaking = isSpeaking && isMicrophoneEnabled;
   return (
     <div
-      ref={setRoot}
       {...stylex.props(
         styles.tile,
         shared.haloTransition,
@@ -380,11 +288,7 @@ export function ParticipantVideoTile({
         !isPhone && styles.tileVideo,
         isScreen && styles.tileScreen,
         actions ? stylex.defaultMarker() : null,
-        isSpeaking && (isPhone ? styles.tileSpeakingPhone : styles.tileSpeakingDesktop),
-        !isPhone &&
-          styles.voiceHalo(
-            voiceHaloBoxShadow(isSpeaking ? `0 0 0 1px ${accent.a500}` : VIDEO_TILE_BASE_SHADOW),
-          ),
+        showSpeaking && (isPhone ? styles.tileSpeakingPhone : styles.tileSpeakingDesktop),
       )}
     >
       <MeetingVideoTrack
@@ -454,7 +358,6 @@ interface GridAvatarTileProps {
   isSpeaking: boolean;
   isMicrophoneEnabled: boolean;
   isPhone: boolean;
-  registerVoiceTile: RegisterVoiceTile;
   /** The height the gallery fit gave this tile, or 0 when unmeasured. */
   tileHeight: number;
   /** A moderator's actions on this person; see `railActions`. */
@@ -469,29 +372,20 @@ export const GridAvatarTile = memo(
     isSpeaking,
     isMicrophoneEnabled,
     isPhone,
-    registerVoiceTile,
     tileHeight,
     actions,
   }: GridAvatarTileProps) {
-    const setRoot = useCallback(
-      (el: HTMLDivElement | null) => registerVoiceTile(identity, el),
-      [identity, registerVoiceTile],
-    );
     // The tile is fitted to the stage, so its contents are fitted to the tile.
     // Phones fill rather than fit, and keep the fixed sizes.
     const scale = getAvatarTileScale(isPhone ? 0 : tileHeight);
     return (
       <div
-        ref={setRoot}
         {...stylex.props(
           styles.avatarTile,
           shared.haloTransition,
           isPhone ? styles.tilePhone : styles.tileDesktop,
           actions ? stylex.defaultMarker() : null,
-          isSpeaking && !isPhone && styles.tileSpeakingDesktop,
-          !isPhone && styles.voiceHalo(
-            voiceHaloBoxShadow(isSpeaking ? `0 0 0 1px ${accent.a500}` : VIDEO_TILE_BASE_SHADOW),
-          ),
+          isSpeaking && isMicrophoneEnabled && !isPhone && styles.tileSpeakingDesktop,
         )}
       >
         <div {...stylex.props(styles.avatarTileBody)}>
@@ -550,6 +444,5 @@ export const GridAvatarTile = memo(
     prev.isMicrophoneEnabled === next.isMicrophoneEnabled &&
     prev.isPhone === next.isPhone &&
     prev.tileHeight === next.tileHeight &&
-    prev.actions === next.actions &&
-    prev.registerVoiceTile === next.registerVoiceTile,
+    prev.actions === next.actions,
 );

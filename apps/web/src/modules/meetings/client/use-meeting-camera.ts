@@ -27,7 +27,7 @@ import { watchLocalDeviceLoss } from "./local-device-loss";
 import { emitMeetingEntryDiagnostic } from "./entry/diagnostics";
 import { getPlatformEnvironment, needsForegroundCameraReacquire } from "@/lib/browser-capabilities";
 import { InitialMeetingMediaContext, type InitialMeetingMediaResult } from "./initial-meeting-media";
-import { whenPageVisible } from "./page-visibility";
+import { isPageVisible, whenPageVisible } from "./page-visibility";
 
 /**
  * What each join's first camera still owes the joiner, kept across rebuilds of
@@ -275,6 +275,7 @@ export function useMeetingCamera({
         });
         cameraIntentOnRef.current = false;
         await roomInstance?.localParticipant.setCameraEnabled(false).catch(() => undefined);
+        onChoiceRef.current?.({ videoEnabled: false });
         addToast({
           title: "Camera stopped",
           description: "Your camera could not be reopened. Turn it on to try again.",
@@ -282,7 +283,7 @@ export function useMeetingCamera({
         });
       }
     },
-    [addToast, roomInstance],
+    [addToast, onChoiceRef, roomInstance],
   );
 
   React.useEffect(() => {
@@ -308,7 +309,7 @@ export function useMeetingCamera({
     let initialSettled = !initialMedia;
     let disposed = false;
     let cancelRetry = () => {};
-    void initialMedia?.then(({ videoError }) => {
+    void initialMedia?.then(({ videoError, wasHidden }) => {
       if (disposed) return;
       initialSettled = true;
       const participant = roomInstance.localParticipant;
@@ -316,8 +317,11 @@ export function useMeetingCamera({
       if (outcome === undefined) {
         outcome = "answered";
         if (videoError instanceof Error && !participant.isCameraEnabled) {
-          if (MediaDeviceFailure.getFailure(videoError) === MediaDeviceFailure.PermissionDenied) outcome = "retry-owed";
-          else reportCameraFailure(videoError);
+          if (MediaDeviceFailure.getFailure(videoError) === MediaDeviceFailure.PermissionDenied && (wasHidden ?? !isPageVisible())) {
+            outcome = "retry-owed";
+          } else {
+            reportCameraFailure(videoError);
+          }
         }
         initialCameraOutcomes.set(initialMedia, outcome);
       }
@@ -499,6 +503,7 @@ export function useMeetingCamera({
         if (!restored) {
           cameraIntentOnRef.current = false;
           await roomInstance.localParticipant.setCameraEnabled(false).catch(() => undefined);
+          onChoiceRef.current?.({ videoEnabled: false });
         }
         addToast({
           title: "Camera switch failed",

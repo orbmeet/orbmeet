@@ -44,7 +44,6 @@ import { useMeetingLeaveEnd } from "@/modules/meetings/client/use-meeting-leave-
 import { useMeetingMicrophone } from "@/modules/meetings/client/use-meeting-microphone";
 import { useMeetingTranscription } from "@/modules/meetings/client/use-meeting-transcription";
 import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/audio/microphone-interruption";
-import { useMeetingAudioNetworkHealth } from "@/modules/meetings/client/use-meeting-audio-network-health";
 import { useSharedCountdown } from "@/modules/meetings/client/use-shared-countdown";
 import { useMeetingModerators } from "@/modules/meetings/client/use-meeting-moderators";
 import { useMeetingRemovals } from "@/modules/meetings/client/use-meeting-removals";
@@ -413,7 +412,6 @@ export function useLiveMeeting(
   // Intent, not the published track: the control reflects what the user asked
   // for and stays responsive while reconciliation catches up.
   const isMicOn = microphone.isMicOn;
-  useMeetingAudioNetworkHealth({ room: roomInstance, isMicOn, code });
 
   // ── Recording ──
   const recording = useMeetingRecording({

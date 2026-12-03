@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { selectContentPanel, selectRoomLayout, type RoomLayoutInput } from "./room-layout";
+import { selectRoomLayout, type RoomLayoutInput } from "./room-layout";
 
 const desktop: RoomLayoutInput = {
   usesBottomSheets: false,
@@ -90,13 +90,5 @@ describe("selectRoomLayout", () => {
   it("gives a phone on its side the whole board", () => {
     const phone = { ...desktop, usesBottomSheets: true, isPhone: true, isLandscape: true, contentOnStage: true };
     expect(selectRoomLayout(phone).faces).toBe("none");
-  });
-});
-
-describe("selectContentPanel", () => {
-  it("leaves panels closed by default on every viewport so the board opens at full writing size", () => {
-    expect(selectContentPanel({ isPhone: false, usesBottomSheets: true })).toBeNull();
-    expect(selectContentPanel({ isPhone: false, usesBottomSheets: false })).toBeNull();
-    expect(selectContentPanel({ isPhone: true, usesBottomSheets: true })).toBeNull();
   });
 });

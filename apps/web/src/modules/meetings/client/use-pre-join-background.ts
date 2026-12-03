@@ -1,7 +1,7 @@
 import * as React from "react";
 import type { LocalVideoTrack } from "livekit-client";
 import { logError } from "@/lib/logger";
-import { MediaOperationQueue } from "./media-resource-controller";
+import { MediaOperationQueue } from "./media-operation-queue";
 import {
   type BackgroundMode,
   applyBackgroundToTrack,
@@ -95,7 +95,7 @@ export function usePreJoinBackground(
     if (!track) return;
     setBgProcessing(true);
     try {
-      await operations.run(async () => {
+      await operations.enqueue(async () => {
         processorTrackRef.current = track;
         await applyBackgroundToTrack(track, newMode, newImage, processorRef);
       });
@@ -121,7 +121,7 @@ export function usePreJoinBackground(
     const callId = ++applyIdRef.current;
     setBgProcessing(true);
     try {
-      await operations.run(async () => {
+      await operations.enqueue(async () => {
         if (!isCurrent()) return;
         processorTrackRef.current = track;
         await applyBackgroundToTrack(track, mode, image, processorRef);
@@ -135,7 +135,7 @@ export function usePreJoinBackground(
   }, [operations]);
 
   const releasePreview = React.useCallback(
-    (track: LocalVideoTrack | null) => operations.run(async () => {
+    (track: LocalVideoTrack | null) => operations.enqueue(async () => {
       if (track && processorTrackRef.current && processorTrackRef.current !== track) return;
       const processor = processorRef.current;
       processorRef.current = null;

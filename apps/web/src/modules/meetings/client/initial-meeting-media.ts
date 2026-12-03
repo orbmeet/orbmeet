@@ -4,6 +4,8 @@ import * as React from "react";
 export interface InitialMeetingMediaResult {
   audioError: unknown | null;
   videoError: unknown | null;
+  /** Whether the document was hidden when the initial media publish ran/settled. */
+  wasHidden?: boolean;
 }
 
 /**

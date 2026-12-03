@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MediaOperationQueue, MediaResourceController } from "./media-resource-controller";
+import { MediaResourceController } from "./media-resource-controller";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -58,18 +58,4 @@ describe("MediaResourceController", () => {
     await controller.acquire(async () => "recovered");
     expect(controller.getSnapshot().resource).toBe("recovered");
   });
-});
-
-it("serializes processor changes and recovers after one fails", async () => {
-  const queue = new MediaOperationQueue();
-  const gate = deferred<void>();
-  const order: string[] = [];
-  const first = queue.run(async () => { await gate.promise; order.push("first"); throw new Error("processor"); });
-  const rejected = first.catch((error: unknown) => error);
-  const second = queue.run(async () => { order.push("second"); });
-  expect(order).toEqual([]);
-  gate.resolve();
-  expect(await rejected).toEqual(new Error("processor"));
-  await second;
-  expect(order).toEqual(["first", "second"]);
 });

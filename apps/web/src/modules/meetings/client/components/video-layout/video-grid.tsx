@@ -35,7 +35,7 @@ import {
 } from "@/modules/meetings/client/components/meeting-alone-strip";
 import { glass, scrim } from "@orbmeet/ui/tokens/wash.stylex";
 import { getTrackRenderKey, useActiveVideoTracks } from "./tracks";
-import { GridAvatarTile, ParticipantVideoTile, useVoiceGlow } from "./tiles";
+import { GridAvatarTile, ParticipantVideoTile } from "./tiles";
 import { TileHandBadge } from "./hand-badge";
 import { shared } from "./shared-styles";
 
@@ -318,8 +318,6 @@ export function VideoGrid({
   const gridTileCount = gridTracks.length + gridAvatars.length;
   const hasGridTiles = gridTileCount > 0;
 
-  const registerVoiceTile = useVoiceGlow(allParticipants, !isPhone);
-
   // Phones fill the stage with tiles. Everywhere else the tiles are fitted to
   // the space that exists, which means measuring it: a column count picked from
   // the participant count alone cannot know whether it is being poured into an
@@ -409,13 +407,11 @@ export function VideoGrid({
     <>
       <ParticipantVideoTile
         track={track}
-        identity={track.participant.identity}
         participantName={track.participant.name || track.participant.identity}
         isSpeaking={track.participant.isSpeaking}
         isLocal={track.participant.isLocal}
         isMicrophoneEnabled={track.participant.isMicrophoneEnabled}
         isPhone={isPhone}
-        registerVoiceTile={registerVoiceTile}
         videoDevices={videoDevices}
         currentVideoDeviceId={currentVideoDeviceId}
         onSelectVideoDevice={onSelectVideoDevice}
@@ -435,7 +431,6 @@ export function VideoGrid({
         isSpeaking={p.isSpeaking}
         isMicrophoneEnabled={p.isMicrophoneEnabled}
         isPhone={isPhone}
-        registerVoiceTile={registerVoiceTile}
         tileHeight={galleryFit?.tileHeight ?? 0}
         actions={p.isLocal ? undefined : renderTileActions?.(p.identity)}
       />

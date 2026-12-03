@@ -30,7 +30,7 @@ describe("publishInitialMeetingMedia", () => {
     );
 
     expect(setCameraEnabled).toHaveBeenCalledOnce();
-    expect(result).toEqual({ audioError: microphoneError, videoError: null });
+    expect(result).toEqual({ audioError: microphoneError, videoError: null, wasHidden: false });
   });
 
   it("keeps microphone publication when initial camera capture fails", async () => {
@@ -46,7 +46,7 @@ describe("publishInitialMeetingMedia", () => {
     );
 
     expect(setMicrophoneEnabled).toHaveBeenCalledOnce();
-    expect(result).toEqual({ audioError: null, videoError: cameraError });
+    expect(result).toEqual({ audioError: null, videoError: cameraError, wasHidden: false });
   });
 });
 

@@ -1,6 +1,5 @@
 import * as React from "react";
 import {
-  LocalVideoTrack,
   RoomEvent,
   Track,
   type Participant,
@@ -16,7 +15,6 @@ import {
   SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS,
   SCREEN_SHARE_PUBLISH_OPTIONS,
 } from "./media-quality";
-import { adaptScreenShareToContent } from "./screen-share-content";
 import { ScreenShareCapture, type ScreenShareNotice } from "./screen-share-capture";
 import { useLiveKitScreenShare } from "./use-livekit-screen-share";
 import {
@@ -124,7 +122,6 @@ export async function publishScreenTracksPerKind(
           : SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS;
       await participant.publishTrack(track, options);
       published.push(track);
-      if (track instanceof LocalVideoTrack) adaptScreenShareToContent(track);
     }
   } catch (err) {
     await Promise.allSettled(

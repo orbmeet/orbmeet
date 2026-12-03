@@ -46,59 +46,7 @@ export interface AudioPolicy {
   reasons: string[];
 }
 
-/**
- * Field overrides, so the iPadOS route can be A/B tested on a real device
- * without a rebuild. Read from the query string:
- *
- *   ?aec=off                 — drop echo cancellation (loud playback, echoes)
- *   ?audioSession=playback   — declare a session type explicitly
- *   ?stopOnMute=off          — keep capture alive while muted
- */
-export interface AudioPolicyOverrides {
-  echoCancellation?: boolean;
-  audioSessionType?: AudioSessionType | null;
-  stopMicTrackOnMute?: boolean;
-}
-
-const AUDIO_SESSION_TYPES: readonly AudioSessionType[] = [
-  "auto",
-  "playback",
-  "transient",
-  "transient-solo",
-  "ambient",
-  "play-and-record",
-];
-
-function parseBoolean(value: string | null): boolean | undefined {
-  if (value === "on" || value === "true" || value === "1") return true;
-  if (value === "off" || value === "false" || value === "0") return false;
-  return undefined;
-}
-
-export function readAudioPolicyOverrides(search: string): AudioPolicyOverrides {
-  const params = new URLSearchParams(search);
-  const overrides: AudioPolicyOverrides = {};
-
-  const echoCancellation = parseBoolean(params.get("aec"));
-  if (echoCancellation !== undefined) overrides.echoCancellation = echoCancellation;
-
-  const stopOnMute = parseBoolean(params.get("stopOnMute"));
-  if (stopOnMute !== undefined) overrides.stopMicTrackOnMute = stopOnMute;
-
-  const audioSession = params.get("audioSession");
-  if (audioSession === "off") {
-    overrides.audioSessionType = null;
-  } else if (AUDIO_SESSION_TYPES.includes(audioSession as AudioSessionType)) {
-    overrides.audioSessionType = audioSession as AudioSessionType;
-  }
-
-  return overrides;
-}
-
-export function resolveAudioPolicy(
-  env: PlatformEnvironment,
-  overrides: AudioPolicyOverrides = {},
-): AudioPolicy {
+export function resolveAudioPolicy(env: PlatformEnvironment): AudioPolicy {
   const reasons: string[] = [];
   const webkitPlaybackBug = hasVoiceProcessingPlaybackBug(env);
 
@@ -110,10 +58,7 @@ export function resolveAudioPolicy(
     );
   }
 
-  // Echo cancellation stays on by default everywhere: without it, anyone on
-  // speakers echoes into the meeting. It is the most promising lever for the
-  // WebKit playback attenuation, which is why it is overridable.
-  let echoCancellation = true;
+  const echoCancellation = true;
 
   // Declaring the session type is only meaningful where the engine implements
   // it, and `play-and-record` is what a conference actually does: it keeps
@@ -129,19 +74,6 @@ export function resolveAudioPolicy(
   const warmCaptureBeforeJoin = detectOS(env) === "macos";
   if (warmCaptureBeforeJoin) {
     reasons.push("macos: warm capture to avoid a Continuity Camera handoff");
-  }
-
-  if (overrides.echoCancellation !== undefined) {
-    echoCancellation = overrides.echoCancellation;
-    reasons.push(`override: echoCancellation=${echoCancellation}`);
-  }
-  if (overrides.stopMicTrackOnMute !== undefined) {
-    stopMicTrackOnMute = overrides.stopMicTrackOnMute;
-    reasons.push(`override: stopMicTrackOnMute=${stopMicTrackOnMute}`);
-  }
-  if (overrides.audioSessionType !== undefined) {
-    audioSessionType = overrides.audioSessionType;
-    reasons.push(`override: audioSessionType=${audioSessionType ?? "none"}`);
   }
 
   return {

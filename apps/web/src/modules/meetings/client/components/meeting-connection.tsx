@@ -15,6 +15,7 @@ import {
   InitialMeetingMediaContext,
   type InitialMeetingMediaResult,
 } from "@/modules/meetings/client/initial-meeting-media";
+import { isPageVisible } from "@/modules/meetings/client/page-visibility";
 
 type InitialMediaParticipant = Pick<
   Room["localParticipant"],
@@ -30,6 +31,7 @@ export async function publishInitialMeetingMedia(
   participant: InitialMediaParticipant,
   settings: { audioEnabled: boolean; videoEnabled: boolean },
 ): Promise<InitialMeetingMediaResult> {
+  const hiddenAtStart = !isPageVisible();
   const [audio, video] = await Promise.allSettled([
     participant.setMicrophoneEnabled(settings.audioEnabled),
     participant.setCameraEnabled(settings.videoEnabled),
@@ -38,6 +40,7 @@ export async function publishInitialMeetingMedia(
   return {
     audioError: audio.status === "rejected" ? audio.reason : null,
     videoError: video.status === "rejected" ? video.reason : null,
+    wasHidden: hiddenAtStart || !isPageVisible(),
   };
 }
 
@@ -47,14 +50,17 @@ export async function publishInitialMeetingMedia(
  * navigations that are then cancelled, or that leave this page running while
  * the next one loads. A page that is going for good tells the session first,
  * so the disconnect that follows reads as leaving rather than as a lost
- * connection to rejoin; a cached page may come back, and rejoins when it does.
+ * connection to rejoin; a cached page may come back, and rejoins on `pageshow`
+ * rather than firing a wasted rejoin RPC while freezing into bfcache.
  */
 export function leaveRoomOnPageHide(
   room: Pick<Room, "disconnect">,
   onPageUnload: () => void,
+  onBfcacheSuspend?: () => void,
 ): () => void {
   const handlePageHide = (event: PageTransitionEvent) => {
     if (!event.persisted) onPageUnload();
+    else onBfcacheSuspend?.();
     void room.disconnect().catch(() => undefined);
   };
   window.addEventListener("pagehide", handlePageHide);
@@ -143,6 +149,7 @@ export function MeetingConnection({
   // race the publish — LiveKit must own the mic before the warmup stream stops.
   const initialMediaPromiseRef = React.useRef<Promise<InitialMeetingMediaResult> | null>(null);
   const reconnectStartedAtRef = React.useRef<number | null>(null);
+  const bfcacheSuspendedRef = React.useRef(false);
 
   React.useEffect(() => {
     const disposeSpeechHint = installMeetingMicrophoneSpeechHint(room);
@@ -173,6 +180,7 @@ export function MeetingConnection({
           : Math.round(performance.now() - reconnectStartedAtRef.current),
       });
       reconnectStartedAtRef.current = null;
+      if (bfcacheSuspendedRef.current) return;
       callbacksRef.current.onDisconnected(reason);
     };
     const handleReconnecting = () => {
@@ -217,7 +225,11 @@ export function MeetingConnection({
   }, [callbacksRef, initialMedia, room]);
 
   React.useEffect(
-    () => leaveRoomOnPageHide(room, () => callbacksRef.current.onPageUnload()),
+    () => leaveRoomOnPageHide(
+      room,
+      () => callbacksRef.current.onPageUnload(),
+      () => { bfcacheSuspendedRef.current = true; },
+    ),
     [callbacksRef, room],
   );
 

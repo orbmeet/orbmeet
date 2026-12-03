@@ -52,6 +52,7 @@ export function useMeetingAdmissions({
     retryDelay: ADMISSION_FETCH_RETRY_MS,
   });
   const [pendingDecisionIds, setPendingDecisionIds] = React.useState<ReadonlySet<string>>(() => new Set());
+  const pendingDecisionIdsRef = React.useRef<Set<string>>(new Set());
   // Decided here, so off the list at once, until a list fetched for the room
   // confirms it. Not a cache edit: the version bump a decision causes can
   // arrive before its reply, and the list shown meanwhile is the previous
@@ -68,8 +69,9 @@ export function useMeetingAdmissions({
 
   const decide = React.useCallback(
     async (admissionId: string, approve: boolean) => {
-      if (pendingDecisionIds.has(admissionId)) return;
-      setPendingDecisionIds((current) => new Set(current).add(admissionId));
+      if (pendingDecisionIdsRef.current.has(admissionId)) return;
+      pendingDecisionIdsRef.current.add(admissionId);
+      setPendingDecisionIds(new Set(pendingDecisionIdsRef.current));
       try {
         await decideAdmission({ data: { meetingId, admissionId, approve, connectionId: managerConnectionId } });
         setDecidedIds((current) => new Set(current).add(admissionId));
@@ -82,14 +84,11 @@ export function useMeetingAdmissions({
         });
         void refetch();
       } finally {
-        setPendingDecisionIds((current) => {
-          const next = new Set(current);
-          next.delete(admissionId);
-          return next;
-        });
+        pendingDecisionIdsRef.current.delete(admissionId);
+        setPendingDecisionIds(new Set(pendingDecisionIdsRef.current));
       }
     },
-    [addToast, managerConnectionId, meetingId, pendingDecisionIds, refetch],
+    [addToast, managerConnectionId, meetingId, refetch],
   );
 
   const hostPermissionRequests = React.useMemo<HostPermissionRequest[]>(

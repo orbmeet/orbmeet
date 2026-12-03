@@ -60,13 +60,3 @@ export class MediaResourceController<T> {
     }
   }
 }
-
-/** Serializes processor operations while allowing recovery after a failed operation. */
-export class MediaOperationQueue {
-  private tail = Promise.resolve();
-  run(operation: () => Promise<void>): Promise<void> {
-    const next = this.tail.then(operation);
-    this.tail = next.catch(() => undefined);
-    return next;
-  }
-}

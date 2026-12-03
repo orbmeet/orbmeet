@@ -166,14 +166,15 @@ describe("useMeetingMicrophone", () => {
       expect(addToast).not.toHaveBeenCalled();
     });
 
-    it("asks again at once when the page is already showing", async () => {
+    it("does not fire a redundant retry when permission was denied on a visible page", async () => {
       const { room } = fakeRoom();
       const publish = initialPublish();
-      mount(room, publish.promise);
+      const addToast = mount(room, publish.promise);
       await publish.fail(denied());
 
       const setMicrophoneEnabled = room.localParticipant.setMicrophoneEnabled as ReturnType<typeof vi.fn>;
-      await vi.waitFor(() => expect(setMicrophoneEnabled).toHaveBeenCalledWith(true));
+      expect(setMicrophoneEnabled).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Joined with microphone off" }));
     });
 
     it("says the microphone is off when it is missing rather than refused", async () => {

@@ -23,14 +23,7 @@ export const shared = stylex.create({
     justifyContent: "center",
     padding: space.s8,
   },
-  /**
-   * Live voice-reactive halo, driven by the `--voice` CSS variable (0..1) that
-   * {@link useVoiceGlow} writes onto each tile every animation frame. Expressed
-   * as an accent glow appended to the tile's own box-shadow — an element's box-shadow
-   * is painted outside its border box and is not clipped by its own
-   * `overflow-hidden`, so no extra wrapper is needed. `--voice` defaults to 0, so
-   * the halo is invisible until someone speaks.
-   */
+  /** Smooth transition for the speaking halo box-shadow. */
   haloTransition: {
     transitionProperty: "box-shadow",
     transitionDuration: { default: "120ms", [env.reducedMotion]: "0s" },

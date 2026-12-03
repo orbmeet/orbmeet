@@ -94,14 +94,3 @@ function selectFacesPlacement(
   if (input.isLandscape) return "none";
   return "row";
 }
-
-/**
- * The panel to open when content takes the stage, or null to leave it closed.
- *
- * Leave side/bottom panels closed by default so opening the board gives full
- * writing space immediately on desktop, landscape tablet, vertical iPad, and
- * phone alike. Chat and People stay one tap away in the top bar.
- */
-export function selectContentPanel(_input: { isPhone: boolean; usesBottomSheets: boolean }): MeetingSideColumnTab | null {
-  return null;
-}
