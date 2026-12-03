@@ -18,7 +18,6 @@ import { liveKitMeetingRoomName } from "@/modules/meetings/contract/livekit-room
 import { joinMeetingSchema } from "@/modules/meetings/contract/schemas";
 import type { JoinMeetingResult, JoinResult } from "@/modules/meetings/contract/types";
 import { hashSessionToken, hmacSha256Hex } from "@/platform/crypto/tokens.server";
-import { currentNodeLatencies } from "@/platform/realtime/node-latency.server";
 import { getGuestCookieSecret, setGuestCookie } from "../access/guest-cookie.server";
 import { guestNetworkKey } from "../access/guest-network.server";
 import type { JoinReply, SubjectInput } from "../runtime/api";
@@ -280,7 +279,7 @@ export async function joinMeetingImpl({
         clientAttemptId: data.clientAttemptId,
         displayName: sanitizeDisplayName(user?.name ?? data.displayName ?? "Guest"),
         captionLanguage: data.captionLanguage ?? "",
-        nodeLatencies: await currentNodeLatencies(env),
+        nodeLatencies: {},
         replacesAttemptId: data.replacesConnectionId ?? null,
         newGuestSecretHash: guestSecret ? await hashSessionToken(guestSecret) : null,
         guestNetworkKey: user ? null : await guestNetworkKey(env.AUTH_SECRET, meeting.id, clientIP),

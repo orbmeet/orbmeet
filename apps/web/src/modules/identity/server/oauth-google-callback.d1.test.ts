@@ -28,7 +28,6 @@ vi.mock("./oauth-cookies", () => ({ clearOAuthStateCookies: () => [] }));
 vi.mock("./disposable-email", () => ({ checkDisposableEmail: async () => {} }));
 vi.mock("./oauth-google.server", async (original) => ({
   ...await original<typeof import("./oauth-google.server")>(),
-  decryptVerifier: async () => "verifier",
   exchangeAndVerifyGoogleCode: async () => googlePayload,
 }));
 

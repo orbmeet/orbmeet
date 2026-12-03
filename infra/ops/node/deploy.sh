@@ -126,7 +126,7 @@ bash host.sh
 # The minutely check would report containers mid-replacement as failures. It
 # resumes however this deploy ends, and reports a failed one.
 systemctl stop orbmeet-health.timer orbmeet-health.service
-trap 'systemctl enable --now orbmeet-health.timer' EXIT
+trap 'systemctl enable --now orbmeet-health.timer' EXIT INT TERM HUP
 # --remove-orphans: a service deleted from compose.yaml has no name left to
 # retire it by below.
 "${compose[@]}" up -d --wait --wait-timeout 240 --remove-orphans

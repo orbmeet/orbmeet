@@ -4,11 +4,6 @@ import { createDb } from "@orbmeet/db";
 import { logError, logWarn } from "@/lib/logger";
 import { enforceWebhookPreAuthRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
 import { RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
-import {
-  markWebhookReceiptProcessed,
-  releaseWebhookReceipt,
-  reserveWebhookReceipt,
-} from "@/platform/http/webhooks/receipts";
 import { getOptionalEnv } from "@/platform/runtime/server-runtime.server";
 import { parsePolarWebhookEvent } from "./polar-schema";
 import { verifyPolarWebhookSignature } from "./polar-signature";
@@ -75,36 +70,11 @@ export async function handleBillingWebhookRequest(request: Request): Promise<Res
   if (event.kind === "ignored") return new Response("OK", { status: 200 });
 
   const db = createDb(env.DB);
-  const reservation = await reserveWebhookReceipt(db, {
-    provider: "polar",
-    eventId: webhookId,
-    eventType: event.eventType,
-    eventCreatedAt: new Date(Number.parseInt(webhookTimestamp, 10) * 1000),
-  });
-  if (reservation.status === "processed") return new Response("OK", { status: 200 });
-  if (reservation.status === "in_progress") {
-    return new Response("Webhook processing in progress", {
-      status: 503,
-      headers: { "Retry-After": String(reservation.retryAfterSeconds) },
-    });
-  }
-  const claim = {
-    receiptId: reservation.receiptId,
-    leaseExpiresAt: reservation.leaseExpiresAt,
-    attemptCount: reservation.attemptCount,
-    ownerToken: reservation.ownerToken,
-  };
-
   try {
+    // syncSubscription is already idempotent and order-independent via source_version CAS.
     await syncSubscription(db, env, event.subscription);
-    if (!(await markWebhookReceiptProcessed(db, claim))) {
-      throw new Error("Polar webhook receipt lease expired before completion");
-    }
   } catch (err) {
     logError("[billing-webhook] Unhandled error:", err);
-    await releaseWebhookReceipt(db, claim).catch((releaseErr) => {
-      logError("[billing-webhook] Failed to release failed webhook receipt:", releaseErr);
-    });
     return new Response("Webhook processing failed", { status: 500 });
   }
   return new Response("OK", { status: 200 });

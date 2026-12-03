@@ -30,46 +30,6 @@ import type { GetGoogleAuthUrlInput } from "./oauth-google.functions";
  * via an HttpOnly cookie. Returns the state and code challenge for use in the
  * authorization URL.
  */
-/**
- * Encrypt a string value using AES-256-GCM, keyed from AUTH_SECRET.
- * Returns base64(iv || ciphertext) for compact DB storage.
- * An attacker with only DB read access cannot decrypt without AUTH_SECRET.
- */
-async function encryptVerifier(value: string, secret: string): Promise<string> {
-  const enc = new TextEncoder();
-  // Derive a 256-bit AES key from the server secret using SHA-256
-  const rawKey = await crypto.subtle.digest("SHA-256", enc.encode(secret));
-  const aesKey = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt"]);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    aesKey,
-    enc.encode(value),
-  );
-  const combined = new Uint8Array(iv.length + ciphertext.byteLength);
-  combined.set(iv, 0);
-  combined.set(new Uint8Array(ciphertext), iv.length);
-  return btoa(String.fromCharCode(...combined));
-}
-
-/**
- * Decrypt a value encrypted by encryptVerifier.
- */
-export async function decryptVerifier(encrypted: string, secret: string): Promise<string> {
-  const enc = new TextEncoder();
-  const combined = new Uint8Array(
-    atob(encrypted)
-      .split("")
-      .map((c) => c.charCodeAt(0)),
-  );
-  const iv = combined.slice(0, 12);
-  const ciphertext = combined.slice(12);
-  const rawKey = await crypto.subtle.digest("SHA-256", enc.encode(secret));
-  const aesKey = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["decrypt"]);
-  const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ciphertext);
-  return new TextDecoder().decode(plaintext);
-}
-
 async function initPkceFlow(
   db: Database,
   env: Env,
@@ -85,10 +45,6 @@ async function initPkceFlow(
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(codeVerifier));
   const codeChallenge = encodeBase64Url(new Uint8Array(digest));
 
-  // Encrypt the code verifier before storage so a DB read alone cannot recover it.
-  // The AUTH_SECRET acts as the encryption key — attackers without it cannot decrypt.
-  const encryptedVerifier = await encryptVerifier(codeVerifier, env.AUTH_SECRET);
-
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
   await db
@@ -97,7 +53,7 @@ async function initPkceFlow(
       id: crypto.randomUUID(),
       type: "oauth_pkce" as const,
       identifier,
-      value: encryptedVerifier,
+      value: codeVerifier,
       data: verificationData ?? null,
       expiresAt,
       createdAt: now,
@@ -106,7 +62,7 @@ async function initPkceFlow(
     .onConflictDoUpdate({
       target: [verifications.type, verifications.identifier],
       set: {
-        value: encryptedVerifier,
+        value: codeVerifier,
         data: verificationData ?? null,
         expiresAt,
         updatedAt: now,

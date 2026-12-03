@@ -11,7 +11,6 @@ import { runMeetingScheduleNotificationMaintenance } from "@/modules/scheduling/
 import { resumeStrandedSpacePurges } from "@/workflows/space-deletion/cleanup.server";
 import { cleanupWhiteboardAssetOperations } from "@/modules/whiteboards/server/asset-maintenance";
 import { resumeStrandedAccountDeletions } from "@/workflows/account-deletion/pipeline.server";
-import { cleanupProcessedWebhookReceipts } from "@/platform/http/webhooks/receipts";
 import { checkMediaNodes } from "@/modules/meetings/server/room/media-placement.server";
 import { checkWhiteboardNodes } from "@/modules/whiteboards/server/board-placement.server";
 import { logError } from "@/lib/logger";
@@ -72,10 +71,6 @@ function tasksFor(cron: string, env: Env, now: Date): Task[] {
         {
           label: "Billing subscription reconciliation",
           run: () => runSubscriptionReconciliation(env),
-        },
-        {
-          label: "webhook receipt cleanup",
-          run: () => cleanupProcessedWebhookReceipts(createDb(env.DB), now),
         },
         {
           label: "unregistered recordings",

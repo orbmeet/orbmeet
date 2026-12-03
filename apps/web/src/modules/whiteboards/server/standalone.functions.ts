@@ -16,7 +16,6 @@ import {
 import { isWhiteboardConfigured } from "@/modules/whiteboards/server/config.server";
 import { newCommandId, runSyncCommand } from "@/modules/whiteboards/server/sync-commands.server";
 import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
-import { currentNodeLatencies } from "@/platform/realtime/node-latency.server";
 
 /**
  * Editing a Whiteboard with no Meeting anywhere in sight.
@@ -56,7 +55,7 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
     if (!board) throw Errors.NOT_FOUND("Whiteboard");
 
     // Near its editor, once no one is using it where it is.
-    const placement = await placeBoard(db, env, board.syncRoomId, { kind: "editor", latencies: await currentNodeLatencies(env) });
+    const placement = await placeBoard(db, env, board.syncRoomId, { kind: "editor", latencies: {} });
     if (!placement) throw Errors.NOT_FOUND("Whiteboard");
     // This authenticated document-open boundary gives a new or legacy blank
     // board its first page before any token can expose it to the editor.

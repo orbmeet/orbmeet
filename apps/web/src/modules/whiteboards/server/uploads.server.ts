@@ -15,7 +15,7 @@ import { getClientNetwork } from "@/platform/http/client-ip.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { stagingKey } from "@/platform/storage/r2-keys";
 import { promoteImmutableUpload } from "@/modules/assets/server/immutable-upload";
-import { promotionIntentKey, writePromotionIntent } from "@/modules/assets/server/promotion-intent";
+import { enqueueR2ObjectCleanup, keepR2ObjectStatement } from "@/modules/assets/server/r2-cleanup.server";
 import { storagePrincipalKey } from "@/modules/assets/server/storage";
 import { assertActiveMeetingParticipantWithSpaceAccess, assertMeetingExists } from "@/modules/meetings/server/access/access-assertions";
 import { assertSpaceCapability } from "@/modules/spaces/server/helpers";
@@ -382,13 +382,8 @@ export async function finalizeWhiteboardUploadImpl({
     if (current.status === "committed") {
       object = await env.R2_BUCKET.head(r2Key);
     } else {
-      // The reconciliation intent is durable before promotion (same
-      // rationale as Space PDFs): the permanent asset key exists before
-      // its whiteboard_assets row commits, and a death between the two
-      // must leave a trace the promotion-intent sweep can reconcile.
-      await writePromotionIntent(env.R2_BUCKET, {
-        finalKey: r2Key,
-        context: { whiteboardId: data.whiteboardId, assetId: asset.id },
+      await enqueueR2ObjectCleanup(db, [r2Key], new Date(), {
+        referenceWithinMs: 10 * 60_000,
       });
       object = await promoteImmutableUpload(env.R2_BUCKET, {
         stagingKey: uploadStagingKey,
@@ -441,6 +436,7 @@ export async function finalizeWhiteboardUploadImpl({
         db.batch([
           commitWhiteboardAssetStatement(db, commit),
           releaseUploadReservationStatement(db, reservation),
+          keepR2ObjectStatement(db, r2Key),
         ]),
       { idempotent: true },
     );
@@ -458,9 +454,6 @@ export async function finalizeWhiteboardUploadImpl({
       }
     }
     await env.R2_BUCKET.delete(uploadStagingKey).catch(() => undefined);
-    // Best-effort: a marker that survives a successful commit is retired
-    // by the promotion-intent sweep, which finds the registered row.
-    await env.R2_BUCKET.delete(promotionIntentKey(r2Key)).catch(() => undefined);
     return { success: true };
   }
   await env.R2_BUCKET.delete(uploadStagingKey).catch(() => undefined);

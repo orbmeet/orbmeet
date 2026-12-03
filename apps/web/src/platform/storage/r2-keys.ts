@@ -55,26 +55,6 @@ export function stagingSpacePdfKey(spaceId: string, assetId: string): string {
   );
 }
 
-// --- promotion intents (lifecycle-expired reconciliation markers) -----------
-
-/**
- * Durable reconciliation markers for immutable uploads. The guarded final key
- * is the marker key's suffix, so a listing names every possibly-unregistered
- * object without reading a single body. Like `staging/`, the prefix has a
- * bucket lifecycle rule, so even markers that outlive every sweep cannot
- * accumulate forever.
- */
-export const PROMOTION_INTENTS_PREFIX = "intents/promotions/";
-
-export function promotionIntentMarkerKey(finalKey: string): string {
-  return `${PROMOTION_INTENTS_PREFIX}${finalKey}`;
-}
-
-export function finalKeyFromPromotionIntentMarker(markerKey: string): string | null {
-  if (!markerKey.startsWith(PROMOTION_INTENTS_PREFIX)) return null;
-  return markerKey.slice(PROMOTION_INTENTS_PREFIX.length);
-}
-
 // --- space files ------------------------------------------------------------
 
 function spaceUploadsPrefix(spaceId: string): string {

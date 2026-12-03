@@ -7,7 +7,7 @@
 import { getRequest } from "@tanstack/react-start/server";
 import { createDb } from "@orbmeet/db";
 import { passkeys, verifications } from "@orbmeet/db/schema";
-import { and, eq, gte, lte, sql } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -51,42 +51,11 @@ import type {
   FinishPasskeyRegistrationInput,
   StartPasskeyRegistrationInput,
 } from "./passkey.functions";
-import { sha256Hex, timingSafeEqual } from "@orbmeet/primitives";
+import { timingSafeEqual } from "@orbmeet/primitives";
 
 const PASSKEY_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const RP_NAME = "Orb Meet";
 const MAX_PASSKEYS_PER_USER = 10;
-export const MAX_ACTIVE_PASSKEY_AUTH_CHALLENGES = 10_000;
-/**
- * How many live challenges one source address may hold at once.
- *
- * The global cap alone is a shared, exhaustible resource: passkey sign-in has
- * to be startable before anyone is authenticated, so the only cost of a start
- * is a request, and per-IP rate limits bound the *rate* without bounding the
- * standing pool. Roughly seventeen fully utilised sources could fill all ten
- * thousand slots inside the ten-minute TTL and deny passkey sign-in to
- * everyone.
- *
- * Partitioning by source network turns "fill the pool" into "control hundreds
- * of networks" without invalidating anything: oldest-first eviction would have
- * bounded the pool too, and handed an attacker the power to cancel legitimate
- * in-flight challenges instead. The number is generous because a shared office
- * or campus NAT is one address to us and many people to itself.
- */
-export const MAX_ACTIVE_PASSKEY_AUTH_CHALLENGES_PER_SOURCE = 200;
-
-/**
- * A stable, non-reversible bucket for the requester's network (an IPv6
- * client's whole /64, which it can move within at will: per address, one
- * client could hold every slot in the pool).
- *
- * Stored beside the challenge only to partition the pool — never read back for
- * authentication, and deliberately not the address itself, since these rows
- * outlive the request by the challenge TTL.
- */
-async function passkeyChallengeSourceBucket(): Promise<string> {
-  return (await sha256Hex(`passkey-auth-source:${getClientNetwork()}`)).slice(0, 32);
-}
 
 function getRpConfig(env: Env): { rpID: string; origin: string } {
   const appUrl = new URL(env.APP_URL);
@@ -429,48 +398,21 @@ export async function startPasskeyAuthenticationImpl() {
 
   const challengeId = crypto.randomUUID();
   const now = new Date();
+  const expiresAt = new Date(now.getTime() + PASSKEY_CHALLENGE_TTL_MS);
   await withD1Retry(
     () =>
-      db
-        .delete(verifications)
-        .where(and(eq(verifications.type, "passkey_auth"), lte(verifications.expiresAt, now))),
+      db.insert(verifications).values({
+        id: challengeId,
+        type: "passkey_auth",
+        identifier: `passkey-auth:${challengeId}`,
+        value: options.challenge,
+        data: null,
+        expiresAt,
+        createdAt: now,
+        updatedAt: now,
+      }),
     { idempotent: true },
   );
-  const nowSeconds = Math.floor(now.getTime() / 1000);
-  const expiresAtSeconds = Math.floor((now.getTime() + PASSKEY_CHALLENGE_TTL_MS) / 1000);
-  const sourceBucket = await passkeyChallengeSourceBucket();
-  const inserted = await withD1Retry(
-    () =>
-      db.run(sql`
-      insert into ${verifications} (
-        id, type, identifier, value, data, expires_at, created_at, updated_at
-      )
-      select
-        ${challengeId},
-        'passkey_auth',
-        ${`passkey-auth:${challengeId}`},
-        ${options.challenge},
-        ${JSON.stringify({ source: sourceBucket })},
-        ${expiresAtSeconds},
-        ${nowSeconds},
-        ${nowSeconds}
-      where (
-        select count(*)
-        from ${verifications}
-        where ${verifications.type} = 'passkey_auth'
-          and ${verifications.expiresAt} > ${nowSeconds}
-      ) < ${MAX_ACTIVE_PASSKEY_AUTH_CHALLENGES}
-      and (
-        select count(*)
-        from ${verifications}
-        where ${verifications.type} = 'passkey_auth'
-          and ${verifications.expiresAt} > ${nowSeconds}
-          and json_extract(${verifications.data}, '$.source') = ${sourceBucket}
-      ) < ${MAX_ACTIVE_PASSKEY_AUTH_CHALLENGES_PER_SOURCE}
-    `),
-    { idempotent: true },
-  );
-  if (getRunChanges(inserted) !== 1) throw Errors.RATE_LIMITED();
 
   const optionsPayload: AuthenticationOptionsPayload = {
     ...options,

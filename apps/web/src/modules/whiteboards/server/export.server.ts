@@ -13,7 +13,6 @@ import type { TLStoreSnapshot } from "tldraw";
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { readStoredSnapshot } from "@/modules/whiteboards/server/sync-commands.server";
 import { duplicateWhiteboard } from "@/modules/whiteboards/server/document-revisions";
-import { currentNodeLatencies } from "@/platform/realtime/node-latency.server";
 import { filterCapturedHandoutPageIds } from "@/modules/whiteboards/server/handout-pages";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import type { SaveMeetingCopyInput } from "./export.functions";
@@ -110,7 +109,6 @@ export async function saveMeetingWhiteboardCopyImpl({
     revisionId: captured.revisionId,
     destinationSpaceId: personalSpaceId,
     userId: user.id,
-    nodeLatencies: await currentNodeLatencies(env),
   });
 }
 

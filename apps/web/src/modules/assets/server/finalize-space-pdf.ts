@@ -1,25 +1,18 @@
 import type { Database } from "@orbmeet/db";
 import { promoteImmutableUpload } from "./immutable-upload";
-import { promotionIntentKey, writePromotionIntent } from "./promotion-intent";
+import { enqueueR2ObjectCleanup, keepR2ObjectStatement } from "./r2-cleanup.server";
 import { commitReservedFileMetadata } from "./register";
 
 const PDF_SIGNATURE = [0x25, 0x50, 0x44, 0x46, 0x2d] as const; // "%PDF-"
+const UPLOAD_COMMIT_WINDOW_MS = 10 * 60_000;
 
 /**
- * Turn a reserved, staged Space PDF into a permanent object plus its metadata —
- * in that accountability order.
+ * Turn a reserved, staged Space PDF into a permanent object plus its metadata.
  *
- * The reconciliation intent is written FIRST so the permanent key can never
- * exist without a trace: `promoteImmutableUpload` creates the object before
- * `commitReservedFileMetadata` commits the row, and a worker dying between the
- * two would otherwise strand the object permanently (no row, no lifecycle, no
- * sweep that could see it). With the marker in place, a death before the commit
- * is a recoverable state the promotion-intent sweep reconciles after its grace
- * period; a successful commit retires the marker immediately.
- *
- * The no-compensating-delete property is untouched: a database error here
- * propagates without deleting the final key — the marker stays behind and the
- * sweep, not the request path, is the compensator.
+ * The final key is pre-owed to `r2_object_cleanup_tasks` with a commit window
+ * before promotion so a crash between R2 promote and D1 commit is cleaned up
+ * automatically by the existing R2 GC once the window lapses; any committed
+ * `files` row keeps the object referenced and clears the cleanup task.
  */
 export async function commitSpacePdfUpload(
   db: Database,
@@ -41,9 +34,8 @@ export async function commitSpacePdfUpload(
     maxSize: number;
   },
 ): Promise<R2Object> {
-  await writePromotionIntent(bucket, {
-    finalKey: input.r2Key,
-    context: { spaceId: input.spaceId, assetId: input.assetId, owner: input.owner },
+  await enqueueR2ObjectCleanup(db, [input.r2Key], new Date(), {
+    referenceWithinMs: UPLOAD_COMMIT_WINDOW_MS,
   });
   const finalObject = await promoteImmutableUpload(bucket, {
     stagingKey: input.stagedR2Key,
@@ -54,8 +46,6 @@ export async function commitSpacePdfUpload(
     expectedSize: input.expectedSize,
     signature: PDF_SIGNATURE,
   });
-  // Never compensate a database error by deleting the immutable final key:
-  // a commit may have succeeded, or another finalizer may be committing it.
   await commitReservedFileMetadata(db, {
     id: input.assetId,
     whiteboardId: input.whiteboardId,
@@ -70,9 +60,7 @@ export async function commitSpacePdfUpload(
     reservationPrincipal: input.reservationPrincipal,
     reservationScope: input.reservationScope,
   });
-  // Best-effort: a marker that survives a successful commit is retired by the
-  // sweep, which finds the registered row and only discards the marker.
-  await bucket.delete(promotionIntentKey(input.r2Key)).catch(() => undefined);
+  await keepR2ObjectStatement(db, input.r2Key).catch(() => undefined);
   await bucket.delete(input.stagedR2Key).catch(() => undefined);
   return finalObject;
 }

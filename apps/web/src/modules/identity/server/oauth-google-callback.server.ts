@@ -16,7 +16,6 @@ import { sanitizeDisplayName } from "@/lib/sanitize";
 import { findOAuthStateCookie } from "./oauth-state";
 import {
   exchangeAndVerifyGoogleCode,
-  decryptVerifier,
   googleHostsMailbox,
 } from "./oauth-google.server";
 import { isUniqueConstraintError } from "@/platform/database/db-utils";
@@ -69,12 +68,7 @@ export async function handleGoogleCallbackRequest(
   if (consumed.length === 0) throw Errors.OAUTH_ERROR("Invalid or expired OAuth state");
   const oauthVerification = consumed[0];
 
-  let codeVerifier: string;
-  try {
-    codeVerifier = await decryptVerifier(oauthVerification.value, env.AUTH_SECRET);
-  } catch {
-    throw Errors.OAUTH_ERROR("Failed to verify OAuth state");
-  }
+  const codeVerifier = oauthVerification.value;
 
   const payload = await exchangeAndVerifyGoogleCode(
     data.code,

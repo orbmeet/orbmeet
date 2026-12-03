@@ -9,6 +9,11 @@ const GRACEFUL_DRAIN_TIMEOUT_MS = 5_000;
 const GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
 const KEEP_ALIVE_INTERVAL_MS = 5_000;
 const INBOUND_LIVENESS_TIMEOUT_MS = 20_000;
+/**
+ * Only refresh a quiet socket after a genuinely long idle stretch (5 minutes),
+ * not after 20 seconds of muting/listening.
+ */
+const QUIET_SOCKET_REFRESH_MS = 5 * 60_000;
 const LIVENESS_CHECK_INTERVAL_MS = 1_000;
 /**
  * Deepgram accepts catch-up audio at up to 1.25x realtime. 1.2x drains a
@@ -246,7 +251,7 @@ export class DeepgramAttempt {
       // opening of an utterance into a half-open socket; the chunk stays
       // buffered for the next connection. Speech already on its way is past
       // that choice: it is waited on, above, rather than cut off mid-word.
-      if (likelySpeech && liveness.unansweredSpeechSince === null && silentFor >= INBOUND_LIVENESS_TIMEOUT_MS) {
+      if (likelySpeech && liveness.unansweredSpeechSince === null && silentFor >= QUIET_SOCKET_REFRESH_MS) {
         throw new DeepgramRefresh(silentFor);
       }
       try {

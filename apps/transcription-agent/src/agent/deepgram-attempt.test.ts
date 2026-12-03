@@ -245,13 +245,38 @@ describe("DeepgramAttempt", () => {
     }).run();
     const failure = running.then(() => null, (error: unknown) => error);
     socket.opened();
-    await vi.advanceTimersByTimeAsync(21_000);
+    await vi.advanceTimersByTimeAsync(301_000);
     pushChunk(source, { capturedAt: Date.now(), speech: true });
     await vi.advanceTimersByTimeAsync(10);
 
     expect(await failure).toMatchObject({ message: expect.stringContaining("silent") });
     expect(socket.sent).toHaveLength(0);
     expect(source.bufferedMs).toBe(20);
+  });
+
+  it("keeps a healthy socket open after a normal 30-second mute", async () => {
+    vi.useFakeTimers();
+    const socket = new FakeSocket("en-US");
+    const source = sourceWith();
+    const scope = new AbortController();
+    const running = new DeepgramAttempt({
+      open: async () => socket,
+      language: "en-US",
+      source,
+      signal: scope.signal,
+      onEvent: () => undefined,
+    }).run();
+    let failure: unknown = null;
+    running.catch((error: unknown) => { failure = error; });
+    socket.opened();
+    await vi.advanceTimersByTimeAsync(30_000);
+    pushChunk(source, { capturedAt: Date.now(), speech: true });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(failure).toBeNull();
+    expect(socket.sent).toHaveLength(1);
+    scope.abort();
+    await running.catch(() => undefined);
   });
 
   it("gives up on a socket that stops answering after it was sent speech", async () => {

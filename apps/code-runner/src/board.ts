@@ -178,7 +178,16 @@ export class Board {
       // already finished: the caller asked for it to end, not for a result.
       if (cancelled) return { kind: "cancelled" };
       if (report.byteLength === 0) return await this.#withoutReport(process, diagnostics);
-      const result = toCodeRunResult(parseReport(report), slot);
+      let parsed: ReturnType<typeof parseReport>;
+      try {
+        parsed = parseReport(report);
+      } catch (error) {
+        if (generation === this.#table.generation) {
+          this.#waitUntil(this.#replaceContainer("cellrun produced an invalid report", error));
+        }
+        throw error;
+      }
+      const result = toCodeRunResult(parsed, slot);
       if (!result) {
         throw new RunnerUnavailableError("cellrun reported no phase for a run that was not stopped");
       }

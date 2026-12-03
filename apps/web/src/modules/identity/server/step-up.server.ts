@@ -167,20 +167,16 @@ export async function consumeStepUpCredential(
   },
 ): Promise<{ flowId: string; secretHash: string }> {
   const prepared = await prepareStepUpCredentialConsumption(db, env, input);
-  const result = await withD1Retry(
-    () =>
-      db
-        .delete(verifications)
-        .where(
-          and(
-            eq(verifications.id, prepared.verificationId),
-            eq(verifications.value, prepared.verificationValue),
-            verificationAttemptBudgetRemainingSql(),
-          ),
-        )
-        .run(),
-    { idempotent: true },
-  );
+  const result = await db
+    .delete(verifications)
+    .where(
+      and(
+        eq(verifications.id, prepared.verificationId),
+        eq(verifications.value, prepared.verificationValue),
+        verificationAttemptBudgetRemainingSql(),
+      ),
+    )
+    .run();
   if (getRunChanges(result) !== 1) {
     throw createValidationError("Security verification expired.");
   }

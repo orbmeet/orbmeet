@@ -50,32 +50,47 @@ export async function reconcileSubscriptions(db: Database, env: Env): Promise<nu
     }
     if (lastPage) break;
   }
-  if (page > MAX_PAGES) {
+  const hitPageCap = page > MAX_PAGES;
+  if (hitPageCap) {
     logError("[billing-reconciliation] More active subscriptions than one run reads; raise MAX_PAGES or page across runs", {
       maxPages: MAX_PAGES,
     });
   }
 
-  const running = await db
-    .select({ id: billingSubscriptions.id })
-    .from(billingSubscriptions)
-    .where(ne(billingSubscriptions.status, ENDED_SUBSCRIPTION_STATUS));
-  for (const { id } of running) {
-    if (seen.has(id)) continue;
-    try {
-      const subscription = await getSubscription(client, id);
-      if (subscription) {
-        await syncSubscription(db, env, subscription);
-      } else {
-        // Polar never deletes a subscription; it cancels it. A miss means this
-        // deployment points at the wrong Polar server or organization, and
-        // acting on it would end every customer's plan at once.
-        logError("[billing-reconciliation] Polar has no such subscription; check POLAR_SERVER and the token", {
-          subscriptionId: id,
+  // Skip the missing-row backfill when the listing hit MAX_PAGES (incomplete `seen`
+  // set would otherwise trigger an unbounded sequential Polar subrequest storm),
+  // and cap per-run backfills to stay comfortably inside Workers subrequest limits.
+  const MAX_MISSING_BACKFILLS = 50;
+  if (!hitPageCap) {
+    const running = await db
+      .select({ id: billingSubscriptions.id })
+      .from(billingSubscriptions)
+      .where(ne(billingSubscriptions.status, ENDED_SUBSCRIPTION_STATUS));
+    let backfilled = 0;
+    for (const { id } of running) {
+      if (seen.has(id)) continue;
+      if (backfilled >= MAX_MISSING_BACKFILLS) {
+        logError("[billing-reconciliation] Backfill cap reached; remaining rows deferred to next run", {
+          cap: MAX_MISSING_BACKFILLS,
         });
+        break;
       }
-    } catch (error) {
-      failures.push(error);
+      backfilled += 1;
+      try {
+        const subscription = await getSubscription(client, id);
+        if (subscription) {
+          await syncSubscription(db, env, subscription);
+        } else {
+          // Polar never deletes a subscription; it cancels it. A miss means this
+          // deployment points at the wrong Polar server or organization, and
+          // acting on it would end every customer's plan at once.
+          logError("[billing-reconciliation] Polar has no such subscription; check POLAR_SERVER and the token", {
+            subscriptionId: id,
+          });
+        }
+      } catch (error) {
+        failures.push(error);
+      }
     }
   }
 

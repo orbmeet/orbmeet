@@ -3,7 +3,7 @@ import { meetingHandoutPublishes } from "@orbmeet/db/schema";
 import { verifySessionFromRawRequest } from "@/modules/identity/server/session";
 import { canManagePastMeeting } from "@/modules/meetings/server/access/access-assertions";
 import { replaceMeetingWhiteboardPdfMetadata } from "@/modules/assets/server/register";
-import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
+import { enqueueR2ObjectCleanup, keepR2ObjectStatement } from "@/modules/assets/server/r2-cleanup.server";
 import {
   buildR2Client,
   PRESIGNED_R2_UPLOAD_SIGN_OPTIONS,
@@ -23,10 +23,6 @@ import {
   reserveUploadBytes,
 } from "@/modules/assets/server/upload-reservations";
 import { promoteImmutableUpload } from "@/modules/assets/server/immutable-upload";
-import {
-  promotionIntentKey,
-  writePromotionIntent,
-} from "@/modules/assets/server/promotion-intent";
 import { AppError, Errors } from "@/lib/app-errors";
 import { enforceWhiteboardAssetRateLimit } from "@/platform/http/rate-limit.server";
 
@@ -225,13 +221,8 @@ export async function publishMeetingWhiteboardPdf(
       return { kind: "published", r2Key };
     }
 
-    // The reconciliation intent is durable before promotion (same rationale as
-    // Space PDFs): the permanent handout key exists before its meeting_artifacts
-    // row commits, and a death between the two must leave a trace the
-    // promotion-intent sweep can reconcile.
-    await writePromotionIntent(env.R2_BUCKET, {
-      finalKey: r2Key,
-      context: { meetingId: meeting.id, publishId: uploadId },
+    await enqueueR2ObjectCleanup(db, [r2Key], new Date(), {
+      referenceWithinMs: 10 * 60_000,
     });
     const completeObject = await promoteImmutableUpload(env.R2_BUCKET, {
       stagingKey: stagedR2Key,
@@ -269,9 +260,7 @@ export async function publishMeetingWhiteboardPdf(
       uploadedByUserId: userId,
       uploadId,
     });
-    // Best-effort: a marker that survives a successful commit is retired by
-    // the promotion-intent sweep, which finds the registered row.
-    await env.R2_BUCKET.delete(promotionIntentKey(r2Key)).catch(() => undefined);
+    await keepR2ObjectStatement(db, r2Key).catch(() => undefined);
     if (previousR2Key && previousR2Key !== r2Key) {
       await enqueueR2ObjectCleanup(db, [previousR2Key]).catch(async (error) => {
         logWarn("[whiteboard-pdf] Failed to enqueue superseded handout cleanup", {
