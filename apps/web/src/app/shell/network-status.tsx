@@ -61,6 +61,7 @@ export function NetworkStatus() {
   // yanking a live meeting or looping on a freshly loaded page.
   useEffect(() => {
     const handlePreloadError = (event: Event) => {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
       if (isMeetingDocumentPath(window.location.pathname)) return;
       if (performance.now() < FRESH_PAGE_WINDOW_MS) return;
       event.preventDefault();

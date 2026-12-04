@@ -107,14 +107,19 @@ export async function cleanupAccountR2Objects(
   db: Database,
   env: Pick<Env, "R2_BUCKET">,
   userId: string,
-  { meetingIds, whiteboardIds, personalSpaceId }: AccountStorageScope & { personalSpaceId: string | null },
+  {
+    meetingIds,
+    whiteboardIds,
+    personalSpaceId,
+    includePersonalSpaceAssets = true,
+  }: AccountStorageScope & { personalSpaceId: string | null; includePersonalSpaceAssets?: boolean },
 ): Promise<void> {
   const artifactKeys = new Set<string>();
   if (whiteboardIds.length > 0 && personalSpaceId) {
     await assertNoForeignWhiteboardUsage(db, personalSpaceId, whiteboardIds);
   }
 
-  const uploadedFiles = personalSpaceId
+  const uploadedFiles = personalSpaceId && includePersonalSpaceAssets
     ? await db
       .select({ r2Key: files.r2Key })
       .from(files)
@@ -133,7 +138,7 @@ export async function cleanupAccountR2Objects(
     for (const artifact of await lookup) artifactKeys.add(artifact.r2Key);
   }
 
-  const pendingWhiteboardAssets = personalSpaceId
+  const pendingWhiteboardAssets = personalSpaceId && includePersonalSpaceAssets
     ? await db
       .select({ id: whiteboardAssets.id, r2Key: whiteboardAssets.r2Key })
       .from(whiteboardAssets)

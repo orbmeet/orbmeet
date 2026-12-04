@@ -802,7 +802,7 @@ export function MathaticPickerModal({
   );
   const [paperYear, setPaperYear] = useState<number | null>(() => initialPaper?.year ?? null);
   const [sittings, setSittings] = useState<MathaticSitting[]>([]);
-  const [sittingsLoading, setSittingsLoading] = useState(false);
+  const [sittingsLoading, setSittingsLoading] = useState(() => Boolean(initialPaper?.year));
   const [selectedPaperId, setSelectedPaperId] = useState<string>(() => initialPaper?.paperId ?? "");
   const [paperProblems, setPaperProblems] = useState<MathaticProblemSummary[]>([]);
   const [paperLoading, setPaperLoading] = useState(false);
@@ -1019,6 +1019,8 @@ export function MathaticPickerModal({
     const fetchKey = `${selectedKey.problemId}|${selectedKey.paperId ?? ""}|${selectedKey.number ?? ""}|${locale}|${showAnswer ? 1 : 0}|${showSolution ? 1 : 0}`;
     if (preloadedDetailKeyRef.current === fetchKey) {
       preloadedDetailKeyRef.current = null;
+      setDetailLoading(false);
+      setDetailError(null);
       return;
     }
     const controller = new AbortController();

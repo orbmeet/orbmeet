@@ -118,11 +118,14 @@ export async function runWhiteboardRestore(
   const board = await step.do("read board", async () => {
     const found = await db.query.whiteboards.findFirst({
       where: { id: job.whiteboardId },
-      columns: { id: true, syncRoomId: true, spaceId: true },
+      columns: { id: true, syncRoomId: true, spaceId: true, status: true },
     });
     return found ?? null;
   });
   if (!board) return { kind: "refused", failure: { reason: "not_found", message: "Whiteboard not found" } };
+  if (board.status !== "active") {
+    return { kind: "refused", failure: { reason: "conflict", message: "Archived whiteboards cannot be restored" } };
+  }
 
   // The restore point is owed to the cleanup queue before the sync server
   // writes it, and taken back by the History entry that records it: one no
@@ -142,13 +145,16 @@ export async function runWhiteboardRestore(
     runSerially(env, { kind: "restoreWhiteboardContent", board, job })));
 
   // Use the restorePoint metadata returned by `restore` directly so the normal
-  // path avoids a second 25 MiB R2 download/parse via `readSnapshot`. Fall back
-  // to `readSnapshot` only when `restore` failed (an earlier attempt may still
-  // have written a restore point before failing).
+  // path avoids a second 25 MiB R2 download/parse via `readSnapshot`.
+  // `restorePointJson === null` explicitly means no restore point was written;
+  // `undefined` (a cached pre-deploy `{ ok: true }` step result) or a failed
+  // `restore` falls back to `readSnapshot` so undo points are never dropped.
   const recorded = answer.ok
-    ? answer.restorePointJson
-      ? await recordKnownHistory(step, db, env, board, job, JSON.parse(answer.restorePointJson) as SnapshotMeta)
-      : null
+    ? answer.restorePointJson === undefined
+      ? await recordHistory(step, db, env, board, job)
+      : answer.restorePointJson !== null
+        ? await recordKnownHistory(step, db, env, board, job, JSON.parse(answer.restorePointJson) as SnapshotMeta)
+        : null
     : await recordHistory(step, db, env, board, job);
   if (answer.ok) return { kind: "restored", restorePointRevisionId: recorded };
   if (recorded) {
@@ -166,12 +172,26 @@ export async function runWhiteboardRestore(
  * throws for the step to retry, and the same command id joins the first run.
  */
 export async function restoreWhiteboardContent(
+  db: Database,
   env: Env,
   { board, job }: { board: Board; job: RestoreJob },
 ): Promise<
-  | { ok: true; restorePointJson?: string }
+  | { ok: true; restorePointJson: string | null }
   | { ok: false; failure: Omit<SyncCommandFailure, "ok"> }
 > {
+  // Re-check lifecycle inside the `whiteboard:<id>` serial scope so a board
+  // archived while this restore job was queued or retrying is never mutated.
+  const current = await db.query.whiteboards.findFirst({
+    where: { id: board.id },
+    columns: { status: true },
+  });
+  if (!current) {
+    return { ok: false, failure: { reason: "not_found", message: "Whiteboard not found" } };
+  }
+  if (current.status !== "active") {
+    return { ok: false, failure: { reason: "conflict", message: "Archived whiteboards cannot be restored" } };
+  }
+
   const result = await sendSyncCommand(env, "restore", {
     whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
     whiteboardId: board.id,
@@ -181,9 +201,10 @@ export async function restoreWhiteboardContent(
     restorePointKey: whiteboardRevisionKey(board.id, job.restorePointRevisionId),
   });
   if (result.ok) {
-    return result.restorePoint
-      ? { ok: true, restorePointJson: JSON.stringify(result.restorePoint) }
-      : { ok: true };
+    return {
+      ok: true,
+      restorePointJson: result.restorePoint ? JSON.stringify(result.restorePoint) : null,
+    };
   }
   if (result.reason === "unavailable") throw new Error(`Sync server unavailable: ${result.message}`);
   const { ok: _ok, ...failure } = result;

@@ -276,7 +276,7 @@ export function MeetingStageLayout({
   const hasContent = surfaceRequested || showScreenShareStage;
   const showSurfaceStage = showSurfaceContent || showScreenShareStage;
   const surfaceMounted = Boolean(stageSurface?.canMount);
-  const surfaceHidden = !surfaceRequested || showScreenShareStage;
+  const surfaceHidden = !showSurfaceContent;
   const surfaceContainerRef = React.useRef<HTMLDivElement | null>(null);
 
   // When a mounted board moves behind Talk or a screen share, blur any focused

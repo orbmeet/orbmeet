@@ -32,6 +32,8 @@ export interface ScreenShareCapturePort {
   refusalIsAmbiguous(): boolean;
   capture(): Promise<LocalTrack[]>;
   publish(tracks: LocalTrack[]): Promise<void>;
+  /** Tear down only the tracks from a cancelled publish, without disturbing any newer active share. */
+  unpublish(tracks: LocalTrack[]): Promise<void>;
   request(): Promise<unknown>;
   withdraw(): Promise<unknown>;
   notify(notice: ScreenShareNotice): void;
@@ -245,7 +247,7 @@ export class ScreenShareCapture {
       await this.port.publish(tracks);
       if (generation !== this.generation) {
         stopTracks(tracks);
-        void this.port.stopSharing().catch((error: unknown) => {
+        void this.port.unpublish(tracks).catch((error: unknown) => {
           this.port.logError("[Meeting] Failed to clean up cancelled screen share:", error);
         });
       }
@@ -347,8 +349,8 @@ export class ScreenShareCapture {
       } else {
         // Cancelled or deactivated while publish was in flight: LiveKit can
         // still publish already-stopped tracks, leaving a dead/black share in
-        // the room unless we tear it down right away.
-        void this.port.stopSharing().catch((error: unknown) => {
+        // the room unless we unpublish those exact tracks right away.
+        void this.port.unpublish(flow.tracks).catch((error: unknown) => {
           this.port.logError("[Meeting] Failed to clean up cancelled screen share:", error);
         });
       }

@@ -123,6 +123,7 @@ const styles = stylex.create({
     position: "fixed",
     zIndex: zIndex.popover,
     width: "min(26rem, calc(100vw - 1.5rem))",
+    colorScheme: "light",
     maxHeight: "min(28rem, calc(100dvh - 5.5rem))",
     display: "flex",
     flexDirection: "column",
@@ -343,10 +344,11 @@ export function MathaticPagePill({
   const activeLang = activeMeta?.lang ?? null;
   const isPeeking = peekKind !== null;
 
-  // Close peek popover when switching pages or when the active problem changes/disappears
+  // Close peek popover and clear stale detail when switching pages or active problem
   const activeKey = activeProblemId && activeLang ? `${activeProblemId}|${activeLang}` : null;
   useEffect(() => {
     setPeekKind(null);
+    setDetail(null);
     setError(null);
   }, [currentPage, activeKey]);
 
@@ -439,10 +441,27 @@ export function MathaticPagePill({
     document.addEventListener("keydown", handleKeyDown, true);
     document.addEventListener("pointerdown", handlePointerDown, true);
     window.addEventListener("resize", handleResize);
+
+    // Dismiss if the surrounding meeting stage hides the whiteboard (e.g. Talk
+    // or Screen Share) so the portaled popover never floats over other content.
+    const stage = capsuleRef.current?.closest<HTMLElement>("[data-surface-stage]");
+    let stageObserver: MutationObserver | null = null;
+    if (stage) {
+      if (stage.inert || stage.hasAttribute("inert")) {
+        setPeekKind(null);
+      } else {
+        stageObserver = new MutationObserver(() => {
+          if (stage.inert || stage.hasAttribute("inert")) setPeekKind(null);
+        });
+        stageObserver.observe(stage, { attributes: true, attributeFilter: ["inert"] });
+      }
+    }
+
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
       document.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("resize", handleResize);
+      stageObserver?.disconnect();
     };
   }, [peekKind, computePopoverPosition]);
 
@@ -452,23 +471,26 @@ export function MathaticPagePill({
   const hasSolution = activeMeta.hasSolution;
   if (!hasAnswer && !hasSolution && !activeMeta.url) return null;
 
+  const matchingDetail = detail && detail.problemId === activeMeta.problemId ? detail : null;
   const label = formatMathaticPillLabel(activeMeta);
-  const fullHeader = detail
-    ? formatMathaticProblemHeader(detail.paper, detail.number, detail.lang)
+  const fullHeader = matchingDetail
+    ? formatMathaticProblemHeader(matchingDetail.paper, matchingDetail.number, matchingDetail.lang)
     : label;
 
   const activeHtml =
     peekKind === "answer"
-      ? detail?.answerHtml ?? null
+      ? matchingDetail?.answerHtml ?? null
       : peekKind === "solution"
-        ? detail?.solutionHtml ?? null
+        ? matchingDetail?.solutionHtml ?? null
         : null;
 
-  const canPlacePart = Boolean(canEdit && !isInserting && detail && activeHtml?.trim());
+  const canPlacePart = Boolean(
+    canEdit && !isInserting && !loading && !error && matchingDetail && activeHtml?.trim(),
+  );
 
   const handlePlace = (placement: MathaticPlacementMode) => {
-    if (!detail || !peekKind) return;
-    onPlace(detail, { locale: activeMeta.lang, placement, part: peekKind });
+    if (!matchingDetail || !peekKind || loading || error) return;
+    onPlace(matchingDetail, { locale: activeMeta.lang, placement, part: peekKind });
     setPeekKind(null);
   };
 

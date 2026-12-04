@@ -35,7 +35,7 @@ async function placeMeeting(
   options: { latencies?: NodeLatencies; now: Date },
 ) {
   const meeting = await database.query.meetings.findFirst({ where: { id: meetingId }, columns: { mediaNodeId: true } });
-  const node = await choosePlacement(database, config, meeting?.mediaNodeId ?? null, options.latencies ?? {}, options.now);
+  const node = await choosePlacement(database, config, meeting?.mediaNodeId ?? null, options.latencies ?? {}, meetingId, options.now);
   return { node };
 }
 

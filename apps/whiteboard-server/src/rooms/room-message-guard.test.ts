@@ -940,6 +940,8 @@ describe("RoomMessageGuard sparse-array diff protection (n#1.1)", () => {
       false,
       { ...editorMeta(), connectedReadonly: true },
       true,
+      undefined,
+      { getPresence: () => ({ selectedShapeIds: [], meta: { items: [] } }) },
     );
 
     const decision = guard.evaluate(SESSION_ID, JSON.stringify({
@@ -952,5 +954,32 @@ describe("RoomMessageGuard sparse-array diff protection (n#1.1)", () => {
     expect(decision.forward).toBeNull();
     expect(closedSessions).toEqual([SESSION_ID]);
     expect(closeReasons).toEqual([TLSyncErrorCloseEventReason.INVALID_RECORD]);
+  });
+
+  it("allows valid equal-length array presence patches and rejects sparse patches inside meta", () => {
+    const { guard, closedSessions } = createGuard(
+      snapshotOfBytes(1024),
+      false,
+      { ...editorMeta(), connectedReadonly: true },
+      true,
+      undefined,
+      { getPresence: () => ({ selectedShapeIds: ["shape:a"], scribbles: [{ id: "1" }], meta: { items: [] } }) },
+    );
+
+    const valid = guard.evaluate(SESSION_ID, JSON.stringify({
+      type: "push",
+      clientClock: 32,
+      presence: ["patch", { selectedShapeIds: ["patch", { "0": ["put", "shape:b"] }] }],
+    }));
+    expect(valid.accept).toBe(true);
+    expect(closedSessions).toEqual([]);
+
+    const sparseMeta = guard.evaluate(SESSION_ID, JSON.stringify({
+      type: "push",
+      clientClock: 33,
+      presence: ["patch", { meta: ["patch", { items: ["patch", { "100000000": ["put", 1] }] }] }],
+    }));
+    expect(sparseMeta.accept).toBe(false);
+    expect(closedSessions).toEqual([SESSION_ID]);
   });
 });

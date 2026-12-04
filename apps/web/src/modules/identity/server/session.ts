@@ -124,6 +124,51 @@ export async function maybeRefreshSession<S extends typeof sessions.$inferSelect
   return { session: latest, setCookie: cookieValue };
 }
 
+type SessionCandidate = {
+  tokenHash: string;
+  previousTokenHash: string | null;
+  previousTokenExpiresAt: Date | null;
+  expiresAt: Date;
+  absoluteExpiresAt: Date;
+};
+
+/**
+ * Match the newest cookie token against candidate sessions (checking current
+ * `tokenHash` first, then `previousTokenHash` within its grace window).
+ */
+function matchSessionCandidate<T extends SessionCandidate>(
+  tokenHashes: readonly string[],
+  candidates: readonly T[],
+  now: Date,
+): { session: T; index: number; matchedViaPrevious: boolean } | null {
+  const byTokenHash = new Map<string, T>();
+  const byPreviousTokenHash = new Map<string, T>();
+  for (const candidate of candidates) {
+    byTokenHash.set(candidate.tokenHash, candidate);
+    if (candidate.previousTokenHash) {
+      byPreviousTokenHash.set(candidate.previousTokenHash, candidate);
+    }
+  }
+  for (let i = tokenHashes.length - 1; i >= 0; i--) {
+    const hash = tokenHashes[i];
+    const current = byTokenHash.get(hash);
+    if (current && current.expiresAt > now && current.absoluteExpiresAt > now) {
+      return { session: current, index: i, matchedViaPrevious: false };
+    }
+    const previous = byPreviousTokenHash.get(hash);
+    if (
+      previous
+      && previous.previousTokenExpiresAt
+      && previous.previousTokenExpiresAt > now
+      && previous.expiresAt > now
+      && previous.absoluteExpiresAt > now
+    ) {
+      return { session: previous, index: i, matchedViaPrevious: true };
+    }
+  }
+  return null;
+}
+
 async function resolveSession(
   request: Request,
   allowAccountDeletionResume: boolean,
@@ -156,52 +201,15 @@ async function resolveSession(
     billing,
   }));
 
-  const candidatesByTokenHash = new Map<string, SessionWithUser>();
-  const candidatesByPreviousTokenHash = new Map<string, SessionWithUser>();
-  for (const candidate of candidates) {
-    candidatesByTokenHash.set(candidate.tokenHash, candidate);
-    if (candidate.previousTokenHash) {
-      candidatesByPreviousTokenHash.set(candidate.previousTokenHash, candidate);
-    }
-  }
-
-  const now = new Date();
-  // Prefer the last (most recent) token from the cookie
-  let matchedSession: SessionWithUser | null = null;
-  let matchedToken: string | null = null;
-  let matchedViaPrevious = false;
-  for (let i = sessionTokens.length - 1; i >= 0; i--) {
-    const hash = tokenHashes[i];
-    // Check current tokenHash first
-    const candidate = candidatesByTokenHash.get(hash);
-    if (candidate && candidate.expiresAt > now && candidate.absoluteExpiresAt > now) {
-      matchedSession = candidate;
-      matchedToken = sessionTokens[i];
-      break;
-    }
-    // Fall back to previousTokenHash (client missed rotation cookie)
-    const prevCandidate = candidatesByPreviousTokenHash.get(hash);
-    if (
-      prevCandidate
-      && prevCandidate.previousTokenExpiresAt
-      && prevCandidate.previousTokenExpiresAt > now
-      && prevCandidate.expiresAt > now
-      && prevCandidate.absoluteExpiresAt > now
-    ) {
-      matchedSession = prevCandidate;
-      matchedToken = sessionTokens[i];
-      matchedViaPrevious = true;
-      break;
-    }
-  }
+  const matched = matchSessionCandidate(tokenHashes, candidates, new Date());
   // Routine: expired sessions and stale cookies.
-  if (!matchedSession || !matchedToken) return { session: null, user: null };
+  if (!matched) return { session: null, user: null };
 
   // A deletion-resume session is a narrow recovery credential, not a renewed
   // login. Keep it valid for this request without extending or rotating it.
   const { session: refreshed, setCookie } = allowAccountDeletionResume
-    ? { session: matchedSession, setCookie: null }
-    : await maybeRefreshSession(matchedSession, env, db, matchedViaPrevious);
+    ? { session: matched.session, setCookie: null }
+    : await maybeRefreshSession(matched.session, env, db, matched.matchedViaPrevious);
   if (setCookie) {
     appendCookies([setCookie]);
   }
@@ -318,31 +326,8 @@ export async function verifySessionFromRawRequest(
       isNull(users.deletionStartedAt),
     ));
 
-  const now = new Date();
-  const byTokenHash = new Map(candidates.map((c) => [c.tokenHash, c]));
-  const byPrevHash = new Map(
-    candidates
-      .filter((c) => c.previousTokenHash && c.previousTokenExpiresAt)
-      .map((c) => [c.previousTokenHash!, c]),
-  );
-
-  // Prefer the last (most recent) token from the cookie
-  for (let i = tokens.length - 1; i >= 0; i--) {
-    const hash = hashes[i];
-    const currentSession = byTokenHash.get(hash);
-    const previousSession = byPrevHash.get(hash);
-    const session = currentSession
-      ?? (
-        previousSession?.previousTokenExpiresAt
-        && previousSession.previousTokenExpiresAt > now
-          ? previousSession
-          : undefined
-      );
-    if (session && session.expiresAt > now && session.absoluteExpiresAt > now) {
-      return { sessionId: session.id, userId: session.userId };
-    }
-  }
-  return null;
+  const matched = matchSessionCandidate(hashes, candidates, new Date());
+  return matched ? { sessionId: matched.session.id, userId: matched.session.userId } : null;
 }
 
 async function enforceDeviceCap(db: Database, userId: string): Promise<void> {

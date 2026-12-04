@@ -9,6 +9,7 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((names) => Promise.all(names.map((name) => caches.delete(name))))
+      .catch(() => undefined)
       .then(() => self.registration.unregister()),
   );
 });

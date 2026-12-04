@@ -335,6 +335,8 @@ export class WhiteboardSession {
       this.canAttemptOpen &&
       this.surface.whiteboardId !== null &&
       this.canvasDocumentId !== null &&
+      this.surface.whiteboardId === this.canvasDocumentId &&
+      this.credentials.current?.documentId === this.canvasDocumentId &&
       this.canvas !== "fatal"
     );
   }

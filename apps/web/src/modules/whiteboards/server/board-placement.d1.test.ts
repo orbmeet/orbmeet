@@ -100,7 +100,7 @@ describe("placeBoard", () => {
     expect(placement).toMatchObject({ node: { id: "sg1" }, generation: 1 });
   });
 
-  it("moves a board off a retiring node when opened, but keeps it for service commands or its meeting", async () => {
+  it("keeps an active board pinned on a healthy retiring node instead of uncoordinated cold failover", async () => {
     await insertBoard("sg1", 1);
     const retiringEnv = env({ sg1: node("sg1", 0) });
 
@@ -111,7 +111,16 @@ describe("placeBoard", () => {
     expect(forSameMeeting).toMatchObject({ node: { id: "sg1" }, generation: 1 });
 
     const forEditor = await placeBoard(db, retiringEnv, "wb_1", { kind: "editor", latencies: FROM_LONDON });
-    expect(forEditor).toMatchObject({ node: { id: "ams1" }, generation: 2 });
+    expect(forEditor).toMatchObject({ node: { id: "sg1" }, generation: 1 });
+    expect(await boardRow()).toEqual({ syncNodeId: "sg1", syncGeneration: 1 });
+  });
+
+  it("avoids cold-placing a board onto a retiring meeting node when another weighted node is up", async () => {
+    await insertBoard(null);
+    const retiringEnv = env({ sg1: node("sg1", 0) });
+
+    const placement = await placeBoard(db, retiringEnv, "wb_1", { kind: "meeting", meetingId: "m1", mediaNodeId: "sg1" });
+    expect(placement).toMatchObject({ node: { id: "ams1" }, generation: 1 });
   });
 
   it("answers null for a board with no row", async () => {

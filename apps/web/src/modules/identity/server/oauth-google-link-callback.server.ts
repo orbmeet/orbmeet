@@ -13,7 +13,7 @@ import { appendCookies } from "@/platform/http/cookies.server";
 import { enforceIpRateLimit } from "@/platform/http/rate-limit.server";
 import { getEnv, getOptionalEnv } from "@/platform/runtime/server-runtime.server";
 import { verifySessionFromRawRequest } from "./session";
-import { exchangeAndVerifyGoogleCode } from "./oauth-google.server";
+import { exchangeAndVerifyGoogleCode, readStoredVerifier } from "./oauth-google.server";
 import { findOAuthStateCookie } from "./oauth-state";
 import { clearOAuthStateCookies } from "./oauth-cookies";
 import { isUniqueConstraintError } from "@/platform/database/db-utils";
@@ -77,7 +77,7 @@ export async function linkGoogleAccountFromCallback(
     throw Errors.OAUTH_ERROR("OAuth link session changed");
   }
 
-  const linkCodeVerifier = consumed[0].value;
+  const linkCodeVerifier = await readStoredVerifier(consumed[0].value, env.AUTH_SECRET);
 
   const payload = await exchangeAndVerifyGoogleCode(
     parsed.code,

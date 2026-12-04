@@ -172,8 +172,9 @@ export async function requestMeetingSummary(
  * Whether the Summary is missing transcript segments that are already
  * committed: the state a replayed transcript delivery has to repair, when the
  * request that wrote its rows failed before it could start the Summary's job.
- * A meeting already settled with a skip reason (e.g. `no_transcript` or
- * `transcript_too_large`) is already covered and must not loop on replay.
+ * Monotonic skips (`transcript_too_large`, `ai_not_configured`) are already
+ * covered and must not loop on replay; `no_transcript` falls through so late
+ * transcript arrival (`committedSegments > 0`) still triggers a Summary.
  */
 export async function summaryMissesCommittedTranscript(db: Database, meetingId: string): Promise<boolean> {
   const [row] = await db
@@ -188,7 +189,12 @@ export async function summaryMissesCommittedTranscript(db: Database, meetingId: 
     .where(eq(meetings.id, meetingId))
     .limit(1);
   if (!row) return false;
-  if (row.summaryStatus === "settled" && row.summarySkipReason !== null) return false;
+  if (
+    row.summaryStatus === "settled"
+    && (row.summarySkipReason === "transcript_too_large" || row.summarySkipReason === "ai_not_configured")
+  ) {
+    return false;
+  }
   return row.committedSegments > row.summarizedSegments;
 }
 

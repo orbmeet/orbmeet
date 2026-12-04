@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach } from 'vitest'
+import { env as workerEnv } from 'cloudflare:workers'
 import { createTestDb, type TestDb } from '@/test/db'
-import { maybeRefreshSession } from './session.ts'
+import { maybeRefreshSession, verifySessionFromRawRequest } from './session.ts'
 import { users, sessions } from '@orbmeet/db/schema'
 import { eq } from 'drizzle-orm'
-import { SESSION_EXPIRY_MS, SESSION_REFRESH_THRESHOLD_MS } from "@/modules/identity/contract/auth/constants";
+import { SESSION_EXPIRY_MS, SESSION_REFRESH_THRESHOLD_MS, SESSION_ROTATION_GRACE_MS } from "@/modules/identity/contract/auth/constants";
+import { generateSessionToken, hashSessionToken } from '@/platform/crypto/tokens.server';
 
 let db: TestDb
 const getAppDb = () => db
@@ -22,8 +24,10 @@ function testHash(seed: string): string {
   return (hex + 'a'.repeat(64)).slice(0, 64)
 }
 
-// Minimal mock env — maybeRefreshSession only uses APP_URL and ENVIRONMENT
+// Minimal mock env — maybeRefreshSession only uses APP_URL and ENVIRONMENT;
+// verifySessionFromRawRequest also reads DB.
 const mockEnv = {
+  DB: workerEnv.DB,
   APP_URL: 'http://localhost:3000',
   ENVIRONMENT: 'development',
 } as unknown as Env
@@ -199,5 +203,51 @@ describe('maybeRefreshSession', () => {
     expect(setCookie).toBeNull()
     await expect(db.query.sessions.findFirst({ where: { id: session.id } }))
       .resolves.toMatchObject({ tokenHash, rotationVersion: 4 })
+  })
+
+  it('resolves valid session when authenticating with previousTokenHash within the grace window', async () => {
+    await insertUser()
+    const rawCurrentToken = generateSessionToken()
+    const rawPreviousToken = generateSessionToken()
+    const currentHash = await hashSessionToken(rawCurrentToken)
+    const previousHash = await hashSessionToken(rawPreviousToken)
+    const now = Date.now()
+
+    await insertSession({
+      tokenHash: currentHash,
+      previousTokenHash: previousHash,
+      previousTokenExpiresAt: new Date(now + SESSION_ROTATION_GRACE_MS),
+      expiresAt: new Date(now + SESSION_EXPIRY_MS),
+    })
+
+    const request = new Request('http://localhost:3000/api/test', {
+      headers: { Cookie: `session=${rawPreviousToken}` },
+    })
+
+    const resolved = await verifySessionFromRawRequest(request, mockEnv)
+    expect(resolved).not.toBeNull()
+    expect(resolved?.userId).toBe('usr_test')
+  })
+
+  it('rejects previousTokenHash once the grace window has elapsed', async () => {
+    await insertUser()
+    const rawCurrentToken = generateSessionToken()
+    const rawPreviousToken = generateSessionToken()
+    const currentHash = await hashSessionToken(rawCurrentToken)
+    const previousHash = await hashSessionToken(rawPreviousToken)
+    const now = Date.now()
+
+    await insertSession({
+      tokenHash: currentHash,
+      previousTokenHash: previousHash,
+      previousTokenExpiresAt: new Date(now - 10_000),
+      expiresAt: new Date(now + SESSION_EXPIRY_MS),
+    })
+
+    const request = new Request('http://localhost:3000/api/test', {
+      headers: { Cookie: `session=${rawPreviousToken}` },
+    })
+
+    await expect(verifySessionFromRawRequest(request, mockEnv)).resolves.toBeNull()
   })
 })

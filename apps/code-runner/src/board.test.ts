@@ -534,20 +534,26 @@ describe("Board", () => {
       expect(container.destroyed).toEqual([]);
     });
 
-    it("is not replaced for a report it cannot read", async () => {
-      const { container, run } = setup();
+    it("is replaced when cellrun produces an unreadable or oversized report", async () => {
+      const { container, run, settled } = setup();
       container.onExec = (supervisor) => {
         supervisor.report(new Uint8Array(MAX_REPORT_BYTES + 1));
         supervisor.exit(0);
       };
       await expect(run()).rejects.toBeInstanceOf(RunnerUnavailableError);
+      await settled();
+      expect(container.destroyed).toEqual(["cellrun produced an invalid report"]);
 
       container.onExec = (supervisor) => {
         supervisor.report(encoder.encode("not a report"));
         supervisor.exit(0);
       };
       await expect(run()).rejects.toThrow(/header/);
-      expect(container.destroyed).toEqual([]);
+      await settled();
+      expect(container.destroyed).toEqual([
+        "cellrun produced an invalid report",
+        "cellrun produced an invalid report",
+      ]);
     });
   });
 });

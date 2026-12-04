@@ -148,6 +148,7 @@ export function useMeetingCamera({
       // its device. A camera anyone turned off stays off.
       if (roomInstance && cameraLostRef.current && uniqueDevices.length > 0) {
         cameraLostRef.current = false;
+        explicitCameraActionsRef.current += 1;
         try {
           await roomInstance.localParticipant.setCameraEnabled(
             true,
@@ -161,7 +162,10 @@ export function useMeetingCamera({
             data: { variant: "info" },
           });
         } catch (err) {
+          cameraIntentOnRef.current = false;
           logError("[Meeting] Failed to restore camera after device change:", err);
+        } finally {
+          explicitCameraActionsRef.current -= 1;
         }
       }
     } catch (err) {
@@ -446,6 +450,7 @@ export function useMeetingCamera({
       void enqueueUserAction(async () => {
         if (cameraLostRef.current) {
           cameraLostRef.current = false;
+          explicitCameraActionsRef.current += 1;
           try {
             await roomInstance.localParticipant.setCameraEnabled(
               true,
@@ -454,6 +459,7 @@ export function useMeetingCamera({
             );
             emitMeetingEntryDiagnostic("local_camera_device_restored");
           } catch (err) {
+            cameraIntentOnRef.current = false;
             logError("[Meeting] Failed to restore camera on foreground:", err);
             emitMeetingEntryDiagnostic("local_camera_restart_failed", {
               reason: "foreground",
@@ -464,6 +470,8 @@ export function useMeetingCamera({
               description: "Your camera could not be reopened. Turn it on to try again.",
               data: { variant: "error" },
             });
+          } finally {
+            explicitCameraActionsRef.current -= 1;
           }
           return;
         }

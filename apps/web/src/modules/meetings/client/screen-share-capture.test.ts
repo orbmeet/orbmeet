@@ -28,6 +28,7 @@ function fakePort(overrides: Partial<ScreenShareCapturePort> = {}) {
     refusalIsAmbiguous: vi.fn(() => false),
     capture: vi.fn(async () => [track as unknown as LocalTrack]),
     publish: vi.fn(async () => {}),
+    unpublish: vi.fn(async () => {}),
     request: vi.fn(async () => {}),
     withdraw: vi.fn(async () => {}),
     notify: vi.fn(),
@@ -281,10 +282,12 @@ describe("ScreenShareCapture", () => {
     expect(track.stop).toHaveBeenCalledTimes(1);
     expect(port.withdraw).toHaveBeenCalledTimes(1);
 
-    // LiveKit's publishTrack still resolves for stopped tracks -> must tear down via stopSharing().
+    // LiveKit's publishTrack still resolves for stopped tracks -> must tear down only those tracks.
     finishPublish();
     await vi.advanceTimersByTimeAsync(0);
-    expect(port.stopSharing).toHaveBeenCalledTimes(1);
+    expect(port.unpublish).toHaveBeenCalledTimes(1);
+    expect(port.unpublish).toHaveBeenCalledWith([track]);
+    expect(port.stopSharing).not.toHaveBeenCalled();
     capture.deactivate();
   });
 
@@ -304,10 +307,12 @@ describe("ScreenShareCapture", () => {
     expect(track.stop).toHaveBeenCalledTimes(1);
     expect(port.withdraw).toHaveBeenCalledTimes(1);
 
-    // When the in-flight publish resolves late, stopSharing() tears down the leaked publication.
+    // When the in-flight publish resolves late, unpublish() tears down only the leaked tracks.
     finishPublish();
     await vi.advanceTimersByTimeAsync(0);
-    expect(port.stopSharing).toHaveBeenCalledTimes(1);
+    expect(port.unpublish).toHaveBeenCalledTimes(1);
+    expect(port.unpublish).toHaveBeenCalledWith([track]);
+    expect(port.stopSharing).not.toHaveBeenCalled();
   });
 });
 

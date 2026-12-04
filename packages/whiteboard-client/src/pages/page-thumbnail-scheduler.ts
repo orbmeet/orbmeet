@@ -151,6 +151,25 @@ function rasterPixelRatio(): number {
  * `toImage` inlines whatever the browser has; an image element that has not
  * decoded yet contributes nothing and the page rasterises blank.
  */
+function collectShapeAndDescendantIds(editor: Editor, rootIds: readonly TLShapeId[]): TLShapeId[] {
+  if (typeof editor.getShapeAndDescendantIds === "function") {
+    return [...editor.getShapeAndDescendantIds([...rootIds])];
+  }
+  const seen = new Set<TLShapeId>();
+  const stack: TLShapeId[] = [...rootIds];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (typeof editor.getSortedChildIdsForParent === "function") {
+      for (const childId of editor.getSortedChildIdsForParent(id)) {
+        if (!seen.has(childId)) stack.push(childId);
+      }
+    }
+  }
+  return [...seen];
+}
+
 async function waitForPageImages(
   editor: Editor,
   shapeIds: readonly TLShapeId[],
@@ -159,7 +178,7 @@ async function waitForPageImages(
 ): Promise<void> {
   if (signal.aborted) return;
   const sources = new Set<string>();
-  for (const id of shapeIds) {
+  for (const id of collectShapeAndDescendantIds(editor, shapeIds)) {
     const shape = editor.getShape(id);
     const assetId = (shape?.props as { assetId?: string | null } | undefined)?.assetId;
     if (!assetId) continue;

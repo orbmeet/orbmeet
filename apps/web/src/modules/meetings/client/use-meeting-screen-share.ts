@@ -191,6 +191,10 @@ function createCapture(
     refusalIsAmbiguous: () => hasAmbiguousCaptureRefusal(getPlatformEnvironment()),
     capture: () => participant().createScreenTracks(getScreenShareCaptureOptions()),
     publish: (tracks) => publishScreenTracksPerKind(participant(), tracks),
+    unpublish: async (tracks) => {
+      const local = participant();
+      await Promise.all(tracks.map((track) => local.unpublishTrack(track, true)));
+    },
     request: () => requestScreenShare({ data }),
     withdraw: () => stopScreenShare({ data }),
     notify: (notice) => addToast.current(NOTICES[notice]),

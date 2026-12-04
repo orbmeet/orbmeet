@@ -2,7 +2,7 @@ import "@tanstack/react-start/server-only";
 
 import { createDb, type Database } from "@orbmeet/db";
 import { billingSubscriptions, organizationMembers } from "@orbmeet/db/schema";
-import { count, inArray, ne } from "drizzle-orm";
+import { asc, count, inArray, ne } from "drizzle-orm";
 import { runSerially } from "@/app/serial/serial";
 import { logError } from "@/lib/logger";
 import { boundedStatements } from "@/platform/database/db-batching";
@@ -26,7 +26,7 @@ const MAX_PAGES = 50;
  * lands an end that was missed; and queues a seat correction for every
  * Organization whose paid seats differ from its members.
  */
-export async function reconcileSubscriptions(db: Database, env: Env): Promise<number> {
+export async function reconcileSubscriptions(db: Database, env: Env, now = new Date()): Promise<number> {
   const client = polarClientFromEnv(env);
   if (!client) return 0;
   const failures: unknown[] = [];
@@ -60,22 +60,30 @@ export async function reconcileSubscriptions(db: Database, env: Env): Promise<nu
   // Skip the missing-row backfill when the listing hit MAX_PAGES (incomplete `seen`
   // set would otherwise trigger an unbounded sequential Polar subrequest storm),
   // and cap per-run backfills to stay comfortably inside Workers subrequest limits.
+  // Rotate the starting offset by UTC day across sorted IDs so permanently
+  // failing or missing Polar rows never starve rows beyond the cap.
   const MAX_MISSING_BACKFILLS = 50;
   if (!hitPageCap) {
     const running = await db
       .select({ id: billingSubscriptions.id })
       .from(billingSubscriptions)
-      .where(ne(billingSubscriptions.status, ENDED_SUBSCRIPTION_STATUS));
-    let backfilled = 0;
-    for (const { id } of running) {
-      if (seen.has(id)) continue;
-      if (backfilled >= MAX_MISSING_BACKFILLS) {
-        logError("[billing-reconciliation] Backfill cap reached; remaining rows deferred to next run", {
-          cap: MAX_MISSING_BACKFILLS,
-        });
-        break;
-      }
-      backfilled += 1;
+      .where(ne(billingSubscriptions.status, ENDED_SUBSCRIPTION_STATUS))
+      .orderBy(asc(billingSubscriptions.id));
+    const missing = running.filter(({ id }) => !seen.has(id));
+    const batch = (() => {
+      if (missing.length <= MAX_MISSING_BACKFILLS) return missing;
+      logError("[billing-reconciliation] Backfill cap reached; rotating across remaining rows over subsequent runs", {
+        cap: MAX_MISSING_BACKFILLS,
+        missingCount: missing.length,
+      });
+      const dayIndex = Math.floor(now.getTime() / 86_400_000);
+      const start = (dayIndex * MAX_MISSING_BACKFILLS) % missing.length;
+      return Array.from(
+        { length: MAX_MISSING_BACKFILLS },
+        (_, index) => missing[(start + index) % missing.length],
+      );
+    })();
+    for (const { id } of batch) {
       try {
         const subscription = await getSubscription(client, id);
         if (subscription) {

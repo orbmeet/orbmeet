@@ -172,11 +172,6 @@ describe("Meeting Whiteboard documents: restoring", () => {
           restorePointKey: `whiteboards/whiteboard_1/revisions/${result.restorePointRevisionId}.json`,
         }),
       },
-      // History reads the restore point back, asset keys included.
-      {
-        name: "readSnapshot",
-        request: { key: `whiteboards/whiteboard_1/revisions/${result.restorePointRevisionId}.json` },
-      },
     ]);
     const restorePoint = await db.query.whiteboardRevisions.findFirst({
       where: { id: result.restorePointRevisionId ?? "" },

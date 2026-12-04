@@ -323,11 +323,12 @@ export function useBackgroundEffect(
 
   /** The camera track's tail of processor changes; each waits for the one before. */
   const trackWorkRef = useRef<Promise<void>>(Promise.resolve());
+  const roomRef = useCommittedRef(room);
 
   /**
    * Puts `newMode` on the camera track: one step of the queue `applyEffect`
    * runs, never two at once. On return the track's processor and
-   * `processorRef` agree. Only an unmount undoes what it did.
+   * `processorRef` agree. Only an unmount while disconnected undoes what it did.
    */
   const applyToTrack = useCallback(
     async (cameraTrack: LocalVideoTrack, newMode: BackgroundMode, newImagePath: string | null): Promise<void> => {
@@ -338,7 +339,11 @@ export function useBackgroundEffect(
         mode: newMode,
         imagePath: newImagePath,
         currentProcessor: previous,
-        isAborted: () => unmountedRef.current,
+        // Match `cleanupOnUnmount`: keep the processor attached when the view
+        // unmounts while the room is still connected (e.g. MeetingViewBoundary
+        // recovery) so raw camera frames are never leaked.
+        isAborted: () =>
+          unmountedRef.current && (!roomRef.current || roomRef.current.state === ConnectionState.Disconnected),
         onUnsupported: () => setIsSupported(false),
       });
       if (newMode === "none") {
@@ -351,7 +356,7 @@ export function useBackgroundEffect(
         void recoverFromContextLossRef.current?.(cameraTrack, next);
       });
     },
-    [dropProcessor],
+    [dropProcessor, roomRef],
   );
 
   const recoverFromContextLoss = useCallback(
@@ -365,45 +370,72 @@ export function useBackgroundEffect(
       const desiredImagePath = imagePathRef.current;
 
       const work = trackWorkRef.current.then(async () => {
-        // Privacy first: never detach a dead processor onto a live unmuted camera
-        // track, because LiveKit immediately falls back to publishing raw video.
-        if (superseded() || desiredMode === "none") {
-          if (isCapturing(cameraTrack)) {
+        const detachDeadProcessor = async () => {
+          if (cameraTrack.getProcessor() === deadProcessor) {
+            await cameraTrack.stopProcessor().catch(() => undefined);
+          } else {
+            await destroyBackgroundProcessor(deadProcessor);
+          }
+        };
+
+        // User explicitly turned effects off: detach the dead processor without
+        // killing their camera.
+        if (modeRef.current === "none" || desiredMode === "none") {
+          await detachDeadProcessor();
+          return;
+        }
+
+        // A newer `applyEffect` call superseded this recovery while still
+        // mounted: let the queued `applyEffect` replace the processor without
+        // pausing the camera out from under it.
+        if (callId !== applyIdRef.current && !unmountedRef.current) {
+          if (cameraTrack.getProcessor() !== deadProcessor) {
+            await destroyBackgroundProcessor(deadProcessor);
+          }
+          return;
+        }
+
+        // Unmounted while an effect was still desired: pause the camera before
+        // detaching `deadProcessor` if it is still attached, so raw video never leaks.
+        if (unmountedRef.current) {
+          if (cameraTrack.getProcessor() === deadProcessor && isCapturing(cameraTrack)) {
             await room?.localParticipant.setCameraEnabled?.(false).catch(() => undefined);
             if (!cameraTrack.isMuted) await cameraTrack.mute?.().catch(() => undefined);
             onChoiceRef.current?.({ videoEnabled: false });
           }
-          if (cameraTrack.getProcessor() === deadProcessor) {
-            await cameraTrack.stopProcessor().catch(() => undefined);
-          } else {
-            await destroyBackgroundProcessor(deadProcessor);
-          }
+          await detachDeadProcessor();
           return;
         }
+
         if (!isCapturing(cameraTrack)) {
-          if (cameraTrack.getProcessor() === deadProcessor) {
-            await cameraTrack.stopProcessor().catch(() => undefined);
-          } else {
-            await destroyBackgroundProcessor(deadProcessor);
-          }
+          await detachDeadProcessor();
           logInfo("[BackgroundEffect] Camera muted during GPU context loss, deferring rebuild until unmute");
           return;
         }
+
+        // LiveKit's `LocalTrack.setProcessor` stops an existing processor via
+        // `internalStopProcessor()`, which temporarily calls
+        // `sender.replaceTrack(this._mediaStreamTrack)` before attaching the
+        // replacement `processedTrack`. Disable the raw source MediaStreamTrack
+        // across the swap so WebRTC can only send black frames (never raw
+        // camera pixels) until the new processor's `processedTrack` is live.
+        const rawTrack = cameraTrack.mediaStream?.getVideoTracks?.()[0] ?? cameraTrack.mediaStreamTrack;
+        const wasEnabled = rawTrack?.enabled;
+        if (rawTrack && typeof rawTrack.enabled === "boolean") {
+          rawTrack.enabled = false;
+        }
         try {
-          // LiveKit's `setProcessor` replaces the dead processor directly without
-          // falling back to raw camera frames in between.
           await applyToTrack(cameraTrack, desiredMode, desiredImagePath);
+          if (rawTrack && typeof wasEnabled === "boolean") {
+            rawTrack.enabled = wasEnabled;
+          }
         } catch (rebuildError) {
           // Replacement failed: pause the camera BEFORE detaching the dead
           // processor so the user's unfiltered background is never broadcast.
           await room?.localParticipant.setCameraEnabled?.(false).catch(() => undefined);
           if (!cameraTrack.isMuted) await cameraTrack.mute?.().catch(() => undefined);
           onChoiceRef.current?.({ videoEnabled: false });
-          if (cameraTrack.getProcessor() === deadProcessor) {
-            await cameraTrack.stopProcessor().catch(() => undefined);
-          } else {
-            await destroyBackgroundProcessor(deadProcessor);
-          }
+          await detachDeadProcessor();
           throw rebuildError;
         }
       });
@@ -588,7 +620,6 @@ export function useBackgroundEffect(
     applyIdRef.current++;
   }, []);
 
-  const roomRef = useCommittedRef(room);
   const cleanupOnUnmount = useCallback(() => {
     const activeRoom = roomRef.current;
     if (activeRoom && activeRoom.state !== ConnectionState.Disconnected) {

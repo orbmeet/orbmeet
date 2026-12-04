@@ -53,6 +53,25 @@ function isAllowedPrefetchUrl(url: string): boolean {
   }
 }
 
+function collectShapeAndDescendantIds(editor: Editor, rootIds: readonly TLShapeId[]): TLShapeId[] {
+  if (typeof editor.getShapeAndDescendantIds === "function") {
+    return [...editor.getShapeAndDescendantIds([...rootIds])];
+  }
+  const seen = new Set<TLShapeId>();
+  const stack: TLShapeId[] = [...rootIds];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (typeof editor.getSortedChildIdsForParent === "function") {
+      for (const childId of editor.getSortedChildIdsForParent(id)) {
+        if (!seen.has(childId)) stack.push(childId);
+      }
+    }
+  }
+  return [...seen];
+}
+
 async function prefetchImageAssets(
   editor: Editor,
   shapeIds: TLShapeId[],
@@ -63,7 +82,7 @@ async function prefetchImageAssets(
   const fetchJobs: { assetId: TLAssetId; src: string }[] = [];
   const resolveAsset = editor.store?.props?.assets?.resolve;
 
-  for (const id of shapeIds) {
+  for (const id of collectShapeAndDescendantIds(editor, shapeIds)) {
     const shape = editor.getShape(id);
     if (!shape || shape.type !== "image") continue;
     const assetId = (shape.props as { assetId?: TLAssetId }).assetId;

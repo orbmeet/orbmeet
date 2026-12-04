@@ -7,7 +7,8 @@
 import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
 import { meetingWhiteboardPages } from "@orbmeet/db/schema";
-import { sql } from "drizzle-orm";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
+import { and, count, eq, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { parseWhiteboardGrantPrincipalKey, whiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
 import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
@@ -81,6 +82,9 @@ async function resolveWhiteboardDocumentCaller(
   };
 }
 
+/** Generous ceiling on tracked page markers per meeting whiteboard to bound table growth. */
+const MAX_TRACKED_MEETING_WHITEBOARD_PAGES = WHITEBOARD_CONFIG.MAX_PAGES * 2;
+
 async function recordMeetingWhiteboardPage(
   db: Database,
   meetingWhiteboardId: string,
@@ -88,6 +92,26 @@ async function recordMeetingWhiteboardPage(
   kind: "presented" | "edited",
 ): Promise<void> {
   const now = new Date();
+  const updated = await db
+    .update(meetingWhiteboardPages)
+    .set(
+      kind === "presented"
+        ? { firstPresentedAt: sql`coalesce(${meetingWhiteboardPages.firstPresentedAt}, ${now})` }
+        : { firstEditedAt: sql`coalesce(${meetingWhiteboardPages.firstEditedAt}, ${now})` },
+    )
+    .where(and(
+      eq(meetingWhiteboardPages.meetingWhiteboardId, meetingWhiteboardId),
+      eq(meetingWhiteboardPages.pageId, pageId),
+    ))
+    .returning({ pageId: meetingWhiteboardPages.pageId });
+  if (updated.length > 0) return;
+
+  const [existing] = await db
+    .select({ total: count() })
+    .from(meetingWhiteboardPages)
+    .where(eq(meetingWhiteboardPages.meetingWhiteboardId, meetingWhiteboardId));
+  if ((existing?.total ?? 0) >= MAX_TRACKED_MEETING_WHITEBOARD_PAGES) return;
+
   await db
     .insert(meetingWhiteboardPages)
     .values({
@@ -371,11 +395,9 @@ export async function releaseWhiteboardNavigationControllerImpl({
 }
 
 /**
- * Records a page the Meeting's presenter showed the room. The presenter's
- * client writes the room's navigation itself (a document record the room
- * holds to its active navigator) and reports each page it presents here; the
- * room confirms the caller drives its navigation and that the page is one of
- * its own before the page is recorded.
+ * Records a page shown during the Meeting (filtered against the captured
+ * snapshot when generating handouts). Gated on active surface-control or
+ * whiteboard-edit capability and capped per meeting whiteboard.
  */
 export async function recordWhiteboardPagePresentedImpl({
   data,

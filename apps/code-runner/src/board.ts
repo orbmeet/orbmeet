@@ -11,6 +11,7 @@ import {
   CELLRUN_PROBE,
   CELLRUN_SLOTS,
   CellrunExit,
+  CellrunProtocolError,
   cellrunLeftContainerInDoubt,
   MAX_REPORT_BYTES,
   cellrunArgv,
@@ -172,7 +173,20 @@ export class Board {
       };
       if (!this.#table.attach(runId, supervisor)) supervisor.stop();
 
-      const report = await this.#bounded(readReport(process.stdout), REPORT_DEADLINE_MS, "cellrun did not report in time");
+      let report: Uint8Array;
+      try {
+        report = await this.#bounded(readReport(process.stdout), REPORT_DEADLINE_MS, "cellrun did not report in time");
+      } catch (error) {
+        if (
+          !cancelled &&
+          generation === this.#table.generation &&
+          (error instanceof CellrunProtocolError ||
+            (error instanceof RunnerUnavailableError && error.message.startsWith("cellrun wrote more than ")))
+        ) {
+          this.#waitUntil(this.#replaceContainer("cellrun produced an invalid report", error));
+        }
+        throw error;
+      }
 
       // A run its caller cancelled is cancelled, whatever the container had
       // already finished: the caller asked for it to end, not for a result.

@@ -75,6 +75,22 @@ describe("Adversarial Stress Testing: Space Isolation & RBAC Invariants", () => 
       ).rejects.toThrow();
     });
 
+    it("enforces spaces_owner_shape_check: rejects space with neither ownerUserId nor organizationId", async () => {
+      const now = new Date();
+      await expect(
+        db.insert(spaces).values({
+          id: "space_adv_orphan",
+          name: "Orphan Space",
+          slug: "orphan-space",
+          kind: "shared",
+          ownerUserId: null,
+          organizationId: null,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      ).rejects.toThrow();
+    });
+
     it("rejects raw SQL UPDATE attempting to add slug to a personal space", async () => {
       await seedUser("usr_adv_p2");
       const spaceId = await seedPersonalSpace(db, "usr_adv_p2");

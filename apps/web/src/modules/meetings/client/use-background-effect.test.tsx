@@ -308,4 +308,75 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
     expect(track.processor).toBeUndefined();
     expect(effect!.mode).toBe("none");
   });
+
+  it("disables the raw MediaStreamTrack across setProcessor during GPU context-loss recovery", async () => {
+    const rawTrack = { readyState: "live", enabled: true };
+    const track = new FakeCameraTrack();
+    (track as unknown as { mediaStream: { getVideoTracks: () => unknown[] } }).mediaStream = {
+      getVideoTracks: () => [rawTrack],
+    };
+    const enabledDuringSwap: boolean[] = [];
+    const originalSetProcessor = track.setProcessor;
+    track.setProcessor = vi.fn(async (processor: FakeProcessor) => {
+      enabledDuringSwap.push(rawTrack.enabled);
+      await originalSetProcessor(processor);
+    });
+
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    const room = fakeRoom(track);
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+    await act(async () => {
+      await effect!.setBlur();
+    });
+
+    enabledDuringSwap.length = 0;
+    const [first] = created;
+    await act(async () => {
+      loseContext(first);
+    });
+
+    expect(enabledDuringSwap).toEqual([false]);
+    expect(rawTrack.enabled).toBe(true);
+    expect(track.processor).toBe(created[1]);
+  });
+
+  it("does not strip a newly attached processor if unmounted mid-apply while room stays connected", async () => {
+    const track = new FakeCameraTrack();
+    let finishSetProcessor!: () => void;
+    track.setProcessor = vi.fn(async (processor: FakeProcessor) => {
+      await new Promise<void>((resolve) => void (finishSetProcessor = resolve));
+      track.processor = processor;
+    });
+
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    const room = fakeRoom(track, ConnectionState.Connected);
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+
+    let blur!: Promise<void>;
+    await act(async () => {
+      blur = effect!.setBlur();
+      await vi.waitFor(() => expect(track.setProcessor).toHaveBeenCalledTimes(1));
+    });
+
+    act(() => root!.unmount());
+    root = null;
+
+    await act(async () => {
+      finishSetProcessor();
+      await blur;
+    });
+
+    expect(track.stopProcessor).not.toHaveBeenCalled();
+    expect(track.processor).toBe(created[0]);
+  });
 });

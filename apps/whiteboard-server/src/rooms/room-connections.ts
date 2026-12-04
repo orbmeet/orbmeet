@@ -213,21 +213,34 @@ export class RoomConnections {
       },
       userId,
     });
-    this.evictSupersededConnectionSockets(userId, connectionId, tldrawSessionId);
-
     let liveRoomConnections = 0;
-    for (const socket of this.sockets.values()) {
-      if (socket.readyState === SOCKET_OPEN) liveRoomConnections += 1;
+    let liveUserConnections = 0;
+    for (const [sessionId, socket] of this.sockets) {
+      if (socket.readyState !== SOCKET_OPEN) continue;
+      const existingMeta = this.metas.get(sessionId);
+      // Exclude sockets for the same `(userId, connectionId)` that will be
+      // superseded once this connection passes admission checks.
+      if (
+        sessionId !== tldrawSessionId &&
+        existingMeta?.userId === userId &&
+        existingMeta.connectionId === connectionId
+      ) {
+        continue;
+      }
+      liveRoomConnections += 1;
+      if (existingMeta?.userId === userId) liveUserConnections += 1;
     }
     if (liveRoomConnections >= MAX_CONNECTIONS_PER_ROOM) {
       ws.close(1008, "Whiteboard room is full");
       return;
     }
 
-    if (this.liveCount(userId) >= MAX_CONNECTIONS_PER_USER) {
+    if (liveUserConnections >= MAX_CONNECTIONS_PER_USER) {
       ws.close(1008, "Too many connections");
       return;
     }
+
+    this.evictSupersededConnectionSockets(userId, connectionId, tldrawSessionId);
 
     const meta: SessionMeta = {
       userId,
@@ -259,6 +272,7 @@ export class RoomConnections {
           // Cleanup is best effort; preserve the admission failure for callers.
         }
       }
+      if (!this.closed && this.isIdle()) this.scheduleIdleClose();
       throw admissionError;
     }
 

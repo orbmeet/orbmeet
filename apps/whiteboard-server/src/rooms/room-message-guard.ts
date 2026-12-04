@@ -74,6 +74,7 @@ interface RoomMessageGuardOptions {
   whiteboardRoomId: WhiteboardRoomId;
   getSnapshot: () => unknown;
   getRecord?: (id: string) => unknown;
+  getPresence?: (tldrawSessionId: string) => unknown;
   getSessionMeta: (tldrawSessionId: string) => SessionMeta | undefined;
   canEditWhiteboardForMeta: (meta: SessionMeta) => boolean;
   canAcceptDocumentMutations?: () => boolean;
@@ -140,11 +141,11 @@ function getPushClientClock(message: unknown): number | null {
  * tldraw's validator. So an operation carrying one is refused here, as a
  * document diff is.
  */
-const PRESENCE_ARRAY_SHAPE = { selectedShapeIds: [], scribbles: [] };
-
 function stampPresence(
   presence: unknown,
   meta: SessionMeta,
+  hasPresenceLookup: boolean,
+  currentPresence?: unknown,
 ): PresenceOp | null {
   if (!Array.isArray(presence) || presence.length !== 2) return null;
   const [operation, value] = presence as [unknown, unknown];
@@ -152,7 +153,8 @@ function stampPresence(
   const userId = createUserId(meta.userId);
   if (operation === "put") return ["put", { ...value, userId, userName: meta.userName }];
   if (operation === "patch") {
-    if (validateObjectDiff(value, PRESENCE_ARRAY_SHAPE) !== "ok") return null;
+    if (hasPresenceLookup && !isRecord(currentPresence)) return null;
+    if (validateObjectDiff(value, currentPresence) !== "ok") return null;
     return ["patch", { ...value, userId: ["put", userId], userName: ["put", meta.userName] }];
   }
   return null;
@@ -364,7 +366,9 @@ export class RoomMessageGuard {
 
     let presence: PresenceOp | null = null;
     if (data.type === "push" && data.presence !== undefined) {
-      presence = clientClock === null ? null : stampPresence(data.presence, meta);
+      const hasPresenceLookup = this.options.getPresence !== undefined;
+      const currentPresence = this.options.getPresence?.(tldrawSessionId);
+      presence = clientClock === null ? null : stampPresence(data.presence, meta, hasPresenceLookup, currentPresence);
       if (presence === null) {
         this.options.closeSession(tldrawSessionId, TLSyncErrorCloseEventReason.INVALID_RECORD);
         return forwardNothing();

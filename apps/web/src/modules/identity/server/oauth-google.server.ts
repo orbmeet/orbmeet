@@ -25,6 +25,34 @@ import type { GetGoogleAuthUrlInput } from "./oauth-google.functions";
 // ─── Shared OAuth helpers ─────────────────────────────────────────────
 
 /**
+ * Read a stored PKCE code verifier from `verifications.value`.
+ * Current flows store `crypto.randomUUID() + crypto.randomUUID()` directly
+ * (hex + hyphens); flows started before deploy stored base64 AES-GCM
+ * ciphertext (no hyphens). Supporting both avoids breaking in-flight logins
+ * across the 10-minute state lifetime during a deploy.
+ */
+export async function readStoredVerifier(stored: string, secret: string): Promise<string> {
+  if (stored.includes("-")) return stored;
+  try {
+    const enc = new TextEncoder();
+    const combined = new Uint8Array(
+      atob(stored)
+        .split("")
+        .map((c) => c.charCodeAt(0)),
+    );
+    if (combined.byteLength <= 12) return stored;
+    const iv = combined.slice(0, 12);
+    const ciphertext = combined.slice(12);
+    const rawKey = await crypto.subtle.digest("SHA-256", enc.encode(secret));
+    const aesKey = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["decrypt"]);
+    const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ciphertext);
+    return new TextDecoder().decode(plaintext);
+  } catch {
+    throw Errors.OAUTH_ERROR("Failed to verify OAuth state");
+  }
+}
+
+/**
  * Generate a PKCE code verifier/challenge, store the verifier in the DB keyed
  * as `${identifierPrefix}:${state}`, and bind the state to the browser session
  * via an HttpOnly cookie. Returns the state and code challenge for use in the

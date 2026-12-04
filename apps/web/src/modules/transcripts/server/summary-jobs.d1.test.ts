@@ -19,7 +19,7 @@ vi.mock("@/platform/jobs/jobs", async (original) => ({
   },
 }));
 
-const { requestMeetingSummary, summarizeMeeting } = await import("./summary-jobs");
+const { requestMeetingSummary, summarizeMeeting, summaryMissesCommittedTranscript } = await import("./summary-jobs");
 
 const configured = { AI_API_KEY: "key", AI_MODEL: "model" } as unknown as Env;
 const T0 = new Date("2026-07-01T10:00:00.000Z");
@@ -146,5 +146,19 @@ describe("requestMeetingSummary", () => {
     await db.update(meetings).set({ status: "open", endedAt: null }).where(eq(meetings.id, "meeting_1"));
     await requestMeetingSummary(db, configured, "meeting_1");
     expect(jobs.started).toEqual([]);
+  });
+});
+
+describe("summaryMissesCommittedTranscript", () => {
+  it("reports a missed summary when late segments arrive after no_transcript, but respects permanent skip reasons", async () => {
+    await db.update(meetings)
+      .set({ transcriptSegmentCount: 1, summaryStatus: "settled", summarySkipReason: "no_transcript" })
+      .where(eq(meetings.id, "meeting_1"));
+    await expect(summaryMissesCommittedTranscript(db, "meeting_1")).resolves.toBe(true);
+
+    await db.update(meetings)
+      .set({ summaryStatus: "settled", summarySkipReason: "transcript_too_large" })
+      .where(eq(meetings.id, "meeting_1"));
+    await expect(summaryMissesCommittedTranscript(db, "meeting_1")).resolves.toBe(false);
   });
 });

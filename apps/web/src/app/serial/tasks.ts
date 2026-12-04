@@ -76,7 +76,7 @@ export interface SerialResults {
   restoreArchivedWhiteboard: { restoredAt: string };
   deleteArchivedWhiteboard: { success: true };
   duplicateWhiteboard: { whiteboardId: string; title: string };
-  restoreWhiteboardContent: { ok: true; restorePointJson?: string } | { ok: false; failure: Omit<SyncCommandFailure, "ok"> };
+  restoreWhiteboardContent: { ok: true; restorePointJson?: string | null } | { ok: false; failure: Omit<SyncCommandFailure, "ok"> };
   purgeSpaceWhiteboard: { remainingOperations: number };
   createFirstMeetingWhiteboard: MeetingWhiteboardDocument | null;
   publishMeetingWhiteboardPdf:

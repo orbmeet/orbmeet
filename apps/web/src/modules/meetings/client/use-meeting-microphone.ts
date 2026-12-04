@@ -4,6 +4,7 @@ import {
   MediaDeviceFailure,
   RoomEvent,
   Track,
+  TrackEvent,
   type LocalAudioTrack,
   type Participant,
   type Room,
@@ -368,6 +369,7 @@ export function useMeetingMicrophone({
       },
     );
 
+    let boundLocalTrack: LocalAudioTrack | null = null;
     let boundMediaTrack: MediaStreamTrack | null = null;
     const unbindMediaTrack = () => {
       if (!boundMediaTrack) return;
@@ -375,8 +377,25 @@ export function useMeetingMicrophone({
       boundMediaTrack.removeEventListener("unmute", check);
       boundMediaTrack = null;
     };
-    const bindMediaTrack = () => {
-      const current = microphoneTrack()?.mediaStreamTrack ?? null;
+    const unbindLocalTrack = () => {
+      if (!boundLocalTrack) return;
+      boundLocalTrack.off(TrackEvent.Restarted, check);
+      boundLocalTrack.off(TrackEvent.UpstreamPaused, check);
+      boundLocalTrack.off(TrackEvent.UpstreamResumed, check);
+      boundLocalTrack = null;
+    };
+    const bindTracks = () => {
+      const local = microphoneTrack() ?? null;
+      if (local !== boundLocalTrack) {
+        unbindLocalTrack();
+        boundLocalTrack = local;
+        if (boundLocalTrack) {
+          boundLocalTrack.on(TrackEvent.Restarted, check);
+          boundLocalTrack.on(TrackEvent.UpstreamPaused, check);
+          boundLocalTrack.on(TrackEvent.UpstreamResumed, check);
+        }
+      }
+      const current = local?.mediaStreamTrack ?? null;
       if (current === boundMediaTrack) return;
       unbindMediaTrack();
       boundMediaTrack = current;
@@ -387,7 +406,7 @@ export function useMeetingMicrophone({
     };
 
     const check = () => {
-      bindMediaTrack();
+      bindTracks();
       next.check();
     };
     const handleLocalTrackChanged = (publication: TrackPublication, owner?: Participant) => {
@@ -396,6 +415,9 @@ export function useMeetingMicrophone({
     };
     const handleLocalPublication = (publication: TrackPublication) => {
       handleLocalTrackChanged(publication, participant);
+    };
+    const handleActiveDeviceChanged = (kind: MediaDeviceKind) => {
+      if (kind === "audioinput") check();
     };
     const audioSession = getAudioSession();
 
@@ -406,11 +428,13 @@ export function useMeetingMicrophone({
       .on(RoomEvent.TrackUnmuted, handleLocalTrackChanged)
       .on(RoomEvent.LocalTrackPublished, handleLocalPublication)
       .on(RoomEvent.LocalTrackUnpublished, handleLocalPublication)
+      .on(RoomEvent.ActiveDeviceChanged, handleActiveDeviceChanged)
       .on(RoomEvent.Reconnected, check);
     setInterruption(next);
     check();
 
     return () => {
+      unbindLocalTrack();
       unbindMediaTrack();
       audioSession?.removeEventListener("statechange", check);
       document.removeEventListener("visibilitychange", check);
@@ -419,18 +443,21 @@ export function useMeetingMicrophone({
         .off(RoomEvent.TrackUnmuted, handleLocalTrackChanged)
         .off(RoomEvent.LocalTrackPublished, handleLocalPublication)
         .off(RoomEvent.LocalTrackUnpublished, handleLocalPublication)
+        .off(RoomEvent.ActiveDeviceChanged, handleActiveDeviceChanged)
         .off(RoomEvent.Reconnected, check);
       next.dispose();
       setInterruption(null);
     };
   }, [callbacksRef, controller, roomInstance]);
 
-  // A change of intent settles an interruption at once (muting ends it)
-  // rather than at the next sample.
+  // A change of intent or pending state settles/re-evaluates an interruption
+  // immediately (muting ends it; finishing a pending toggle re-checks if the
+  // track is still interrupted).
   const intentOn = controller?.intentOn ?? false;
+  const isMicPending = controller?.pending ?? false;
   React.useEffect(() => {
     interruption?.check();
-  }, [interruption, intentOn]);
+  }, [interruption, intentOn, isMicPending]);
 
   // The join's own publish usually settles after this view mounted, so its
   // outcome is waited for, not sampled: a failure that lands a moment after

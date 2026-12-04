@@ -17,6 +17,7 @@ import { findOAuthStateCookie } from "./oauth-state";
 import {
   exchangeAndVerifyGoogleCode,
   googleHostsMailbox,
+  readStoredVerifier,
 } from "./oauth-google.server";
 import { isUniqueConstraintError } from "@/platform/database/db-utils";
 import { logInfo } from "@/lib/logger";
@@ -68,7 +69,7 @@ export async function handleGoogleCallbackRequest(
   if (consumed.length === 0) throw Errors.OAUTH_ERROR("Invalid or expired OAuth state");
   const oauthVerification = consumed[0];
 
-  const codeVerifier = oauthVerification.value;
+  const codeVerifier = await readStoredVerifier(oauthVerification.value, env.AUTH_SECRET);
 
   const payload = await exchangeAndVerifyGoogleCode(
     data.code,

@@ -156,27 +156,44 @@ export async function deleteAccount(
   // Chunk personal meeting & whiteboard R2/DB cleanup across bounded workflow
   // steps so large accounts never blow Cloudflare Workers' 1,000-subrequest
   // ceiling in a single step and strand behind `deletionStartedAt`.
+  // Delete ALL meetings before ANY whiteboards: `meeting_whiteboards` cascades
+  // on `meeting_id` but `ON DELETE RESTRICT`s `whiteboard_id`, so deleting a
+  // board while a later chunk's meeting still references it would deadlock.
   const ACCOUNT_CLEANUP_CHUNK = 25;
-  const totalChunks = Math.max(
-    1,
-    Math.ceil(storageScope.meetingIds.length / ACCOUNT_CLEANUP_CHUNK),
-    Math.ceil(storageScope.whiteboardIds.length / ACCOUNT_CLEANUP_CHUNK),
-  );
-  for (let i = 0; i < totalChunks; i += 1) {
-    const meetingChunk = storageScope.meetingIds.slice(
-      i * ACCOUNT_CLEANUP_CHUNK,
-      (i + 1) * ACCOUNT_CLEANUP_CHUNK,
-    );
-    const whiteboardChunk = storageScope.whiteboardIds.slice(
-      i * ACCOUNT_CLEANUP_CHUNK,
-      (i + 1) * ACCOUNT_CLEANUP_CHUNK,
-    );
-    const stepName = totalChunks === 1 ? "release stored files" : `release stored files (${i + 1}/${totalChunks})`;
+  const cleanupSteps: Array<{
+    meetingIds: string[];
+    whiteboardIds: string[];
+    includePersonalSpaceAssets: boolean;
+  }> = [];
+  for (let offset = 0; offset < storageScope.meetingIds.length; offset += ACCOUNT_CLEANUP_CHUNK) {
+    cleanupSteps.push({
+      meetingIds: storageScope.meetingIds.slice(offset, offset + ACCOUNT_CLEANUP_CHUNK),
+      whiteboardIds: [],
+      includePersonalSpaceAssets: cleanupSteps.length === 0,
+    });
+  }
+  for (let offset = 0; offset < storageScope.whiteboardIds.length; offset += ACCOUNT_CLEANUP_CHUNK) {
+    cleanupSteps.push({
+      meetingIds: [],
+      whiteboardIds: storageScope.whiteboardIds.slice(offset, offset + ACCOUNT_CLEANUP_CHUNK),
+      includePersonalSpaceAssets: cleanupSteps.length === 0,
+    });
+  }
+  if (cleanupSteps.length === 0) {
+    cleanupSteps.push({ meetingIds: [], whiteboardIds: [], includePersonalSpaceAssets: true });
+  }
+
+  for (let i = 0; i < cleanupSteps.length; i += 1) {
+    const chunk = cleanupSteps[i];
+    const stepName = cleanupSteps.length === 1
+      ? "release stored files"
+      : `release stored files (${i + 1}/${cleanupSteps.length})`;
     await step.do(stepName, () =>
       cleanupAccountR2Objects(db, env, userId, {
-        meetingIds: meetingChunk,
-        whiteboardIds: whiteboardChunk,
+        meetingIds: chunk.meetingIds,
+        whiteboardIds: chunk.whiteboardIds,
         personalSpaceId,
+        includePersonalSpaceAssets: chunk.includePersonalSpaceAssets,
       }));
   }
 

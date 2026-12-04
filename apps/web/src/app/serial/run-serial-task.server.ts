@@ -37,7 +37,7 @@ export async function runSerialTask(env: Env, task: SerialTask): Promise<SerialR
     case "duplicateWhiteboard":
       return copyWhiteboard(db, env, task);
     case "restoreWhiteboardContent":
-      return restoreWhiteboardContent(env, task);
+      return restoreWhiteboardContent(db, env, task);
     case "purgeSpaceWhiteboard":
       return purgeSpaceWhiteboard(db, env, task);
     case "createFirstMeetingWhiteboard":

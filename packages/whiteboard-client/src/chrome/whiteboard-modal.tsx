@@ -30,11 +30,15 @@ const styles = stylex.create({
     paddingInline: space.s4,
     paddingBlock: space.s4,
     backgroundColor: scrim.wash,
+    // Portaling to `document.body` escapes the light-pinned board subtree;
+    // keep whiteboard modals on the light scheme so `light-dark()` tokens match.
+    colorScheme: "light",
   },
   dialog: {
     // `max-w-sm`: the dialog is a confirmation, not a form.
     maxWidth: "24rem",
     maxHeight: "calc(100dvh - 2rem)",
+    overflowY: "auto",
     borderRadius: radii.card,
     backgroundColor: surface.raised,
     padding: space.s6,

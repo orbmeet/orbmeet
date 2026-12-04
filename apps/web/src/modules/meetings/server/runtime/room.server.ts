@@ -222,7 +222,7 @@ export class MeetingRoomHost {
     const seen = await this.peek((state) => (state === null ? null : { open: isOpen(state), nodeId: state.meta.nodeId }));
     if (seen && !seen.open) return null;
     const from = seen ? seen.nodeId : (await this.snapshot()).nodeId;
-    const node = await choosePlacement(this.db, this.env, from, join.nodeLatencies);
+    const node = await choosePlacement(this.db, this.env, from, join.nodeLatencies, this.meetingId);
     return node.id === from ? null : { nodeId: node.id, from };
   }
 
@@ -308,9 +308,11 @@ export class MeetingRoomHost {
     const state = this.state;
     // Start non-idempotent `once` effects (such as `livekit.startEgress`) before
     // `project()` so a transient D1 batch error never discards a persisted
-    // `egress.op` start while leaving `egress.op` stuck in storage.
+    // `egress.op` start while leaving `egress.op` stuck in storage. Planned
+    // effects depend on D1 reflecting `state` (e.g. `whiteboard.authority`) and
+    // run strictly after `project()`.
     if (once.length > 0 && state.meta.phase !== "drained") {
-      this.start(state, once);
+      this.startOnce(state, once);
     }
     await this.project(now);
 
@@ -319,7 +321,7 @@ export class MeetingRoomHost {
       this.state = null;
       this.alarmAt = null;
     } else {
-      this.start(state, []);
+      this.startPlanned(state);
       await this.schedule(state, now);
     }
     if (refusal !== undefined) throw refusal;
@@ -364,14 +366,19 @@ export class MeetingRoomHost {
   // ─── Effects ───────────────────────────────────────────────────────────────
 
   /**
-   * Start what the state calls for and is not already running. A `once`
-   * effect always starts: nothing plans it again, so waiting for an earlier
-   * run of the same key would lose it. Placement-scoped effects are keyed by
-   * `(key, placement)` so a hanging call on an abandoned node never blocks
-   * dispatch on its replacement.
+   * Start non-idempotent `once` effects immediately: nothing plans them again,
+   * so waiting for an earlier run of the same key would lose them.
    */
-  private start(state: MeetingState, once: readonly Effect[]): void {
+  private startOnce(state: MeetingState, once: readonly Effect[]): void {
     for (const effect of once) this.run(`${effect.key}#${crypto.randomUUID()}`, effect, state);
+  }
+
+  /**
+   * Start what the state calls for and is not already running. Placement-scoped
+   * effects are keyed by `(key, placement)` so a hanging call on an abandoned
+   * node never blocks dispatch on its replacement.
+   */
+  private startPlanned(state: MeetingState): void {
     const currentPlacement = placementOf(state);
     const currentSuffix = currentPlacement
       ? `@${currentPlacement.nodeId}:${currentPlacement.generation}`

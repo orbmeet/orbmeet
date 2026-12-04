@@ -142,6 +142,12 @@ export class MicrophoneInterruption {
           observation: this.port.observe(),
         });
         this.options.onStateChange?.();
+      } else if (this.cause === "device" && observed === "session") {
+        // On iOS CallKit interruptions, `track.mute` can fire before
+        // `audioSession.statechange("interrupted")`; upgrade the cause so
+        // auto-recovery still fires once the session interruption ends.
+        this.cause = "session";
+        this.options.onStateChange?.();
       }
       return;
     }

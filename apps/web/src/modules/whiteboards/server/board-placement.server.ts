@@ -48,15 +48,18 @@ function chooseBoardNode(
   up: (node: WhiteboardNode) => boolean,
   intent: PlacementIntent,
 ): WhiteboardNode | null {
-  const holderUp = holder !== null && up(holder);
-  const holderHostsMeeting = intent.kind === "meeting" && intent.mediaNodeId === holder?.id;
-  if (holderUp && (holder.weight > 0 || intent.kind === "service" || holderHostsMeeting)) {
+  // Pinned-while-up: never live-migrate an active board off a reachable node,
+  // even while retiring (`weight: 0`). Retiring nodes flush and close cleanly
+  // on graceful shutdown; cold failover runs only once `holder` is gone or down.
+  if (holder !== null && up(holder)) {
     return holder;
   }
-  // Cold placement / failover: prefer the meeting's media node when available.
+  // Cold placement / failover: prefer the meeting's media node when it takes
+  // new work (`weight > 0`), avoiding placing cold boards onto retiring nodes
+  // while weighted nodes are available.
   if (intent.kind === "meeting" && intent.mediaNodeId) {
     const meetingNode = nodes.find((node) => node.id === intent.mediaNodeId);
-    if (meetingNode && up(meetingNode)) return meetingNode;
+    if (meetingNode && up(meetingNode) && meetingNode.weight > 0) return meetingNode;
   }
   return pickNode(nodes, up, intent.kind === "editor" ? intent.latencies : {}, board.id) ?? holder;
 }

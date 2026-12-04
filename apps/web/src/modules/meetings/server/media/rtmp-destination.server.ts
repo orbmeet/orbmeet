@@ -176,27 +176,31 @@ function isUnsafeIpv6Address(value: string): boolean {
   return isUnsafeIpv6Groups(groups);
 }
 
-function isUnsafeIpAddress(value: string): boolean {
-  const normalized = normalizeRtmpHostname(value);
+function isUnsafeRtmpHostname(hostname: string): boolean {
+  const normalized = normalizeRtmpHostname(hostname);
+  if (!normalized) return true;
+
+  // Literal IPv6 addresses contain `:` rather than `.` — validate them directly.
   if (normalized.includes(":")) return isUnsafeIpv6Address(normalized);
 
   const ipv4 = parseIpv4Address(normalized);
   if (ipv4) return isUnsafeIpv4Address(ipv4);
-  return false;
-}
 
-function isUnsafeRtmpHostname(hostname: string): boolean {
-  const normalized = normalizeRtmpHostname(hostname);
-
+  // Reject single-label hostnames (e.g. Docker internal service names such as
+  // `redis` or `livekit`) and reserved internal TLDs.
   if (
+    !normalized.includes(".") ||
     normalized === "localhost" ||
     normalized.endsWith(".localhost") ||
-    normalized.endsWith(".local")
+    normalized.endsWith(".local") ||
+    normalized.endsWith(".localdomain") ||
+    normalized.endsWith(".internal") ||
+    normalized.endsWith(".arpa")
   ) {
     return true;
   }
 
-  return isUnsafeIpAddress(normalized);
+  return false;
 }
 
 /**

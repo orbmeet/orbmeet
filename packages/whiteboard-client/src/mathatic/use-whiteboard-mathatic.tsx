@@ -230,6 +230,8 @@ export function useWhiteboardMathatic({
   const handleQuickInsertSummary = useCallback(
     (summary: MathaticProblemSummary, locale: MathaticLocale) => {
       if (!editor || !pageManager || !canEditWhiteboard || !mathaticSource || isInserting) return;
+      const initialPages = pageManager.getPages();
+      const targetFrameId = initialPages[currentPage - 1]?.id ?? null;
       setIsInserting(true);
       setInsertLabel(`Placing #${summary.number}…`);
 
@@ -247,10 +249,16 @@ export function useWhiteboardMathatic({
         );
         signal.throwIfAborted();
 
+        const currentPages = pageManager.getPages();
+        const targetIndex = targetFrameId
+          ? currentPages.findIndex((page) => page.id === targetFrameId)
+          : -1;
+        const resolvedPage = targetIndex >= 0 ? targetIndex + 1 : currentPage;
+
         const result = await placeMathaticProblemOnWhiteboard({
           editor,
           pageManager,
-          currentPage,
+          currentPage: resolvedPage,
           problem: detail,
           placement: "current",
           part: "statement",
@@ -263,6 +271,9 @@ export function useWhiteboardMathatic({
           signal,
         });
         signal.throwIfAborted();
+        if (result.pageNumber !== currentPage) {
+          onPageChange?.(result.pageNumber);
+        }
 
         const header = formatMathaticProblemHeader(detail.paper, detail.number, detail.lang);
         const figureNote =

@@ -2,7 +2,7 @@ import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
 import { meetings } from "@orbmeet/db/schema";
 import { placeNode, type NodeLatencies } from "@orbmeet/nodes";
-import { and, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { logError, logWarn } from "@/lib/logger";
 import { boundedStatements } from "@/platform/database/db-batching";
@@ -23,9 +23,11 @@ function chooseMediaNode(
   nodes: readonly MediaNode[],
   health: ReadonlyMap<string, NodeHealthRow>,
   latencies: NodeLatencies,
+  spreadKey: string,
 ): MediaNode | null {
   return placeNode(nodes.filter((node) => isServiceHealthy(health.get(node.id))), {
     latency: (node) => latencies[node.id],
+    spreadKey,
   });
 }
 
@@ -54,6 +56,7 @@ export async function choosePlacement(
   env: Pick<Env, "NODES">,
   currentNodeId: string | null,
   latencies: NodeLatencies,
+  spreadKey = "",
   now = new Date(),
 ): Promise<MediaNode> {
   const nodes = [...mediaNodes(env).values()];
@@ -61,15 +64,92 @@ export async function choosePlacement(
   const current = currentNodeId ? mediaNodes(env).get(currentNodeId) : undefined;
   if (current && !isServiceDown(health.get(current.id))) return current;
 
-  let target = chooseMediaNode(nodes, health, latencies);
+  let target = chooseMediaNode(nodes, health, latencies, spreadKey);
   if (!target) {
     const askable = nodes.filter((node) => node.weight > 0 || node.id === current?.id);
     health = await probeNow(db, askable, health, now);
-    target = chooseMediaNode(nodes, health, latencies);
+    target = chooseMediaNode(nodes, health, latencies, spreadKey);
   }
   if (current && isServiceHealthy(health.get(current.id))) return current;
   if (!target) throw Errors.MEDIA_UNAVAILABLE();
   return target;
+}
+
+/**
+ * Rooms the node still hosts for open Meetings placed on another node: the
+ * node was taken for down and its Meetings moved, but it kept running. Rooms
+ * of ended Meetings are left to teardown.
+ */
+async function abandonedRooms(db: Database, node: MediaNode, rooms: readonly string[]): Promise<string[]> {
+  const byMeeting = new Map<string, string>();
+  for (const room of rooms) {
+    const meetingId = meetingIdFromLiveKitRoom(room);
+    if (meetingId) byMeeting.set(meetingId, room);
+  }
+  const abandoned: string[] = [];
+  const lookups = boundedStatements([...byMeeting.keys()], (ids) =>
+    db
+      .select({ id: meetings.id })
+      .from(meetings)
+      .where(and(
+        inArray(meetings.id, ids),
+        eq(meetings.status, "open"),
+        ne(meetings.mediaNodeId, node.id),
+      )));
+  for (const lookup of lookups) {
+    abandoned.push(...(await lookup).map(({ id }) => byMeeting.get(id)!));
+  }
+  return abandoned;
+}
+
+const MAX_ABANDONED_ROOM_DRAIN_PASSES = 3;
+
+async function isRoomStillAbandoned(db: Database, meetingId: string, nodeId: string): Promise<boolean> {
+  const row = await db.query.meetings.findFirst({
+    where: { id: meetingId },
+    columns: { status: true, mediaNodeId: true },
+  });
+  return Boolean(row && row.status === "open" && row.mediaNodeId !== nodeId);
+}
+
+/**
+ * Close a room its Meeting has left. Re-checks D1 placement before kicking and
+ * before deleting so a Meeting that returned to this node is never torn down,
+ * and drains reconnecting participants across bounded passes before deleting.
+ */
+async function closeAbandonedRoom(db: Database, node: MediaNode, room: string): Promise<boolean> {
+  const meetingId = meetingIdFromLiveKitRoom(room);
+  if (!meetingId) return false;
+  const roomService = createRoomServiceClient(node);
+
+  for (let pass = 0; pass < MAX_ABANDONED_ROOM_DRAIN_PASSES; pass++) {
+    if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
+    let participants;
+    try {
+      participants = await roomService.listParticipants(room);
+    } catch (error) {
+      if (isLiveKitMissingError(error)) return true;
+      throw error;
+    }
+    if (participants.length === 0) break;
+    if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
+    const removals = await Promise.allSettled(
+      participants.map((p) => roomService.removeParticipant(room, p.identity)),
+    );
+    const unexpected = removals.find(
+      (result): result is PromiseRejectedResult =>
+        result.status === "rejected" && !isLiveKitMissingError(result.reason),
+    );
+    if (unexpected) throw unexpected.reason;
+  }
+
+  if (!(await isRoomStillAbandoned(db, meetingId, node.id))) return false;
+  try {
+    await roomService.deleteRoom(room);
+  } catch (error) {
+    if (!isLiveKitMissingError(error)) throw error;
+  }
+  return true;
 }
 
 /**
@@ -132,6 +212,17 @@ export async function checkMediaNodes(
     }
     await closeDrainedMeetingRooms(db, node, rooms).catch((error: unknown) => {
       logError("[media-nodes] Could not close rooms of drained Meetings", { node: node.id }, error);
+    });
+    const abandoned = await abandonedRooms(db, node, rooms);
+    const results = await Promise.allSettled(abandoned.map((room) => closeAbandonedRoom(db, node, room)));
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") {
+        if (result.value) {
+          logWarn("[media-nodes] Closed a room whose Meeting moved to another node", { room: abandoned[index], node: node.id });
+        }
+      } else {
+        logError("[media-nodes] Could not close a room whose Meeting moved", { room: abandoned[index], node: node.id }, result.reason);
+      }
     });
   }));
   if (down.length > 0) {

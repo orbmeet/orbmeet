@@ -561,57 +561,72 @@ function TableShapeComponent({
   } = useShapeInteractionState<TableShape>(editor, shape);
   const isInteractive = !isReadonly && (isEditing || isSelected);
 
-  const [draftCells, setDraftCells] = useState<string[][] | null>(null);
-  const pendingCellsRef = useRef<string[][] | null>(null);
+  const [dirtyCells, setDirtyCells] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const dirtyCellsRef = useRef<Map<string, string>>(new Map());
+  const latestStoreCellsRef = useRef(shape.props.cells);
+  useEffect(() => {
+    latestStoreCellsRef.current = shape.props.cells;
+  }, [shape.props.cells]);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const updateTablePropsRef = useRef(updateTableProps);
   useEffect(() => {
     updateTablePropsRef.current = updateTableProps;
   }, [updateTableProps]);
 
+  const mergeDirtyCells = useCallback((base: string[][], overrides: ReadonlyMap<string, string>): string[][] => {
+    if (overrides.size === 0) return base;
+    return base.map((r, ri) =>
+      r.map((c, ci) => {
+        const key = `${ri}:${ci}`;
+        return overrides.has(key) ? overrides.get(key)! : c;
+      }),
+    );
+  }, []);
+
   const flushPendingCells = useCallback(() => {
     if (debounceTimerRef.current !== null) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    const pending = pendingCellsRef.current;
-    pendingCellsRef.current = null;
-    if (pending) {
-      updateTablePropsRef.current({ cells: pending });
+    const dirty = dirtyCellsRef.current;
+    if (dirty.size > 0) {
+      const merged = mergeDirtyCells(latestStoreCellsRef.current, dirty);
+      dirtyCellsRef.current = new Map();
+      updateTablePropsRef.current({ cells: merged });
+      setDirtyCells(new Map());
     }
-    setDraftCells(null);
-  }, []);
+  }, [mergeDirtyCells]);
 
   // Flush pending keystrokes when exiting edit mode or unmounting.
   useEffect(() => {
-    if (!isEditing && pendingCellsRef.current) {
+    if (!isEditing && dirtyCellsRef.current.size > 0) {
       flushPendingCells();
     }
   }, [flushPendingCells, isEditing]);
 
   useEffect(() => () => flushPendingCells(), [flushPendingCells]);
 
-  // If the remote/store cells change structurally while idle, drop stale draft.
-  const activeCells = draftCells ?? shape.props.cells;
+  // Overlay only locally edited cells onto the latest store cells so remote
+  // edits to other cells or dimensions are preserved across the debounce window.
+  const activeCells = mergeDirtyCells(shape.props.cells, dirtyCells);
 
   const handleCellChange = (row: number, col: number, value: string) => {
-    const base = pendingCellsRef.current ?? shape.props.cells;
-    const newCells = base.map((r, ri) =>
-      r.map((c, ci) => (ri === row && ci === col ? value : c))
-    );
-    pendingCellsRef.current = newCells;
-    setDraftCells(newCells);
+    const nextDirty = new Map(dirtyCellsRef.current);
+    nextDirty.set(`${row}:${col}`, value);
+    dirtyCellsRef.current = nextDirty;
+    setDirtyCells(nextDirty);
     if (debounceTimerRef.current !== null) {
       clearTimeout(debounceTimerRef.current);
     }
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null;
-      const pending = pendingCellsRef.current;
-      pendingCellsRef.current = null;
-      if (pending) {
-        updateTablePropsRef.current({ cells: pending });
+      const dirty = dirtyCellsRef.current;
+      if (dirty.size > 0) {
+        const merged = mergeDirtyCells(latestStoreCellsRef.current, dirty);
+        dirtyCellsRef.current = new Map();
+        updateTablePropsRef.current({ cells: merged });
+        setDirtyCells(new Map());
       }
-      setDraftCells(null);
     }, CELL_SYNC_DEBOUNCE_MS);
   };
 
@@ -625,18 +640,21 @@ function TableShapeComponent({
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    const latest = pendingCellsRef.current ?? shape.props.cells;
-    pendingCellsRef.current = null;
-    setDraftCells(null);
+    const dirty = dirtyCellsRef.current;
+    const latest = mergeDirtyCells(latestStoreCellsRef.current, dirty);
+    if (dirty.size > 0) {
+      dirtyCellsRef.current = new Map();
+      setDirtyCells(new Map());
+    }
     return latest;
   };
 
   const handleAddRow = () => {
-    const cells = consumeLatestCells();
     const { w, h, headerRow } = shape.props;
-    const { rows, cols } = getTableGridSize(cells);
+    const { rows, cols } = getTableGridSize(latestStoreCellsRef.current);
     const nextRows = clampRows(rows + 1);
     if (nextRows === rows) return;
+    const cells = consumeLatestCells();
     updateTableProps({
       cells: resizeCells(cells, nextRows, cols),
       ...clampTableSize(w, h + h / rows, nextRows, cols, headerRow),
@@ -644,11 +662,11 @@ function TableShapeComponent({
   };
 
   const handleAddCol = () => {
-    const cells = consumeLatestCells();
     const { w, h, headerRow } = shape.props;
-    const { rows, cols } = getTableGridSize(cells);
+    const { rows, cols } = getTableGridSize(latestStoreCellsRef.current);
     const nextCols = clampCols(cols + 1);
     if (nextCols === cols) return;
+    const cells = consumeLatestCells();
     updateTableProps({
       cells: resizeCells(cells, rows, nextCols),
       ...clampTableSize(w + w / cols, h, rows, nextCols, headerRow),
@@ -656,10 +674,10 @@ function TableShapeComponent({
   };
 
   const handleRemoveRow = () => {
-    const cells = consumeLatestCells();
     const { w, h, headerRow } = shape.props;
-    const { rows, cols } = getTableGridSize(cells);
+    const { rows, cols } = getTableGridSize(latestStoreCellsRef.current);
     if (rows <= 1) return;
+    const cells = consumeLatestCells();
     const nextRows = rows - 1;
     updateTableProps({
       cells: resizeCells(cells, nextRows, cols),
@@ -668,10 +686,10 @@ function TableShapeComponent({
   };
 
   const handleRemoveCol = () => {
-    const cells = consumeLatestCells();
     const { w, h, headerRow } = shape.props;
-    const { rows, cols } = getTableGridSize(cells);
+    const { rows, cols } = getTableGridSize(latestStoreCellsRef.current);
     if (cols <= 1) return;
+    const cells = consumeLatestCells();
     const nextCols = cols - 1;
     updateTableProps({
       cells: resizeCells(cells, rows, nextCols),
