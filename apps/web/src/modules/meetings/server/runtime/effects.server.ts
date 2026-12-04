@@ -1,7 +1,7 @@
 import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
 import { meetingLinks, meetings } from "@orbmeet/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   EgressStatus,
   EncodedFileOutput,
@@ -222,12 +222,18 @@ export async function executeEffect(
       await discardUnstartedMeeting(db, meetingId);
       return { kind: "finalized" };
 
-    case "meeting.drain":
+    case "meeting.drain": {
+      const now = new Date();
+      const nowSeconds = Math.floor(now.getTime() / 1000);
       await db
         .update(meetings)
-        .set({ drainedAt: new Date() })
+        .set({
+          drainedAt: now,
+          updatedAt: sql`max(${meetings.updatedAt}, max(${meetings.startedAt}, ${nowSeconds}))`,
+        })
         .where(eq(meetings.id, meetingId));
       return { kind: "drained" };
+    }
   }
 }
 

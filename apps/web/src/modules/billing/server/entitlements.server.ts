@@ -87,22 +87,31 @@ function liveSubscriptionSql<T>(column: SQL, customerColumn: SQL, customerId: SQ
  * rather than to a checkout.
  */
 export function userBillingSelection(userId: SQLWrapper | string) {
-  const status = liveSubscriptionSql<Exclude<SubscriptionStatus, null>>(
-    sql`live_subscription.status`,
-    sql`live_subscription.user_id`,
-    userId,
-  );
   return {
     plan: userPlanSql(userId),
-    subscriptionStatus: status,
-    hasManagedSubscription: sql<boolean>`(${status} is not null)`.mapWith(Boolean),
+    subscriptionStatus: liveSubscriptionSql<Exclude<SubscriptionStatus, null>>(
+      sql`live_subscription.status`,
+      sql`live_subscription.user_id`,
+      userId,
+    ),
   };
 }
 
-export interface UserBilling {
+export interface UserBillingRow {
   plan: "pro" | "free";
   subscriptionStatus: SubscriptionStatus;
+}
+
+export interface UserBilling extends UserBillingRow {
   hasManagedSubscription: boolean;
+}
+
+export function toUserBilling(row: UserBillingRow): UserBilling {
+  return {
+    plan: row.plan,
+    subscriptionStatus: row.subscriptionStatus,
+    hasManagedSubscription: row.subscriptionStatus !== null,
+  };
 }
 
 export const FREE_USER_BILLING: UserBilling = {
@@ -113,7 +122,7 @@ export const FREE_USER_BILLING: UserBilling = {
 
 export async function loadUserBilling(db: Database, userId: string): Promise<UserBilling> {
   const [row] = await db.select(userBillingSelection(users.id)).from(users).where(eq(users.id, userId)).limit(1);
-  return row ?? FREE_USER_BILLING;
+  return row ? toUserBilling(row) : FREE_USER_BILLING;
 }
 
 /** An Organization's billing, as a selection to embed in any query over `organizations`. */

@@ -183,6 +183,7 @@ async function verifyWhiteboardAssetToken(
 
   try {
     const claims = await verifyWhiteboardJWT(assetToken, whiteboardJwtKeyring(env));
+    if (claims.service === "solo") return "forbidden";
     const syncRoomId = syncRoomIdFromWhiteboardRoomId(claims.sid);
     if (!syncRoomId) return "forbidden";
     const activeMeetingId =

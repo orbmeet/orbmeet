@@ -11,12 +11,13 @@ import type { User } from "@orbmeet/db/schema";
 import type { AuthenticatedUser } from "@/modules/identity/contract/auth/session-user";
 import { createCookieString, appendCookies, getCookieValue, sessionTokensFromCookie } from "@/platform/http/cookies.server";
 import { getEnv } from "@/platform/runtime/server-runtime.server";
-import { userBillingSelection, type UserBilling } from "@/modules/billing/server/entitlements.server";
+import { toUserBilling, userBillingSelection, type UserBilling, type UserBillingRow } from "@/modules/billing/server/entitlements.server";
 
 export type { AuthenticatedUser };
 
 /** The public view of a user row and their billing (`userBillingSelection`). */
-export function sanitizeUser(user: User, billing: UserBilling): AuthenticatedUser {
+export function sanitizeUser(user: User, billing: UserBillingRow | UserBilling): AuthenticatedUser {
+  const resolved = "hasManagedSubscription" in billing ? billing : toUserBilling(billing);
   return {
     id: user.id,
     name: user.name,
@@ -24,10 +25,10 @@ export function sanitizeUser(user: User, billing: UserBilling): AuthenticatedUse
     image: user.image,
     timeZone: user.timeZone,
     appearance: user.appearance,
-    plan: billing.plan,
+    plan: resolved.plan,
     role: user.role,
-    subscriptionStatus: billing.subscriptionStatus,
-    hasManagedSubscription: billing.hasManagedSubscription,
+    subscriptionStatus: resolved.subscriptionStatus,
+    hasManagedSubscription: resolved.hasManagedSubscription,
   };
 }
 
@@ -198,7 +199,7 @@ async function resolveSession(
   const candidates: SessionWithUser[] = candidateRows.map(({ session, user, billing }) => ({
     ...session,
     user,
-    billing,
+    billing: toUserBilling(billing),
   }));
 
   const matched = matchSessionCandidate(tokenHashes, candidates, new Date());
@@ -435,6 +436,7 @@ export async function getRememberedUserFromRequest(): Promise<AuthenticatedUser 
     }),
   ]);
 
+  const billing = toUserBilling(row[0].billing);
   return {
     id: row[0].userId,
     name: row[0].userName,
@@ -442,10 +444,10 @@ export async function getRememberedUserFromRequest(): Promise<AuthenticatedUser 
     image: row[0].userImage,
     timeZone: row[0].userTimeZone,
     appearance: row[0].userAppearance,
-    plan: row[0].billing.plan,
+    plan: billing.plan,
     role: row[0].userRole,
-    subscriptionStatus: row[0].billing.subscriptionStatus,
-    hasManagedSubscription: row[0].billing.hasManagedSubscription,
+    subscriptionStatus: billing.subscriptionStatus,
+    hasManagedSubscription: billing.hasManagedSubscription,
   };
 }
 

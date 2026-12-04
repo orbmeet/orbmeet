@@ -152,14 +152,56 @@ async function cleanupArchivedSpaceWithinBudget(
   });
   if (!archived) return "done";
 
-  for (let index = 0; index < SESSION_BATCH_LIMIT; index += 1) {
-    const meeting = await db.query.meetings.findFirst({
-      where: { spaceId: spaceId },
-    });
-    if (!meeting) break;
-    const pass = await cleanupMeeting(db, env, meeting, r2Budget);
-    if (pass !== "done") return pass;
+  // End every open meeting first so an earlier ended meeting waiting on drain
+  // or whiteboard capture can never head-of-line block terminating a live room.
+  const openMeetings = await db
+    .select()
+    .from(meetings)
+    .where(and(eq(meetings.spaceId, spaceId), eq(meetings.status, "open")))
+    .limit(SESSION_BATCH_LIMIT);
+  if (openMeetings.length > 0) {
+    for (const meeting of openMeetings) {
+      await cleanupMeeting(db, env, meeting, r2Budget);
+    }
+    return "waiting";
   }
+
+  // Process ended meetings in cursor-paged batches, continuing past any that
+  // are still waiting on drain/capture so a full page of waiting meetings
+  // cannot head-of-line block purging ready ones behind them.
+  let afterId: string | null = null;
+  let inspected = 0;
+  let handled = 0;
+  let madeProgress = false;
+  let sawWaiting = false;
+  const maxInspect = SESSION_BATCH_LIMIT * 5;
+  while (handled < SESSION_BATCH_LIMIT && inspected < maxInspect) {
+    const endedMeetings = await db
+      .select()
+      .from(meetings)
+      .where(
+        afterId
+          ? and(eq(meetings.spaceId, spaceId), gt(meetings.id, afterId))
+          : eq(meetings.spaceId, spaceId),
+      )
+      .orderBy(asc(meetings.id))
+      .limit(SESSION_BATCH_LIMIT);
+    if (endedMeetings.length === 0) break;
+    for (const meeting of endedMeetings) {
+      afterId = meeting.id;
+      inspected += 1;
+      const pass = await cleanupMeeting(db, env, meeting, r2Budget);
+      if (pass === "done" || pass === "progress") {
+        madeProgress = true;
+        handled += 1;
+        if (pass === "progress" || handled >= SESSION_BATCH_LIMIT) return "progress";
+      } else {
+        sawWaiting = true;
+      }
+    }
+    if (endedMeetings.length < SESSION_BATCH_LIMIT) break;
+  }
+  if (sawWaiting) return madeProgress ? "progress" : "waiting";
 
   const remainingMeeting = await db.query.meetings.findFirst({
     where: { spaceId: spaceId },

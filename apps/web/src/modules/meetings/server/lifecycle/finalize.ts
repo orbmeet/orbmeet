@@ -17,9 +17,13 @@ import type { MeetingEndReason } from "@orbmeet/domain-model";
 
 /** Freeze presentation in the ending command's transaction. */
 export function beginMeetingCloseStatement(db: Database, meetingId: string, now: Date) {
+  const nowSeconds = Math.floor(now.getTime() / 1000);
   return db
     .update(meetings)
-    .set({ closingAt: now })
+    .set({
+      closingAt: now,
+      updatedAt: sql`max(${meetings.updatedAt}, ${clampedToStart(nowSeconds)})`,
+    })
     .where(and(eq(meetings.id, meetingId), eq(meetings.status, "open"), isNull(meetings.closingAt)));
 }
 

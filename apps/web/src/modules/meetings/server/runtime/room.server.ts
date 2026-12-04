@@ -56,8 +56,12 @@ export interface StoredMeeting {
 /** Where a meeting's state lives between requests: its Durable Object's storage. */
 export interface MeetingRoomStorage {
   load(): Promise<StoredMeeting | null>;
-  /** Keep `state`, and `projectedFrom` until {@link projected} says D1 caught up. Atomic. */
-  save(state: MeetingState, projectedFrom: MeetingState | null): Promise<void>;
+  /**
+   * Keep `state`, and — when `projectedFrom` is passed — what D1 last showed
+   * until {@link projected} says D1 caught up. Atomic. Omit `projectedFrom`
+   * when D1 already matches `state` so internal ticks do not rewrite two copies.
+   */
+  save(state: MeetingState, projectedFrom?: MeetingState | null): Promise<void>;
   /** D1 shows the kept state. */
   projected(): Promise<void>;
   /** Forget the meeting: its storage and its alarm. */
@@ -296,10 +300,26 @@ export class MeetingRoomHost {
     // A request that finds the room as it was keeps nothing on disk, while
     // still keeping newer authority-read watermarks in memory for the life of
     // this instance (any eviction cancels every earlier in-flight read).
+    let pendingStatements: ReturnType<typeof projectMeetingChanges> | undefined;
     if (!before || durableStateSignature(before) !== durableStateSignature(draft)) {
-      const nextProjectedFrom = this.projectedFrom === undefined ? before : this.projectedFrom;
-      await this.storage.save(draft, nextProjectedFrom);
-      this.projectedFrom = nextProjectedFrom;
+      if (this.projectedFrom !== undefined || !before) {
+        const nextProjectedFrom = this.projectedFrom === undefined ? null : this.projectedFrom;
+        await this.storage.save(draft, nextProjectedFrom);
+        this.projectedFrom = nextProjectedFrom;
+      } else {
+        // Internal-only transitions (grant acks, presence/authority poll stamps,
+        // egress poll stamps, retry bookkeeping) change no D1-projected rows.
+        // Avoid writing a second full copy of state (`projectedFrom`) and
+        // running a follow-up `storage.projected()` delete on every tick.
+        const statements = projectMeetingChanges(this.db, before, draft, now);
+        if (statements.length > 0) {
+          await this.storage.save(draft, before);
+          this.projectedFrom = before;
+          pendingStatements = statements;
+        } else {
+          await this.storage.save(draft);
+        }
+      }
       this.state = draft;
     } else {
       this.state = draft;
@@ -314,7 +334,7 @@ export class MeetingRoomHost {
     if (once.length > 0 && state.meta.phase !== "drained") {
       this.startOnce(state, once);
     }
-    await this.project(now);
+    await this.project(now, pendingStatements);
 
     if (state.meta.phase === "drained") {
       await this.storage.clear();
@@ -329,17 +349,20 @@ export class MeetingRoomHost {
   }
 
   /** Bring D1 up to the kept state. A failure is retried by the alarm, and the request fails. */
-  private async project(now: number): Promise<void> {
+  private async project(
+    now: number,
+    precomputedStatements?: ReturnType<typeof projectMeetingChanges>,
+  ): Promise<void> {
     if (this.projectedFrom === undefined) return;
-    const statements = projectMeetingChanges(this.db, this.projectedFrom, this.state!, now);
+    const statements = precomputedStatements ?? projectMeetingChanges(this.db, this.projectedFrom, this.state!, now);
     try {
       if (statements.length > 0) await this.db.batch(statements as [typeof statements[number], ...typeof statements]);
+      await this.storage.projected();
     } catch (error) {
       await this.setAlarm(now + EFFECT_RETRY_BASE_MS);
       throw error;
     }
     this.projectedFrom = undefined;
-    await this.storage.projected();
   }
 
   private async load(): Promise<MeetingState | null> {

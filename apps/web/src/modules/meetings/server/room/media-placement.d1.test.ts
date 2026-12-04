@@ -183,6 +183,15 @@ describe("choosePlacement", () => {
     livekit.reachable.add("my1");
     expect((await placeMeeting(db, env, "mtg_1", { now: NOW })).node.id).toBe("my1");
   });
+
+  it("keeps node health monotonic on checkedAt so stale failures never overwrite newer successes", async () => {
+    const { recordNodeProbe } = await import("@/platform/realtime/node-health.server");
+    const later = new Date(NOW.getTime() + 5_000);
+    await recordNodeProbe(db, "sg1", "media", true, later);
+    const afterStaleFailure = await recordNodeProbe(db, "sg1", "media", false, NOW);
+    expect(afterStaleFailure.failures).toBe(0);
+    expect(afterStaleFailure.checkedAt.getTime()).toBe(later.getTime());
+  });
 });
 
 describe("checkMediaNodes & closeDrainedMeetingRooms", () => {

@@ -5,7 +5,7 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { organizationMembers, spaces, spaceMemberRemovals, spaceMembers, users } from "@orbmeet/db/schema";
+import { spaces, spaceMemberRemovals, spaceMembers, users } from "@orbmeet/db/schema";
 import { eq, and, asc, count, gt, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   addMemberByEmailSchema,
@@ -31,6 +31,7 @@ import {
   retainsSpaceManagerSql,
   resolveCurrentSpaceMemberCap,
   spaceHasMemberRoomSql,
+  spaceOrganizationLicenseSql,
   spaceRoleSql,
   resolveUserPlanLimits,
 } from "./helpers";
@@ -75,21 +76,7 @@ export async function insertSpaceMemberWithinCap(
   const { spaceId, userId, memberId, role, now, actorUserId } = params;
   const nowSeconds = Math.floor(now.getTime() / 1000);
   const capClause = spaceHasMemberRoomSql(spaceId);
-  const organizationLicenseClause = sql`(
-    not exists (
-      select 1 from ${spaces}
-      where ${spaces.id} = ${spaceId}
-        and ${spaces.organizationId} is not null
-    )
-    or exists (
-      select 1
-      from ${spaces} licensed_space
-      inner join ${organizationMembers} license
-        on license.organization_id = licensed_space.organization_id
-      where licensed_space.id = ${spaceId}
-        and license.user_id = ${userId}
-    )
-  )`;
+  const organizationLicenseClause = spaceOrganizationLicenseSql(spaceId, userId);
   // An account whose deletion has begun can never sign in again, and its
   // erasure must not race a membership (and the license it pins) into being.
   const activeAccountClause = sql`exists (

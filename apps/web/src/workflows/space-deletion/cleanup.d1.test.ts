@@ -467,6 +467,62 @@ describe("archived Space deletion", () => {
     expect(listed).toBeGreaterThanOrEqual(PAGES);
     await expect(db.query.whiteboards.findFirst({ where: { id: "board_big" } })).resolves.toBeUndefined();
   });
+  it("ends open meetings even when an earlier ended meeting is still waiting to drain", async () => {
+    const now = await seedSpace();
+    await db.insert(meetings).values([
+      {
+        id: "meeting_a_draining",
+        meetingLinkId: "room_1",
+        spaceId: "space_1",
+        spaceKind: "shared",
+        startedByUserId: "owner",
+        status: "ended",
+        billingPrincipalType: "user",
+        billingPrincipalId: "owner",
+        billingPlan: "free",
+        startedAt: now,
+        endedAt: new Date(),
+        drainedAt: null,
+        updatedAt: now,
+      },
+      {
+        id: "meeting_z_open",
+        meetingLinkId: "room_1",
+        spaceId: "space_1",
+        spaceKind: "shared",
+        startedByUserId: "owner",
+        status: "open",
+        billingPrincipalType: "user",
+        billingPrincipalId: "owner",
+        billingPlan: "free",
+        startedAt: now,
+        updatedAt: now,
+      },
+    ]);
+    await requestSpaceDeletion(appDb(), "space_1", "owner", now);
+    const coordinatorCalls: unknown[] = [];
+    const env = {
+      MEETING_ROOM: {
+        idFromName: (name: string) => name,
+        get: () => ({
+          handle: async (req: unknown) => {
+            coordinatorCalls.push(req);
+            return { ok: true, value: { kind: "ok" } };
+          },
+        }),
+      },
+    } as unknown as Env;
+
+    const pass = await cleanupArchivedSpace(appDb(), env, "space_1");
+    expect(pass).toBe("waiting");
+    expect(coordinatorCalls).toContainEqual(
+      expect.objectContaining({
+        kind: "command",
+        meetingId: "meeting_z_open",
+        command: expect.objectContaining({ kind: "end" }),
+      }),
+    );
+  });
 });
 
 describe("stranded Space purge sweep", () => {

@@ -4,7 +4,6 @@ import {
   meetingScheduleAttendees,
   meetingScheduleNotifications,
   meetingSchedules,
-  meetings,
 } from "@orbmeet/db/schema";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
@@ -148,18 +147,7 @@ export async function rescheduleMeetingScheduleRecord(
       and exists (
         select 1 from ${meetingSchedules}
         where ${meetingSchedules.id} = ${schedule.id}
-          and ${meetingSchedules.meetingId} is null
-          and (
-            not exists (
-              select 1 from ${meetingLinks}
-              where ${meetingLinks.id} = ${schedule.meetingLinkId}
-                and ${meetingLinks.reusePolicy} = 'one_time'
-            )
-            or not exists (
-              select 1 from ${meetings}
-              where ${meetings.meetingLinkId} = ${schedule.meetingLinkId}
-            )
-          )
+          and ${noOccurrenceForSchedule()}
       )
   `)
     .onConflictDoNothing();
@@ -309,18 +297,7 @@ export async function cancelMeetingScheduleRecord(
       and exists (
         select 1 from ${meetingSchedules}
         where ${meetingSchedules.id} = ${schedule.id}
-          and ${meetingSchedules.meetingId} is null
-          and (
-            not exists (
-              select 1 from ${meetingLinks}
-              where ${meetingLinks.id} = ${schedule.meetingLinkId}
-                and ${meetingLinks.reusePolicy} = 'one_time'
-            )
-            or not exists (
-              select 1 from ${meetings}
-              where ${meetings.meetingLinkId} = ${schedule.meetingLinkId}
-            )
-          )
+          and ${noOccurrenceForSchedule()}
       )
   `)
     .onConflictDoNothing();

@@ -93,7 +93,8 @@ export async function restoreWhiteboardFromRevision(
     requestedAt: now,
   };
   await startJob(env, job);
-  const output = (await waitForJob(env, job, WAIT_FOR_OUTCOME_MS)) as RestoreJobOutput | undefined;
+  const waited = await waitForJob(env, job, WAIT_FOR_OUTCOME_MS);
+  const output = waited.done ? (waited.output as RestoreJobOutput | undefined) : undefined;
   if (!output) {
     throw new AppError(
       "WHITEBOARD_UNAVAILABLE",

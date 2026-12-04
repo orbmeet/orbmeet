@@ -3,7 +3,7 @@ import { env as workerEnv } from "cloudflare:workers";
 import { nodeHealth, users, whiteboards } from "@orbmeet/db/schema";
 import { createTestDb, type TestDb } from "@/test/db";
 import { seedPersonalSpace } from "@/test/fixtures";
-import { placeBoard } from "./board-placement.server";
+import { nodeForNewBoard, placeBoard } from "./board-placement.server";
 
 const NOW = new Date("2026-10-11T00:00:00.000Z");
 const FROM_LONDON = { sg1: 170, ams1: 8 };
@@ -121,6 +121,28 @@ describe("placeBoard", () => {
 
     const placement = await placeBoard(db, retiringEnv, "wb_1", { kind: "meeting", meetingId: "m1", mediaNodeId: "sg1" });
     expect(placement).toMatchObject({ node: { id: "ams1" }, generation: 1 });
+  });
+
+  it("avoids placing a cold board onto a node with a recent probe failure when a healthy node exists", async () => {
+    await insertBoard(null);
+    await recordFailures("ams1", "whiteboard", 1);
+    await recordFailures("sg1", "whiteboard", 0);
+
+    const placement = await placeBoard(db, env(), "wb_1", { kind: "editor", latencies: FROM_LONDON });
+    expect(placement).toMatchObject({ node: { id: "sg1" }, generation: 1 });
+  });
+
+  it("keeps weight-zero draining nodes behind active nodes with unknown health or a single probe failure", async () => {
+    await insertBoard(null);
+    await recordFailures("sg1", "whiteboard", 0);
+    await recordFailures("ams1", "whiteboard", 1);
+    const drainingEnv = env({ sg1: node("sg1", 0), ams1: node("ams1", 1) });
+
+    const placement = await placeBoard(db, drainingEnv, "wb_1", { kind: "editor", latencies: FROM_LONDON });
+    expect(placement).toMatchObject({ node: { id: "ams1" }, generation: 1 });
+
+    const created = await nodeForNewBoard(db, drainingEnv, FROM_LONDON, "wb_new");
+    expect(created.id).toBe("ams1");
   });
 
   it("answers null for a board with no row", async () => {

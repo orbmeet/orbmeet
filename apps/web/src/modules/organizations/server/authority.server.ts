@@ -51,9 +51,9 @@ export function retainsOrganizationAuthoritySql(
 }
 
 export function effectiveOrganizationRole(
-  ownerId: string,
+  ownerId: string | null,
   userId: string,
-  delegatedRole: "admin" | "member" | null,
+  delegatedRole: OrganizationRole | null,
 ): OrganizationRole | null {
   if (ownerId === userId) return "owner";
   return delegatedRole;

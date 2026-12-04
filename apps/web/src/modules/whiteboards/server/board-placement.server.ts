@@ -6,6 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import {
   isServiceDown,
+  isServiceHealthy,
   probeWhiteboardNode,
   readNodeHealth,
   recordNodeProbe,
@@ -45,23 +46,36 @@ function chooseBoardNode(
   board: { id: string },
   nodes: readonly WhiteboardNode[],
   holder: WhiteboardNode | null,
-  up: (node: WhiteboardNode) => boolean,
+  isHealthy: (node: WhiteboardNode) => boolean,
+  isNotDown: (node: WhiteboardNode) => boolean,
   intent: PlacementIntent,
 ): WhiteboardNode | null {
   // Pinned-while-up: never live-migrate an active board off a reachable node,
   // even while retiring (`weight: 0`). Retiring nodes flush and close cleanly
   // on graceful shutdown; cold failover runs only once `holder` is gone or down.
-  if (holder !== null && up(holder)) {
+  if (holder !== null && isNotDown(holder)) {
     return holder;
   }
-  // Cold placement / failover: prefer the meeting's media node when it takes
-  // new work (`weight > 0`), avoiding placing cold boards onto retiring nodes
-  // while weighted nodes are available.
+  const latencies = intent.kind === "editor" ? intent.latencies : {};
+  // Cold placement / failover: keep active (`weight > 0`) nodes ahead of
+  // draining (`weight === 0`) ones, preferring healthy (`failures === 0`)
+  // nodes over not-yet-down nodes within each tier.
   if (intent.kind === "meeting" && intent.mediaNodeId) {
     const meetingNode = nodes.find((node) => node.id === intent.mediaNodeId);
-    if (meetingNode && up(meetingNode) && meetingNode.weight > 0) return meetingNode;
+    if (meetingNode && isHealthy(meetingNode) && meetingNode.weight > 0) return meetingNode;
   }
-  return pickNode(nodes, up, intent.kind === "editor" ? intent.latencies : {}, board.id) ?? holder;
+  const healthyActive = pickNode(nodes, (node) => isHealthy(node) && node.weight > 0, latencies, board.id);
+  if (healthyActive) return healthyActive;
+  if (intent.kind === "meeting" && intent.mediaNodeId) {
+    const meetingNode = nodes.find((node) => node.id === intent.mediaNodeId);
+    if (meetingNode && isNotDown(meetingNode) && meetingNode.weight > 0) return meetingNode;
+  }
+  return (
+    pickNode(nodes, (node) => isNotDown(node) && node.weight > 0, latencies, board.id)
+    ?? pickNode(nodes, isHealthy, latencies, board.id)
+    ?? pickNode(nodes, isNotDown, latencies, board.id)
+    ?? holder
+  );
 }
 
 /**
@@ -83,9 +97,10 @@ export async function placeBoard(
     });
     if (!board) return null;
     const health = await readNodeHealth(db, "whiteboard");
-    const up = (node: WhiteboardNode) => !isServiceDown(health.get(node.id));
+    const isHealthy = (node: WhiteboardNode) => isServiceHealthy(health.get(node.id));
+    const isNotDown = (node: WhiteboardNode) => !isServiceDown(health.get(node.id));
     const holder = nodes.find((node) => node.id === board.syncNodeId) ?? null;
-    const target = chooseBoardNode(board, nodes, holder, up, intent);
+    const target = chooseBoardNode(board, nodes, holder, isHealthy, isNotDown, intent);
     if (!target) throw Errors.CONFIG_ERROR("Whiteboard not configured");
     if (target.id === holder?.id) return { node: holder, generation: board.syncGeneration };
 
@@ -113,7 +128,11 @@ export async function nodeForNewBoard(
 ): Promise<WhiteboardNode> {
   const nodes = whiteboardNodes(env);
   const health = await readNodeHealth(db, "whiteboard");
-  const node = pickNode(nodes, (candidate) => !isServiceDown(health.get(candidate.id)), latencies, spreadKey)
+  const node =
+    pickNode(nodes, (candidate) => isServiceHealthy(health.get(candidate.id)) && candidate.weight > 0, latencies, spreadKey)
+    ?? pickNode(nodes, (candidate) => !isServiceDown(health.get(candidate.id)) && candidate.weight > 0, latencies, spreadKey)
+    ?? pickNode(nodes, (candidate) => isServiceHealthy(health.get(candidate.id)), latencies, spreadKey)
+    ?? pickNode(nodes, (candidate) => !isServiceDown(health.get(candidate.id)), latencies, spreadKey)
     ?? pickNode(nodes, () => true, latencies, spreadKey);
   if (!node) throw Errors.CONFIG_ERROR("Whiteboard not configured");
   return node;

@@ -17,10 +17,12 @@ export class MemoryStorage implements MeetingRoomStorage {
       : { state, projectedFrom: structuredClone(this.projectedFrom) };
   };
 
-  save = async (state: MeetingState, projectedFrom: MeetingState | null) => {
+  save = async (state: MeetingState, projectedFrom?: MeetingState | null) => {
     this.saves += 1;
     this.state = structuredClone(state);
-    this.projectedFrom = structuredClone(projectedFrom);
+    if (projectedFrom !== undefined) {
+      this.projectedFrom = structuredClone(projectedFrom);
+    }
   };
 
   projected = async () => {

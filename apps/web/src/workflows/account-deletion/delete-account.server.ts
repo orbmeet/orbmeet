@@ -188,21 +188,29 @@ export async function deleteAccountImpl({
     exceptSessionId: authSessionId,
   };
   await startJob(env, job, { restartFailed: true });
-  await waitForJob(env, job, DELETION_WAIT_MS);
+  const result = await waitForJob(env, job, DELETION_WAIT_MS);
 
-  logInfo("[auth] Account deletion requested", { userId: currentUser.id });
+  logInfo("[auth] Account deletion requested", { userId: currentUser.id, completedInline: result.done });
 
-  // Clear both authentication and remembered-identity cookies.
-  appendCookies([
-    createCookieString("session", "", 0, {
-      appUrl: env.APP_URL,
-      environment: env.ENVIRONMENT,
-    }),
+  // Always clear the remembered-device cookie. Only clear the recovery session
+  // cookie once the job has finished; if deletion is still running in the
+  // background, retaining it lets the user recover on /account/deletion-pending
+  // if a later step fails, and once the job finishes it deletes the session row.
+  const cookiesToClear = [
     createCookieString("device", "", 0, {
       appUrl: env.APP_URL,
       environment: env.ENVIRONMENT,
     }),
-  ]);
+  ];
+  if (result.done) {
+    cookiesToClear.unshift(
+      createCookieString("session", "", 0, {
+        appUrl: env.APP_URL,
+        environment: env.ENVIRONMENT,
+      }),
+    );
+  }
+  appendCookies(cookiesToClear);
 
   return { success: true };
 }

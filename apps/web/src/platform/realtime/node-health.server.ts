@@ -70,7 +70,11 @@ export async function probeWhiteboardNode(node: WhiteboardNode): Promise<boolean
   return false;
 }
 
-/** Record one probe's outcome and return the service's row after it. */
+/**
+ * Record one probe's outcome and return the service's row after it.
+ * Monotonic on `checkedAt`: an older slow probe that finishes after a newer
+ * probe cannot clobber the newer outcome.
+ */
 export async function recordNodeProbe(
   db: Database,
   nodeId: string,
@@ -78,15 +82,21 @@ export async function recordNodeProbe(
   ok: boolean,
   now: Date,
 ): Promise<NodeHealthRow> {
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const isCurrentOrNewer = sql`${nowSeconds} >= ${nodeHealth.checkedAt}`;
   const [row] = await db
     .insert(nodeHealth)
     .values({ nodeId, service, checkedAt: now, failures: ok ? 0 : 1, failingSince: ok ? null : now })
     .onConflictDoUpdate({
       target: [nodeHealth.nodeId, nodeHealth.service],
       set: {
-        checkedAt: now,
-        failures: ok ? 0 : sql`${nodeHealth.failures} + 1`,
-        failingSince: ok ? null : sql`coalesce(${nodeHealth.failingSince}, ${Math.floor(now.getTime() / 1000)})`,
+        checkedAt: sql`case when ${isCurrentOrNewer} then ${nowSeconds} else ${nodeHealth.checkedAt} end`,
+        failures: ok
+          ? sql`case when ${isCurrentOrNewer} then 0 else ${nodeHealth.failures} end`
+          : sql`case when ${isCurrentOrNewer} then ${nodeHealth.failures} + 1 else ${nodeHealth.failures} end`,
+        failingSince: ok
+          ? sql`case when ${isCurrentOrNewer} then null else ${nodeHealth.failingSince} end`
+          : sql`case when ${isCurrentOrNewer} then coalesce(${nodeHealth.failingSince}, ${nowSeconds}) else ${nodeHealth.failingSince} end`,
       },
     })
     .returning();

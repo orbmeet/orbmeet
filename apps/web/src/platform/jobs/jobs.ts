@@ -144,21 +144,26 @@ export async function startJob(
 
 const WAIT_POLL_MS = 250;
 
+export type JobWaitResult =
+  | { done: true; output: unknown }
+  | { done: false };
+
 /**
  * Wait up to `timeoutMs` for a job to finish, for a request that answers with
- * its outcome. Resolves the job's output, or undefined when it is still
- * running; throws when the job failed.
+ * its outcome. Resolves `{ done: true, output }` on completion (including when
+ * `output` is `undefined`), or `{ done: false }` when still running; throws when
+ * the job failed.
  */
-export async function waitForJob(env: Pick<Env, "JOBS">, job: Job, timeoutMs: number): Promise<unknown> {
+export async function waitForJob(env: Pick<Env, "JOBS">, job: Job, timeoutMs: number): Promise<JobWaitResult> {
   const instance = await env.JOBS.get(jobId(job));
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const { status, output, error } = await instance.status();
-    if (status === "complete") return output;
+    if (status === "complete") return { done: true, output };
     if (status === "errored" || status === "terminated") {
       throw new Error(`Job ${jobId(job)} ${status}: ${error?.message ?? "no detail"}`);
     }
-    if (Date.now() >= deadline) return undefined;
+    if (Date.now() >= deadline) return { done: false };
     await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
   }
 }

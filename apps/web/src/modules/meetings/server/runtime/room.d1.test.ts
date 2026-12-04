@@ -312,6 +312,22 @@ describe("MeetingRoomHost", () => {
       .resolves.toEqual([expect.objectContaining({ id: hostJoin.participant.attemptId, connectionStatus: "ended" })]);
   });
 
+  it("keeps projectedFrom and schedules retry if storage.projected() fails", async () => {
+    const { storage, send } = room();
+    const origProjected = storage.projected;
+    let failOnce = true;
+    storage.projected = async () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("DO storage transient error");
+      }
+      return origProjected();
+    };
+    await expect(join(send, hostSubject, "tab-proj-fail")).rejects.toThrow("DO storage transient error");
+    expect(storage.projectedFrom).toBeNull();
+    expect(storage.alarm).not.toBeNull();
+  });
+
   it("applies the grant a demotion calls for as soon as the grant it overtook lands", async () => {
     const { host, send } = room();
     const hostJoin = await join(send, hostSubject);

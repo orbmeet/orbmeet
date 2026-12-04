@@ -4,9 +4,7 @@
  * DB/Drizzle imports and stays safe to include in client route graphs.
  */
 
-import { getRequest } from "@tanstack/react-start/server";
 import { devices, sessions, users } from "@orbmeet/db/schema";
-import { hashSessionToken } from "@/platform/crypto/tokens.server";
 import type {
   revokeSessionSchema,
   StepUpBody,
@@ -17,7 +15,6 @@ import { Errors } from "@/lib/app-errors";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { eq, and, gte, inArray } from "drizzle-orm";
 import {
-  sessionTokensFromCookie,
   createCookieString,
   appendCookies,
 } from "@/platform/http/cookies.server";
@@ -81,17 +78,10 @@ export async function setAppearanceImpl({
 }
 
 export async function listSessionsImpl({
-  context: { user: currentUser, env, db },
+  context: { user: currentUser, authSessionId, db },
 }: {
   context: AuthFnContext;
 }) {
-  const request = getRequest();
-
-  // Get current session's token hash to mark it
-  const cookie = request.headers.get("Cookie");
-  const sessionTokens = sessionTokensFromCookie(cookie, { appUrl: env.APP_URL, environment: env.ENVIRONMENT });
-  const currentTokenHashes = await Promise.all(sessionTokens.map((t) => hashSessionToken(t)));
-
   const userSessions = await db.query.sessions.findMany({
     where: {
       RAW: (row) =>
@@ -103,9 +93,6 @@ export async function listSessionsImpl({
     },
     columns: {
       id: true,
-      tokenHash: true,
-      previousTokenHash: true,
-      previousTokenExpiresAt: true,
       ipAddress: true,
       userAgent: true,
       createdAt: true,
@@ -118,14 +105,7 @@ export async function listSessionsImpl({
     ipAddress: s.ipAddress ? maskIp(s.ipAddress) : null,
     userAgent: s.userAgent,
     createdAt: s.createdAt,
-    isCurrent:
-      currentTokenHashes.includes(s.tokenHash) ||
-      Boolean(
-        s.previousTokenHash &&
-        s.previousTokenExpiresAt &&
-        s.previousTokenExpiresAt > new Date() &&
-        currentTokenHashes.includes(s.previousTokenHash),
-      ),
+    isCurrent: s.id === authSessionId,
   }));
 }
 
@@ -136,8 +116,6 @@ export async function revokeSessionImpl({
   data: v.InferOutput<typeof revokeSessionSchema>;
   context: AuthFnContext;
 }) {
-  const request = getRequest();
-
   await enforceIpRateLimit(env, "revoke-session");
   await enforceRateLimit(env, `account:revoke-session:${currentUser.id}`);
 
@@ -146,9 +124,6 @@ export async function revokeSessionImpl({
     where: { RAW: (row) => and(eq(row.id, data.sessionId), eq(row.userId, currentUser.id))! },
     columns: {
       id: true,
-      tokenHash: true,
-      previousTokenHash: true,
-      previousTokenExpiresAt: true,
     },
   });
 
@@ -163,18 +138,7 @@ export async function revokeSessionImpl({
     targetId: data.sessionId,
   });
 
-  // Check if this is the current session
-  const cookie = request.headers.get("Cookie");
-  const sessionTokens = sessionTokensFromCookie(cookie, { appUrl: env.APP_URL, environment: env.ENVIRONMENT });
-  const currentTokenHashes = await Promise.all(sessionTokens.map((t) => hashSessionToken(t)));
-  const isCurrentSession =
-    currentTokenHashes.includes(session.tokenHash) ||
-    Boolean(
-      session.previousTokenHash &&
-      session.previousTokenExpiresAt &&
-      session.previousTokenExpiresAt > new Date() &&
-      currentTokenHashes.includes(session.previousTokenHash),
-    );
+  const isCurrentSession = session.id === authSessionId;
 
   // Delete the session
   await db.delete(sessions).where(eq(sessions.id, data.sessionId));

@@ -14,14 +14,29 @@ import {
   organizationPlanSql,
   userPlanSql,
 } from "@/modules/billing/server/entitlements.server";
+import { effectiveOrganizationRole } from "@/modules/organizations/server/authority.server";
 
-function effectiveOrganizationRole(
-  organizationOwnerId: string | null,
-  userId: string,
-  delegatedRole: OrganizationRole | null,
-): OrganizationRole | null {
-  if (organizationOwnerId === userId) return "owner";
-  return delegatedRole;
+/**
+ * SQL predicate ensuring `userId` satisfies a Space's Organization license
+ * requirement: either the Space is not Organization-funded, or `userId` holds
+ * a license in the funding Organization.
+ */
+export function spaceOrganizationLicenseSql(spaceId: string, userId: string): SQL {
+  return sql`(
+    not exists (
+      select 1 from ${spaces}
+      where ${spaces.id} = ${spaceId}
+        and ${spaces.organizationId} is not null
+    )
+    or exists (
+      select 1
+      from ${spaces} licensed_space
+      inner join ${organizationMembers} license
+        on license.organization_id = licensed_space.organization_id
+      where licensed_space.id = ${spaceId}
+        and license.user_id = ${userId}
+    )
+  )`;
 }
 
 /**

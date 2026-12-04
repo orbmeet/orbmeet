@@ -5,7 +5,7 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { organizationMembers, spaces, spaceMemberRemovals, spaceMembers, spaceInvites } from "@orbmeet/db/schema";
+import { spaces, spaceMemberRemovals, spaceMembers, spaceInvites } from "@orbmeet/db/schema";
 import { and, count, eq, isNull, sql } from "drizzle-orm";
 import {
   getSpaceInviteSchema,
@@ -21,6 +21,7 @@ import {
   retainsSpaceManagerSql,
   resolveSpaceMemberCap,
   spaceHasMemberRoomSql,
+  spaceOrganizationLicenseSql,
 } from "./helpers";
 import { recordSpaceAuditEvent } from "./audit.server";
 import { getRunChanges, isUniqueConstraintError } from "@/platform/database/db-utils";
@@ -130,21 +131,7 @@ export async function applyInviteMembership(
               where ${spaceMemberRemovals.spaceId} = ${invite.spaceId}
                 and ${spaceMemberRemovals.userId} = ${userId}
             )
-            and (
-              not exists (
-                select 1 from ${spaces}
-                where ${spaces.id} = ${invite.spaceId}
-                  and ${spaces.organizationId} is not null
-              )
-              or exists (
-                select 1
-                from ${spaces} licensed_space
-                inner join ${organizationMembers} license
-                  on license.organization_id = licensed_space.organization_id
-                where licensed_space.id = ${invite.spaceId}
-                  and license.user_id = ${userId}
-              )
-            )
+            and ${spaceOrganizationLicenseSql(invite.spaceId, userId)}
             and ${spaceHasMemberRoomSql(invite.spaceId)}`),
     ),
     db

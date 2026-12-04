@@ -39,15 +39,29 @@ function resolveOriginConfig(env: Env): { base: URL; secret: string } | null {
   }
 }
 
-function isSafeFileKey(key: string): boolean {
-  if (!key || key.length > 512) return false;
-  if (key.startsWith("/") || key.includes("\\")) return false;
-  for (let i = 0; i < key.length; i += 1) {
-    const code = key.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
+function normalizeSafeFileKey(rawKey: string): string | null {
+  if (!rawKey || rawKey.length > 512) return null;
+  if (rawKey.startsWith("/") || rawKey.includes("\\")) return null;
+  const rawSegments = rawKey.split("/");
+  const encodedSegments: string[] = [];
+  for (const rawSegment of rawSegments) {
+    if (!rawSegment) return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) {
+      return null;
+    }
+    for (let i = 0; i < decoded.length; i += 1) {
+      const code = decoded.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return null;
+    }
+    encodedSegments.push(encodeURIComponent(decoded));
   }
-  const segments = key.split("/");
-  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+  return encodedSegments.join("/");
 }
 
 function buildTarget(
@@ -59,10 +73,10 @@ function buildTarget(
   const basePath = originBase.pathname.replace(/\/$/, "");
 
   if (normalized.startsWith("files/")) {
-    const key = normalized.slice("files/".length);
-    if (!isSafeFileKey(key)) return null;
+    const safeKey = normalizeSafeFileKey(normalized.slice("files/".length));
+    if (!safeKey) return null;
     const target = new URL(originBase.toString());
-    target.pathname = `${basePath}/files/${key}`;
+    target.pathname = `${basePath}/files/${safeKey}`;
     target.search = "";
     return { url: target.toString(), kind: "image" };
   }
@@ -143,14 +157,19 @@ export async function handleMathaticProxyRequest(
       ORIGIN_TIMEOUT_MS,
     );
 
+    const responseHeaders: Record<string, string> = {
+      "Cache-Control": target.kind === "image" ? "private, max-age=300" : "no-store",
+      "Content-Type":
+        contentType || (target.kind === "json" ? "application/json" : "application/octet-stream"),
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (target.kind === "image" && contentType.toLowerCase().includes("svg")) {
+      responseHeaders["Content-Security-Policy"] = "sandbox";
+    }
+
     return new Response(body, {
       status: response.status,
-      headers: {
-        "Cache-Control": target.kind === "image" ? "private, max-age=300" : "no-store",
-        "Content-Type":
-          contentType || (target.kind === "json" ? "application/json" : "application/octet-stream"),
-        "X-Content-Type-Options": "nosniff",
-      },
+      headers: responseHeaders,
     });
   } catch (error) {
     logWarn("[mathatic] origin request failed", { subPath }, error);
