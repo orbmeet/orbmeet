@@ -1,6 +1,20 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { leaveRoomOnPageHide, publishInitialMeetingMedia } from "./meeting-connection";
+
+const trackProcessors = vi.hoisted(() => ({
+  destroy: vi.fn(async () => undefined),
+  processor: null as Record<string, unknown> | null,
+  BackgroundProcessor: vi.fn(),
+}));
+trackProcessors.processor = { name: "bg-processor", destroy: trackProcessors.destroy };
+trackProcessors.BackgroundProcessor.mockImplementation(() => trackProcessors.processor);
+
+vi.mock("@livekit/track-processors", () => ({
+  supportsBackgroundProcessors: () => true,
+  BackgroundProcessor: trackProcessors.BackgroundProcessor,
+}));
+
+const { leaveRoomOnPageHide, publishInitialMeetingMedia } = await import("./meeting-connection");
 
 describe("publishInitialMeetingMedia", () => {
   it("turns on what the participant joined with, on the room's chosen devices", async () => {
@@ -47,6 +61,51 @@ describe("publishInitialMeetingMedia", () => {
 
     expect(setMicrophoneEnabled).toHaveBeenCalledOnce();
     expect(result).toEqual({ audioError: null, videoError: cameraError, wasHidden: false });
+  });
+
+  it("attaches a background processor before publishing camera when an effect is active", async () => {
+    trackProcessors.BackgroundProcessor.mockClear();
+    trackProcessors.destroy.mockClear();
+    const setMicrophoneEnabled = vi.fn(async () => undefined);
+    const setCameraEnabled = vi.fn(async () => undefined);
+
+    const result = await publishInitialMeetingMedia(
+      { setMicrophoneEnabled, setCameraEnabled },
+      { audioEnabled: false, videoEnabled: true, backgroundEffect: { mode: "blur", imagePath: null } },
+    );
+
+    expect(result).toEqual({ audioError: null, videoError: null, wasHidden: false });
+    expect(trackProcessors.BackgroundProcessor).toHaveBeenCalledOnce();
+    expect(setCameraEnabled).toHaveBeenCalledWith(true, { processor: trackProcessors.processor });
+    expect(trackProcessors.destroy).not.toHaveBeenCalled();
+
+    // If camera publication fails, the pre-built processor is destroyed so WebGL resources do not leak.
+    const cameraError = new DOMException("camera busy", "NotReadableError");
+    const failingCamera = vi.fn(async () => {
+      throw cameraError;
+    });
+    const failed = await publishInitialMeetingMedia(
+      { setMicrophoneEnabled, setCameraEnabled: failingCamera },
+      { audioEnabled: false, videoEnabled: true, backgroundEffect: { mode: "blur", imagePath: null } },
+    );
+    expect(failed.videoError).toBe(cameraError);
+    expect(trackProcessors.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("falls back to plain camera publish when the background processor fails to load at join", async () => {
+    trackProcessors.BackgroundProcessor.mockImplementationOnce(() => {
+      throw new Error("WebGL unsupported");
+    });
+    const setMicrophoneEnabled = vi.fn(async () => undefined);
+    const setCameraEnabled = vi.fn(async () => undefined);
+
+    const result = await publishInitialMeetingMedia(
+      { setMicrophoneEnabled, setCameraEnabled },
+      { audioEnabled: true, videoEnabled: true, backgroundEffect: { mode: "blur", imagePath: null } },
+    );
+
+    expect(result.videoError).toBeNull();
+    expect(setCameraEnabled).toHaveBeenCalledWith(true);
   });
 });
 

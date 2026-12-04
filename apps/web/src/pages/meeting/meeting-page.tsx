@@ -391,7 +391,7 @@ function LiveMeetingRoute() {
   // while LiveKit takes ownership of the device. A terminal join failure has
   // no LiveKit handoff, so release the capture while the route remains mounted.
   React.useEffect(() => {
-    if (phase === "failed") stopWarmupAudio();
+    if (phase === "failed" || phase === "recovering") stopWarmupAudio();
   }, [phase]);
 
   // The meeting ended around this participant: a member goes to the Meeting's
@@ -514,6 +514,7 @@ function LiveMeetingRoute() {
       options={buildMeetingRoomOptions(intent, link.peer)}
       videoEnabled={intent.videoEnabled}
       audioEnabled={intent.audioEnabled}
+      backgroundEffect={{ mode: intent.bgMode, imagePath: intent.bgImagePath }}
       fallback={<ConnectingCard message={waitingMessage} />}
       onConnected={() => session.linkConnected(link.id)}
       // The meeting is mounted on RTC connect, but the pre-join warmup audio

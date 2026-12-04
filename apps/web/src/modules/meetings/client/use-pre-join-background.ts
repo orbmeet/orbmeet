@@ -80,24 +80,33 @@ export function usePreJoinBackground(
     return () => document.removeEventListener("mousedown", handleClick);
   }, [showBgPicker, bgPickerElement]);
 
+  const appliedRef = React.useRef<{ mode: BackgroundMode; imagePath: string | null }>({
+    mode: "none",
+    imagePath: null,
+  });
+
   const choose = React.useCallback(async (newMode: BackgroundMode, newImage: string | null) => {
     setShowBgPicker(false);
-    const track = previewTrackRef.current;
     const callId = ++applyIdRef.current;
-    const prevMode = modeRef.current;
-    const prevImage = imagePathRef.current;
 
     setBgMode(newMode);
     setBgImagePath(newImage);
     saveBackgroundPreference(newMode, newImage);
     setBgError(null);
 
-    if (!track) return;
+    if (!previewTrackRef.current) {
+      appliedRef.current = { mode: newMode, imagePath: newImage };
+      return;
+    }
     setBgProcessing(true);
     try {
       await operations.enqueue(async () => {
-        processorTrackRef.current = track;
-        await applyBackgroundToTrack(track, newMode, newImage, processorRef);
+        if (callId !== applyIdRef.current) return;
+        const currentTrack = previewTrackRef.current;
+        if (!currentTrack) return;
+        processorTrackRef.current = currentTrack;
+        await applyBackgroundToTrack(currentTrack, newMode, newImage, processorRef);
+        appliedRef.current = { mode: newMode, imagePath: newImage };
       });
       if (callId !== applyIdRef.current) return;
       if (newMode === "none") processorTrackRef.current = null;
@@ -105,10 +114,11 @@ export function usePreJoinBackground(
       if (callId !== applyIdRef.current) return;
       logError("Failed to apply background effect:", err);
       setBgError(describeProcessorError(err));
-      setBgMode(prevMode);
-      setBgImagePath(prevImage);
-      processorTrackRef.current = prevMode === "none" ? null : track;
-      saveBackgroundPreference(prevMode, prevImage);
+      const fallback = appliedRef.current;
+      setBgMode(fallback.mode);
+      setBgImagePath(fallback.imagePath);
+      processorTrackRef.current = fallback.mode === "none" ? null : previewTrackRef.current;
+      saveBackgroundPreference(fallback.mode, fallback.imagePath);
     } finally {
       if (callId === applyIdRef.current) setBgProcessing(false);
     }
@@ -117,7 +127,10 @@ export function usePreJoinBackground(
   const applyToPreview = React.useCallback(async (track: LocalVideoTrack, isCurrent: () => boolean) => {
     const mode = modeRef.current;
     const image = imagePathRef.current;
-    if (mode === "none") return;
+    if (mode === "none") {
+      appliedRef.current = { mode: "none", imagePath: null };
+      return;
+    }
     const callId = ++applyIdRef.current;
     setBgProcessing(true);
     try {
@@ -125,6 +138,7 @@ export function usePreJoinBackground(
         if (!isCurrent()) return;
         processorTrackRef.current = track;
         await applyBackgroundToTrack(track, mode, image, processorRef);
+        appliedRef.current = { mode, imagePath: image };
       });
       if (callId === applyIdRef.current) setBgError(null);
     } catch (error) {

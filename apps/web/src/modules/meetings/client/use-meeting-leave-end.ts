@@ -34,6 +34,13 @@ export function useMeetingLeaveEnd({
   addToast: ReturnType<typeof useToast>["add"];
 }) {
   const actionPendingRef = React.useRef(false);
+  const unmountedRef = React.useRef(false);
+  React.useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
   const [actionPending, setActionPending] = React.useState(false);
   const handleLeave = React.useCallback(async () => {
     if (actionPendingRef.current) return;
@@ -123,6 +130,9 @@ export function useMeetingLeaveEnd({
       setActionPending(false);
       return;
     }
+    // If LiveKit's ROOM_CLOSED already arrived while endMeeting() was in flight,
+    // the parent route has already unmounted this view and started navigating.
+    if (unmountedRef.current) return;
     // Mark intentional only after the server confirms the room is being torn
     // down — so that if endMeeting() throws, external disconnects (webhook,
     // another host) still trigger the normal handling path in the parent.

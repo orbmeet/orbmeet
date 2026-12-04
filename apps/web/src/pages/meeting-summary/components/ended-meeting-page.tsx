@@ -123,10 +123,27 @@ export function EndedMeetingPage({
   const queryClient = useQueryClient();
   const viewerName = useQuery(sessionQueryOptions()).data?.user.name ?? undefined;
   const { meeting, meetingError, hasTranscript, retryMeetingLoad } = useEndedMeeting({ meetingId });
+  const [openedPdfMeetingId, setOpenedPdfMeetingId] = useState<string | null>(null);
   const [picked, setPicked] = useState<MeetingView | undefined>(view);
   useEffect(() => {
     setPicked(view);
   }, [meetingId, view]);
+  const hasPdfView = Boolean(meeting && meeting.whiteboardCaptureState !== "none");
+  const activeView = meeting
+    ? (() => {
+        const availableViews = [
+          hasPdfView && "pdf",
+          meeting.recording && "recording",
+          hasTranscript && "transcript",
+        ].filter((item): item is MeetingView => Boolean(item));
+        return picked && availableViews.includes(picked) ? picked : availableViews[0];
+      })()
+    : undefined;
+  useEffect(() => {
+    if (meeting && hasPdfView && activeView === "pdf") {
+      setOpenedPdfMeetingId(meeting.meetingId);
+    }
+  }, [activeView, hasPdfView, meeting]);
 
   // A newly generated PDF must invalidate the archive lists so their
   // PDF buttons download straight away.
@@ -248,8 +265,9 @@ export function EndedMeetingPage({
             ) : null}
           </div>
 
-          {/* The board stays mounted: leaving the tab must not throw away a PDF being made. */}
-          {hasPdf ? (
+          {/* Mount the board on first visit to the PDF tab (never inside a 0x0 hidden
+              container), then keep it mounted so leaving the tab preserves an in-progress PDF. */}
+          {hasPdf && (active === "pdf" || openedPdfMeetingId === meeting.meetingId) ? (
             <div role="tabpanel" id="meeting-panel-pdf" aria-labelledby="meeting-tab-pdf" hidden={active !== "pdf"} {...stylex.props(styles.panel, active !== "pdf" && styles.panelHidden)}>
               {/* Keyed: the route keeps this page mounted from one meeting to the
                   next, and nothing the panel holds (the selected board, a cached

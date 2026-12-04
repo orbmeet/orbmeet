@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useCommittedRef } from "@orbmeet/ui/react";
 import type { Participant, Room } from "livekit-client";
 import { logError } from "@/lib/logger";
 import { PARTICIPANT_ATTRIBUTE, parseRaisedHand } from "@/modules/meetings/contract/live-state";
@@ -51,9 +52,12 @@ export function useHandRaises({
   if (canModerate && watchingSince === null) setWatchingSince(serverNow());
   if (!canModerate && watchingSince !== null) setWatchingSince(null);
   const [localPending, setLocalPending] = React.useState<boolean | null>(null);
+  const handQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+  const handCallIdRef = React.useRef(0);
 
   const local = room?.localParticipant;
   const localHand = parseRaisedHand(local?.attributes[PARTICIPANT_ATTRIBUTE.hand]);
+  const localHandRaisedRef = useCommittedRef(localHand !== null);
   // The attribute confirms a toggle a moment after the request returns.
   const isHandRaised = localPending ?? localHand !== null;
   React.useEffect(() => setLocalPending(null), [localHand?.raiseId]);
@@ -74,15 +78,25 @@ export function useHandRaises({
     });
   }, [canModerate, participants, room, watchingSince]);
 
-  const setHand = React.useCallback(async (raised: boolean) => {
+  const setHand = React.useCallback((raised: boolean) => {
+    const callId = ++handCallIdRef.current;
     setLocalPending(raised);
-    try {
-      await (raised ? raiseHandRpc : lowerHandRpc)({ data: { meetingId, connectionId } });
-    } catch (error) {
-      setLocalPending(null);
-      logError("[Meeting] Hand raise failed:", error);
-    }
-  }, [connectionId, meetingId]);
+    handQueueRef.current = handQueueRef.current.then(async () => {
+      if (callId !== handCallIdRef.current) return;
+      try {
+        await (raised ? raiseHandRpc : lowerHandRpc)({ data: { meetingId, connectionId } });
+        // If the server already agreed with `raised` (e.g. a no-op toggle),
+        // `localHand?.raiseId` will not change, so clear optimistic state here.
+        if (callId === handCallIdRef.current && localHandRaisedRef.current === raised) {
+          setLocalPending(null);
+        }
+      } catch (error) {
+        if (callId === handCallIdRef.current) setLocalPending(null);
+        logError("[Meeting] Hand raise failed:", error);
+      }
+    });
+    return handQueueRef.current;
+  }, [connectionId, localHandRaisedRef, meetingId]);
 
   const resolve = React.useCallback(async (identity: string) => {
     const admissionId = room?.remoteParticipants.get(identity)?.attributes[PARTICIPANT_ATTRIBUTE.participant];

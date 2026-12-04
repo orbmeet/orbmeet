@@ -41,12 +41,12 @@ const styles = stylex.create({
 const FRESH_PAGE_WINDOW_MS = 30_000;
 
 export function NetworkStatus() {
-  // Server runtimes (Node, workerd) define `navigator` without `onLine`.
-  const [online, setOnline] = useState(() =>
-    typeof navigator === "undefined" ? true : navigator.onLine !== false
-  );
+  // Always start online so SSR and initial client hydration match; sync the
+  // real browser state in the mount effect.
+  const [online, setOnline] = useState(true);
 
   useEffect(() => {
+    setOnline(navigator.onLine !== false);
     const handleOnline = () => setOnline(true);
     const handleOffline = () => setOnline(false);
     window.addEventListener("online", handleOnline);

@@ -105,7 +105,8 @@ export function useEgressControl<TStart = undefined>({
       const result = await toggle(on, payload);
       const alreadyThere = on ? result.status === "active" : result.status === null;
       setRequested(alreadyThere ? null : { kind, revision: result.revision });
-      if (!on && result.status === null) {
+      if (!on && result.status === null && seenRef.current.revision < result.revision) {
+        seenRef.current = { revision: result.revision, active: false };
         addToastRef.current({ ...copyRef.current.stopped, data: { variant: "info" } });
       }
     } catch (error) {

@@ -4,9 +4,8 @@ import { myOrganizationsQueryOptions } from "@/modules/organizations/client/orga
 import { isSettingsTabId, settingsPageOf, type SettingsTabId } from "@/pages/settings/settings-tabs";
 import { optionalString } from "@/lib/search-params";
 import { createPageHead, SITE_NAME } from "@/lib/seo";
-import { lazy } from "react";
+import { RouteError } from "@/app/shell/route-state";
 
-const RouteError = import.meta.env.SSR ? () => null : lazy(() => import("@/app/shell/route-state").then((page) => ({ default: page.RouteError })));
 const SettingsPage = import.meta.env.SSR ? () => null : lazyRouteComponent(() => import("@/pages/settings/settings-page"), "SettingsPage");
 
 export const Route = createFileRoute("/_authed/settings/")({

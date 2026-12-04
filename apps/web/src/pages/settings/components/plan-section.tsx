@@ -182,13 +182,13 @@ sx={styles.retry}
                   <p {...stylex.props(styles.limitValue)}>
                     {formatBytes(storageQuery.data.usedBytes)} / {storageQuery.data.maxBytes !== null ? formatBytes(storageQuery.data.maxBytes) : "Unlimited"}
                   </p>
-                  {storageQuery.data.maxBytes !== null && (
+                  {storageQuery.data.maxBytes !== null && storageQuery.data.maxBytes > 0 && (
                     <span {...stylex.props(styles.storagePercent)}>
                       {Math.round((storageQuery.data.usedBytes / storageQuery.data.maxBytes) * 100)}%
                     </span>
                   )}
                 </div>
-                {storageQuery.data.maxBytes !== null && (
+                {storageQuery.data.maxBytes !== null && storageQuery.data.maxBytes > 0 && (
                   <div {...stylex.props(styles.meter)}>
                     {(() => {
                       const ratio = storageQuery.data.usedBytes / storageQuery.data.maxBytes;

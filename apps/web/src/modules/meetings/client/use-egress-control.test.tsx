@@ -40,6 +40,7 @@ function state(overrides: Partial<MeetingRoomState>): MeetingRoomState {
     countdown: { endsAt: null, version: 0 },
     admissionsVersion: 0,
     surface: CLOSED_MEETING_SURFACE,
+    endsAt: null,
     ...overrides,
   };
 }

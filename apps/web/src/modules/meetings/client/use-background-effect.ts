@@ -159,6 +159,39 @@ function getTrackProcessors() {
 }
 
 /**
+ * Build a MediaPipe background processor ready to pass into
+ * `localParticipant.setCameraEnabled(true, { processor })` so LiveKit attaches
+ * and initializes the effect before publishing any frames to the SFU.
+ */
+export async function createBackgroundProcessor(
+  mode: Exclude<BackgroundMode, "none">,
+  imagePath: string | null,
+  onUnsupported?: () => void,
+): Promise<BackgroundProcessorWrapper> {
+  if (mode === "image" && !imagePath) {
+    throw new Error("Choose an image before enabling a virtual background.");
+  }
+  const mod = await getTrackProcessors();
+  if (
+    typeof mod.supportsBackgroundProcessors === "function" &&
+    !mod.supportsBackgroundProcessors()
+  ) {
+    onUnsupported?.();
+    throw new Error("Background effects are not supported in this browser.");
+  }
+  const processorOptions = mode === "blur"
+    ? { mode: "background-blur" as const, blurRadius: 12 }
+    : { mode: "virtual-background" as const, imagePath: imagePath as string };
+  return mod.BackgroundProcessor({
+    ...processorOptions,
+    assetPaths: {
+      tasksVisionFileSet: MEDIAPIPE_FILESET_PATH,
+      modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH,
+    },
+  });
+}
+
+/**
  * Shared processor transition for both live-room and pre-join video tracks:
  * removes, switches in place, or creates and attaches a MediaPipe processor.
  * Returns the active processor (or `null` when cleared / aborted).
@@ -184,32 +217,29 @@ async function applyProcessorToTrack(options: {
     throw new Error("Choose an image before enabling a virtual background.");
   }
 
-  const mod = await getTrackProcessors();
-  if (isAborted?.()) return currentProcessor;
-  if (
-    typeof mod.supportsBackgroundProcessors === "function" &&
-    !mod.supportsBackgroundProcessors()
-  ) {
-    onUnsupported?.();
-    throw new Error("Background effects are not supported in this browser.");
-  }
-
   const processorOptions = mode === "blur"
     ? { mode: "background-blur" as const, blurRadius: 12 }
     : { mode: "virtual-background" as const, imagePath: imagePath as string };
 
   if (currentProcessor) {
+    const mod = await getTrackProcessors();
+    if (isAborted?.()) return currentProcessor;
+    if (
+      typeof mod.supportsBackgroundProcessors === "function" &&
+      !mod.supportsBackgroundProcessors()
+    ) {
+      onUnsupported?.();
+      throw new Error("Background effects are not supported in this browser.");
+    }
     await currentProcessor.switchTo(processorOptions);
     return currentProcessor;
   }
 
-  const processor = mod.BackgroundProcessor({
-    ...processorOptions,
-    assetPaths: {
-      tasksVisionFileSet: MEDIAPIPE_FILESET_PATH,
-      modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH,
-    },
-  });
+  const processor = await createBackgroundProcessor(mode, imagePath, onUnsupported);
+  if (isAborted?.()) {
+    await destroyBackgroundProcessor(processor);
+    return currentProcessor;
+  }
   try {
     await track.setProcessor(processor);
   } catch (err) {
@@ -261,6 +291,12 @@ export function useBackgroundEffect(
   // to avoid stale-closure reads while the UI still drives from proper state.
   const modeRef = useRef<BackgroundMode>(mode);
   const imagePathRef = useRef<string | null>(imagePath);
+  // Last effect actually confirmed on the track (or persisted while camera was
+  // off). On error we roll back here rather than to an optimistic, skipped click.
+  const appliedRef = useRef<{ mode: BackgroundMode; imagePath: string | null }>({
+    mode: "none",
+    imagePath: null,
+  });
 
   // Keep a stable ref to the processor instance
   const processorRef = useRef<BackgroundProcessorWrapper | null>(null);
@@ -465,6 +501,7 @@ export function useBackgroundEffect(
         logInfo("[BackgroundEffect] No room, saving preference only");
         setMode(newMode);
         setImagePath(newImagePath);
+        appliedRef.current = { mode: newMode, imagePath: newImagePath };
         recordPreference(newMode, newImagePath);
         return;
       }
@@ -480,6 +517,7 @@ export function useBackgroundEffect(
         logInfo("[BackgroundEffect] No live camera, saving preference for later");
         setMode(newMode);
         setImagePath(newImagePath);
+        appliedRef.current = { mode: newMode, imagePath: newImagePath };
         recordPreference(newMode, newImagePath);
         return;
       }
@@ -488,10 +526,6 @@ export function useBackgroundEffect(
       // newer choice, which decides what the user sees.
       const callId = ++applyIdRef.current;
       const superseded = () => callId !== applyIdRef.current || unmountedRef.current;
-
-      // Capture rollback snapshot from refs (always current).
-      const prevMode = modeRef.current;
-      const prevImagePath = imagePathRef.current;
 
       if (newMode === "image" && !newImagePath) {
         setLastError("Choose an image before enabling a virtual background.");
@@ -517,6 +551,7 @@ export function useBackgroundEffect(
         // or republish while waiting does not mutate the replaced track.
         const currentTrack = getCameraTrackRef.current() ?? cameraTrack;
         await applyToTrack(currentTrack, newMode, newImagePath);
+        appliedRef.current = { mode: newMode, imagePath: newImagePath };
       });
       trackWorkRef.current = work.catch(() => undefined);
       try {
@@ -529,10 +564,10 @@ export function useBackgroundEffect(
         logError("[BackgroundEffect] Failed to apply effect:", err);
         const message = describeProcessorError(err);
         setLastError(message);
-        // Revert optimistic update on failure
-        setMode(prevMode);
-        setImagePath(prevImagePath);
-        recordPreference(prevMode, prevImagePath);
+        // Revert optimistic update to the last confirmed effect (never a skipped optimistic click).
+        setMode(appliedRef.current.mode);
+        setImagePath(appliedRef.current.imagePath);
+        recordPreference(appliedRef.current.mode, appliedRef.current.imagePath);
       } finally {
         if (!superseded()) setIsProcessing(false);
       }
@@ -563,12 +598,28 @@ export function useBackgroundEffect(
       void applyEffect(modeRef.current, imagePathRef.current);
     };
 
+    const adoptProcessor = (track: LocalVideoTrack, processor: BackgroundProcessorWrapper) => {
+      if (processorRef.current === processor) return;
+      stopWatchingContextRef.current?.();
+      processorRef.current = processor;
+      appliedRef.current = { mode: modeRef.current, imagePath: imagePathRef.current };
+      stopWatchingContextRef.current = onContextLost(track, processor, () => {
+        void recoverFromContextLossRef.current?.(track, processor);
+      });
+    };
+
     const handleTrackPublished = (pub: LocalTrackPublication) => {
       if (pub.source !== Track.Source.Camera) return;
       if (modeRef.current === "none") return;
-      // After a full reconnect LiveKit publishes the same track again, effect
-      // and all: replacing it would only freeze the picture while a new one loads.
-      if ((pub.track as LocalVideoTrack | undefined)?.getProcessor()) return;
+      // After a full reconnect or an initial join that attached the processor
+      // before publishing, LiveKit publishes the track with its processor
+      // already attached: adopt it so GPU context-loss recovery is wired up.
+      const publishedTrack = pub.track as LocalVideoTrack | undefined;
+      const existingProcessor = publishedTrack?.getProcessor() as BackgroundProcessorWrapper | undefined;
+      if (publishedTrack && existingProcessor) {
+        adoptProcessor(publishedTrack, existingProcessor);
+        return;
+      }
 
       logInfo("[BackgroundEffect] Camera published, applying effect");
       reapplyImmediately();
@@ -591,12 +642,9 @@ export function useBackgroundEffect(
     const existingTrack = existingCameraPub?.track as LocalVideoTrack | undefined;
     const attachedProcessor = existingTrack?.getProcessor() as BackgroundProcessorWrapper | undefined;
     if (existingTrack && attachedProcessor && !processorRef.current) {
-      // View remounted (e.g. after MeetingViewBoundary recovery) while the room
-      // stayed live: adopt the still-attached processor instead of recreating it.
-      processorRef.current = attachedProcessor;
-      stopWatchingContextRef.current = onContextLost(existingTrack, attachedProcessor, () => {
-        void recoverFromContextLossRef.current?.(existingTrack, attachedProcessor);
-      });
+      // View remounted (e.g. after MeetingViewBoundary recovery) or initial
+      // publish already attached the processor before connecting: adopt it.
+      adoptProcessor(existingTrack, attachedProcessor);
     } else if (
       existingTrack &&
       isCapturing(existingTrack) &&

@@ -10,12 +10,18 @@ import {
 } from "livekit-client";
 import { emitMeetingEntryDiagnostic } from "@/modules/meetings/client/entry/diagnostics";
 import { installMeetingMicrophoneSpeechHint } from "@/modules/meetings/client/audio/speech-content-hint";
+import { logWarn } from "@/lib/logger";
 import { useCommittedRef } from "@orbmeet/ui/react";
 import {
   InitialMeetingMediaContext,
   type InitialMeetingMediaResult,
 } from "@/modules/meetings/client/initial-meeting-media";
 import { isPageVisible } from "@/modules/meetings/client/page-visibility";
+import {
+  createBackgroundProcessor,
+  destroyBackgroundProcessor,
+  type BackgroundMode,
+} from "@/modules/meetings/client/use-background-effect";
 
 type InitialMediaParticipant = Pick<
   Room["localParticipant"],
@@ -25,16 +31,46 @@ type InitialMediaParticipant = Pick<
 /**
  * Starts the microphone and camera the participant joined with. Which device
  * each opens is the room's capture defaults (`buildMeetingRoomOptions`), the
- * same ones every later unmute uses.
+ * same ones every later unmute uses. When a background effect is active, the
+ * processor is built and passed into `setCameraEnabled` so LiveKit initializes
+ * it before publishing any frames to the SFU (preventing raw video leaks on
+ * initial join and node-failover rejoins).
  */
 export async function publishInitialMeetingMedia(
   participant: InitialMediaParticipant,
-  settings: { audioEnabled: boolean; videoEnabled: boolean },
+  settings: {
+    audioEnabled: boolean;
+    videoEnabled: boolean;
+    backgroundEffect?: { mode: BackgroundMode; imagePath: string | null };
+  },
 ): Promise<InitialMeetingMediaResult> {
   const hiddenAtStart = !isPageVisible();
+  const publishCamera = async () => {
+    const bg = settings.backgroundEffect;
+    if (settings.videoEnabled && bg && bg.mode !== "none" && (bg.mode !== "image" || bg.imagePath)) {
+      let processor: Awaited<ReturnType<typeof createBackgroundProcessor>> | undefined;
+      try {
+        processor = await createBackgroundProcessor(bg.mode, bg.imagePath);
+      } catch (error) {
+        // Unsupported browser or MediaPipe load failure should not surface as a
+        // camera device/permission failure at join; publish normally and let the
+        // in-meeting background hook report the processor error.
+        logWarn("[MeetingConnection] Background processor unavailable at join; continuing without effect", error);
+      }
+      if (processor) {
+        try {
+          return await participant.setCameraEnabled(true, { processor });
+        } catch (error) {
+          await destroyBackgroundProcessor(processor);
+          throw error;
+        }
+      }
+    }
+    return participant.setCameraEnabled(settings.videoEnabled);
+  };
   const [audio, video] = await Promise.allSettled([
     participant.setMicrophoneEnabled(settings.audioEnabled),
-    participant.setCameraEnabled(settings.videoEnabled),
+    publishCamera(),
   ]);
 
   return {
@@ -74,6 +110,7 @@ interface MeetingConnectionProps {
   options: RoomOptions;
   audioEnabled: boolean;
   videoEnabled: boolean;
+  backgroundEffect?: { mode: BackgroundMode; imagePath: string | null };
   fallback: React.ReactNode;
   children: React.ReactNode;
   onConnected: () => void;
@@ -112,6 +149,7 @@ export function MeetingConnection({
   options,
   audioEnabled,
   videoEnabled,
+  backgroundEffect,
   fallback,
   children,
   onConnected,
@@ -130,6 +168,7 @@ export function MeetingConnection({
   const [initialMedia] = React.useState(() => ({
     audioEnabled,
     videoEnabled,
+    backgroundEffect,
   }));
   const [connected, setConnected] = React.useState(false);
   const [initialMediaSettled, setInitialMediaSettled] =

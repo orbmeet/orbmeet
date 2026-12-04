@@ -90,7 +90,6 @@ export function useMeetingCamera({
   // making it a dep — preventing spurious re-creations on every device switch.
   const currentVideoDeviceIdRef = React.useRef<string | undefined>(initialVideoDeviceId);
   const userActionQueueRef = React.useRef(new MediaOperationQueue());
-  const refreshGenerationRef = React.useRef(0);
   const onChoiceRef = useCommittedRef(onChoice);
   /** Off only because its device went away; nobody chose it. */
   const cameraLostRef = React.useRef(false);
@@ -109,11 +108,9 @@ export function useMeetingCamera({
   }, []);
 
   const refreshVideoDevices = React.useCallback(() => enqueueUserAction(async () => {
-    const generation = ++refreshGenerationRef.current;
     try {
       if (!navigator.mediaDevices?.enumerateDevices) return;
       const devices = await navigator.mediaDevices.enumerateDevices();
-      if (generation !== refreshGenerationRef.current) return;
       const uniqueDevices = getConcreteMediaDevices(devices, "videoinput");
       setVideoDevices(uniqueDevices);
       const refreshedSelection = resolveRefreshedMediaDeviceSelection({

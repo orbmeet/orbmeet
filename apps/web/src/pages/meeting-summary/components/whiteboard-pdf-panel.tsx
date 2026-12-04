@@ -318,10 +318,17 @@ function useWhiteboardPdfActions(
   const [activeRender, setActiveRender] = useState<ActivePdfRender | null>(null);
   const nextRenderIdRef = useRef(0);
   const operationInFlightRef = useRef(false);
+  const unmountedRef = useRef(false);
   // Rejects the render waiting on the hidden renderer. Once the panel is gone
   // that renderer is too, and the wait would otherwise run to its timeout.
   const abandonRenderRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => abandonRenderRef.current?.(), []);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      abandonRenderRef.current?.();
+    };
+  }, []);
 
   const renderBoardPdf = useCallback(
     async (
@@ -419,6 +426,7 @@ function useWhiteboardPdfActions(
     try {
       if (!hasCapturedWhiteboards) throw new Error("This Meeting has no saved Whiteboard.");
       const result = await getMeetingWhiteboardSnapshots({ data: { meetingId } });
+      if (unmountedRef.current) return;
       const available = result.whiteboards.filter(
         (item): item is typeof item & { snapshot: NonNullable<typeof item.snapshot> } =>
           item.snapshot !== null && item.pageIds.length > 0,
@@ -434,6 +442,7 @@ function useWhiteboardPdfActions(
       setPhase("rendering");
       const blobs: Blob[] = [];
       for (const item of available) {
+        if (unmountedRef.current) return;
         blobs.push(
           await renderBoardPdf(
             roomSnapshotToStoreSnapshot(item.snapshot),
@@ -445,16 +454,21 @@ function useWhiteboardPdfActions(
           ),
         );
       }
+      if (unmountedRef.current) return;
 
       const pdf = blobs.length === 1 ? blobs[0] : await mergeWhiteboardPdfBlobs(blobs);
+      if (unmountedRef.current) return;
       setPhase("uploading");
       await uploadMeetingWhiteboardPdf(meetingId, pdf);
+      if (unmountedRef.current) return;
       onGenerated?.();
     } catch (err) {
-      setError(errorMessage(err, "Could not generate whiteboard PDF."));
+      if (!unmountedRef.current) {
+        setError(errorMessage(err, "Could not generate whiteboard PDF."));
+      }
     } finally {
       operationInFlightRef.current = false;
-      setPhase("idle");
+      if (!unmountedRef.current) setPhase("idle");
     }
   }, [hasCapturedWhiteboards, meetingId, onGenerated, renderBoardPdf]);
 
@@ -564,6 +578,7 @@ export function MeetingWhiteboardPanel({
       if (!current || current.whiteboard === null) return current;
       return {
         ...current,
+        whiteboard: { ...current.whiteboard, hasPdf: true },
         whiteboards: current.whiteboards.map((item) => ({ ...item, hasPdf: true })),
       };
     });
@@ -639,6 +654,10 @@ export function MeetingWhiteboardPanel({
         if (!current || current.whiteboard === null) return current;
         return {
           ...current,
+          whiteboard:
+            current.whiteboard.meetingWhiteboardId === meetingWhiteboardId
+              ? { ...current.whiteboard, allowParticipantCopy }
+              : current.whiteboard,
           whiteboards: current.whiteboards.map((item) =>
             item.meetingWhiteboardId === meetingWhiteboardId
               ? { ...item, allowParticipantCopy }
