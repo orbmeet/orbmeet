@@ -218,4 +218,52 @@ describe("cold failover and generations", () => {
     expect(manager.getRoomIfExists(ROOM)).not.toBeNull();
     await expect(stale).resolves.toMatchObject({ ok: false, reason: "conflict" });
   });
+
+  it("fences live-only commands against resident generation without loading cold rooms from R2", async () => {
+    let getCalls = 0;
+    const baseObjects = createMemoryObjectStore();
+    const countedObjects: ObjectStore = {
+      ...baseObjects,
+      async get(key) {
+        getCalls += 1;
+        return baseObjects.get(key);
+      },
+    };
+    const { manager } = node(countedObjects);
+
+    // Cold room: pageAdd skips R2 completely and reports unavailable.
+    const cold = await dispatchSyncCommand("pageAdd", {
+      whiteboardRoomId: ROOM,
+      generation: 1,
+      userId: "user_1",
+      commandId: "cmd_cold",
+      name: "Cold",
+    }, manager);
+    expect(cold).toMatchObject({ ok: false, reason: "unavailable" });
+    expect(getCalls).toBe(0);
+
+    // Resident room at gen 2: stale gen 1 is rejected with conflict.
+    await dispatchSyncCommand("open", open(2), manager);
+    expect(manager.openRoom(ROOM, "wb_a")!.document.generation).toBe(2);
+    const stale = await dispatchSyncCommand("pageAdd", {
+      whiteboardRoomId: ROOM,
+      generation: 1,
+      userId: "user_1",
+      commandId: "cmd_stale",
+      name: "Stale",
+    }, manager);
+    expect(stale).toMatchObject({ ok: false, reason: "conflict" });
+
+    // Board moved away and returned at gen 4 while gen 2 is still resident:
+    // fenceResident closes the stale resident room instead of accepting a write against gen 2.
+    const movedBack = await dispatchSyncCommand("pageAdd", {
+      whiteboardRoomId: ROOM,
+      generation: 4,
+      userId: "user_1",
+      commandId: "cmd_moved_back",
+      name: "MovedBack",
+    }, manager);
+    expect(movedBack).toMatchObject({ ok: false, reason: "unavailable" });
+    expect(manager.getRoomIfExists(ROOM)).toBeNull();
+  });
 });

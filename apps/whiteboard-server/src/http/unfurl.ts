@@ -83,6 +83,8 @@ export function requestPinnedUnfurlUrl(
   signal: AbortSignal,
 ): Promise<PinnedUnfurlResponse> {
   return new Promise((resolve, reject) => {
+    let truncated = false;
+    let settled = false;
     const requestImpl = url.protocol === "https:" ? httpsRequest : httpRequest;
     const request = requestImpl(
       {
@@ -104,8 +106,6 @@ export function requestPinnedUnfurlUrl(
       (response) => {
         const chunks: Uint8Array[] = [];
         let totalBytes = 0;
-        let truncated = false;
-        let settled = false;
 
         response.on("data", (chunk: Uint8Array | Buffer) => {
           if (truncated) return;
@@ -157,7 +157,9 @@ export function requestPinnedUnfurlUrl(
     const abort = () => request.destroy(new Error("Request aborted"));
     if (signal.aborted) abort();
     signal.addEventListener("abort", abort, { once: true });
-    request.on("error", reject);
+    request.on("error", (error) => {
+      if (!settled && !truncated) reject(error);
+    });
     request.on("close", () => signal.removeEventListener("abort", abort));
     request.end();
   });

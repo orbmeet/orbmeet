@@ -160,7 +160,8 @@ async function downloadStoredPdf(
 ): Promise<number> {
   signal?.throwIfAborted();
   const { client: r2, endpoint } = buildR2Client(r2Config);
-  const url = new URL(`/${r2Config.bucketName}/${source.r2Key}`, endpoint);
+  const encodedKey = source.r2Key.split("/").map(encodeURIComponent).join("/");
+  const url = new URL(`/${encodeURIComponent(r2Config.bucketName)}/${encodedKey}`, endpoint);
   const timeout = AbortSignal.timeout(R2_SOURCE_READ_TIMEOUT_MS);
   const response = await r2.fetch(url.toString(), {
     signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
@@ -184,6 +185,7 @@ async function downloadStoredPdf(
 
 async function readBoundedProcessStderr(
   stream: Readable | null,
+  onExceeded?: () => void,
 ): Promise<{ text: string; exceeded: boolean }> {
   // No pipe was asked for (or the process could not provide one).
   if (!stream) return { text: "", exceeded: false };
@@ -196,8 +198,12 @@ async function readBoundedProcessStderr(
       output += decoder.decode(chunk.subarray(0, remaining), { stream: true });
     }
     bytes += chunk.byteLength;
-    // Leaving the loop destroys the pipe, so mutool stops being read.
-    if (bytes > MAX_RENDER_STDERR_BYTES) return { text: `${output}\n[stderr truncated]`, exceeded: true };
+    // Leaving the loop destroys the pipe, and `onExceeded` kills the process
+    // immediately so awaiting its exit cannot hang until RENDER_TIMEOUT_MS.
+    if (bytes > MAX_RENDER_STDERR_BYTES) {
+      onExceeded?.();
+      return { text: `${output}\n[stderr truncated]`, exceeded: true };
+    }
   }
   return { text: output + decoder.decode(), exceeded: false };
 }
@@ -468,7 +474,13 @@ export class PageRender {
         let exitCode: number;
         let stderr: string;
         try {
-          const [code, bounded] = await Promise.all([exits[shardIndex], readBoundedProcessStderr(proc.stderr)]);
+          const [code, bounded] = await Promise.all([
+            exits[shardIndex],
+            readBoundedProcessStderr(proc.stderr, () => {
+              stderrTooLarge = true;
+              killAll("SIGKILL");
+            }),
+          ]);
           exitCode = code;
           stderr = bounded.text;
           if (bounded.exceeded) {
@@ -483,6 +495,7 @@ export class PageRender {
         }
         if (exitCode !== 0) {
           shardFailure ??= `mutool failed for pages ${shard.first}-${shard.last} (exit ${exitCode}): ${stderr}`;
+          killAll("SIGKILL");
           return;
         }
         for (let pageNumber = shard.first; pageNumber <= shard.last; pageNumber++) {

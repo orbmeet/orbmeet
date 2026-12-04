@@ -225,8 +225,8 @@ async function waitForPageImages(
 
 /**
  * Imperative scheduler that owns thumbnail rasterization, store invalidation,
- * viewport visibility tracking, IndexedDB cache hydration/pruning, and object
- * URL cleanup outside React effect/ref churn.
+ * viewport visibility tracking, and object URL cleanup outside React effect/ref
+ * churn.
  */
 export class PageThumbnailScheduler {
   private readonly entries = new Map<string, Entry>();
@@ -716,11 +716,17 @@ export class PageThumbnailScheduler {
     const markFailed = (key: string, keepThumbnail: boolean) => {
       const previous = this.entries.get(key);
       const attempts = (previous?.attempts ?? 0) + 1;
+      const thumbnail = keepThumbnail ? (previous?.thumbnail ?? null) : null;
       this.entries.set(key, {
-        thumbnail: keepThumbnail ? (previous?.thumbnail ?? null) : null,
+        thumbnail,
         failedUntil: Date.now() + RETRY_MS * attempts,
         attempts,
       });
+      // Re-mark dirty while retries remain so an already-rendered page whose
+      // refresh failed is retried after cool-off instead of staying stale forever.
+      if (thumbnail && attempts < MAX_ATTEMPTS) {
+        this.dirty.add(key);
+      }
     };
 
     const render = async (page: WhiteboardPage) => {
@@ -767,7 +773,7 @@ export class PageThumbnailScheduler {
       }
 
       // The page can disappear while image decoding or toImage is awaited.
-      // Never resurrect it in memory or in the persistent thumbnail cache.
+      // Never resurrect it in memory.
       if (!this.pages.some((candidate) => String(candidate.id) === key)) return;
 
       const previous = this.entries.get(key)?.thumbnail;

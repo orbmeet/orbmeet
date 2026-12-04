@@ -584,5 +584,47 @@ describe("RoomPageCommands", () => {
       expect(commands.addPage("editor-1").ok).toBe(true);
       expect(transaction.size()).toBe(2);
     });
+
+    it("does not move room navigation on continuation PDF import batches", () => {
+      const { host, transaction } = createSizedHost(0);
+      Object.assign(host, navigationHost(true));
+      const commands = new RoomPageCommands("room-1", host);
+      const importId = "imp-cont-nav";
+
+      const first = commands.insertImportedPages("editor-1", {
+        importId,
+        insertIndex: 1,
+        pages: [{
+          pageIndex: 0,
+          r2Key: `whiteboards/whiteboard_1/assets/imports/${importId}/page-1.png`,
+          size: 100,
+          sourceWidth: 600,
+          sourceHeight: 300,
+          frameHeight: 600,
+          fileName: "import.pdf",
+        }],
+      });
+      expect(first.reply.status).toBe(200);
+      const navAfterFirst = [...transaction.values()].find((r) => r.id === ROOM_NAVIGATION_ID);
+      expect(navAfterFirst).toMatchObject({ pageNumber: 1 });
+
+      const continuation = commands.insertImportedPages("editor-1", {
+        importId,
+        insertIndex: 2,
+        after: { pageIndex: 0 },
+        pages: [{
+          pageIndex: 1,
+          r2Key: `whiteboards/whiteboard_1/assets/imports/${importId}/page-2.png`,
+          size: 100,
+          sourceWidth: 600,
+          sourceHeight: 300,
+          frameHeight: 600,
+          fileName: "import.pdf",
+        }],
+      });
+      expect(continuation.reply.status).toBe(200);
+      // Continuation batch must not hijack room navigation away from page 2.
+      expect([...transaction.values()].find((r) => r.id === ROOM_NAVIGATION_ID)).toEqual(navAfterFirst);
+    });
   });
 });

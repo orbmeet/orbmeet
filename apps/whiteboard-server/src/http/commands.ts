@@ -46,8 +46,26 @@ function withResidentRoom(
   return operation(room);
 }
 
-/** Commands that never prepare a room: snapshot copies touch none, and purge acts on whatever is here. */
-const UNPREPARED: ReadonlySet<SyncCommandName> = new Set(["copySnapshot", "readSnapshot", "purge"]);
+/** Commands that never need a room prepared or fenced from R2. */
+const UNPREPARED: ReadonlySet<SyncCommandName> = new Set([
+  "copySnapshot",
+  "readSnapshot",
+  "purge",
+]);
+
+/**
+ * Live-only commands that act solely on an already-resident room. They must
+ * still fence against a stale resident room's generation, without downloading
+ * cold state from R2 when no room is resident.
+ */
+const LIVE_ONLY: ReadonlySet<SyncCommandName> = new Set([
+  "refreshAuthority",
+  "editRequest",
+  "editResolve",
+  "pageAdd",
+  "navigationControllerSet",
+  "navigationControllerRelease",
+]);
 
 export async function dispatchSyncCommand<C extends SyncCommandName>(
   name: C,
@@ -57,7 +75,9 @@ export async function dispatchSyncCommand<C extends SyncCommandName>(
   const request = parseSyncCommandRequest(name, body);
   if (isFailure(request)) return request;
   if ("whiteboardRoomId" in request && !UNPREPARED.has(name)) {
-    const failure = await roomManager.prepare(request.whiteboardRoomId, request.generation);
+    const failure = LIVE_ONLY.has(name)
+      ? await roomManager.fenceResident(request.whiteboardRoomId, request.generation)
+      : await roomManager.prepare(request.whiteboardRoomId, request.generation);
     if (failure) return failure;
   }
   return run({ name, request } as Command, roomManager);

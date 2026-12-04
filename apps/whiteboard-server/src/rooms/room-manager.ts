@@ -216,6 +216,24 @@ export class RoomManager {
     return promise;
   }
 
+  /**
+   * Check a resident room's generation for live-only commands without loading
+   * cold state from R2. Refuses stale commands when the resident room is newer,
+   * and closes an older resident room if the board moved away and returned.
+   */
+  async fenceResident(whiteboardRoomId: WhiteboardRoomId, generation: number | undefined): Promise<SyncCommandFailure | null> {
+    if (generation === undefined) return null;
+    const resident = this.getRoomIfExists(whiteboardRoomId);
+    if (!resident) return null;
+    const held = resident.document.generation;
+    if (held === generation) return null;
+    if (held > generation) {
+      return syncCommandFailure("conflict", "This whiteboard has moved to another node");
+    }
+    await this.closeResidentRoom(resident, TLSyncErrorCloseEventReason.NOT_AUTHENTICATED);
+    return null;
+  }
+
   private async prepareNow(whiteboardRoomId: WhiteboardRoomId, generation: number): Promise<SyncCommandFailure | null> {
     const moved = () => syncCommandFailure("conflict", "This whiteboard has moved to another node");
     const resident = this.rooms.get(whiteboardRoomId);
@@ -236,8 +254,6 @@ export class RoomManager {
     if (onDisk !== null && onDisk > generation) return moved();
     const newest = await newestRoomCopy(this.options.objects, whiteboardRoomId, generation);
     this.assertAcceptingWork();
-    // A copy this node holds at a generation no older than the newest saved
-    // one is that copy or newer: this node held the board last.
     if (newest && (onDisk === null || newest.generation > onDisk)) {
       await loadRoomCopy({ dataDir: this.dataDir, objects: this.options.objects, whiteboardRoomId, key: newest.key });
     }
@@ -254,6 +270,7 @@ export class RoomManager {
   /** Close a resident room once its running commands finish, sending its clients away with `reason`. */
   private async closeResidentRoom(room: Room, reason: CloseReason): Promise<void> {
     room.connections.stopAcceptingOperations();
+    room.assistant.close();
     await room.connections.waitForOperations();
     room.connections.revokeAll(reason);
     room.close();
@@ -563,7 +580,7 @@ export class RoomManager {
       // timer cannot starve active meetings.
       let evicted = false;
       for (const [id, candidate] of this.rooms) {
-        if (candidate.connections.isIdle()) {
+        if (candidate.connections.isIdle() && !candidate.assistant.hasActiveRuns()) {
           this.rooms.delete(id);
           if (!this.purges.has(id) && roomDatabaseExists(this.dataDir, id)) {
             this.pendingSaveRooms.add(id);
@@ -632,7 +649,26 @@ export class RoomManager {
 
   private tick(): void {
     if (!this.servesLiveTraffic()) return;
-    for (const room of this.rooms.values()) room.authority.tick();
+    const rooms = [...this.rooms.values()];
+    if (rooms.length <= 1) {
+      for (const room of rooms) room.authority.tick();
+      return;
+    }
+    // Spread authority checks across a bounded jitter window so resident rooms
+    // do not fire synchronized bursts against the Worker every tick.
+    const spreadMs = Math.min(5_000, Math.floor((this.options.tickIntervalMs ?? 15_000) / 3));
+    for (const room of rooms) {
+      const delayMs = Math.floor(Math.random() * spreadMs);
+      if (delayMs === 0) {
+        room.authority.tick();
+        continue;
+      }
+      const timer = setTimeout(() => {
+        if (!this.servesLiveTraffic()) return;
+        if (this.rooms.get(room.whiteboardRoomId) === room) room.authority.tick();
+      }, delayMs);
+      timer.unref?.();
+    }
   }
 
   beginShutdown(): void {
@@ -650,7 +686,10 @@ export class RoomManager {
     if (this.lifecycle === "closed") return;
     this.beginShutdown();
     const rooms = [...this.rooms.values()];
-    for (const room of rooms) room.connections.stopAcceptingOperations();
+    for (const room of rooms) {
+      room.connections.stopAcceptingOperations();
+      room.assistant.close();
+    }
     await Promise.allSettled(rooms.map((room) => room.connections.waitForOperations()));
     for (const room of rooms) room.close();
     this.rooms.clear();

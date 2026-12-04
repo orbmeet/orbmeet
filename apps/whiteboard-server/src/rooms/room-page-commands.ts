@@ -374,12 +374,14 @@ export class RoomPageCommands {
             this.host,
             measured.writtenBytes,
           );
-          movedNavigation = writeNavigation(
-            this.host,
-            measured,
-            { pageId: result.firstPageId, pageNumber: result.firstPageNumber },
-            userId,
-          );
+          if (!spec.after) {
+            movedNavigation = writeNavigation(
+              this.host,
+              measured,
+              { pageId: result.firstPageId, pageNumber: result.firstPageNumber },
+              userId,
+            );
+          }
         }
         measured.commit();
         writtenBytes = measured.writtenBytes;

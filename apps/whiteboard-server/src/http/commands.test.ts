@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEmptyWhiteboardRoomSnapshot } from "@orbmeet/whiteboard-core/room-snapshot-validation";
 import { whiteboardRevisionKey, whiteboardRoomCopyKey } from "@orbmeet/whiteboard-core/document-keys";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
@@ -258,12 +258,21 @@ describe("document commands", () => {
     ).resolves.toMatchObject({ ok: false, reason: "invalid" });
   });
 
-  it("answers a live command for a cold room without opening it", async () => {
-    const { manager } = setup();
+  it("answers a live command for a cold room without opening it or downloading from R2", async () => {
+    const objects = createMemoryObjectStore();
+    const getSpy = vi.spyOn(objects, "get");
+    const listSpy = vi.spyOn(objects, "list");
+    const dir = mkdtempSync(join(tmpdir(), "wb-cmd-cold-"));
+    dirs.push(dir);
+    const manager = new RoomManager(dir, { objects, authority: fakeAuthority() });
+    managers.push(manager);
+
     await expect(
-      dispatchSyncCommand("refreshAuthority", { whiteboardRoomId: "meet-cold" }, manager),
+      dispatchSyncCommand("refreshAuthority", { whiteboardRoomId: "meet-cold", generation: 1 }, manager),
     ).resolves.toEqual({ ok: true, status: "not_resident" });
     expect(manager.roomCount).toBe(0);
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(listSpy).not.toHaveBeenCalled();
   });
 });
 

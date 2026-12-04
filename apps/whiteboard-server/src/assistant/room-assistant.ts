@@ -170,6 +170,14 @@ export class RoomAssistant {
   /** A browser connection went away: its pending tool calls cannot complete. */
   connectionEnded(connectionId: string): void {
     for (const conversation of this.conversations.values()) conversation.connectionEnded(connectionId);
+    this.dropAbandonedConversations();
+  }
+
+  hasActiveRuns(): boolean {
+    for (const conversation of this.conversations.values()) {
+      if (conversation.runId !== null) return true;
+    }
+    return false;
   }
 
   close(): void {
