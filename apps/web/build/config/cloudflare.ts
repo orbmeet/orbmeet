@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
-import type { ParsedInputWorkerConfig, R2Binding } from "@cloudflare/config";
+import type { ParsedWorkerConfig, R2Binding } from "@cloudflare/config";
 import type { PluginConfig } from "@cloudflare/vite-plugin";
 import { deployVars } from "./worker-target.ts";
 
@@ -71,7 +71,7 @@ export function localDevBindingOverrides(
         }
       }
 
-      return { ...loaded, worker: { ...loaded.worker, env: env as ParsedInputWorkerConfig["env"] } };
+      return { ...loaded, worker: { ...loaded.worker, env: env as ParsedWorkerConfig["env"] } };
     },
   };
 }

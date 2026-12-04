@@ -50,7 +50,7 @@
   },
   "devDependencies": {
     "@cloudflare/config": "catalog:",
-    "@cloudflare/vite-plugin": "2.0.0-beta.v.14",
+    "@cloudflare/vite-plugin": "2.0.0-rc.8",
     "@cloudflare/vitest-plugin": "1.7.0",
     "@playwright/test": "1.65.0",
     "@stylexjs/unplugin": "catalog:",

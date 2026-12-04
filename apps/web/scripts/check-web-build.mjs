@@ -19,7 +19,7 @@ const root = resolve(import.meta.dirname, "../../..");
 // The Vite plugin emits the Build Output API tree: static assets (documents,
 // icons, the service worker) in the default Worker's assets dir, the Worker
 // bundle itself (entry + chunks) in its bundle dir.
-const outputDir = resolve(root, "apps/web/.cloudflare/output/v0/workers/default");
+const outputDir = resolve(root, "apps/web/.cloudflare/output/v1/workers/default");
 const clientDir = resolve(outputDir, "assets");
 const serverDir = resolve(outputDir, "bundle");
 const rel = (path) => relative(root, path);
