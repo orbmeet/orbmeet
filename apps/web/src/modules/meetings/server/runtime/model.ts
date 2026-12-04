@@ -10,6 +10,8 @@
 
 import {
   ADMISSION_PENDING_TTL_MS,
+  MEETING_DURATION_EXTENSION_MS,
+  MEETING_DURATION_WARNING_MS,
   type MeetingRole,
 } from "@/modules/meetings/contract/constants";
 import type { SurfaceFocus } from "@/modules/meetings/contract/live-state";
@@ -23,7 +25,16 @@ import {
   type ScreenShareState,
 } from "@/modules/meetings/contract/live-state";
 
-export { ADMISSION_PENDING_TTL_MS };
+export { ADMISSION_PENDING_TTL_MS, MEETING_DURATION_EXTENSION_MS, MEETING_DURATION_WARNING_MS };
+
+/**
+ * How close to a duration-limited meeting's cutoff an extension request is
+ * accepted. Wider than `MEETING_DURATION_WARNING_MS` by a small margin so
+ * client clock drift never rejects a click made as soon as the 60s dialog
+ * appears, while retries and simultaneous clicks right after an extension
+ * see ~10 minutes remaining and act as no-ops.
+ */
+export const DURATION_EXTENSION_WINDOW_MS = MEETING_DURATION_WARNING_MS + 30_000;
 
 // ─── Timing ──────────────────────────────────────────────────────────────────
 
@@ -730,6 +741,10 @@ export function managesWhiteboards(state: MeetingState, admission: Admission): b
 
 export type RoomMetadata = MeetingRoomState;
 
+export function meetingEndsAt(state: MeetingState): number | null {
+  return state.meta.maxDurationMs === null ? null : state.meta.startedAt + state.meta.maxDurationMs;
+}
+
 export function roomMetadataFor(state: MeetingState): RoomMetadata {
   const egress = state.egress;
   return {
@@ -743,6 +758,7 @@ export function roomMetadataFor(state: MeetingState): RoomMetadata {
     countdown: state.countdown,
     admissionsVersion: state.admissionsVersion,
     surface: surfaceViewFor(state),
+    endsAt: meetingEndsAt(state),
   };
 }
 

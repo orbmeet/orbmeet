@@ -75,6 +75,8 @@ export interface MeetingRoomState {
   countdown: { endsAt: number | null; version: number };
   admissionsVersion: number;
   surface: MeetingSurfaceState;
+  /** When a duration-limited meeting ends, in the server's clock; null when unlimited, undefined if absent from older metadata. */
+  endsAt?: number | null;
 }
 
 /**
@@ -119,6 +121,12 @@ export function parseMeetingRoomState(metadata: string | undefined): MeetingRoom
       ended: value.ended === true,
       transcription: roomAllowsTranscription(metadata),
       surface: parseSurface(value.surface),
+      endsAt:
+        typeof value.endsAt === "number" && Number.isSafeInteger(value.endsAt)
+          ? value.endsAt
+          : value.endsAt === null
+            ? null
+            : undefined,
     } as MeetingRoomState;
   } catch {
     return null;

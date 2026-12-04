@@ -45,6 +45,7 @@ import { useMeetingMicrophone } from "@/modules/meetings/client/use-meeting-micr
 import { useMeetingTranscription } from "@/modules/meetings/client/use-meeting-transcription";
 import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/audio/microphone-interruption";
 import { useSharedCountdown } from "@/modules/meetings/client/use-shared-countdown";
+import { useMeetingDurationLimit } from "@/modules/meetings/client/use-meeting-duration-limit";
 import { useMeetingModerators } from "@/modules/meetings/client/use-meeting-moderators";
 import { useMeetingRemovals } from "@/modules/meetings/client/use-meeting-removals";
 import { configureLiveKitLogging } from "@/modules/meetings/client/livekit-logging";
@@ -109,6 +110,7 @@ export interface LiveMeetingState {
   canModerate: boolean;
   canManageMeeting: boolean;
   countdown?: ReturnType<typeof useSharedCountdown>;
+  durationLimit?: ReturnType<typeof useMeetingDurationLimit>;
 
   // ── Connections & participants ──
   connectedParticipants: ParticipantConnection[];
@@ -297,6 +299,16 @@ export function useLiveMeeting(
     connectionId: joinResult.connectionId,
     canControl: canModerate,
     meetingClock,
+  });
+
+  const durationLimit = useMeetingDurationLimit({
+    room: roomInstance,
+    roomState,
+    initialEndsAtMs: joinResult.meetingEndsAtMs ?? null,
+    meetingId: joinResult.meetingId,
+    connectionId: joinResult.connectionId,
+    meetingClock,
+    addToast,
   });
 
   const {
@@ -589,6 +601,7 @@ export function useLiveMeeting(
     canModerate,
     canManageMeeting,
     countdown,
+    durationLimit,
 
     // Connections & participants
     connectedParticipants,

@@ -323,6 +323,7 @@ export async function joinMeetingImpl({
       roomName: liveKitMeetingRoomName(meeting.id),
       meetingId: meeting.id,
       meetingStartedAtMs: participant.meetingStartedAt,
+      meetingEndsAtMs: participant.room.endsAt,
       serverNowMs: Date.now(),
       connectionId: participant.attemptId,
       admissionId: participant.admissionId,

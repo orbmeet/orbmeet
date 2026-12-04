@@ -102,6 +102,8 @@ export type Command =
   /** A moderator declines one attendee's ask. Turning transcription off answers every ask. */
   | { kind: "declineTranscriptionStop"; subject: Subject; admissionId: string }
   | { kind: "setCountdown"; subject: Subject; endsAt: number | null }
+  /** Any admitted participant extends a duration-limited meeting nearing its cutoff by 10 minutes. */
+  | { kind: "extendDuration"; subject: Subject; attemptId: string }
   | {
       kind: "setEgress";
       subject: Subject;
@@ -273,6 +275,7 @@ export type Reply =
   | { kind: "joinPolicy"; joinPolicy: JoinPolicy }
   | { kind: "title"; title: string | null }
   | { kind: "transcription"; on: boolean }
+  | { kind: "duration"; endsAt: number | null }
   | { kind: "left"; found: boolean }
   /**
    * Who a removal keeps out: their account, the network a guest joined from,

@@ -2,11 +2,13 @@ import { Errors } from "@/lib/app-errors";
 import { getTerminalAdmissionError } from "@/modules/meetings/server/lifecycle/join-results";
 import {
   ADMISSION_PENDING_TTL_MS,
+  DURATION_EXTENSION_WINDOW_MS,
   EFFECT_RETRY_BASE_MS,
   EFFECT_RETRY_MAX_MS,
   EMPTY_MEETING_GRACE_MS,
   ISSUE_GRACE_MS,
   MAX_PENDING_ADMISSIONS,
+  MEETING_DURATION_EXTENSION_MS,
   PRUNED_ATTEMPT_MEMORY,
   SCREEN_SHARE_ASK_TTL_MS,
   SETTLED_ATTEMPT_RETENTION_MS,
@@ -14,6 +16,7 @@ import {
   initialState,
   isCurrentPlacement,
   isOpen,
+  meetingEndsAt,
   roleOf,
   roleOnArrival,
   seatAvailable,
@@ -602,6 +605,15 @@ function command(
         bumpRoom(state);
       }
       return { kind: "ok" };
+    }
+    case "extendDuration": {
+      ownApprovedAdmission(state, input.subject, input.attemptId);
+      const endsAt = meetingEndsAt(state);
+      if (endsAt !== null && endsAt - now <= DURATION_EXTENSION_WINDOW_MS) {
+        state.meta.maxDurationMs = state.meta.maxDurationMs! + MEETING_DURATION_EXTENSION_MS;
+        bumpRoom(state);
+      }
+      return { kind: "duration", endsAt: meetingEndsAt(state) };
     }
     case "setEgress": {
       requireHost(state, input.subject);

@@ -315,6 +315,18 @@ export async function setCountdown(data: Input<typeof setCountdownSchema>, conte
   return { success: true };
 }
 
+export async function extendMeetingDuration(data: Input<typeof ownConnectionSchema>, context: RequestFnContext) {
+  const reply = expect(
+    await send(context, "extend-duration", data, (subject) => ({
+      kind: "extendDuration",
+      subject,
+      attemptId: data.connectionId,
+    })),
+    "duration",
+  );
+  return { success: true, endsAtMs: reply.endsAt };
+}
+
 // ─── Recording and streaming ─────────────────────────────────────────────────
 
 async function assertEgressAllowed(db: Database, meetingId: string, mode: "recording" | "streaming") {

@@ -169,6 +169,7 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
               countdown: { endsAt: null, version: 0 },
               admissionsVersion: 0,
               surface: { open: false, whiteboardId: null, revision: 0, openRevision: 0 },
+              endsAt: null,
             },
             recordingEnabled: false,
             egress: {
@@ -300,6 +301,7 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
               countdown: { endsAt: null, version: 0 },
               admissionsVersion: 0,
               surface: { open: false, whiteboardId: null, revision: 0, openRevision: 0 },
+              endsAt: null,
             },
             recordingEnabled: false,
             egress: {

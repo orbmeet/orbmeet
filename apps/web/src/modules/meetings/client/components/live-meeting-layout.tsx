@@ -37,6 +37,7 @@ import type { MeetingCommandInput } from "@/modules/meetings/client/meeting-comm
 import { useParticipantTileActions, type ParticipantManagement } from "./participant-actions";
 import { CaptionLanguagePicker } from "./caption-language-picker";
 import { EndMeetingDialog } from "./end-meeting-dialog";
+import { MeetingDurationDialog } from "./meeting-duration-dialog";
 import { ConversationPeek, LiveCaption } from "./live-caption";
 import { MeetingCommandPalette } from "./meeting-command-palette";
 import { MeetingControlDock, MeetingRoomActions, MeetingStageSwitch } from "./meeting-control-dock";
@@ -884,6 +885,17 @@ export function LiveMeetingLayout({
         onConfirm={meeting.leaveEnd.confirmEnd}
         peopleCount={meeting.connectedParticipants.length}
       />
+
+      {meeting.durationLimit && (
+        <MeetingDurationDialog
+          open={meeting.durationLimit.open && !meeting.leaveEnd.showEndConfirm}
+          remainingSeconds={meeting.durationLimit.remainingSeconds}
+          remainingFraction={meeting.durationLimit.remainingFraction}
+          pending={meeting.durationLimit.pending}
+          onExtend={meeting.durationLimit.extend}
+          onDismiss={meeting.durationLimit.dismiss}
+        />
+      )}
 
       {tileActions.dialog}
 

@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   ADMISSION_PENDING_TTL_MS,
+  DURATION_EXTENSION_WINDOW_MS,
   EGRESS_START_RESULT_TIMEOUT_MS,
   EMPTY_MEETING_GRACE_MS,
   END_NOTICE_GRACE_MS,
   ISSUE_GRACE_MS,
   MEDIA_NODE_UNREACHABLE_GRACE_MS,
   MEDIA_TOKEN_TTL_MS,
+  MEETING_DURATION_EXTENSION_MS,
+  MEETING_DURATION_WARNING_MS,
   PRESENCE_CHECK_MS,
   MAX_PENDING_ADMISSIONS,
   SETTLED_ATTEMPT_RETENTION_MS,
+  roomMetadataFor,
   type SurfaceFocus,
 } from "./model";
 import { nextWakeAt, readyToDrain } from "./plan";
@@ -195,6 +199,91 @@ describe("ending", () => {
     m.joined(a.identity);
     m.advance(60 * 60_000);
     expect(m.state.meta.endReason).toBe("system");
+  });
+
+  it("lets any admitted participant extend a duration-limited meeting by 10 minutes repeatedly", () => {
+    const initialLimit = 90 * 60_000;
+    const m = new Meeting({ maxDurationMs: initialLimit });
+    const a = m.admitted(ada);
+    const b = m.admitted(bob);
+    m.joined(a.identity);
+    m.joined(b.identity);
+    expect(roomMetadataFor(m.state).endsAt).toBe(T0 + initialLimit);
+
+    // Outside the warning window: extending is a no-op and does not bump room metadata.
+    const versionBefore = m.state.room.version;
+    m.advance(30 * 60_000);
+    expect(m.apply({ kind: "extendDuration", subject: ada, attemptId: a.attemptId }).reply).toEqual({
+      kind: "duration",
+      endsAt: T0 + initialLimit,
+    });
+    expect(m.state.room.version).toBe(versionBefore);
+
+    // Inside the 1-minute warning window: extending adds 10 minutes and pushes updated room metadata.
+    m.advance(59 * 60_000); // now at 89m (60s left)
+    const firstDeadline = T0 + initialLimit + MEETING_DURATION_EXTENSION_MS;
+    expect(m.apply({ kind: "extendDuration", subject: ada, attemptId: a.attemptId }).reply).toEqual({
+      kind: "duration",
+      endsAt: firstDeadline,
+    });
+    expect(roomMetadataFor(m.state).endsAt).toBe(firstDeadline);
+    expect(m.state.room.version).toBeGreaterThan(versionBefore);
+
+    // A simultaneous click from another participant (or a retry) is a no-op once > window remains.
+    const versionAfterFirst = m.state.room.version;
+    expect(m.apply({ kind: "extendDuration", subject: bob, attemptId: b.attemptId }).reply).toEqual({
+      kind: "duration",
+      endsAt: firstDeadline,
+    });
+    expect(m.state.room.version).toBe(versionAfterFirst);
+
+    // The meeting survives past the original 90-minute mark.
+    m.advance(2 * 60_000); // now at 91m
+    expect(m.state.meta.phase).toBe("live");
+
+    // Loop continues: 1 minute before the new 100-minute cutoff, another 10 minutes can be added.
+    m.advance(8 * 60_000); // now at 99m (60s before 100m)
+    const secondDeadline = firstDeadline + MEETING_DURATION_EXTENSION_MS;
+    expect(m.apply({ kind: "extendDuration", subject: bob, attemptId: b.attemptId }).reply).toEqual({
+      kind: "duration",
+      endsAt: secondDeadline,
+    });
+    expect(roomMetadataFor(m.state).endsAt).toBe(secondDeadline);
+
+    // Without extending again, the meeting ends at the latest deadline (110m).
+    m.advance(11 * 60_000); // now at 110m
+    expect(m.state.meta.phase).toBe("ended");
+    expect(m.state.meta.endReason).toBe("system");
+    expect(m.refuse({ kind: "extendDuration", subject: ada, attemptId: a.attemptId }).code).toBe("MEETING_ENDED");
+  });
+
+  it("treats extendDuration as a no-op on unlimited meetings and enforces clock-drift boundary", () => {
+    const unlimited = new Meeting({ maxDurationMs: null });
+    const u = unlimited.admitted(ada);
+    unlimited.joined(u.identity);
+    expect(roomMetadataFor(unlimited.state).endsAt).toBeNull();
+    expect(unlimited.apply({ kind: "extendDuration", subject: ada, attemptId: u.attemptId }).reply).toEqual({
+      kind: "duration",
+      endsAt: null,
+    });
+
+    // Just outside DURATION_EXTENSION_WINDOW_MS (1ms too early) -> no-op; right at boundary -> extends.
+    const limit = 10 * 60_000;
+    const bounded = new Meeting({ maxDurationMs: limit });
+    const p = bounded.admitted(ada);
+    bounded.joined(p.identity);
+    bounded.advance(limit - DURATION_EXTENSION_WINDOW_MS - 1);
+    expect(bounded.apply({ kind: "extendDuration", subject: ada, attemptId: p.attemptId }).reply).toEqual({
+      kind: "duration",
+      endsAt: T0 + limit,
+    });
+    bounded.advance(1);
+    expect(bounded.apply({ kind: "extendDuration", subject: ada, attemptId: p.attemptId }).reply).toEqual({
+      kind: "duration",
+      endsAt: T0 + limit + MEETING_DURATION_EXTENSION_MS,
+    });
+    // Sanity check that the warning window lies inside the acceptance window.
+    expect(MEETING_DURATION_WARNING_MS).toBeLessThanOrEqual(DURATION_EXTENSION_WINDOW_MS);
   });
 
   it("ends an empty room on onlyIfEmpty, and refuses while occupied, waiting, or recording", () => {
@@ -504,6 +593,9 @@ describe("every command, repeated", () => {
       "a decline": ({ a }) => ({ kind: "declineTranscriptionStop", subject: host, admissionId: a.admissionId }),
     },
     setCountdown: { "a countdown": () => ({ kind: "setCountdown", subject: host, endsAt: T0 + 60_000 }) },
+    extendDuration: {
+      "extending a meeting": ({ a }) => ({ kind: "extendDuration", subject: ada, attemptId: a.attemptId }),
+    },
     setEgress: {
       "recording on": () => ({ kind: "setEgress", subject: host, mode: "recording", on: true, target: null }),
       "recording off, never on": () => ({ kind: "setEgress", subject: host, mode: "recording", on: false, target: null }),

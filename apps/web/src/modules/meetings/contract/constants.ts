@@ -34,6 +34,10 @@ export const SCHEDULED_MEETING_EARLY_JOIN_MS = 15 * 60 * 1000;
 export const SCHEDULED_MEETING_LATE_JOIN_MS = 24 * 60 * 60 * 1000;
 export const ADMISSION_PENDING_TTL_MS = 5 * 60 * 1000;
 export const DISCONNECTED_TRANSCRIPT_GRACE_MS = 2 * 60 * 1000;
+/** How early before a duration-limited meeting ends to warn participants and offer an extension. */
+export const MEETING_DURATION_WARNING_MS = 60 * 1000;
+/** How much time each extension adds to a duration-limited meeting. */
+export const MEETING_DURATION_EXTENSION_MS = 10 * 60 * 1000;
 
 export function isModerationRole(role: string): boolean {
   return role === "host" || role === "moderator";

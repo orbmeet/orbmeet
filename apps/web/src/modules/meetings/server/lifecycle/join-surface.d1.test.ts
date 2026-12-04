@@ -85,6 +85,7 @@ describe("joinMeetingImpl join-surface degradation (S2-1)", () => {
           countdown: { endsAt: null, version: 0 },
           admissionsVersion: 0,
           surface: { open: false, whiteboardId: null, revision: 0, openRevision: 0 },
+          endsAt: null,
         },
         egress: {
           activeEgressId: null,

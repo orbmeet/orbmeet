@@ -124,6 +124,11 @@ export const setCountdown = createServerFn({ method: "POST" })
   .middleware([requestMiddleware])
   .handler(({ data, context }) => live.setCountdown(data, context));
 
+export const extendMeetingDuration = createServerFn({ method: "POST" })
+  .validator(serverInput(ownConnectionSchema))
+  .middleware([requestMiddleware])
+  .handler(({ data, context }) => live.extendMeetingDuration(data, context));
+
 export const setRecording = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(serverInput(setRecordingSchema))

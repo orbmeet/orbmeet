@@ -45,6 +45,8 @@ export interface JoinResult {
   roomName: string;
   meetingId: string;
   meetingStartedAtMs: number;
+  /** When a duration-limited meeting ends, in the server's clock; null when unlimited. */
+  meetingEndsAtMs?: number | null;
   serverNowMs: number;
   connectionId: string;
   admissionId: string;
