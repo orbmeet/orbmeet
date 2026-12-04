@@ -86,8 +86,10 @@ function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
 async function editSecrets(store: ReturnType<typeof ageStore>, inv: ReturnType<typeof loadInventory>): Promise<void> {
   const file = join(privateDir().dir, "secrets.json");
   writePrivate(file, `${JSON.stringify(await store.read() ?? { nodes: {} }, null, 2)}\n`);
-  const editor = process.env.VISUAL ?? process.env.EDITOR ?? "vi";
-  const result = spawnSync("sh", ["-c", `${editor} "$1"`, "editor", file], { stdio: "inherit" });
+  const editor = (process.env.VISUAL ?? process.env.EDITOR ?? "vi").trim();
+  const [editorCmd, ...editorArgs] = editor.split(/\s+/).filter(Boolean);
+  if (!editorCmd) throw new OpsError("VISUAL/EDITOR is empty");
+  const result = spawnSync(editorCmd, [...editorArgs, file], { stdio: "inherit" });
   if (result.status !== 0) throw new OpsError("The editor failed; nothing was saved");
   let edited: Secrets;
   try {
@@ -145,7 +147,7 @@ async function main(): Promise<void> {
   }
   if (action === "check" && target) throw new OpsError("check does not accept a node");
   const names = target ? [target] : Object.keys(inv.nodes);
-  const secrets = await loadSecrets(inv, store);
+  const secrets = await loadSecrets(inv, store, { readOnly: action === "check" });
   if (action === "check") {
     return check(shell, inv, secrets, { externalOnly: options["external-only"] });
   }

@@ -134,20 +134,67 @@ export default defineAgent({
       senderIdentity: participantIdentity,
     });
     let assembler = initialAssemblerState();
+    const MAX_PENDING_FINALS = 200;
+    const pendingFinals: Array<Parameters<typeof journal.append>[2]> = [];
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushPendingFinals = (): boolean => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      while (pendingFinals.length > 0) {
+        const next = pendingFinals[0];
+        if (!next) break;
+        try {
+          journal.append(meetingId, participantIdentity, next);
+          pendingFinals.shift();
+        } catch (error) {
+          logError("Transcript final retry could not be journaled yet", {
+            jobId,
+            segmentId: next.segmentId,
+            pendingCount: pendingFinals.length,
+            error,
+          });
+          return false;
+        }
+      }
+      return true;
+    };
+    const scheduleRetryFlush = () => {
+      if (retryTimer || pendingFinals.length === 0) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!flushPendingFinals()) scheduleRetryFlush();
+      }, 1_000);
+      retryTimer.unref?.();
+    };
     const handleEvent = (event: TranscriptEvent) => {
       const step = reduceTranscript(assembler, event, jobId);
       assembler = step.state;
+      if (pendingFinals.length > 0) flushPendingFinals();
       for (const final of step.finals) {
+        if (pendingFinals.length > 0) {
+          if (pendingFinals.length >= MAX_PENDING_FINALS) {
+            const dropped = pendingFinals.shift();
+            if (dropped) {
+              recordTranscriptionResultLoss(healthId, `${dropped.segmentId}: journal buffer overflow`);
+            }
+          }
+          pendingFinals.push(final);
+          scheduleRetryFlush();
+          continue;
+        }
         try {
           journal.append(meetingId, participantIdentity, final);
         } catch (error) {
           // Ids only: the text is participants' speech.
-          logError("Transcript final could not be journaled", {
+          logError("Transcript final could not be journaled; buffering for retry", {
             jobId,
             segmentId: final.segmentId,
             error,
           });
-          recordTranscriptionResultLoss(healthId, `${final.segmentId}: journal write failed`);
+          pendingFinals.push(final);
+          scheduleRetryFlush();
         }
       }
       for (const caption of step.captions) captions.offer(caption);
@@ -229,6 +276,16 @@ export default defineAgent({
         // the room is still connected.
         await supervisor.close();
         handleEvent({ kind: "interrupt" });
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        // Final attempt to persist any finals that hit transient SQLITE_BUSY.
+        if (pendingFinals.length > 0 && !flushPendingFinals()) {
+          for (const lost of pendingFinals.splice(0)) {
+            recordTranscriptionResultLoss(healthId, `${lost.segmentId}: journal write failed`);
+          }
+        }
         await captions.close(CAPTION_SHUTDOWN_GRACE_MS);
         await source.close();
         journal.close();

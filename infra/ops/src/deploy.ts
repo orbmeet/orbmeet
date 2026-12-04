@@ -145,7 +145,7 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
         if (!applyStarted || applySucceeded) {
           await publish(ctx);
         } else {
-          ctx.log(`[drain] ${name}: apply failed; leaving it drained (weight 0). Fix the node and rerun 'pnpm ops deploy ${name}' or 'pnpm ops publish'.`);
+          ctx.log(`[drain] ${name}: apply failed; leaving it drained (weight 0). Fix the node and rerun 'pnpm ops deploy ${name}'.`);
         }
       }
       return;

@@ -98,6 +98,7 @@ export class Board {
   readonly #log: (message: string, detail?: unknown) => void;
   readonly #info: (message: string, detail?: unknown) => void;
   #starting: Promise<void> | null = null;
+  #inactivityConfigured = false;
   /** True after `start()` until an `exec()` confirms the container has finished booting. */
   #booting = false;
   /** The container's replacement while it runs: no run starts until it is done. */
@@ -122,7 +123,10 @@ export class Board {
     // No run is admitted onto a container being replaced, or one that could
     // not be destroyed: it would land in a slot that failed its reset.
     if (this.#replacing) await this.#replacing;
-    if (this.#unfit) await this.#replaceContainer(this.#unfit);
+    if (this.#unfit) {
+      await this.#replaceContainer(this.#unfit);
+      if (this.#replacing) await this.#replacing;
+    }
     if (this.#unfit) throw new RunnerUnavailableError("The sandbox is being replaced");
     const admission = this.#table.admit(runId);
     if (admission.kind !== "admitted") return admission;
@@ -294,15 +298,16 @@ export class Board {
     this.#replacing ??= (async () => {
       this.#log(`replacing the container: ${reason}`, cause);
       this.#starting = null;
+      this.#inactivityConfigured = false;
       this.#booting = false;
       try {
         await this.#container.destroy(reason);
         this.#unfit = null;
+        this.#table.reset();
       } catch (error) {
         this.#log("destroying the container failed", error);
         this.#unfit = reason;
       }
-      this.#table.reset();
     })().finally(() => {
       this.#replacing = null;
     });
@@ -334,11 +339,14 @@ export class Board {
    */
   #ensureRunning(): Promise<void> {
     if (this.#starting) return this.#starting;
-    if (this.#container.running) return Promise.resolve();
+    if (this.#container.running && this.#inactivityConfigured) return Promise.resolve();
     this.#booting = true;
     const attempt = (async () => {
-      this.#container.start({ enableInternet: false });
+      if (!this.#container.running) {
+        this.#container.start({ enableInternet: false });
+      }
       await this.#container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+      this.#inactivityConfigured = true;
       this.#waitUntil(this.#probe());
     })();
     this.#starting = attempt;

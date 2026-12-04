@@ -223,7 +223,7 @@ export function ageStore(shell: Shell, file = SECRETS_FILE): SecretStore {
       return JSON.parse(await shell(["age", "--decrypt", "--identity", AGE_IDENTITY, file], { capture: true }));
     },
     async write(secrets) {
-      const next = `${file}.next`;
+      const next = `${file}.${process.pid}.${Date.now()}.next`;
       try {
         await shell(["age", "--encrypt", "--armor", "--recipients-file", RECIPIENTS_FILE, "--output", next],
           { input: `${JSON.stringify(secrets, null, 2)}\n` });
@@ -235,11 +235,19 @@ export function ageStore(shell: Shell, file = SECRETS_FILE): SecretStore {
   };
 }
 
-/** Load, complete and validate the secrets, saving any that were generated. */
-export async function loadSecrets(inv: Inventory, store: SecretStore): Promise<Secrets> {
+/**
+ * Load, complete and validate the secrets. Unless `readOnly` is true (e.g.
+ * `pnpm ops check`), newly generated or pruned entries are persisted back to
+ * `secrets.age`.
+ */
+export async function loadSecrets(
+  inv: Inventory,
+  store: SecretStore,
+  options: { readOnly?: boolean } = {},
+): Promise<Secrets> {
   const { secrets, changed } = fillSecrets(inv, await store.read() ?? { nodes: {} });
   validateSecrets(secrets);
-  if (changed) await store.write(secrets);
+  if (changed && !options.readOnly) await store.write(secrets);
   return secrets;
 }
 
