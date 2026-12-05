@@ -6,6 +6,7 @@ import {
   meetingWhiteboardSurfaces,
   spaceMembers,
   spaces,
+  users,
   whiteboards,
 } from "@orbmeet/db/schema";
 import { and, desc, eq, isNull, sql, type SQL } from "drizzle-orm";
@@ -121,6 +122,19 @@ export async function insertDurableWhiteboard(
   const { alongside = () => [], onlyIf } = options;
   const createdAtSeconds = Math.floor((input.createdAt ?? new Date()).getTime() / 1000);
   const updatedAtSeconds = Math.floor((input.updatedAt ?? input.createdAt ?? new Date()).getTime() / 1000);
+  // Refuse inserts into a Space being deleted or a personal Space whose owner
+  // crossed the account-deletion gate, so no in-flight creation can land after
+  // account/space deletion reads its storage scope and leak R2 objects.
+  const spaceAcceptsWhiteboards = sql`exists (
+    select 1 from ${spaces} target_space
+    left join ${users} target_owner on target_owner.id = target_space.owner_user_id
+    where target_space.id = ${input.spaceId}
+      and target_space.archived_at is null
+      and (target_space.kind <> 'personal' or target_owner.deletion_started_at is null)
+  )`;
+  const insertCondition = onlyIf
+    ? sql`(${spaceAcceptsWhiteboards}) and (${onlyIf.condition})`
+    : spaceAcceptsWhiteboards;
   const [result] = await withD1Retry(
     () => db.batch([
       db.run(sql`
@@ -132,7 +146,7 @@ export async function insertDurableWhiteboard(
           ${input.id}, ${input.syncRoomId}, ${input.syncNodeId ?? null}, ${input.syncGeneration ?? 0},
           ${input.spaceId}, ${input.title}, 'active', ${input.createdByUserId ?? null}, null,
           ${createdAtSeconds}, ${updatedAtSeconds}
-        where ${onlyIf?.condition ?? sql`1`}
+        where ${insertCondition}
         on conflict(id) do nothing
       `),
       ...alongside(),
@@ -148,6 +162,10 @@ export async function insertDurableWhiteboard(
   if (onlyIf) {
     const holds = await db.get<{ holds: number }>(sql`select ${onlyIf.condition} as holds`);
     if (!holds?.holds) throw onlyIf.refused();
+  }
+  const spaceOpen = await db.get<{ holds: number }>(sql`select ${spaceAcceptsWhiteboards} as holds`);
+  if (!spaceOpen?.holds) {
+    throw Errors.CONFLICT("This Space is no longer active");
   }
   throw Errors.CONFLICT("A different Whiteboard already uses this id");
 }

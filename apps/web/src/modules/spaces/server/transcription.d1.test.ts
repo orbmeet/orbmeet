@@ -73,4 +73,21 @@ describe("a Space's transcription default", () => {
     await expect(setSpaceTranscriptionImpl({ data: { spaceId, on: true }, context: contextFor("member") }))
       .resolves.toEqual({ spaceId, on: true });
   });
+
+  it("does not provision a personal Space on GET and provisions it on POST when toggled", async () => {
+    await expect(getPersonalSpaceTranscriptionImpl({ context: contextFor("member") }))
+      .resolves.toEqual({ spaceId: null, on: true });
+    expect(await db.query.spaces.findFirst({ where: { kind: "personal", ownerUserId: "member" } }))
+      .toBeUndefined();
+
+    const updated = await setSpaceTranscriptionImpl({
+      data: { spaceId: null, on: false },
+      context: contextFor("member"),
+    });
+    expect(updated.on).toBe(false);
+    expect(updated.spaceId).toBeTruthy();
+
+    await expect(getPersonalSpaceTranscriptionImpl({ context: contextFor("member") }))
+      .resolves.toEqual({ spaceId: updated.spaceId, on: false });
+  });
 });

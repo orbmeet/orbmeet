@@ -15,6 +15,7 @@ vi.mock("@livekit/track-processors", () => ({
 }));
 
 const { leaveRoomOnPageHide, publishInitialMeetingMedia } = await import("./meeting-connection");
+const { BackgroundProcessorError } = await import("@/modules/meetings/client/camera-background");
 
 describe("publishInitialMeetingMedia", () => {
   it("turns on what the participant joined with, on the room's chosen devices", async () => {
@@ -92,7 +93,7 @@ describe("publishInitialMeetingMedia", () => {
     expect(trackProcessors.destroy).toHaveBeenCalledOnce();
   });
 
-  it("falls back to plain camera publish when the background processor fails to load at join", async () => {
+  it("keeps the camera off and reports an error when the background processor fails to load at join", async () => {
     trackProcessors.BackgroundProcessor.mockImplementationOnce(() => {
       throw new Error("WebGL unsupported");
     });
@@ -104,8 +105,10 @@ describe("publishInitialMeetingMedia", () => {
       { audioEnabled: true, videoEnabled: true, backgroundEffect: { mode: "blur", imagePath: null } },
     );
 
-    expect(result.videoError).toBeNull();
-    expect(setCameraEnabled).toHaveBeenCalledWith(true);
+    expect(result.videoError).toBeInstanceOf(BackgroundProcessorError);
+    expect((result.videoError as Error).message).toBe("WebGL unsupported");
+    expect(setCameraEnabled).not.toHaveBeenCalled();
+    expect(setMicrophoneEnabled).toHaveBeenCalledWith(true);
   });
 });
 

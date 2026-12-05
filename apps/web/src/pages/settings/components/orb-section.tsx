@@ -18,11 +18,12 @@ import { SettingsSection } from "./settings-section";
 export function OrbSection() {
   const labelId = useId();
   const noteId = useId();
-  const { data } = useQuery({
+  const { data, isError, isFetching } = useQuery({
     queryKey: queryKeys.spaces.personalTranscription(),
     queryFn: () => getPersonalSpaceTranscription(),
   });
   const transcription = useSpaceTranscriptionDefault(data);
+  const loadFailed = isError && !transcription;
 
   return (
     <SettingsSection title="Orb">
@@ -38,12 +39,18 @@ export function OrbSection() {
         </div>
         <Switch
           checked={transcription?.on ?? true}
-          pending={!transcription || transcription.pending}
+          pending={(!transcription && !loadFailed) || Boolean(transcription?.pending) || (loadFailed && isFetching)}
+          disabled={loadFailed}
           onCheckedChange={(next) => void transcription?.set(next)}
           aria-labelledby={labelId}
           aria-describedby={noteId}
         />
       </div>
+      {loadFailed && (
+        <p role="alert" {...stylex.props(settings.itemMeta, settings.itemMetaSpaced)}>
+          Could not load your transcription setting. Reload the page to try again.
+        </p>
+      )}
       {transcription?.failed && (
         <p role="alert" {...stylex.props(settings.itemMeta, settings.itemMetaSpaced)}>
           That change didn&rsquo;t save. Try again.

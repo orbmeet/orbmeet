@@ -29,7 +29,8 @@ export const updateSpaceSchema = v.object({
 });
 
 export const setSpaceTranscriptionSchema = v.object({
-  spaceId: idSchema,
+  // Null targets the caller's personal Space, provisioning it on write if needed.
+  spaceId: v.nullable(idSchema),
   on: v.boolean(),
 });
 

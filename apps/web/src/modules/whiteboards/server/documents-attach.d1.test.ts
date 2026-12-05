@@ -413,4 +413,21 @@ describe("Meeting Whiteboard documents: opening and attaching", () => {
     const allBoards = await db.select().from(whiteboards);
     expect(allBoards.filter((board) => board.status === "active")).toHaveLength(101);
   });
+
+  it("refuses creating a personal whiteboard once the owner crossed the account-deletion gate", async () => {
+    const { db, now } = await seedMeeting();
+    await db
+      .update(users)
+      .set({ deletionStartedAt: now, updatedAt: now })
+      .where(eq(users.id, "user_host"));
+
+    await expect(createSpaceWhiteboard(db, {
+      spaceId: "user_host_space",
+      title: "Late personal board",
+      createdByUserId: "user_host",
+    })).rejects.toMatchObject({ code: "CONFLICT" });
+
+    const remaining = await db.select().from(whiteboards);
+    expect(remaining).toHaveLength(0);
+  });
 });

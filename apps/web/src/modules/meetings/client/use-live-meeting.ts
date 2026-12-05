@@ -529,6 +529,7 @@ export function useLiveMeeting(
     roomInstance,
     isCameraOn,
     initialVideoDeviceId: initialIntent.videoDeviceId,
+    background: bgEffect,
     addToast,
     onChoice: recordChoice,
   });

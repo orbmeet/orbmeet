@@ -19,7 +19,7 @@ export interface SpaceTranscriptionDefault {
  * in the meeting all read and write it here. Null when there is none to show.
  */
 export function useSpaceTranscriptionDefault(
-  space: { spaceId: string; on: boolean } | null | undefined,
+  space: { spaceId: string | null; on: boolean } | null | undefined,
 ): SpaceTranscriptionDefault | null {
   const queryClient = useQueryClient();
   // What this viewer last saved, until the value it was given changes.
@@ -33,13 +33,13 @@ export function useSpaceTranscriptionDefault(
   const mutation = useMutation({
     mutationFn: (on: boolean) => setSpaceTranscription({ data: { spaceId: space!.spaceId, on } }),
     onSuccess: (result) => setSaved(result.on),
-    onSettled: async () => {
-      if (!space) return;
+    onSettled: async (result) => {
+      const spaceId = result?.spaceId ?? space?.spaceId ?? null;
       // The slug payload seeds the detail entry when the Space's page opens,
       // and is not keyed by id: every one goes, or the page would reopen on
       // the old default.
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.spaces.detail(space.spaceId) }),
+        ...(spaceId ? [queryClient.invalidateQueries({ queryKey: queryKeys.spaces.detail(spaceId) })] : []),
         queryClient.invalidateQueries({ queryKey: queryKeys.spaces.slugs() }),
         queryClient.invalidateQueries({ queryKey: queryKeys.spaces.personalTranscription() }),
       ]);

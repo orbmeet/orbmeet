@@ -27,6 +27,7 @@ const styles = stylex.create({
     },
   },
   trackOn: { backgroundColor: accent.a600 },
+  trackDisabled: { opacity: 0.5, cursor: { default: "not-allowed", ":disabled": "not-allowed" } },
   thumb: {
     position: "absolute",
     top: 3,
@@ -50,11 +51,13 @@ const styles = stylex.create({
 export function Switch({
   checked,
   pending = false,
+  disabled = false,
   onCheckedChange,
   ...labelling
 }: {
   checked: boolean;
   pending?: boolean;
+  disabled?: boolean;
   onCheckedChange: (checked: boolean) => void;
   "aria-labelledby"?: string;
   "aria-describedby"?: string;
@@ -65,10 +68,10 @@ export function Switch({
       type="button"
       role="switch"
       aria-checked={checked}
-      disabled={pending}
+      disabled={disabled || pending}
       onClick={() => onCheckedChange(!checked)}
       {...labelling}
-      {...stylex.props(focus.ring, styles.track, checked && styles.trackOn)}
+      {...stylex.props(focus.ring, styles.track, checked && styles.trackOn, disabled && !pending && styles.trackDisabled)}
     >
       <span aria-hidden="true" {...stylex.props(styles.thumb, checked && styles.thumbOn)} />
     </button>

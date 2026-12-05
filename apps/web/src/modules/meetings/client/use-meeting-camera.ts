@@ -8,61 +8,47 @@ import {
   type Room,
   type TrackPublication,
 } from "livekit-client";
+import { useCommittedRef, type useToast } from "@orbmeet/ui/react";
 import { logError } from "@/lib/logger";
-import type { useToast } from "@orbmeet/ui/react";
+import { getPlatformEnvironment, needsForegroundCameraReacquire } from "@/lib/browser-capabilities";
 import {
-  getCameraCaptureOptions,
-  getCameraPublishOptions,
-  isWebKit,
-} from "./media-quality";
+  BackgroundProcessorError,
+  enableCameraWithBackground,
+  isBackgroundEffectActive,
+  rawCameraTrack,
+  type BackgroundEffectSelection,
+} from "./camera-background";
 import { shouldRestartCameraAfterRotation } from "./camera-rotation-recovery";
 import {
   getConcreteMediaDevices,
   hasUnexposedMediaDevices,
   resolveRefreshedMediaDeviceSelection,
 } from "./device-selection";
-import { useCommittedRef } from "@orbmeet/ui/react";
-import { MediaOperationQueue } from "./media-operation-queue";
-import { watchLocalDeviceLoss } from "./local-device-loss";
 import { emitMeetingEntryDiagnostic } from "./entry/diagnostics";
-import { getPlatformEnvironment, needsForegroundCameraReacquire } from "@/lib/browser-capabilities";
 import { InitialMeetingMediaContext, type InitialMeetingMediaResult } from "./initial-meeting-media";
+import { watchLocalDeviceLoss } from "./local-device-loss";
+import { getCameraCaptureOptions, getCameraPublishOptions, isWebKit } from "./media-quality";
+import { MediaOperationQueue } from "./media-operation-queue";
 import { isPageVisible, whenPageVisible } from "./page-visibility";
 
 /**
  * What each join's first camera still owes the joiner, kept across rebuilds of
  * the view: a failure is reported once, by the first view to see it; a camera
  * refused to a hidden page is asked for again once the page shows, by
- * whichever view is mounted then. Owed until that retry runs, so a view
- * rebuilt while the page is hidden takes the retry over rather than dropping it.
+ * whichever view is mounted then.
  */
 const initialCameraOutcomes = new WeakMap<Promise<InitialMeetingMediaResult>, "answered" | "retry-owed">();
 
 // iOS rotates an active camera capture lazily — and some WebKit versions not
-// at all — so after a device rotation the published frames can stay in the old
-// orientation. Give the OS this long to catch up on its own before checking.
+// at all — so after a device rotation give the OS this long to catch up on its
+// own before checking whether the track is stuck.
 const ROTATION_SETTLE_MS = 1500;
 
-/**
- * Point the camera at a device, or at the system's choice (`undefined`).
- *
- * LiveKit owns the camera constraint: `switchActiveDevice` stores it in the
- * room's capture defaults, which every later capture merges in, and restarts
- * the published track on it. A camera that is off keeps the change pending
- * until it is turned on, so choosing a device never turns the camera on. The
- * system's choice is LiveKit's own default constraint, a non-exact
- * `"default"`, which replaces the exact device stored by an earlier choice.
- *
- * Resolves whether a chosen device is the one now capturing; the system's
- * choice has no device to compare, so it resolves true once applied.
- */
-/**
- * Underlying camera capture behind `track`. When a background processor is
- * active, `track.mediaStreamTrack` is the processor's canvas output (which
- * stays `"live"` and unmuted), while `_mediaStreamTrack` is the real capture.
- */
-function rawCameraTrack(track: LocalVideoTrack): MediaStreamTrack {
-  return (track as unknown as { _mediaStreamTrack?: MediaStreamTrack })._mediaStreamTrack ?? track.mediaStreamTrack;
+export interface CameraBackgroundBinding {
+  /** Reads the currently selected background effect synchronously. */
+  getSelection: () => BackgroundEffectSelection;
+  /** Called if the browser does not support background processors. */
+  markUnsupported?: () => void;
 }
 
 async function switchCamera(room: Room, deviceId: string | undefined): Promise<boolean> {
@@ -70,27 +56,33 @@ async function switchCamera(room: Room, deviceId: string | undefined): Promise<b
   return deviceId === undefined || switched;
 }
 
+function getLocalCameraTrack(room: Room): LocalVideoTrack | undefined {
+  return room.localParticipant.getTrackPublication(Track.Source.Camera)?.track as LocalVideoTrack | undefined;
+}
+
 export function useMeetingCamera({
   roomInstance,
   isCameraOn,
   initialVideoDeviceId,
+  background,
   addToast,
   onChoice,
 }: {
   roomInstance: Room | undefined;
   isCameraOn: boolean;
   initialVideoDeviceId: string | undefined;
+  background?: CameraBackgroundBinding;
   addToast: ReturnType<typeof useToast>["add"];
   /** A camera choice the participant made and LiveKit applied. */
   onChoice?: (choice: { videoEnabled: boolean } | { videoDeviceId: string | undefined }) => void;
 }) {
   const [videoDevices, setVideoDevices] = React.useState<MediaDeviceInfo[]>([]);
   const [currentVideoDeviceId, setCurrentVideoDeviceId] = React.useState<string | undefined>(initialVideoDeviceId);
-  // Ref keeps the latest device ID available inside refreshVideoDevices without
-  // making it a dep — preventing spurious re-creations on every device switch.
   const currentVideoDeviceIdRef = React.useRef<string | undefined>(initialVideoDeviceId);
   const userActionQueueRef = React.useRef(new MediaOperationQueue());
   const onChoiceRef = useCommittedRef(onChoice);
+  const backgroundRef = useCommittedRef(background);
+
   /** Off only because its device went away; nobody chose it. */
   const cameraLostRef = React.useRef(false);
   /** Desired camera state across LiveKit full reconnects (`LocalTrackUnpublished` does not clear it). */
@@ -99,84 +91,157 @@ export function useMeetingCamera({
   const explicitCameraActionsRef = React.useRef(0);
   const initialMedia = React.useContext(InitialMeetingMediaContext);
 
-  // Device capture mutations are serialized. A second click or selection is
-  // intent, not noise: queueing it means rapid toggle/toggle and switch/toggle
-  // sequences settle in the order the user requested instead of silently
-  // disappearing behind an in-flight browser permission or track restart.
+  // Serialize all camera mutations so rapid toggle/switch/recovery actions
+  // settle in order instead of racing browser permissions or track restarts.
   const enqueueUserAction = React.useCallback((action: () => Promise<void>) => {
     return userActionQueueRef.current.enqueue(action);
   }, []);
 
-  const refreshVideoDevices = React.useCallback(() => enqueueUserAction(async () => {
-    try {
-      if (!navigator.mediaDevices?.enumerateDevices) return;
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const uniqueDevices = getConcreteMediaDevices(devices, "videoinput");
-      setVideoDevices(uniqueDevices);
-      const refreshedSelection = resolveRefreshedMediaDeviceSelection({
-        selectedDeviceId: currentVideoDeviceIdRef.current,
-        activeDeviceId: roomInstance?.getActiveDevice("videoinput"),
-        devices: uniqueDevices,
-        hasUnexposedDevices: hasUnexposedMediaDevices(devices, "videoinput"),
+  const notifyBackgroundBlockedCamera = React.useCallback(
+    (error: BackgroundProcessorError, title: "Joined with camera off" | "Camera stayed off" = "Camera stayed off") => {
+      addToast({
+        title,
+        description: `Your camera stayed off because the background effect could not start (${error.message}). Turn off background effects to use your camera.`,
+        data: { variant: "error" },
       });
-      if (refreshedSelection.selectedDeviceId !== currentVideoDeviceIdRef.current) {
-        currentVideoDeviceIdRef.current = refreshedSelection.selectedDeviceId;
-        setCurrentVideoDeviceId(refreshedSelection.selectedDeviceId);
-      }
+    },
+    [addToast],
+  );
 
-      // Also while the camera is off: the stored constraint still names the
-      // device that is gone, and turning the camera on would ask for it.
-      if (roomInstance && refreshedSelection.shouldSwitchToDefault) {
-        try {
-          await switchCamera(roomInstance, undefined);
-        } catch (err) {
-          logError("[Meeting] Failed to recover camera after device change:", err);
-          addToast({
-            title: "Camera disconnected",
-            description:
-              "Could not switch to the system camera. Reconnect a camera and try again.",
-            data: { variant: "error" },
-          });
-          return;
-        }
-      }
-
-      // A camera is available again: bring back one that went off only with
-      // its device. A camera anyone turned off stays off.
-      if (roomInstance && cameraLostRef.current && uniqueDevices.length > 0) {
-        cameraLostRef.current = false;
-        explicitCameraActionsRef.current += 1;
-        try {
-          await roomInstance.localParticipant.setCameraEnabled(
-            true,
-            getCameraCaptureOptions(currentVideoDeviceIdRef.current),
-            getCameraPublishOptions(),
-          );
-          emitMeetingEntryDiagnostic("local_camera_device_restored");
-          addToast({
-            title: "Camera back on",
-            description: "A camera was connected, so your video is on again.",
-            data: { variant: "info" },
-          });
-        } catch (err) {
-          cameraIntentOnRef.current = false;
-          logError("[Meeting] Failed to restore camera after device change:", err);
-        } finally {
-          explicitCameraActionsRef.current -= 1;
-        }
-      }
-    } catch (err) {
-      logError("[Meeting] Failed to enumerate video devices:", err);
+  /**
+   * Single gateway for every path that turns on or restores the local camera
+   * (toggle, reconnect, device restore, hidden-page retry, foreground recovery).
+   * Always attaches the active background processor before publishing frames.
+   */
+  const enableCamera = React.useCallback(async () => {
+    if (!roomInstance) return;
+    explicitCameraActionsRef.current += 1;
+    try {
+      await enableCameraWithBackground(roomInstance.localParticipant, {
+        captureOptions: getCameraCaptureOptions(currentVideoDeviceIdRef.current),
+        publishOptions: getCameraPublishOptions(),
+        backgroundEffect: backgroundRef.current?.getSelection(),
+        onUnsupported: backgroundRef.current?.markUnsupported,
+      });
+    } finally {
+      explicitCameraActionsRef.current -= 1;
     }
-  }), [addToast, enqueueUserAction, roomInstance]);
+  }, [backgroundRef, roomInstance]);
 
-  // LiveKit mutes a camera whose device ended and could not be replaced, and
-  // that mute looks like anyone else's. Remember it as a loss, so the camera
-  // comes back with a device, and say so now rather than leave a dark tile.
-  // Also track desired camera intent across full reconnects: `LocalTrackUnpublished`
-  // during `republishAllTracks` does not mean the user turned video off, so if
-  // republishing failed (e.g. while backgrounded), restore the camera once the
-  // page is visible on any platform.
+  const disableCameraAfterFailure = React.useCallback(
+    async (
+      reason: "rotation" | "foreground" | "reconnect",
+      error: unknown,
+    ) => {
+      cameraIntentOnRef.current = false;
+      await roomInstance?.localParticipant.setCameraEnabled(false).catch(() => undefined);
+      onChoiceRef.current?.({ videoEnabled: false });
+      if (error instanceof BackgroundProcessorError) {
+        notifyBackgroundBlockedCamera(error);
+        return;
+      }
+      logError(`[Meeting] Failed to restore camera (${reason}):`, error);
+      emitMeetingEntryDiagnostic("local_camera_restart_failed", {
+        reason,
+        errorName: error instanceof Error ? error.name : undefined,
+      });
+      addToast({
+        title: "Camera stopped",
+        description: "Your camera could not be reopened. Turn it on to try again.",
+        data: { variant: "error" },
+      });
+    },
+    [addToast, notifyBackgroundBlockedCamera, onChoiceRef, roomInstance],
+  );
+
+  /**
+   * Re-opens the camera behind a track that is on. If a background effect is
+   * active and the track somehow lost its processor, republish through
+   * `enableCamera` rather than calling bare `restartTrack()`.
+   */
+  const restartCameraOrTurnOff = React.useCallback(
+    async (track: LocalVideoTrack, reason: "rotation" | "foreground") => {
+      try {
+        const effectActive = isBackgroundEffectActive(backgroundRef.current?.getSelection());
+        if (effectActive && !track.getProcessor?.()) {
+          await enableCamera();
+        } else {
+          await track.restartTrack();
+        }
+      } catch (err) {
+        await disableCameraAfterFailure(reason, err);
+      }
+    },
+    [backgroundRef, disableCameraAfterFailure, enableCamera],
+  );
+
+  const refreshVideoDevices = React.useCallback(
+    () =>
+      enqueueUserAction(async () => {
+        try {
+          if (!navigator.mediaDevices?.enumerateDevices) return;
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const uniqueDevices = getConcreteMediaDevices(devices, "videoinput");
+          setVideoDevices(uniqueDevices);
+
+          const refreshedSelection = resolveRefreshedMediaDeviceSelection({
+            selectedDeviceId: currentVideoDeviceIdRef.current,
+            activeDeviceId: roomInstance?.getActiveDevice("videoinput"),
+            devices: uniqueDevices,
+            hasUnexposedDevices: hasUnexposedMediaDevices(devices, "videoinput"),
+          });
+          if (refreshedSelection.selectedDeviceId !== currentVideoDeviceIdRef.current) {
+            currentVideoDeviceIdRef.current = refreshedSelection.selectedDeviceId;
+            setCurrentVideoDeviceId(refreshedSelection.selectedDeviceId);
+          }
+
+          // Also while the camera is off: clear a stored constraint naming a
+          // device that was unplugged so turning the camera on does not fail.
+          if (roomInstance && refreshedSelection.shouldSwitchToDefault) {
+            try {
+              await switchCamera(roomInstance, undefined);
+            } catch (err) {
+              logError("[Meeting] Failed to recover camera after device change:", err);
+              addToast({
+                title: "Camera disconnected",
+                description:
+                  "Could not switch to the system camera. Reconnect a camera and try again.",
+                data: { variant: "error" },
+              });
+              return;
+            }
+          }
+
+          // Restore a camera that went off only because its device went away.
+          if (roomInstance && cameraLostRef.current && uniqueDevices.length > 0) {
+            cameraLostRef.current = false;
+            try {
+              await enableCamera();
+              emitMeetingEntryDiagnostic("local_camera_device_restored");
+              addToast({
+                title: "Camera back on",
+                description: "A camera was connected, so your video is on again.",
+                data: { variant: "info" },
+              });
+            } catch (err) {
+              cameraIntentOnRef.current = false;
+              if (err instanceof BackgroundProcessorError) {
+                onChoiceRef.current?.({ videoEnabled: false });
+                notifyBackgroundBlockedCamera(err);
+              } else {
+                logError("[Meeting] Failed to restore camera after device change:", err);
+              }
+            }
+          }
+        } catch (err) {
+          logError("[Meeting] Failed to enumerate video devices:", err);
+        }
+      }),
+    [addToast, enableCamera, enqueueUserAction, notifyBackgroundBlockedCamera, onChoiceRef, roomInstance],
+  );
+
+  // Track hardware unplug vs user mute, and restore desired camera intent
+  // after full LiveKit reconnects once the page is visible.
   React.useEffect(() => {
     if (!roomInstance) return;
     if (roomInstance.localParticipant.isCameraEnabled) {
@@ -214,33 +279,19 @@ export function useMeetingCamera({
     const handleReconnected = () => {
       if (!cameraIntentOnRef.current || roomInstance.localParticipant.isCameraEnabled) return;
       cancelReconnectRestore();
-      cancelReconnectRestore = whenPageVisible(() => void enqueueUserAction(async () => {
-        if (!cameraIntentOnRef.current || roomInstance.localParticipant.isCameraEnabled) return;
-        explicitCameraActionsRef.current += 1;
-        try {
-          await roomInstance.localParticipant.setCameraEnabled(
-            true,
-            getCameraCaptureOptions(currentVideoDeviceIdRef.current),
-            getCameraPublishOptions(),
-          );
-          cameraLostRef.current = false;
-          emitMeetingEntryDiagnostic("local_camera_device_restored");
-        } catch (err) {
-          logError("[Meeting] Failed to restore camera after reconnect:", err);
-          cameraIntentOnRef.current = false;
-          emitMeetingEntryDiagnostic("local_camera_restart_failed", {
-            reason: "reconnect",
-            errorName: err instanceof Error ? err.name : undefined,
-          });
-          addToast({
-            title: "Camera stopped",
-            description: "Your camera could not be reopened. Turn it on to try again.",
-            data: { variant: "error" },
-          });
-        } finally {
-          explicitCameraActionsRef.current -= 1;
-        }
-      }));
+      cancelReconnectRestore = whenPageVisible(
+        () =>
+          void enqueueUserAction(async () => {
+            if (!cameraIntentOnRef.current || roomInstance.localParticipant.isCameraEnabled) return;
+            try {
+              await enableCamera();
+              cameraLostRef.current = false;
+              emitMeetingEntryDiagnostic("local_camera_device_restored");
+            } catch (err) {
+              await disableCameraAfterFailure("reconnect", err);
+            }
+          }),
+      );
     };
 
     roomInstance
@@ -257,36 +308,10 @@ export function useMeetingCamera({
         .off(RoomEvent.Reconnected, handleReconnected);
       deviceLoss.dispose();
     };
-  }, [addToast, enqueueUserAction, roomInstance]);
+  }, [addToast, disableCameraAfterFailure, enableCamera, enqueueUserAction, roomInstance]);
 
-  /**
-   * Re-opens the camera behind a track that is on. LiveKit stops the old
-   * capture before asking for the new one, so a refusal leaves a camera that
-   * reads as on and sends nothing: turn it off instead, and say so.
-   */
-  const restartCameraOrTurnOff = React.useCallback(
-    async (track: LocalVideoTrack, reason: "rotation" | "foreground") => {
-      try {
-        await track.restartTrack();
-      } catch (err) {
-        logError(`[Meeting] Failed to restart camera (${reason}):`, err);
-        emitMeetingEntryDiagnostic("local_camera_restart_failed", {
-          reason,
-          errorName: err instanceof Error ? err.name : undefined,
-        });
-        cameraIntentOnRef.current = false;
-        await roomInstance?.localParticipant.setCameraEnabled(false).catch(() => undefined);
-        onChoiceRef.current?.({ videoEnabled: false });
-        addToast({
-          title: "Camera stopped",
-          description: "Your camera could not be reopened. Turn it on to try again.",
-          data: { variant: "error" },
-        });
-      }
-    },
-    [addToast, onChoiceRef, roomInstance],
-  );
-
+  // Answer the join's initial camera publish outcome, retrying hidden-page
+  // permission refusals once the page becomes visible.
   React.useEffect(() => {
     if (!roomInstance) return;
 
@@ -294,6 +319,11 @@ export function useMeetingCamera({
     const reportCameraFailure = (error: Error) => {
       if (reportedErrors.has(error)) return;
       reportedErrors.add(error);
+      if (error instanceof BackgroundProcessorError) {
+        cameraIntentOnRef.current = false;
+        notifyBackgroundBlockedCamera(error, "Joined with camera off");
+        return;
+      }
       addToast({
         title: "Joined with camera off",
         description:
@@ -302,11 +332,6 @@ export function useMeetingCamera({
       });
     };
 
-    // The join's own publish usually settles after this view mounted. Until
-    // it has, a camera error is that publish's, and is answered from its
-    // result: a camera refused to a page in the background (a rejoin while
-    // the phone was locked) is asked for again when the page shows, as the
-    // microphone is.
     let initialSettled = !initialMedia;
     let disposed = false;
     let cancelRetry = () => {};
@@ -318,7 +343,11 @@ export function useMeetingCamera({
       if (outcome === undefined) {
         outcome = "answered";
         if (videoError instanceof Error && !participant.isCameraEnabled) {
-          if (MediaDeviceFailure.getFailure(videoError) === MediaDeviceFailure.PermissionDenied && (wasHidden ?? !isPageVisible())) {
+          const isHiddenPermissionRefusal =
+            !(videoError instanceof BackgroundProcessorError) &&
+            MediaDeviceFailure.getFailure(videoError) === MediaDeviceFailure.PermissionDenied &&
+            (wasHidden ?? !isPageVisible());
+          if (isHiddenPermissionRefusal) {
             outcome = "retry-owed";
           } else {
             reportCameraFailure(videoError);
@@ -327,20 +356,19 @@ export function useMeetingCamera({
         initialCameraOutcomes.set(initialMedia, outcome);
       }
       if (outcome !== "retry-owed" || !(videoError instanceof Error)) return;
-      cancelRetry = whenPageVisible(() => void enqueueUserAction(async () => {
-        initialCameraOutcomes.set(initialMedia, "answered");
-        if (participant.isCameraEnabled) return;
-        emitMeetingEntryDiagnostic("initial_camera_retry");
-        try {
-          await participant.setCameraEnabled(
-            true,
-            getCameraCaptureOptions(currentVideoDeviceIdRef.current),
-            getCameraPublishOptions(),
-          );
-        } catch (err) {
-          reportCameraFailure(err instanceof Error ? err : videoError);
-        }
-      }));
+      cancelRetry = whenPageVisible(
+        () =>
+          void enqueueUserAction(async () => {
+            initialCameraOutcomes.set(initialMedia, "answered");
+            if (participant.isCameraEnabled) return;
+            emitMeetingEntryDiagnostic("initial_camera_retry");
+            try {
+              await enableCamera();
+            } catch (err) {
+              reportCameraFailure(err instanceof Error ? err : videoError);
+            }
+          }),
+      );
     });
 
     const handleMediaDevicesError = (error: Error, kind?: MediaDeviceKind) => {
@@ -365,7 +393,7 @@ export function useMeetingCamera({
       roomInstance.off(RoomEvent.MediaDevicesError, handleMediaDevicesError);
       roomInstance.off(RoomEvent.ActiveDeviceChanged, handleActiveDeviceChanged);
     };
-  }, [addToast, enqueueUserAction, initialMedia, roomInstance]);
+  }, [addToast, enableCamera, enqueueUserAction, initialMedia, notifyBackgroundBlockedCamera, roomInstance]);
 
   React.useEffect(() => {
     void refreshVideoDevices();
@@ -382,47 +410,39 @@ export function useMeetingCamera({
     };
   }, [refreshVideoDevices]);
 
-  // Refresh devices when camera is turned on
   React.useEffect(() => {
-    if (isCameraOn) {
-      const timeout = setTimeout(() => {
-        void refreshVideoDevices();
-      }, 500);
-      return () => clearTimeout(timeout);
-    }
+    if (!isCameraOn) return;
+    const timeout = setTimeout(() => {
+      void refreshVideoDevices();
+    }, 500);
+    return () => clearTimeout(timeout);
   }, [isCameraOn, refreshVideoDevices]);
 
-  // After a rotation settles, restart the capture only when the viewport
-  // actually rotated and the track's orientation failed to follow it — see
-  // `shouldRestartCameraAfterRotation` for the rotation-lock rationale. Modern
-  // iOS usually rotates the pipeline itself, and restarting on top of that
-  // would double the blink.
+  // Recover a WebKit camera track whose orientation failed to follow rotation.
   React.useEffect(() => {
-    if (!roomInstance) return;
-    if (typeof window === "undefined" || !isWebKit()) return;
+    if (!roomInstance || typeof window === "undefined" || !isWebKit()) return;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     let lastViewportPortrait = window.innerHeight > window.innerWidth;
 
-    const recoverIfStuck = () => enqueueUserAction(async () => {
-      const pub = roomInstance.localParticipant.getTrackPublication(Track.Source.Camera);
-      const track = pub?.track as LocalVideoTrack | undefined;
-      if (!track || track.isMuted) return;
+    const recoverIfStuck = () =>
+      enqueueUserAction(async () => {
+        const track = getLocalCameraTrack(roomInstance);
+        if (!track || track.isMuted) return;
 
-      const viewportPortrait = window.innerHeight > window.innerWidth;
-
-      const { width, height } = track.dimensions ?? rawCameraTrack(track)?.getSettings() ?? {};
-      const decision = shouldRestartCameraAfterRotation({
-        lastViewportPortrait,
-        viewportPortrait,
-        trackWidth: width,
-        trackHeight: height,
+        const viewportPortrait = window.innerHeight > window.innerWidth;
+        const { width, height } = track.dimensions ?? rawCameraTrack(track)?.getSettings() ?? {};
+        const decision = shouldRestartCameraAfterRotation({
+          lastViewportPortrait,
+          viewportPortrait,
+          trackWidth: width,
+          trackHeight: height,
+        });
+        lastViewportPortrait = decision.nextViewportPortrait;
+        if (decision.restart) {
+          await restartCameraOrTurnOff(track, "rotation");
+        }
       });
-      lastViewportPortrait = decision.nextViewportPortrait;
-      if (!decision.restart) return;
-
-      await restartCameraOrTurnOff(track, "rotation");
-    });
 
     const handleOrientationChange = () => {
       clearTimeout(timer);
@@ -438,8 +458,7 @@ export function useMeetingCamera({
     };
   }, [enqueueUserAction, restartCameraOrTurnOff, roomInstance]);
 
-  // The system stops the camera of a page in the background. Returning to it,
-  // re-open a camera that is meant to be on — where LiveKit will not.
+  // Re-open a camera the OS stopped while the page was backgrounded (e.g. iPadOS).
   React.useEffect(() => {
     if (!roomInstance || !needsForegroundCameraReacquire(getPlatformEnvironment())) return;
     const handleVisibilityChange = () => {
@@ -447,34 +466,15 @@ export function useMeetingCamera({
       void enqueueUserAction(async () => {
         if (cameraLostRef.current) {
           cameraLostRef.current = false;
-          explicitCameraActionsRef.current += 1;
           try {
-            await roomInstance.localParticipant.setCameraEnabled(
-              true,
-              getCameraCaptureOptions(currentVideoDeviceIdRef.current),
-              getCameraPublishOptions(),
-            );
+            await enableCamera();
             emitMeetingEntryDiagnostic("local_camera_device_restored");
           } catch (err) {
-            cameraIntentOnRef.current = false;
-            logError("[Meeting] Failed to restore camera on foreground:", err);
-            emitMeetingEntryDiagnostic("local_camera_restart_failed", {
-              reason: "foreground",
-              errorName: err instanceof Error ? err.name : undefined,
-            });
-            addToast({
-              title: "Camera stopped",
-              description: "Your camera could not be reopened. Turn it on to try again.",
-              data: { variant: "error" },
-            });
-          } finally {
-            explicitCameraActionsRef.current -= 1;
+            await disableCameraAfterFailure("foreground", err);
           }
           return;
         }
-        const track = roomInstance.localParticipant.getTrackPublication(Track.Source.Camera)?.track as
-          | LocalVideoTrack
-          | undefined;
+        const track = getLocalCameraTrack(roomInstance);
         if (!track || track.isMuted) return;
         const raw = rawCameraTrack(track);
         if (raw.readyState !== "ended" && !raw.muted) return;
@@ -483,93 +483,88 @@ export function useMeetingCamera({
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
-  }, [addToast, enqueueUserAction, restartCameraOrTurnOff, roomInstance]);
+  }, [disableCameraAfterFailure, enableCamera, enqueueUserAction, restartCameraOrTurnOff, roomInstance]);
 
   const handleSelectVideoDevice = React.useCallback(
-    (deviceId: string | undefined) => enqueueUserAction(async () => {
-      if (!roomInstance) return;
-      if (deviceId === currentVideoDeviceIdRef.current) return;
-      explicitCameraActionsRef.current += 1;
-      try {
-        if (!(await switchCamera(roomInstance, deviceId))) {
-          throw new Error("The browser did not activate the requested camera.");
+    (deviceId: string | undefined) =>
+      enqueueUserAction(async () => {
+        if (!roomInstance || deviceId === currentVideoDeviceIdRef.current) return;
+        explicitCameraActionsRef.current += 1;
+        try {
+          if (!(await switchCamera(roomInstance, deviceId))) {
+            throw new Error("The browser did not activate the requested camera.");
+          }
+          currentVideoDeviceIdRef.current = deviceId;
+          setCurrentVideoDeviceId(deviceId);
+          onChoiceRef.current?.({ videoDeviceId: deviceId });
+        } catch (err) {
+          logError("[Meeting] Failed to switch camera:", err);
+          const restored = await switchCamera(roomInstance, currentVideoDeviceIdRef.current).catch(() => false);
+          if (!restored) {
+            cameraIntentOnRef.current = false;
+            await roomInstance.localParticipant.setCameraEnabled(false).catch(() => undefined);
+            onChoiceRef.current?.({ videoEnabled: false });
+          }
+          addToast({
+            title: "Camera switch failed",
+            description: restored
+              ? "Could not switch to the selected camera, so you're still on the previous one."
+              : "Could not switch to the selected camera, and the previous one stopped. Turn your camera on to try again.",
+            data: { variant: "error" },
+          });
+        } finally {
+          explicitCameraActionsRef.current -= 1;
         }
-        currentVideoDeviceIdRef.current = deviceId;
-        setCurrentVideoDeviceId(deviceId);
-        onChoiceRef.current?.({ videoDeviceId: deviceId });
-      } catch (err) {
-        logError("[Meeting] Failed to switch camera:", err);
-        // LiveKit stops the working camera before opening the new one, so a
-        // switch that fails (the camera is held by another app, which Windows
-        // enforces, or was unplugged) leaves the track ended and still aimed
-        // at the failed device. Point it back; if that fails too, the camera
-        // is gone, and is shown off rather than as a frozen picture.
-        const restored = await switchCamera(roomInstance, currentVideoDeviceIdRef.current).catch(() => false);
-        if (!restored) {
-          cameraIntentOnRef.current = false;
-          await roomInstance.localParticipant.setCameraEnabled(false).catch(() => undefined);
-          onChoiceRef.current?.({ videoEnabled: false });
-        }
-        addToast({
-          title: "Camera switch failed",
-          description: restored
-            ? "Could not switch to the selected camera, so you're still on the previous one."
-            : "Could not switch to the selected camera, and the previous one stopped. Turn your camera on to try again.",
-          data: { variant: "error" },
-        });
-      } finally {
-        explicitCameraActionsRef.current -= 1;
-      }
-    }),
-    [roomInstance, addToast, enqueueUserAction, onChoiceRef],
+      }),
+    [addToast, enqueueUserAction, onChoiceRef, roomInstance],
   );
 
   const handleToggleCamera = React.useCallback(
-    () => enqueueUserAction(async () => {
-      if (!roomInstance) return;
-      const lp = roomInstance.localParticipant;
-      const nextEnabled = !lp.isCameraEnabled;
-      // Turning it off is a choice: a camera plugged in later stays off. A
-      // try to turn it on that fails changes nothing — the person still
-      // wants video, so a camera plugged in later still brings it back.
-      if (!nextEnabled) {
-        cameraLostRef.current = false;
-        cameraIntentOnRef.current = false;
-      }
-
-      explicitCameraActionsRef.current += 1;
-      try {
+    () =>
+      enqueueUserAction(async () => {
+        if (!roomInstance) return;
+        const lp = roomInstance.localParticipant;
+        const nextEnabled = !lp.isCameraEnabled;
         if (!nextEnabled) {
-          await lp.setCameraEnabled(false);
-        } else {
-          await lp.setCameraEnabled(
-            true,
-            getCameraCaptureOptions(currentVideoDeviceIdRef.current),
-            getCameraPublishOptions(),
-          );
           cameraLostRef.current = false;
-          cameraIntentOnRef.current = true;
+          cameraIntentOnRef.current = false;
         }
-        onChoiceRef.current?.({ videoEnabled: nextEnabled });
-      } catch (err) {
-        logError("[Meeting] Failed to toggle camera:", err);
-        addToast({
-          title: "Camera toggle failed",
-          description: "Could not update your camera. Please try again.",
-          data: { variant: "error" },
-        });
-      } finally {
-        explicitCameraActionsRef.current -= 1;
-      }
-    }),
-    [roomInstance, addToast, enqueueUserAction, onChoiceRef],
+
+        try {
+          if (!nextEnabled) {
+            explicitCameraActionsRef.current += 1;
+            try {
+              await lp.setCameraEnabled(false);
+            } finally {
+              explicitCameraActionsRef.current -= 1;
+            }
+          } else {
+            await enableCamera();
+            cameraLostRef.current = false;
+            cameraIntentOnRef.current = true;
+          }
+          onChoiceRef.current?.({ videoEnabled: nextEnabled });
+        } catch (err) {
+          if (err instanceof BackgroundProcessorError) {
+            notifyBackgroundBlockedCamera(err);
+            return;
+          }
+          logError("[Meeting] Failed to toggle camera:", err);
+          addToast({
+            title: "Camera toggle failed",
+            description: "Could not update your camera. Please try again.",
+            data: { variant: "error" },
+          });
+        }
+      }),
+    [addToast, enableCamera, enqueueUserAction, notifyBackgroundBlockedCamera, onChoiceRef, roomInstance],
   );
 
   return {
     videoDevices,
     currentVideoDeviceId,
-    handleToggleCamera,
-    handleSelectVideoDevice,
     refreshVideoDevices,
+    handleSelectVideoDevice,
+    handleToggleCamera,
   };
 }

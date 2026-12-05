@@ -14,10 +14,15 @@ import { getRunChanges } from "@/platform/database/db-utils";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import type { setSpaceTranscriptionSchema } from "@/modules/spaces/contract/schemas";
 import { assertSpaceCapability, getSpaceAccess, retainsSpaceManagerSql } from "./helpers";
-import { ensurePersonalSpace } from "./personal";
+import { ensurePersonalSpace, findPersonalSpaceId } from "./personal";
 
 export interface SpaceTranscription {
   spaceId: string;
+  on: boolean;
+}
+
+export interface PersonalSpaceTranscription {
+  spaceId: string | null;
   on: boolean;
 }
 
@@ -39,13 +44,19 @@ export async function manageableSpaceTranscription(
   return access?.capabilities.canManage ? readSpaceTranscription(db, spaceId) : null;
 }
 
-/** The default of the caller's personal Space: the meetings they hold on their own link. */
+/**
+ * The default of the caller's personal Space: the meetings they hold on their
+ * own link. Pure read (called from a GET server function): an account with no
+ * personal Space yet returns the default (`on: true`, `spaceId: null`) without
+ * writing to D1, and the personal Space is provisioned on write.
+ */
 export async function getPersonalSpaceTranscriptionImpl({
   context: { user, db },
 }: {
   context: AuthFnContext;
-}): Promise<SpaceTranscription> {
-  const spaceId = await ensurePersonalSpace(db, user);
+}): Promise<PersonalSpaceTranscription> {
+  const spaceId = await findPersonalSpaceId(db, user.id);
+  if (!spaceId) return { spaceId: null, on: true };
   const transcription = await readSpaceTranscription(db, spaceId);
   if (!transcription) throw Errors.NOT_FOUND("Space");
   return transcription;
@@ -59,13 +70,14 @@ export async function setSpaceTranscriptionImpl({
   context: AuthFnContext;
 }): Promise<SpaceTranscription> {
   await enforceRateLimit(env, `space:transcription:${user.id}`);
-  await assertSpaceCapability(db, data.spaceId, user.id, "canManage");
+  const spaceId = data.spaceId ?? await ensurePersonalSpace(db, user);
+  await assertSpaceCapability(db, spaceId, user.id, "canManage");
   const result = await db
     .update(spaces)
     .set({ transcribeMeetings: data.on, updatedAt: new Date() })
-    .where(and(eq(spaces.id, data.spaceId), retainsSpaceManagerSql(data.spaceId, user.id)));
+    .where(and(eq(spaces.id, spaceId), retainsSpaceManagerSql(spaceId, user.id)));
   if (getRunChanges(result) === 0) {
     throw Errors.FORBIDDEN("Your Space role changed before the update completed.");
   }
-  return { spaceId: data.spaceId, on: data.on };
+  return { spaceId, on: data.on };
 }

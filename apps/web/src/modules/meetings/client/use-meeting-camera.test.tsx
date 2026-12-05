@@ -4,8 +4,26 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Room, RoomEvent, Track, TrackEvent } from "livekit-client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { BackgroundProcessorError, type BackgroundEffectSelection } from "./camera-background";
 import { useMeetingCamera } from "./use-meeting-camera";
 import { InitialMeetingMediaContext, type InitialMeetingMediaResult } from "./initial-meeting-media";
+
+const trackProcessors = vi.hoisted(() => ({
+  destroy: vi.fn(async () => undefined),
+  switchTo: vi.fn(async () => undefined),
+  BackgroundProcessor: vi.fn(),
+}));
+trackProcessors.BackgroundProcessor.mockImplementation(() => ({
+  name: "bg-processor",
+  mode: "background-blur",
+  switchTo: trackProcessors.switchTo,
+  destroy: trackProcessors.destroy,
+}));
+
+vi.mock("@livekit/track-processors", () => ({
+  supportsBackgroundProcessors: () => true,
+  BackgroundProcessor: trackProcessors.BackgroundProcessor,
+}));
 
 let root: Root | null = null;
 beforeAll(() => {
@@ -18,7 +36,13 @@ afterEach(() => {
 });
 
 /** A real LiveKit room, never connected: it owns the camera constraint either way. */
-function mount(options: { initialVideoDeviceId?: string; devices?: MediaDeviceInfo[] } = {}) {
+function mount(
+  options: {
+    initialVideoDeviceId?: string;
+    devices?: MediaDeviceInfo[];
+    background?: BackgroundEffectSelection;
+  } = {},
+) {
   const room = new Room();
   const setCameraEnabled = vi.spyOn(room.localParticipant, "setCameraEnabled");
   let latest: ReturnType<typeof useMeetingCamera> | null = null;
@@ -30,11 +54,15 @@ function mount(options: { initialVideoDeviceId?: string; devices?: MediaDeviceIn
     configurable: true,
     value: { enumerateDevices, addEventListener: vi.fn(), removeEventListener: vi.fn() },
   });
+  const background = options.background
+    ? { getSelection: () => options.background! }
+    : undefined;
   function Probe() {
     latest = useMeetingCamera({
       roomInstance: room,
       isCameraOn: false,
       initialVideoDeviceId: options.initialVideoDeviceId,
+      background,
       addToast,
     });
     return null;
@@ -387,5 +415,118 @@ describe("camera lifecycle fixes (N2-7, N3-7, N4-7)", () => {
 
     expect(addToast).toHaveBeenCalledTimes(1);
     expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Camera toggle failed" }));
+  });
+});
+
+describe("background effect privacy across camera recovery and toggles", () => {
+  afterEach(() => {
+    trackProcessors.BackgroundProcessor.mockClear();
+    trackProcessors.destroy.mockClear();
+  });
+
+  it("attaches a background processor before publishing on reconnect recovery", async () => {
+    const { room, setCameraEnabled } = mount({ background: { mode: "blur", imagePath: null } });
+    setCameraEnabled.mockResolvedValue(undefined);
+    publishFakeCamera(room, { readyState: "live" });
+    // Full reconnect dropped the publication so no camera publication exists now.
+    vi.spyOn(room.localParticipant, "getTrackPublication").mockReturnValue(undefined);
+
+    act(() => {
+      room.emit(RoomEvent.Reconnected);
+    });
+
+    await vi.waitFor(() =>
+      expect(setCameraEnabled).toHaveBeenCalledWith(
+        true,
+        expect.objectContaining({ processor: expect.objectContaining({ name: "bg-processor" }) }),
+        expect.anything(),
+      ),
+    );
+    expect(trackProcessors.BackgroundProcessor).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the camera off on reconnect recovery if background processor setup fails", async () => {
+    trackProcessors.BackgroundProcessor.mockImplementationOnce(() => {
+      throw new Error("WebGL context lost");
+    });
+    const { room, setCameraEnabled, addToast } = mount({ background: { mode: "blur", imagePath: null } });
+    setCameraEnabled.mockResolvedValue(undefined);
+    publishFakeCamera(room, { readyState: "live" });
+    vi.spyOn(room.localParticipant, "getTrackPublication").mockReturnValue(undefined);
+
+    act(() => {
+      room.emit(RoomEvent.Reconnected);
+    });
+
+    await vi.waitFor(() =>
+      expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Camera stayed off" })),
+    );
+    expect(setCameraEnabled).not.toHaveBeenCalledWith(true, expect.anything(), expect.anything());
+    expect(setCameraEnabled).not.toHaveBeenCalledWith(true);
+  });
+
+  it("unpublishes a muted processor-less track before enabling camera with blur so raw frames never leak", async () => {
+    const { room, setCameraEnabled, camera: cameraHook } = mount({ background: { mode: "blur", imagePath: null } });
+    const published = publishFakeCamera(room, { isMuted: true, readyState: "ended" });
+    const order: string[] = [];
+    const unpublishTrack = vi
+      .spyOn(room.localParticipant, "unpublishTrack")
+      .mockImplementation(async () => {
+        order.push("unpublish");
+        return undefined;
+      });
+    setCameraEnabled.mockImplementation(async () => {
+      order.push("setCameraEnabled");
+      return undefined;
+    });
+
+    await act(async () => {
+      await cameraHook().handleToggleCamera();
+    });
+
+    expect(unpublishTrack).toHaveBeenCalledWith(published.track, true);
+    expect(order).toEqual(["unpublish", "setCameraEnabled"]);
+    expect(setCameraEnabled).toHaveBeenCalledWith(
+      true,
+      expect.objectContaining({ processor: expect.objectContaining({ name: "bg-processor" }) }),
+      expect.anything(),
+    );
+  });
+
+  it("reports a background-processor join failure without retrying or enabling raw video", async () => {
+    const room = new Room();
+    const setCameraEnabled = vi.spyOn(room.localParticipant, "setCameraEnabled").mockResolvedValue(undefined);
+    const addToast = vi.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { enumerateDevices: vi.fn(async () => []), addEventListener: vi.fn(), removeEventListener: vi.fn() },
+    });
+    const initialMedia = Promise.resolve<InitialMeetingMediaResult>({
+      audioError: null,
+      videoError: new BackgroundProcessorError("WebGL unavailable"),
+      wasHidden: true,
+    });
+    function Probe() {
+      useMeetingCamera({ roomInstance: room, isCameraOn: false, initialVideoDeviceId: undefined, addToast });
+      return null;
+    }
+    act(() => {
+      root = createRoot(document.createElement("div"));
+      root.render(
+        <InitialMeetingMediaContext.Provider value={initialMedia}>
+          <Probe />
+        </InitialMeetingMediaContext.Provider>,
+      );
+    });
+
+    await vi.waitFor(() =>
+      expect(addToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Joined with camera off",
+          description: expect.stringContaining("WebGL unavailable"),
+        }),
+      ),
+    );
+    expect(setCameraEnabled).not.toHaveBeenCalled();
   });
 });
