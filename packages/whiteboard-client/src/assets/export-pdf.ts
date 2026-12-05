@@ -5,6 +5,7 @@ import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { isPageFrameShape } from "@orbmeet/whiteboard-core/page-frame-model";
 import { PDF_A4_WIDTH_PT, fitContained, unionBounds } from "@orbmeet/whiteboard-core/pdf-geometry";
 import {
+  collectShapeAndDescendantIds,
   forceRenderSingleFrameLikeShape,
   getDrawableShapeEntries,
   getFrameExportContent,
@@ -51,25 +52,6 @@ function isAllowedPrefetchUrl(url: string): boolean {
   } catch {
     return false;
   }
-}
-
-function collectShapeAndDescendantIds(editor: Editor, rootIds: readonly TLShapeId[]): TLShapeId[] {
-  if (typeof editor.getShapeAndDescendantIds === "function") {
-    return [...editor.getShapeAndDescendantIds([...rootIds])];
-  }
-  const seen = new Set<TLShapeId>();
-  const stack: TLShapeId[] = [...rootIds];
-  while (stack.length > 0) {
-    const id = stack.pop()!;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    if (typeof editor.getSortedChildIdsForParent === "function") {
-      for (const childId of editor.getSortedChildIdsForParent(id)) {
-        if (!seen.has(childId)) stack.push(childId);
-      }
-    }
-  }
-  return [...seen];
 }
 
 async function prefetchImageAssets(

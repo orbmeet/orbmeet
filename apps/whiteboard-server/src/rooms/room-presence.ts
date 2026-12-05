@@ -16,6 +16,12 @@ const MAX_BELIEVED_PRESENCE_BYTES = 512 * 1024;
 interface SessionPresence {
   /** The presence this session believes it has pushed: its last put, with every patch since applied. */
   believed: Record<string, unknown>;
+  /**
+   * Running upper bound on `byteLength(["put", believed])`. Reset to exact
+   * whenever a put lands or the bound crosses `MAX_RETAINED_PRESENCE_BYTES`,
+   * avoiding full-record `JSON.stringify` on every 60 Hz cursor patch.
+   */
+  believedBytesBound: number;
   /** Whether peers hold exactly `believed`. While not, the next update forwards a whole `put`. */
   inStep: boolean;
 }
@@ -112,32 +118,65 @@ export class RoomPresenceState {
    */
   prepareForward(tldrawSessionId: string, op: PresenceOp): PresenceOp | null {
     const existing = this.sessions.get(tldrawSessionId);
+    const opBytes = byteLength(op);
     let nextBelieved: Record<string, unknown>;
+    let believedBytes: number;
+    let believedExact: boolean;
+
     if (op[0] === "put") {
       nextBelieved = op[1];
+      believedBytes = opBytes;
+      believedExact = true;
     } else {
       if (!existing) return null;
       const patched = applyObjectDiff(existing.believed, op[1]);
       if (!patched || typeof patched !== "object" || Array.isArray(patched)) return null;
       nextBelieved = patched as Record<string, unknown>;
+      // A patch can add at most its own serialized byte length to the record.
+      believedBytes = existing.believedBytesBound + opBytes;
+      believedExact = false;
     }
 
-    const trimmed = trimPresence(nextBelieved);
-    const trimmedBytes = byteLength(["put", trimmed]);
-    if (trimmedBytes > MAX_RETAINED_PRESENCE_BYTES) {
-      this.sessions.delete(tldrawSessionId);
-      return null;
+    const inStep = existing?.inStep ?? true;
+    // Fast path: when peers are in step, the op fits, and even the upper bound
+    // on the full believed record is within the retained cap (so both believed
+    // and trimmed are guaranteed within bounds), skip full-record serialization.
+    if (inStep && opBytes <= MAX_PRESENCE_MESSAGE_BYTES && believedBytes <= MAX_RETAINED_PRESENCE_BYTES) {
+      this.sessions.set(tldrawSessionId, {
+        believed: nextBelieved,
+        believedBytesBound: believedBytes,
+        inStep: true,
+      });
+      return op;
     }
-    const believedBytes = byteLength(["put", nextBelieved]);
+
+    if (!believedExact) {
+      believedBytes = byteLength(["put", nextBelieved]);
+    }
     if (believedBytes > MAX_BELIEVED_PRESENCE_BYTES) {
       this.sessions.delete(tldrawSessionId);
       return null;
     }
 
-    const inStep = existing?.inStep ?? true;
-    const opBytes = byteLength(op);
+    // Only compute the trimmed copy when the full record exceeds the retained
+    // or per-message cap; otherwise trimmedBytes <= believedBytes automatically.
+    let trimmed: Record<string, unknown> | null = null;
+    let trimmedBytes = believedBytes;
+    if (believedBytes > MAX_RETAINED_PRESENCE_BYTES || believedBytes > MAX_PRESENCE_MESSAGE_BYTES) {
+      trimmed = trimPresence(nextBelieved);
+      trimmedBytes = byteLength(["put", trimmed]);
+      if (trimmedBytes > MAX_RETAINED_PRESENCE_BYTES) {
+        this.sessions.delete(tldrawSessionId);
+        return null;
+      }
+    }
+
     if (inStep && opBytes <= MAX_PRESENCE_MESSAGE_BYTES) {
-      this.sessions.set(tldrawSessionId, { believed: nextBelieved, inStep: true });
+      this.sessions.set(tldrawSessionId, {
+        believed: nextBelieved,
+        believedBytesBound: believedBytes,
+        inStep: true,
+      });
       return op;
     }
 
@@ -145,12 +184,20 @@ export class RoomPresenceState {
     // peers were previously sent a trimmed record. Forward a full `put` of the
     // complete record if it fits, or its trimmed form otherwise.
     if (believedBytes <= MAX_PRESENCE_MESSAGE_BYTES) {
-      this.sessions.set(tldrawSessionId, { believed: nextBelieved, inStep: true });
+      this.sessions.set(tldrawSessionId, {
+        believed: nextBelieved,
+        believedBytesBound: believedBytes,
+        inStep: true,
+      });
       return ["put", nextBelieved];
     }
     if (trimmedBytes <= MAX_PRESENCE_MESSAGE_BYTES) {
-      this.sessions.set(tldrawSessionId, { believed: nextBelieved, inStep: false });
-      return ["put", trimmed];
+      this.sessions.set(tldrawSessionId, {
+        believed: nextBelieved,
+        believedBytesBound: believedBytes,
+        inStep: false,
+      });
+      return ["put", trimmed ?? trimPresence(nextBelieved)];
     }
 
     this.sessions.delete(tldrawSessionId);

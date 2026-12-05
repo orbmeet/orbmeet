@@ -208,15 +208,18 @@ export function SelectionAsk({
     const bottomRight = editor.pageToViewport({ x: page.x + page.w, y: page.y + page.h });
     return { x: topLeft.x, y: topLeft.y, w: bottomRight.x - topLeft.x, h: bottomRight.y - topLeft.y };
   };
-  // Re-placed as the camera moves.
+  // Re-placed as the camera moves, but only subscribed while a selection pill
+  // or answer card is actually on screen.
+  const needsViewport = Boolean((selection && live) || asked);
   const viewport = useValue(
     "selection-ask:viewport",
     () => {
+      if (!needsViewport) return null;
       const camera = editor.getCamera();
       const screen = editor.getViewportScreenBounds();
       return { w: screen.w, h: screen.h, camera: `${camera.x},${camera.y},${camera.z}` };
     },
-    [editor],
+    [editor, needsViewport],
   );
 
   // A new selection starts over; the answer to the last one stays until dismissed.
@@ -263,7 +266,7 @@ export function SelectionAsk({
   };
 
   const nodes = [];
-  if (selection && live && !(asked && selection.ids === asked.shapeIds.join(","))) {
+  if (selection && live && viewport && !(asked && selection.ids === asked.shapeIds.join(","))) {
     const rect = toScreen(selection.bounds);
     const width = open ? CARD_WIDTH : 120;
     const { left, top } = placeBeside(rect, width, viewport);
@@ -318,7 +321,7 @@ export function SelectionAsk({
     );
   }
 
-  if (asked) {
+  if (asked && viewport) {
     const rect = toScreen(asked.bounds);
     const { left, top } = placeBeside(rect, 260, viewport);
     nodes.push(

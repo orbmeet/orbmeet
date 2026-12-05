@@ -1,8 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { parseSyncCommandPath, syncCommandFailure } from "@orbmeet/whiteboard-core/sync-commands";
-import { RoomCapacityError, RoomManagerUnavailableError } from "../rooms/room-manager-types.ts";
-import { RoomManager } from "../rooms/room-manager.ts";
+import { RoomCapacityError, RoomManager, RoomManagerUnavailableError } from "../rooms/room-manager.ts";
 import { createAuthorityClient, type AuthorityValidator } from "../http/authority-client.ts";
 import { syncCommandReply } from "../http/commands.ts";
 import {

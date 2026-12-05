@@ -19,7 +19,6 @@ import type { ObjectStore } from "../persistence/r2.ts";
 import { acquireSingleWriterLock, type WriterLock } from "../persistence/writer-lock.ts";
 import type { AuthorityValidator } from "../http/authority-client.ts";
 import type { AssistantModel } from "../assistant/assistant-model.ts";
-import { RoomCapacityError, RoomManagerUnavailableError } from "./room-manager-types.ts";
 import { mapWithConcurrency } from "@orbmeet/primitives";
 import {
   deleteRoomCopies,
@@ -35,6 +34,20 @@ import {
 import { logError } from "../lib/log.ts";
 
 export type { SocketSession } from "./room-types.ts";
+
+export class RoomManagerUnavailableError extends Error {
+  constructor(message = "Whiteboard room manager is unavailable") {
+    super(message);
+    this.name = "RoomManagerUnavailableError";
+  }
+}
+
+export class RoomCapacityError extends Error {
+  constructor() {
+    super("Maximum concurrent whiteboard rooms reached");
+    this.name = "RoomCapacityError";
+  }
+}
 
 export interface RoomManagerOptions {
   objects: ObjectStore;

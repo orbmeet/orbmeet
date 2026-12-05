@@ -62,6 +62,12 @@ export const WhiteboardToolbarContext = createContext<WhiteboardToolbarContextVa
   isAiPanelOpen: false,
 });
 
+export const WhiteboardTokenContext = createContext<string | undefined>(undefined);
+
+export function useWhiteboardToken() {
+  return useContext(WhiteboardTokenContext);
+}
+
 export function useWhiteboardToolbarContext() {
   return useContext(WhiteboardToolbarContext);
 }

@@ -70,12 +70,10 @@ export class SnapshotStore {
     snapshot: RoomSnapshot,
     options: { overwrite?: boolean } = {},
   ): Promise<SnapshotMeta> {
-    const overwrite = options.overwrite === true;
-    if (!overwrite) {
-      const existing = await this.load(key);
-      if (existing) return existing.meta;
-    }
-    return this.writeNew(key, snapshot, overwrite);
+    // When `!overwrite`, `put(..., null)` sends `If-None-Match: *` and falls
+    // back to `this.load(key)` if the object already exists — avoiding an extra
+    // pre-flight GET round-trip on every new snapshot.
+    return this.writeNew(key, snapshot, options.overwrite === true);
   }
 
   private async writeNew(

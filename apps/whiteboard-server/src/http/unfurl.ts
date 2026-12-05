@@ -1,6 +1,8 @@
 import { type IncomingMessage, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+
+const utf8Decoder = new TextDecoder();
 import {
   MAX_UNFURL_REDIRECTS,
   UnsafeUnfurlTargetError,
@@ -429,7 +431,7 @@ export async function handleUnfurl(req: IncomingMessage): Promise<Reply> {
           return Reply.json({ title: currentUrl.hostname, url: body.url });
         }
 
-        html = new TextDecoder().decode(resp.body);
+        html = utf8Decoder.decode(resp.body);
         targetUrl = currentUrl;
         fetched = true;
         break;

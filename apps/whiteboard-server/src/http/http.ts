@@ -4,6 +4,7 @@ import { Reply } from "./reply.ts";
 
 export const MAX_HTTP_BODY_BYTES = 64 * 1024;
 const HTTP_BODY_READ_TIMEOUT_MS = 30_000;
+const utf8Decoder = new TextDecoder();
 
 export interface StreamReadTimeouts {
   /** Maximum time to wait for the next body chunk. */
@@ -106,7 +107,7 @@ export async function readBoundedBody(
 export function parseJsonObject<T>(body: Uint8Array): T {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(body));
+    parsed = JSON.parse(utf8Decoder.decode(body));
   } catch {
     throw new Error("invalid_json");
   }

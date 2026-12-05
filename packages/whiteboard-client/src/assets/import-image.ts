@@ -177,7 +177,7 @@ export async function maybeOptimizeImageForWhiteboard(
   }
 }
 
-export async function readImageResponseAsFile(
+async function readImageResponseAsFile(
   response: Response,
   sourceUrl: string,
 ): Promise<File> {

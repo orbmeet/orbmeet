@@ -49,7 +49,7 @@ import {
   Play,
   Square,
 } from "lucide-react";
-import { useWhiteboardToolbarContext } from "../../toolbar/whiteboard-toolbar-context";
+import { useWhiteboardToken } from "../../toolbar/whiteboard-toolbar-context";
 import { useShapeInteractionState } from "../use-shape-interaction-state";
 import { codeColors } from "./code-shape-tokens.stylex";
 import { codeDark } from "./code-shape-theme";
@@ -324,7 +324,7 @@ function CodeShapeComponent({ editor, shape }: CodeShapeComponentProps) {
   // Runs happen on the server, so a cell can only run for someone the board has
   // already issued a whiteboard token to. Without one there is nothing to
   // authenticate with and the button says so by being disabled.
-  const { whiteboardToken } = useWhiteboardToolbarContext();
+  const whiteboardToken = useWhiteboardToken();
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);

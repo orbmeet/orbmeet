@@ -1,9 +1,17 @@
 import { createHash } from "node:crypto";
 import { NodeSqliteWrapper, SQLiteSyncStorage } from "@tldraw/sync-core";
 import type { TLRecord } from "@tldraw/tlschema";
+import { isPageFrameRecord } from "@orbmeet/whiteboard-core/page-frame-model";
+import { WHITEBOARD_PAGE_SHAPE_TYPE } from "@orbmeet/whiteboard-core/page-shape-schema";
+import { whiteboardAssetKeyOfSrc } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { openSqliteDatabase, type SqliteDatabase } from "./sqlite.ts";
 import type { SnapshotMeta } from "@orbmeet/whiteboard-core/sync-commands";
 import { logError, logWarn } from "../lib/log.ts";
+
+const utf8Decoder = new TextDecoder();
+/** Exact JSON envelope bytes for RoomSnapshot around clocks, documents, tombstones, and schema. */
+const SNAPSHOT_ENVELOPE_BYTES =
+  '{"tombstoneHistoryStartsAtClock":,"documentClock":,"documents":[],"tombstones":{},"schema":}'.length;
 
 /**
  * Persistence-owned construction of a room's document database.
@@ -65,6 +73,14 @@ export interface RoomDocumentStore {
   getMeta(key: string): string | null;
   setMeta(key: string, value: string | null): void;
   deleteMetaPrefix(prefix: string): void;
+  /** Read and decode one record directly without starting a transaction or cloning. */
+  getDocumentRecord(id: string): unknown;
+  /** Exact upper-bound UTF-8 byte length of `JSON.stringify(getCurrentSnapshot())` computed in SQLite. */
+  measureSnapshotBytes(): number;
+  /** Read page-frame record IDs directly from `documents` without decoding non-shape records. */
+  readPageFrameIds(): Set<string>;
+  /** Read referenced whiteboard asset keys directly from `asset:%` rows without scanning shapes. */
+  readAssetKeys(): string[];
   close(): void;
 }
 
@@ -80,7 +96,10 @@ export function openRoomDocumentStore(dbPath: string, initialSnapshot: unknown):
     // WAL index for an instant; the short timeout waits that out rather than
     // failing the write. It is a wait on the event loop every room shares, so
     // it stays far below anything a client would notice.
+    // `synchronous = NORMAL` is WAL-safe (no corruption on crash) and avoids a
+    // blocking OS fsync on every pen-stroke transaction.
     db.exec("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA synchronous = NORMAL");
     db.exec("PRAGMA busy_timeout = 500");
     db.exec(META_TABLE_DDL);
 
@@ -116,12 +135,68 @@ export function openRoomDocumentStore(dbPath: string, initialSnapshot: unknown):
       snapshot: hasStorageData ? undefined : (initialSnapshot as never),
     });
 
+    const getDocumentRecord = (id: string): unknown => {
+      const row = db.query("SELECT state FROM documents WHERE id = ?").get(id) as
+        | { state: Uint8Array }
+        | undefined;
+      if (!row) return undefined;
+      return JSON.parse(utf8Decoder.decode(row.state));
+    };
+
+    const measureSnapshotBytes = (): number => {
+      const meta = db.query(
+        "SELECT length(CAST(tombstoneHistoryStartsAtClock AS TEXT)) + length(CAST(documentClock AS TEXT)) + length(CAST(schema AS BLOB)) AS bytes FROM metadata",
+      ).get() as { bytes: number } | undefined;
+      const docs = db.query(
+        "SELECT COALESCE(SUM(length(state) + length(CAST(lastChangedClock AS TEXT)) + 31), 0) AS bytes FROM documents",
+      ).get() as { bytes: number };
+      const tombstones = db.query(
+        "SELECT COALESCE(SUM(length(CAST(json_quote(id) AS BLOB)) + length(CAST(clock AS TEXT)) + 2), 0) AS bytes FROM tombstones",
+      ).get() as { bytes: number };
+      return SNAPSHOT_ENVELOPE_BYTES + (meta?.bytes ?? 0) + docs.bytes + tombstones.bytes;
+    };
+
+    const readPageFrameIds = (): Set<string> => {
+      const ids = new Set<string>();
+      const rows = db.query(
+        "SELECT id, state FROM documents WHERE id >= 'shape:' AND id < 'shape;' AND instr(CAST(state AS TEXT), ?) > 0",
+      ).all(`"${WHITEBOARD_PAGE_SHAPE_TYPE}"`) as Array<{ id: string; state: Uint8Array }>;
+      for (const row of rows) {
+        if (isPageFrameRecord(JSON.parse(utf8Decoder.decode(row.state)))) {
+          ids.add(row.id);
+        }
+      }
+      return ids;
+    };
+
+    const readAssetKeys = (): string[] => {
+      const keys = new Set<string>();
+      const rows = db.query("SELECT state FROM documents WHERE id >= 'asset:' AND id < 'asset;'").all() as Array<{
+        state: Uint8Array;
+      }>;
+      for (const row of rows) {
+        const record = JSON.parse(utf8Decoder.decode(row.state)) as {
+          typeName?: unknown;
+          props?: { src?: unknown };
+        };
+        if (record.typeName === "asset" && typeof record.props?.src === "string") {
+          const key = whiteboardAssetKeyOfSrc(record.props.src);
+          if (key) keys.add(key);
+        }
+      }
+      return [...keys].sort();
+    };
+
     return {
       syncStorage,
       seeded: !hasStorageData,
       getMeta,
       setMeta,
       deleteMetaPrefix,
+      getDocumentRecord,
+      measureSnapshotBytes,
+      readPageFrameIds,
+      readAssetKeys,
       close: () => {
         // Fold the WAL back in, so a closed room's `.db` file alone is the
         // whole board. A reader mid-copy can keep this from finishing; the

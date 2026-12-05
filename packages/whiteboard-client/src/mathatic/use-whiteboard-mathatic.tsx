@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type MutableRefObject, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type MutableRefObject, type ReactNode } from "react";
 import type { Editor } from "tldraw";
 import { Loader2 } from "lucide-react";
 import {
@@ -24,17 +24,20 @@ import { isAbortError } from "../editor/abort-signals";
 import type { PageManager, WhiteboardPage } from "../pages/page-manager";
 import { useAbortableImport } from "../toolbar/use-abortable-import";
 import type { WhiteboardOverlayActions } from "../toolbar/whiteboard-toolbar-context";
-import { MathaticEmptyPageSuggest } from "./mathatic-empty-page-suggest";
-import { MathaticPagePill } from "./mathatic-page-pill";
-import { MathaticPickerModal, type MathaticInitialPaper } from "./mathatic-picker-modal";
+import type { MathaticInitialPaper } from "./mathatic-picker-modal";
 import type { MathaticProblemSource } from "./mathatic-source";
-import {
-  placeMathaticPaperOnWhiteboard,
-  placeMathaticProblemOnWhiteboard,
-  type MathaticInsertPart,
-  type MathaticPlacementMode,
-} from "./place-mathatic-problem";
+import type { MathaticInsertPart, MathaticPlacementMode } from "./place-mathatic-problem";
 import { useMathaticBoardState } from "./use-mathatic-board-state";
+
+const MathaticEmptyPageSuggest = lazy(() =>
+  import("./mathatic-empty-page-suggest").then((m) => ({ default: m.MathaticEmptyPageSuggest })),
+);
+const MathaticPagePill = lazy(() =>
+  import("./mathatic-page-pill").then((m) => ({ default: m.MathaticPagePill })),
+);
+const MathaticPickerModal = lazy(() =>
+  import("./mathatic-picker-modal").then((m) => ({ default: m.MathaticPickerModal })),
+);
 
 const styles = stylex.create({
   importChip: {
@@ -167,6 +170,8 @@ export function useWhiteboardMathatic({
       );
 
       void runImport(async (signal) => {
+        const { placeMathaticProblemOnWhiteboard } = await import("./place-mathatic-problem");
+        signal.throwIfAborted();
         const result = await placeMathaticProblemOnWhiteboard({
           editor,
           pageManager,
@@ -255,6 +260,8 @@ export function useWhiteboardMathatic({
           : -1;
         const resolvedPage = targetIndex >= 0 ? targetIndex + 1 : currentPage;
 
+        const { placeMathaticProblemOnWhiteboard } = await import("./place-mathatic-problem");
+        signal.throwIfAborted();
         const result = await placeMathaticProblemOnWhiteboard({
           editor,
           pageManager,
@@ -322,6 +329,8 @@ export function useWhiteboardMathatic({
       setInsertLabel(`Placing problem 1 of ${problems.length}…`);
 
       void runImport(async (signal) => {
+        const { placeMathaticPaperOnWhiteboard } = await import("./place-mathatic-problem");
+        signal.throwIfAborted();
         const result = await placeMathaticPaperOnWhiteboard({
           editor,
           pageManager,
@@ -406,18 +415,20 @@ export function useWhiteboardMathatic({
 
   const mathaticPill =
     boardState.currentPageProblems.length > 0 ? (
-      <MathaticPagePill
-        problems={boardState.currentPageProblems}
-        source={mathaticSource}
-        currentPage={currentPage}
-        canAddPage={canAddPages}
-        canEdit={canEditWhiteboard}
-        isInserting={isInserting}
-        compact={isCompactChrome}
-        onPlace={(problem, opts) =>
-          handleInsertProblem(problem, { ...opts, preserveTool: true })
-        }
-      />
+      <Suspense fallback={null}>
+        <MathaticPagePill
+          problems={boardState.currentPageProblems}
+          source={mathaticSource}
+          currentPage={currentPage}
+          canAddPage={canAddPages}
+          canEdit={canEditWhiteboard}
+          isInserting={isInserting}
+          compact={isCompactChrome}
+          onPlace={(problem, opts) =>
+            handleInsertProblem(problem, { ...opts, preserveTool: true })
+          }
+        />
+      </Suspense>
     ) : null;
 
   const showEmptySuggest = Boolean(
@@ -432,17 +443,19 @@ export function useWhiteboardMathatic({
   const mathaticOverlays = (
     <>
       {showEmptySuggest && boardState.activePaper && (
-        <MathaticEmptyPageSuggest
-          activePaper={boardState.activePaper}
-          placedProblemIds={boardState.placedProblemIds}
-          source={mathaticSource}
-          canEdit={canEditWhiteboard}
-          isInserting={isInserting}
-          compact={isCompactChrome}
-          onQuickInsert={handleQuickInsertSummary}
-          onOpenPicker={openPicker}
-          onDismiss={handleDismissSuggest}
-        />
+        <Suspense fallback={null}>
+          <MathaticEmptyPageSuggest
+            activePaper={boardState.activePaper}
+            placedProblemIds={boardState.placedProblemIds}
+            source={mathaticSource}
+            canEdit={canEditWhiteboard}
+            isInserting={isInserting}
+            compact={isCompactChrome}
+            onQuickInsert={handleQuickInsertSummary}
+            onOpenPicker={openPicker}
+            onDismiss={handleDismissSuggest}
+          />
+        </Suspense>
       )}
 
       {isInserting && (
@@ -453,18 +466,20 @@ export function useWhiteboardMathatic({
       )}
 
       {isOpen && (
-        <MathaticPickerModal
-          source={mathaticSource}
-          currentPage={currentPage}
-          canAddPage={canAddPages}
-          reconnecting={reconnecting}
-          isInserting={isInserting}
-          placedProblemIds={boardState.placedProblemIds}
-          initialPaper={initialPaper}
-          onDismiss={() => setIsOpen(false)}
-          onInsert={handleInsertProblem}
-          onInsertPaper={handleInsertPaper}
-        />
+        <Suspense fallback={null}>
+          <MathaticPickerModal
+            source={mathaticSource}
+            currentPage={currentPage}
+            canAddPage={canAddPages}
+            reconnecting={reconnecting}
+            isInserting={isInserting}
+            placedProblemIds={boardState.placedProblemIds}
+            initialPaper={initialPaper}
+            onDismiss={() => setIsOpen(false)}
+            onInsert={handleInsertProblem}
+            onInsertPaper={handleInsertPaper}
+          />
+        </Suspense>
       )}
     </>
   );

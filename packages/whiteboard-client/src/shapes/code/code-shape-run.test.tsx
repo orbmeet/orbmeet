@@ -8,10 +8,7 @@ import {
   type CodeShape,
 } from "@orbmeet/whiteboard-core/code-shape-schema";
 import type { CodeRunResult } from "@orbmeet/whiteboard-core/code-run-contract";
-import {
-  WhiteboardToolbarContext,
-  type WhiteboardToolbarContextValue,
-} from "../../toolbar/whiteboard-toolbar-context";
+import { WhiteboardTokenContext } from "../../toolbar/whiteboard-toolbar-context";
 
 const runCodeMock = vi.fn();
 const cancelCodeRunMock = vi.fn();
@@ -93,20 +90,11 @@ function stubEditor(
 }
 
 function renderCell(stub: ReturnType<typeof stubEditor>) {
-  const context = {
-    pageManager: null,
-    currentPage: 1,
-    pages: [],
-    canEditWhiteboard: true,
-          editAccess: true,
-    whiteboardToken: "token",
-  } as WhiteboardToolbarContextValue;
-
   const util = new CodeShapeUtil(stub.editor);
   const tree = () => (
-    <WhiteboardToolbarContext.Provider value={context}>
+    <WhiteboardTokenContext.Provider value="token">
       {util.component(stub.current())}
-    </WhiteboardToolbarContext.Provider>
+    </WhiteboardTokenContext.Provider>
   );
   const view = render(tree());
 
@@ -232,17 +220,9 @@ describe("running a cell", () => {
   it("cannot be run without a token to authenticate with", () => {
     const stub = stubEditor();
     render(
-      <WhiteboardToolbarContext.Provider
-        value={{
-          pageManager: null,
-          currentPage: 1,
-          pages: [],
-          canEditWhiteboard: true,
-          editAccess: true,
-        }}
-      >
+      <WhiteboardTokenContext.Provider value={undefined}>
         {new CodeShapeUtil(stub.editor).component(stub.current())}
-      </WhiteboardToolbarContext.Provider>,
+      </WhiteboardTokenContext.Provider>,
     );
 
     const button = screen.getByRole("button", { name: /run/i }) as HTMLButtonElement;

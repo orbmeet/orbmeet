@@ -92,7 +92,23 @@ export function usePageImagePreloader(
     };
 
     schedulePreload();
-    const unsubscribe = editor.store.listen(schedulePreload, { scope: "document" });
+    const unsubscribe = editor.store.listen(
+      (entry) => {
+        for (const record of Object.values(entry.changes.added)) {
+          if (record.typeName === "asset" || (record.typeName === "shape" && record.type === "image")) {
+            schedulePreload();
+            return;
+          }
+        }
+        for (const [, next] of Object.values(entry.changes.updated)) {
+          if (next.typeName === "asset" || (next.typeName === "shape" && next.type === "image")) {
+            schedulePreload();
+            return;
+          }
+        }
+      },
+      { scope: "document" },
+    );
 
     return () => {
       if (rafId !== null) {

@@ -19,7 +19,7 @@ import type { PdfLibraryFile } from "../synced-whiteboard";
 import { WhiteboardModal } from "../chrome/whiteboard-modal";
 import { useWhiteboardToast } from "../chrome/use-whiteboard-toast";
 import { isAbortError } from "../editor/abort-signals";
-import { PdfImportPartialError } from "../assets/import-pdf";
+import { PdfImportPartialError } from "../assets/pdf-import-error";
 import { countPdfPages } from "../assets/pdf-page-count";
 import { useAbortableImport } from "./use-abortable-import";
 

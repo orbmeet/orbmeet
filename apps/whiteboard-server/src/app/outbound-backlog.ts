@@ -38,13 +38,22 @@ export class OutboundBacklog<Socket extends { bufferedAmount: number }> {
     if (now - this.sampledAt < SAMPLE_INTERVAL_MS) return [];
     this.sampledAt = now;
 
-    const queued = Array.from(this.sockets(), (socket) => ({ socket, bytes: socket.bufferedAmount }));
-    let excess = queued.reduce((total, { bytes }) => total + bytes, -this.maxBytes);
+    // Fast path: sum buffered bytes without allocating when within budget.
+    let total = 0;
+    for (const socket of this.sockets()) total += socket.bufferedAmount;
+    let excess = total - this.maxBytes;
     if (excess <= 0) return [];
 
+    const queued: Array<{ socket: Socket; bytes: number }> = [];
+    for (const socket of this.sockets()) {
+      const bytes = socket.bufferedAmount;
+      if (bytes >= SHED_MIN_BUFFERED_BYTES) queued.push({ socket, bytes });
+    }
+    queued.sort((a, b) => b.bytes - a.bytes);
+
     const shed: Socket[] = [];
-    for (const { socket, bytes } of queued.sort((a, b) => b.bytes - a.bytes)) {
-      if (excess <= 0 || bytes < SHED_MIN_BUFFERED_BYTES) break;
+    for (const { socket, bytes } of queued) {
+      if (excess <= 0) break;
       shed.push(socket);
       excess -= bytes;
     }

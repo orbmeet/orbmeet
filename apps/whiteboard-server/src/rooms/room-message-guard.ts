@@ -27,6 +27,8 @@ import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-
 import { createUserId } from "@tldraw/tlschema";
 import { logError, logWarn } from "../lib/log.ts";
 
+const utf8Decoder = new TextDecoder();
+
 type CloseReason =
   (typeof TLSyncErrorCloseEventReason)[keyof typeof TLSyncErrorCloseEventReason];
 
@@ -61,6 +63,11 @@ export type IncomingMessageDecision = {
    */
   forward: AdmittedMessage | null;
   /**
+   * Original assembled JSON string when `forward.message` has no stripped or
+   * stamped presence field, allowing the room to forward without re-stringifying.
+   */
+  rawStringified: string | null;
+  /**
    * The records the forwarded diff touches, when it touches page frames: what
    * the page-frame index re-reads once the push has merged. Taken from the
    * guard's own parse, so nothing downstream parses the message again.
@@ -73,6 +80,10 @@ export type IncomingMessageDecision = {
 interface RoomMessageGuardOptions {
   whiteboardRoomId: WhiteboardRoomId;
   getSnapshot: () => unknown;
+  /** Fast SQLite snapshot byte measurement; falls back to serializing `getSnapshot()` when omitted. */
+  measureSnapshotBytes?: () => number;
+  /** Fast SQLite page-frame ID scan; falls back to scanning `getSnapshot()` when omitted. */
+  readPageFrameIds?: () => Set<string>;
   getRecord?: (id: string) => unknown;
   getPresence?: (tldrawSessionId: string) => unknown;
   getSessionMeta: (tldrawSessionId: string) => SessionMeta | undefined;
@@ -107,6 +118,7 @@ function forwardNothing(): IncomingMessageDecision {
     sizeEffect: "no-mutation",
     isConnectRequest: false,
     forward: null,
+    rawStringified: null,
     touchedRecordIds: [],
     touchesNavigation: false,
   };
@@ -317,7 +329,7 @@ export class RoomMessageGuard {
     }
 
     const messageString =
-      typeof message === "string" ? message : new TextDecoder().decode(message);
+      typeof message === "string" ? message : utf8Decoder.decode(message);
     const assembler = this.getMessageAssembler(tldrawSessionId);
     const previousAssemblerBytes = assembler.bufferedBytes;
     const roomAssemblyLimit = this.options.maxRoomAssemblyBytes ?? MAX_ROOM_ASSEMBLY_BYTES;
@@ -374,8 +386,15 @@ export class RoomMessageGuard {
         return forwardNothing();
       }
     }
-    const admitted: Record<string, unknown> = { ...data };
-    delete admitted.presence;
+    const hasPresenceField = Object.hasOwn(data, "presence");
+    let admitted: Record<string, unknown>;
+    if (hasPresenceField) {
+      admitted = { ...data };
+      delete admitted.presence;
+    } else {
+      admitted = data;
+    }
+    const rawStringified = hasPresenceField ? null : assembled.stringified;
 
     // Only a write that can land is budgeted and judged as one. A viewer's
     // writes are skipped by tldraw at the session's readonly flag; those of an
@@ -398,6 +417,7 @@ export class RoomMessageGuard {
       isConnectRequest,
       ...outcome,
       forward: outcome.accept ? { message: admitted, presence } : null,
+      rawStringified: outcome.accept ? rawStringified : null,
       touchedRecordIds: outcome.accept && outcome.hasPageFrameMutation && diff ? Object.keys(diff) : [],
       touchesNavigation: outcome.accept && canWrite && !!diff && Object.hasOwn(diff, ROOM_NAVIGATION_ID),
     });
@@ -658,7 +678,10 @@ export class RoomMessageGuard {
   // the snapshot, so only call this after a confirmed page-frame mutation or a
   // server-side page insert, never on the ordinary per-message path.
   private refreshPageFrameIds(snapshot?: unknown): void {
-    this.pageFrameIds = getPageFrameIdsFromSnapshot(snapshot ?? this.options.getSnapshot());
+    this.pageFrameIds =
+      snapshot === undefined && this.options.readPageFrameIds
+        ? this.options.readPageFrameIds()
+        : getPageFrameIdsFromSnapshot(snapshot ?? this.options.getSnapshot());
   }
 
   /**
@@ -722,10 +745,13 @@ export class RoomMessageGuard {
   private measureSnapshotBytes(snapshot?: unknown): void {
     this.lastRemeasureAt = Date.now();
     try {
-      this.serializedSnapshotBytes = Buffer.byteLength(
-        JSON.stringify(snapshot ?? this.options.getSnapshot()),
-        "utf8",
-      );
+      this.serializedSnapshotBytes =
+        snapshot === undefined && this.options.measureSnapshotBytes
+          ? this.options.measureSnapshotBytes()
+          : Buffer.byteLength(
+              JSON.stringify(snapshot ?? this.options.getSnapshot()),
+              "utf8",
+            );
       this.measurementIsExact = true;
     } catch (error) {
       // Fail closed for growth. This is deliberately recoverable: the pin is

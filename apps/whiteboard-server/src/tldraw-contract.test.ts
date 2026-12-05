@@ -103,16 +103,20 @@ describe("tldraw sync, as the room relies on it", () => {
   });
 
   // Why RoomMessageGuard refuses any message carrying a prototype-polluting
-  // key before tldraw sees it: the released sync-core applies a patch's
-  // `__proto__` as the prototype, and its validator accepts the key inside a
-  // record's free-form JSON. Should tldraw start dropping it, the first half
-  // fails here, and the guard's scan can be reconsidered.
-  it("applies __proto__ from a patch, and accepts it inside free-form JSON", () => {
+  // key before tldraw sees it. Since 5.7.0 sync-core itself drops `__proto__`
+  // patch keys and validates with own-property checks, so pollution can no
+  // longer land through it — but the guard predates that fix, refuses rather
+  // than silently sanitizes, and covers paths upstream may not. This pin
+  // tracks the upstream behaviour the guard sits on top of: if it ever
+  // regresses to applying `__proto__`, the guard becomes load-bearing again.
+  it("drops __proto__ from a patch, and still accepts it inside free-form JSON", () => {
     const applyObjectDiff = (syncCore as unknown as {
       applyObjectDiff(object: object, diff: Record<string, unknown>): Record<string, unknown>;
     }).applyObjectDiff;
     const patched = applyObjectDiff({ a: 1 }, JSON.parse('{"__proto__":["put",{"polluted":true}]}'));
-    expect(Object.getPrototypeOf(patched)).toEqual({ polluted: true });
+    expect(Object.getPrototypeOf(patched)).toBe(Object.prototype);
+    expect("polluted" in patched).toBe(false);
+    expect(patched).toEqual({ a: 1 });
 
     const shapeType = whiteboardTLSchema.types.shape as unknown as { validate(record: unknown): unknown };
     expect(() => shapeType.validate({ ...geo("shape:a"), meta: JSON.parse('{"__proto__":{"polluted":true}}') }))

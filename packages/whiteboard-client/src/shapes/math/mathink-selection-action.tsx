@@ -34,7 +34,7 @@ import { getKatexError, renderKatex } from "./katex-renderer";
 import { getPromotableEquation, promoteToMathShape } from "./math-text-shapes";
 import { useWhiteboardToast } from "../../chrome/use-whiteboard-toast";
 import { WhiteboardModal } from "../../chrome/whiteboard-modal";
-import { useWhiteboardToolbarContext } from "../../toolbar/whiteboard-toolbar-context";
+import { useWhiteboardToken } from "../../toolbar/whiteboard-toolbar-context";
 
 const styles = stylex.create({
   /** The action bar anchored to a selection. */
@@ -198,7 +198,7 @@ function errorMessage(error: unknown): string {
 export function WhiteboardSelectionActions() {
   const editor = useEditor();
   const addToast = useWhiteboardToast();
-  const { whiteboardToken } = useWhiteboardToolbarContext();
+  const whiteboardToken = useWhiteboardToken();
   const selectedShapeIds = useValue(
     "selected shape ids",
     () => editor.getSelectedShapeIds(),
@@ -217,26 +217,26 @@ export function WhiteboardSelectionActions() {
     },
     [editor],
   );
+  const activeRequestRef = useRef<ActiveRecognitionRequest | null>(null);
+  const [isRecognizing, setIsRecognizing] = useState(false);
+  const [preview, setPreview] = useState<MathInkPreviewState | null>(null);
+  const [draftLatex, setDraftLatex] = useState("");
   const anchor = useValue(
     "selection action anchor",
     () => {
+      if (!canRecognize && !promotableTextId && !preview) return null;
       if (editor.getSelectedShapeIds().length === 0) return null;
       const bounds = editor.getSelectionPageBounds();
       if (!bounds) return null;
       return editor.pageToViewport({ x: bounds.maxX, y: bounds.minY });
     },
-    [editor],
+    [editor, canRecognize, promotableTextId, preview],
   );
   const isIdle = useValue(
     "select tool idle",
     () => editor.isIn("select.idle"),
     [editor],
   );
-
-  const activeRequestRef = useRef<ActiveRecognitionRequest | null>(null);
-  const [isRecognizing, setIsRecognizing] = useState(false);
-  const [preview, setPreview] = useState<MathInkPreviewState | null>(null);
-  const [draftLatex, setDraftLatex] = useState("");
 
   useEffect(
     () => () => {

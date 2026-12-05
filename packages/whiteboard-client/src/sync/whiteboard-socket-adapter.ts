@@ -243,7 +243,7 @@ export class WhiteboardWebSocketAdapter implements TLPersistentClientSocket {
       // socket status is the protocol-supported way to stop synchronization
       // and surface the failure through onSyncError without pretending the
       // oversized diff reached the server.
-      this.failTerminal(TLSyncErrorCloseEventReason.INVALID_RECORD);
+      this.failTerminal(TLSyncErrorCloseEventReason.MESSAGE_TOO_LARGE);
       return;
     }
     for (const part of chunkMessage(serialized)) {

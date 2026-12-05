@@ -135,7 +135,9 @@ export class Room {
       this.messageGuard = new RoomMessageGuard({
         whiteboardRoomId,
         getSnapshot: () => this.sync.getCurrentSnapshot(),
-        getRecord: (id) => this.sync.getRecord(id),
+        measureSnapshotBytes: () => this.document.store.measureSnapshotBytes(),
+        readPageFrameIds: () => this.document.store.readPageFrameIds(),
+        getRecord: (id) => this.document.store.getDocumentRecord(id),
         getPresence: (tldrawSessionId) => this.presence.getBelieved(tldrawSessionId),
         getSessionMeta: (tldrawSessionId) => this.connections.meta(tldrawSessionId),
         canEditWhiteboardForMeta,
@@ -336,7 +338,12 @@ export class Room {
   }
 
   /** Forward a push to TLSyncRoom, enforcing per-message and retained presence ceilings. */
-  private forwardPush(tldrawSessionId: string, message: Record<string, unknown>, presence: PresenceOp | null): boolean {
+  private forwardPush(
+    tldrawSessionId: string,
+    message: Record<string, unknown>,
+    presence: PresenceOp | null,
+    rawStringified: string | null = null,
+  ): boolean {
     let forwardedPresence: PresenceOp | null = null;
     if (presence) {
       forwardedPresence = this.presence.prepareForward(tldrawSessionId, presence);
@@ -347,7 +354,9 @@ export class Room {
     }
     this.sync.handleSocketMessage(
       tldrawSessionId,
-      JSON.stringify(forwardedPresence ? { ...message, presence: forwardedPresence } : message),
+      forwardedPresence
+        ? JSON.stringify({ ...message, presence: forwardedPresence })
+        : rawStringified ?? JSON.stringify(message),
     );
     return true;
   }
@@ -370,7 +379,14 @@ export class Room {
     // TLSyncRoom only once whole and approved. Its presence goes on as the
     // presence lane decides — whole, as an operation, or not at all — while the
     // rest of the push, and the client clock it carries, always does.
-    if (!this.forwardPush(tldrawSessionId, decision.forward.message, decision.forward.presence)) {
+    if (
+      !this.forwardPush(
+        tldrawSessionId,
+        decision.forward.message,
+        decision.forward.presence,
+        decision.rawStringified,
+      )
+    ) {
       return;
     }
     // Read only records touched by the accepted diff, keeping the page-frame
@@ -471,7 +487,7 @@ export class Room {
   }
 
   private readNavigation(): RoomNavigationRecord | null {
-    return (this.sync.getRecord(ROOM_NAVIGATION_ID) as RoomNavigationRecord | undefined) ?? null;
+    return (this.document.store.getDocumentRecord(ROOM_NAVIGATION_ID) as RoomNavigationRecord | undefined) ?? null;
   }
 
   // Server-side PDF import application. Page frames are privileged mutations, and

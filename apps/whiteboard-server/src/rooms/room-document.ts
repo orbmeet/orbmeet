@@ -13,7 +13,6 @@ import {
   type DocumentCommandName,
   type SyncCommandResult,
 } from "@orbmeet/whiteboard-core/sync-commands";
-import { extractSnapshotAssetKeys } from "@orbmeet/whiteboard-core/snapshot-assets";
 import {
   openRoomDocumentStore,
   GENERATION_META_KEY,
@@ -64,6 +63,7 @@ export class RoomDocument {
   readonly store: RoomDocumentStore;
   readonly sync: TLSocketRoom<TLRecord, SessionMeta>;
   private whiteboardIdValue: string | null;
+  private generationValue: number;
   /** Held while a restore replaces the document; pushes are refused meanwhile. */
   private restoring = false;
   private closed = false;
@@ -91,6 +91,8 @@ export class RoomDocument {
     // handle rather than leak it for the process lifetime.
     try {
       this.whiteboardIdValue = this.store.getMeta(WHITEBOARD_ID_META_KEY);
+      const storedGeneration = Number(this.store.getMeta(GENERATION_META_KEY));
+      this.generationValue = Number.isSafeInteger(storedGeneration) && storedGeneration >= 0 ? storedGeneration : 0;
       this.sync = new TLSocketRoom<TLRecord, SessionMeta>({
         schema: whiteboardTLSchema,
         storage: this.store.syncStorage,
@@ -114,13 +116,13 @@ export class RoomDocument {
 
   /** The generation this node holds the board at (`GENERATION_META_KEY`); 0 for a database from before boards moved. */
   get generation(): number {
-    const generation = Number(this.store.getMeta(GENERATION_META_KEY));
-    return Number.isSafeInteger(generation) && generation >= 0 ? generation : 0;
+    return this.generationValue;
   }
 
   /** Record that this node now holds the board at `generation`. */
   setGeneration(generation: number): void {
     this.store.setMeta(GENERATION_META_KEY, String(generation));
+    this.generationValue = Number.isSafeInteger(generation) && generation >= 0 ? generation : 0;
   }
 
   canAcceptMutations(): boolean {
@@ -315,7 +317,7 @@ export class RoomDocument {
 
   /** Asset objects the board's current state references. */
   assetKeys(): string[] {
-    return extractSnapshotAssetKeys(this.sync.getCurrentSnapshot());
+    return this.store.readAssetKeys();
   }
 
   /** Whether `commandId` is the seed that gave this board its first state. */

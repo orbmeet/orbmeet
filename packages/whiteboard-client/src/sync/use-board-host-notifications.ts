@@ -59,22 +59,51 @@ export function useBoardHostNotifications({
     if (!editor || !wantsContentState) return;
 
     let rafId: number | null = null;
+    let lastHasContent: boolean | null = null;
 
     const notifyContentState = () => {
       rafId = null;
-      emitContentState(currentPageHasRenderableContent(editor));
+      const next = currentPageHasRenderableContent(editor);
+      if (next === lastHasContent) return;
+      lastHasContent = next;
+      emitContentState(next);
     };
 
-    // This listener has no `source` filter, so it also fires for every remote
-    // participant's incoming CRDT change. Coalesce to one scan per frame rather
-    // than one per committed change.
+    // Only shape additions (when currently empty) or removals (when currently
+    // non-empty) can flip whether the board has renderable content. Updates
+    // (such as 60-120 Hz pen stroke points) cannot flip it.
     const scheduleNotify = () => {
       if (rafId !== null) return;
       rafId = requestAnimationFrame(notifyContentState);
     };
 
     notifyContentState();
-    const unsubscribe = editor.store.listen(scheduleNotify, { scope: "document" });
+    const unsubscribe = editor.store.listen(
+      (entry) => {
+        if (lastHasContent === false) {
+          for (const record of Object.values(entry.changes.added)) {
+            if (record.typeName === "shape") {
+              scheduleNotify();
+              return;
+            }
+          }
+        } else if (lastHasContent === true) {
+          for (const record of Object.values(entry.changes.removed)) {
+            if (record.typeName === "shape") {
+              scheduleNotify();
+              return;
+            }
+          }
+        }
+        for (const [before, after] of Object.values(entry.changes.updated)) {
+          if (before.typeName === "shape" && after.typeName === "shape" && before.parentId !== after.parentId) {
+            scheduleNotify();
+            return;
+          }
+        }
+      },
+      { scope: "document" },
+    );
 
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);

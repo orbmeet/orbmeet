@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { react } from "@tldraw/state";
 import { useEditor } from "tldraw";
 import { installWhiteboardInputRecovery } from "./whiteboard-input-recovery";
 
@@ -48,19 +49,17 @@ export function WhiteboardInputRecovery() {
 export function WhiteboardPenModeBridge() {
   const editor = useEditor();
 
-  useEffect(() => {
-    const clearPenModeForTouchTools = () => {
-      const instanceState = editor.getInstanceState();
-      if (!instanceState.isPenMode) return;
-      if (PEN_MODE_TOOL_IDS.has(editor.getCurrentToolId())) return;
-      if (editor.inputs.getIsPointing() || editor.inputs.getIsDragging()) return;
+  useEffect(
+    () =>
+      react("pen-mode-bridge", () => {
+        if (!editor.getInstanceState().isPenMode) return;
+        if (PEN_MODE_TOOL_IDS.has(editor.getCurrentToolId())) return;
+        if (editor.inputs.getIsPointing() || editor.inputs.getIsDragging()) return;
 
-      editor.updateInstanceState({ isPenMode: false });
-    };
-
-    clearPenModeForTouchTools();
-    return editor.store.listen(clearPenModeForTouchTools, { scope: "session" });
-  }, [editor]);
+        editor.updateInstanceState({ isPenMode: false });
+      }),
+    [editor],
+  );
 
   return null;
 }

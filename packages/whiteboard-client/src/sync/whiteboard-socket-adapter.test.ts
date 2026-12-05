@@ -174,7 +174,7 @@ describe("WhiteboardWebSocketAdapter close-reason routing", () => {
     expect(socket.closeCalls).toBe(1);
     expect(statuses.at(-1)).toEqual({
       status: "error",
-      reason: TLSyncErrorCloseEventReason.INVALID_RECORD,
+      reason: TLSyncErrorCloseEventReason.MESSAGE_TOO_LARGE,
     });
     adapter.close();
   });

@@ -88,3 +88,25 @@ export function forceRenderSingleFrameLikeShape(shapeIds: TLShapeId[]): TLShapeI
   // the exported shape set identical while ensuring custom page paper renders.
   return shapeIds.length === 1 ? [shapeIds[0], shapeIds[0]] : shapeIds;
 }
+
+export function collectShapeAndDescendantIds(
+  editor: Editor,
+  rootIds: readonly TLShapeId[],
+): TLShapeId[] {
+  if (typeof editor.getShapeAndDescendantIds === "function") {
+    return [...editor.getShapeAndDescendantIds([...rootIds])];
+  }
+  const seen = new Set<TLShapeId>();
+  const stack: TLShapeId[] = [...rootIds];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (typeof editor.getSortedChildIdsForParent === "function") {
+      for (const childId of editor.getSortedChildIdsForParent(id)) {
+        if (!seen.has(childId)) stack.push(childId);
+      }
+    }
+  }
+  return [...seen];
+}

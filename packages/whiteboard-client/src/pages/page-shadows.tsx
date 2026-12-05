@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useEditor } from "tldraw";
-import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
+import { useEditor, useValue } from "tldraw";
 import type { PageNavigator } from "./page-navigator";
 import {
   getPageFrameHeight,
   getPageFrameWidth,
   isPageFrameShape,
 } from "@orbmeet/whiteboard-core/page-frame-model";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { Plus } from "lucide-react";
 import { fonts, leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import { accent, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
@@ -77,14 +76,6 @@ const styles = stylex.create({
 
 const { PAGE_WIDTH, PAGE_HEIGHT } = WHITEBOARD_CONFIG;
 
-interface FrameRect {
-  id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
 interface PageShadowsProps {
   canAddPages: boolean;
   isAddingPage?: boolean;
@@ -92,98 +83,56 @@ interface PageShadowsProps {
   navigator?: PageNavigator | null;
 }
 
-function areFramesEqual(a: FrameRect[], b: FrameRect[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-
-  for (let i = 0; i < a.length; i += 1) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left.id !== right.id ||
-      left.x !== right.x ||
-      left.y !== right.y ||
-      left.w !== right.w ||
-      left.h !== right.h
-    ) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-/**
- * Tracks page frames in page-space coordinates for document-aligned overlays
- * such as the explicit "+ Add page" footer beneath the last page.
- */
-export function PageShadows({
-  canAddPages,
-  isAddingPage = false,
+function AddPageFooter({
+  isAddingPage,
   onAddPage,
-}: PageShadowsProps) {
+  navigator,
+}: {
+  isAddingPage: boolean;
+  onAddPage: () => void;
+  navigator?: PageNavigator | null;
+}) {
   const editor = useEditor();
-  const [frames, setFrames] = useState<FrameRect[]>([]);
-  const [zoom, setZoom] = useState(1);
-  const rafRef = useRef(0);
-  const cameraRafRef = useRef(0);
 
-  const updateFrames = useCallback(() => {
-    const shapes = editor.getCurrentPageShapes();
-    const pageFrames: FrameRect[] = [];
+  const lastFrame = useValue(
+    "page-shadows:last-frame",
+    () => {
+      if (navigator) {
+        const pages = navigator.pages.get();
+        const last = pages[pages.length - 1];
+        if (!last) return null;
+        const shape = editor.getShape(last.id);
+        return {
+          x: shape?.x ?? 0,
+          y: last.y,
+          w: last.width,
+          h: last.height,
+        };
+      }
+      let last: { x: number; y: number; w: number; h: number } | null = null;
+      for (const shape of editor.getCurrentPageShapes()) {
+        if (!isPageFrameShape(shape)) continue;
+        if (!last || shape.y > last.y) {
+          last = {
+            x: shape.x,
+            y: shape.y,
+            w: getPageFrameWidth(shape) ?? PAGE_WIDTH,
+            h: getPageFrameHeight(shape) ?? PAGE_HEIGHT,
+          };
+        }
+      }
+      return last;
+    },
+    [editor, navigator],
+  );
 
-    for (const shape of shapes) {
-      if (!isPageFrameShape(shape)) continue;
+  const zoom = useValue(
+    "page-shadows:zoom",
+    () => Math.max(editor.getCamera().z, 0.01),
+    [editor],
+  );
 
-      pageFrames.push({
-        id: shape.id,
-        x: shape.x,
-        y: shape.y,
-        w: getPageFrameWidth(shape) ?? PAGE_WIDTH,
-        h: getPageFrameHeight(shape) ?? PAGE_HEIGHT,
-      });
-    }
-
-    pageFrames.sort((a, b) => a.y - b.y);
-    setFrames((prev) => (areFramesEqual(prev, pageFrames) ? prev : pageFrames));
-  }, [editor]);
-
-  useEffect(() => {
-    updateFrames();
-
-    const updateCamera = () => {
-      const nextZoom = Math.max(editor.getCamera().z, 0.01);
-      setZoom((prev) => (Math.abs(prev - nextZoom) < 1e-4 ? prev : nextZoom));
-    };
-    updateCamera();
-
-    const scheduleCameraUpdate = () => {
-      cancelAnimationFrame(cameraRafRef.current);
-      cameraRafRef.current = requestAnimationFrame(updateCamera);
-    };
-
-    const unsubStore = editor.store.listen(
-      () => {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = requestAnimationFrame(updateFrames);
-      },
-      { scope: "document" },
-    );
-
-    const unsubCamera = editor.store.listen(scheduleCameraUpdate, {
-      scope: "session",
-    });
-
-    return () => {
-      unsubStore();
-      unsubCamera();
-      cancelAnimationFrame(rafRef.current);
-      cancelAnimationFrame(cameraRafRef.current);
-    };
-  }, [editor, updateFrames]);
-
-  const lastFrame = frames.length > 0 ? frames[frames.length - 1] : null;
-  if (!canAddPages || !onAddPage || !lastFrame) return null;
+  if (!lastFrame) return null;
 
   const top = lastFrame.y + lastFrame.h + FOOTER_GAP_SCREEN_PX / zoom;
   const left = lastFrame.x + lastFrame.w / 2;
@@ -205,5 +154,25 @@ export function PageShadows({
         <span>{isAddingPage ? "Adding page…" : "Add page"}</span>
       </button>
     </div>
+  );
+}
+
+/**
+ * Renders document-aligned overlays in page space, such as the explicit
+ * "+ Add page" footer beneath the last page.
+ */
+export function PageShadows({
+  canAddPages,
+  isAddingPage = false,
+  onAddPage,
+  navigator,
+}: PageShadowsProps) {
+  if (!canAddPages || !onAddPage) return null;
+  return (
+    <AddPageFooter
+      isAddingPage={isAddingPage}
+      onAddPage={onAddPage}
+      navigator={navigator}
+    />
   );
 }

@@ -221,9 +221,12 @@ export async function saveRoomCopy(options: {
   // Older generations are superseded by the copy just saved. Delete them
   // BEFORE writing the fingerprint marker so a transient R2 delete failure is
   // retried on the next save instead of being skipped forever.
-  for (const key of await objects.list(whiteboardRoomCopiesPrefix(whiteboardRoomId))) {
-    const saved = generationOfRoomCopyKey(whiteboardRoomId, key);
-    if (saved !== null && saved < generation) await objects.delete(key);
+  // Skip the R2 LIST when generation is 0 (no older generation can exist).
+  if (generation > 0) {
+    for (const key of await objects.list(whiteboardRoomCopiesPrefix(whiteboardRoomId))) {
+      const saved = generationOfRoomCopyKey(whiteboardRoomId, key);
+      if (saved !== null && saved < generation) await objects.delete(key);
+    }
   }
   writeMarker(dataDir, whiteboardRoomId, fingerprint);
   return generation;

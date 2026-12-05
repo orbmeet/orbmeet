@@ -189,10 +189,6 @@ export function useWhiteboardEditorSetup({
   }, [editor, onActionError, tokenRef, whiteboardUrl]);
 
   useEffect(() => {
-    import("../assets/import-image").catch(() => {});
-  }, []);
-
-  useEffect(() => {
     if (!editor) return;
     editor.setCurrentTool(canEdit ? "draw" : "hand");
   }, [editor, canEdit]);

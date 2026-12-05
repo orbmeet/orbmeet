@@ -139,4 +139,68 @@ describe("page-frame mutation cost", () => {
 		expect(spy.mock.calls.length).toBe(0);
 		room.close();
 	});
+
+	it("blocks a non-manager from patching a pre-existing page frame after room reopen", async () => {
+		const dataDir = makeDataDir();
+		const whiteboardRoomId = "meet-reopen-pf" as WhiteboardRoomId;
+		const first = createTestRoom(whiteboardRoomId, dataDir, vi.fn());
+		const mgrSocket = makeSocket();
+		const mgr = makeWsData(whiteboardRoomId, "manager-1:sess", "manager-1");
+		first.handleConnect(mgrSocket, mgr);
+		first.handleMessage(
+			mgr.tldrawSessionId,
+			JSON.stringify({
+				type: "connect",
+				protocolVersion: getTlsyncProtocolVersion(),
+				schema: whiteboardTLSchema.serialize(),
+				connectRequestId: "confirm",
+				lastServerClock: -1,
+			}),
+		);
+		const added = first.addPage("manager-1");
+		expect(added.ok).toBe(true);
+		const pageFrameId = added.ok ? added.page.pageId : "";
+		expect(pageFrameId).toBeTruthy();
+		first.close();
+
+		const reopened = createTestRoom(whiteboardRoomId, dataDir, vi.fn());
+		const socket = makeSocket();
+		const editor = makeWsData(whiteboardRoomId, "editor-1:sess", "editor-1");
+		editor.capabilities = {
+			canEditWhiteboard: true,
+			canControlSurface: false,
+			canManageWhiteboard: false,
+		};
+		reopened.handleConnect(socket, editor);
+		reopened.handleMessage(
+			editor.tldrawSessionId,
+			JSON.stringify({
+				type: "connect",
+				protocolVersion: getTlsyncProtocolVersion(),
+				schema: whiteboardTLSchema.serialize(),
+				connectRequestId: "confirm",
+				lastServerClock: -1,
+			}),
+		);
+
+		reopened.handleMessage(
+			editor.tldrawSessionId,
+			JSON.stringify({
+				type: "push",
+				clientClock: 1,
+				diff: {
+					[pageFrameId]: ["delete"],
+				},
+			}),
+		);
+
+		const snap = (
+			reopened as unknown as {
+				sync: { getCurrentSnapshot(): { documents: Array<{ state: { id: string } }> } };
+			}
+		).sync.getCurrentSnapshot();
+		const stillThere = snap.documents.some((doc) => doc.state.id === pageFrameId);
+		expect(stillThere).toBe(true);
+		reopened.close();
+	});
 });

@@ -9,7 +9,6 @@ import { whiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { RateLimiter } from "../lib/rate-limiter.ts";
 import { canEditWhiteboardForMeta } from "./room-authority.ts";
-import { evictStaleUserSockets } from "./room-stale-sockets.ts";
 import type { RoomMessage } from "@orbmeet/whiteboard-core/room-messages";
 import type { SessionMeta, TldrawSocket, SocketSession } from "./room-types.ts";
 import { logInfo, logWarn } from "../lib/log.ts";
@@ -198,21 +197,26 @@ export class RoomConnections {
     // to the same `(userId, connectionId)` tab before checking the room/user
     // caps. Legacy `"solo"` tokens predate per-tab `solo_<uuid>` ids and can
     // legitimately share a connectionId across tabs/users, so skip those.
-    evictStaleUserSockets({
-      activeSockets: this.sockets,
-      room: this.host.sync,
-      meetingId: this.host.whiteboardRoomId,
-      sessionMetaIndex: this.metas,
-      // The dead socket's real close event will skip cleanup (see
-      // room-stale-sockets.ts), so everything keyed by its session goes here.
-      onSessionEvicted: (sessionId, staleMeta) => {
-        const refreshed = this.refreshing.delete(sessionId);
-        this.host.sessionRemoved(sessionId);
-        // The socket replacing it is the same connection: it is arriving, not leaving.
-        if (staleMeta && staleMeta.connectionId !== connectionId) this.noteSessionGone(staleMeta, refreshed);
-      },
-      userId,
-    });
+    // Evict dead pre-session sockets for this user before checking caps; their
+    // delayed close events skip cleanup once removed from `this.sockets`.
+    for (const [sessionId, socket] of this.sockets) {
+      if (socket.readyState === SOCKET_OPEN) continue;
+      const staleMeta = this.metas.get(sessionId);
+      if (staleMeta?.userId !== userId) continue;
+      logInfo(
+        `[Room ${this.host.whiteboardRoomId}] Evicting stale socket for ${userId} (readyState=${socket.readyState}) before reconnect`,
+      );
+      this.sockets.delete(sessionId);
+      this.metas.delete(sessionId);
+      const refreshed = this.refreshing.delete(sessionId);
+      this.host.sessionRemoved(sessionId);
+      if (staleMeta.connectionId !== connectionId) this.noteSessionGone(staleMeta, refreshed);
+      try {
+        this.host.sync.handleSocketClose(sessionId);
+      } catch {
+        // Session may already be removed from tldraw - safe to ignore.
+      }
+    }
     let liveRoomConnections = 0;
     let liveUserConnections = 0;
     for (const [sessionId, socket] of this.sockets) {

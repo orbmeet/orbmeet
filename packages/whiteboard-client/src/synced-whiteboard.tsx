@@ -22,11 +22,13 @@ import { GlowLaserOverlayUtil, GlowCollaboratorLaserOverlayUtil } from "./toolba
 import { useWhiteboardSync } from "./sync/use-whiteboard-sync";
 import type { WhiteboardConnectAttempt } from "./sync/whiteboard-socket-adapter";
 import {
+  WhiteboardTokenContext,
   WhiteboardToolbarContext,
   type WhiteboardOverlayActions,
 } from "./toolbar/whiteboard-toolbar-context";
 import { isShowingSources, setShowingSources } from "./sources/show-sources-state";
 import { WhiteboardPageRail } from "./pages/whiteboard-page-rail";
+import type { WhiteboardPage } from "./pages/page-manager";
 import { useWhiteboardPageThumbnails } from "./pages/use-page-thumbnails";
 import { WhiteboardViewportControls } from "./camera/whiteboard-viewport-controls";
 import { BackgroundPanelToggleControl } from "./toolbar/whiteboard-toolbar-background";
@@ -115,6 +117,58 @@ const LazyAssistantPanel = lazy(async () => {
 });
 
 installCanvasTransformGuard();
+
+/**
+ * Isolates thumbnail scheduler state inside the page rail so every completed
+ * thumbnail rasterization re-renders only the rail, never `SyncedWhiteboard`.
+ */
+function SyncedWhiteboardPageRail({
+  editor,
+  pages,
+  currentPage,
+  resolveAssetUrl,
+  canAddPages,
+  isAddingPage,
+  onPageChange,
+  onAddPage,
+  onInsertPageAfter,
+  canDeletePages,
+  onDeletePage,
+}: {
+  editor: Editor | null;
+  pages: WhiteboardPage[];
+  currentPage: number;
+  resolveAssetUrl?: (src: string) => string;
+  canAddPages: boolean;
+  isAddingPage: boolean;
+  onPageChange: (pageNumber: number) => void;
+  onAddPage: () => void;
+  onInsertPageAfter: (afterPageNumber: number) => void;
+  canDeletePages: boolean;
+  onDeletePage?: (pageNumber: number) => void;
+}) {
+  const thumbnails = useWhiteboardPageThumbnails({
+    editor,
+    pages,
+    currentPage,
+    enabled: true,
+    resolveAssetUrl,
+  });
+  return (
+    <WhiteboardPageRail
+      pages={pages}
+      currentPage={currentPage}
+      canAddPages={canAddPages}
+      isAddingPage={isAddingPage}
+      thumbnails={thumbnails}
+      onPageChange={onPageChange}
+      onAddPage={onAddPage}
+      onInsertPageAfter={onInsertPageAfter}
+      canDeletePages={canDeletePages}
+      onDeletePage={onDeletePage}
+    />
+  );
+}
 
 const styles = stylex.create({
   /** The board's own stacking context — see the note at the document root. */
@@ -619,17 +673,6 @@ export function SyncedWhiteboard({
   usePageImagePreloader(editor, wb.pages, wb.currentPage, resolveAssetUrl);
   useAssetImageRetry(editor);
 
-  // Pictures for the page rail. Rendered only while the rail is on screen —
-  // a compact board has no rail, and rasterising fifty pages for a list nobody
-  // can see is the kind of work that only shows up as a warm phone.
-  const pageThumbnails = useWhiteboardPageThumbnails({
-    editor,
-    pages: wb.pages,
-    currentPage: wb.currentPage,
-    enabled: canvasChrome.pageRailVisible,
-    resolveAssetUrl,
-  });
-
   // The token's user, as new shapes record them. The room holds it to the
   // same identity, so a stamp from here is never rewritten.
   const shapeAuthor = identity.userId ? shapeAuthorOf(identity.userId, identity.userName) : null;
@@ -951,22 +994,24 @@ export function SyncedWhiteboard({
         {...stylex.props(styles.canvasSlot)}
       >
         <WhiteboardCanvasSlotsContext.Provider value={canvasSlotsValue}>
-          <WhiteboardToolbarContext.Provider value={toolbarContextValue}>
-            <Tldraw
-              store={tldrawStore}
-              onMount={setEditor}
-              hideUi
-              forceMobile={isCompactChrome}
-              components={whiteboardComponents}
-              tools={whiteboardTools}
-              shapeUtils={whiteboardShapeUtils}
-              users={users}
-              assetUrls={assetUrls}
-              options={tldrawOptions}
-              overlayUtils={[GlowLaserOverlayUtil, GlowCollaboratorLaserOverlayUtil]}
-              licenseKey={licenseKey}
-            />
-          </WhiteboardToolbarContext.Provider>
+          <WhiteboardTokenContext.Provider value={token}>
+            <WhiteboardToolbarContext.Provider value={toolbarContextValue}>
+              <Tldraw
+                store={tldrawStore}
+                onMount={setEditor}
+                hideUi
+                forceMobile={isCompactChrome}
+                components={whiteboardComponents}
+                tools={whiteboardTools}
+                shapeUtils={whiteboardShapeUtils}
+                users={users}
+                assetUrls={assetUrls}
+                options={tldrawOptions}
+                overlayUtils={[GlowLaserOverlayUtil, GlowCollaboratorLaserOverlayUtil]}
+                licenseKey={licenseKey}
+              />
+            </WhiteboardToolbarContext.Provider>
+          </WhiteboardTokenContext.Provider>
         </WhiteboardCanvasSlotsContext.Provider>
         {editor && agentEnabled && assistant.available && identity.participant && (
           <SelectionAsk
@@ -1017,12 +1062,13 @@ export function SyncedWhiteboard({
       )}
 
       {canvasChrome.pageRailVisible && (
-        <WhiteboardPageRail
+        <SyncedWhiteboardPageRail
+          editor={editor}
           pages={wb.pages}
           currentPage={wb.currentPage}
+          resolveAssetUrl={resolveAssetUrl}
           canAddPages={canAddPages}
           isAddingPage={isAddingPage}
-          thumbnails={pageThumbnails}
           onPageChange={turnPage}
           onAddPage={addPageAndSync}
           onInsertPageAfter={insertPageAfterAndSync}

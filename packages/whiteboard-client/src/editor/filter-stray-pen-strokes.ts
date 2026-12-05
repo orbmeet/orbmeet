@@ -32,12 +32,14 @@ export function registerStrayPenStrokeFilter(editor: Editor): () => void {
 
   const unregister = editor.sideEffects.registerAfterChangeHandler(
     "shape",
-    (_prev, next, source) => {
+    (prev, next, source) => {
       if (source !== "user") return;
       if (next.type !== "draw" && next.type !== "highlight") return;
 
       const shape = next as DrawableShape;
-      if (!shape.props.isComplete) return;
+      // Only inspect on the false -> true completion transition so dragging,
+      // resizing, or recoloring an already-completed stroke never decodes paths.
+      if (!shape.props.isComplete || (prev as DrawableShape | null)?.props?.isComplete) return;
 
       if (isStrayPenStroke(shape)) {
         const shapeId = shape.id;

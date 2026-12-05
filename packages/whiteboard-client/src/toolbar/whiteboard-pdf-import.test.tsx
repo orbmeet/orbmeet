@@ -75,6 +75,9 @@ async function startImportFlow(overlayActionsRef: { current: WhiteboardOverlayAc
   await act(async () => {
     fireEvent.click(screen.getByText("Add after page 1"));
   });
+  await vi.waitFor(() => {
+    expect(importMock.calls).toHaveLength(1);
+  });
 }
 
 describe("WhiteboardPdfImport cancellation and edit revocation", () => {
