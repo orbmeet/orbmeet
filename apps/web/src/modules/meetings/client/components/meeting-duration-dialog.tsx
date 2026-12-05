@@ -1,4 +1,6 @@
 import * as React from "react";
+import { useNow } from "@/lib/hooks/use-now";
+import { MEETING_DURATION_WARNING_MS } from "@/modules/meetings/contract/constants";
 import {
   Button,
   Dialog,
@@ -214,8 +216,8 @@ const styles = stylex.create({
 
 export interface MeetingDurationDialogProps {
   open: boolean;
-  remainingSeconds: number;
-  remainingFraction: number;
+  endsAtMs: number | null;
+  serverClockOffsetMs: number;
   pending: boolean;
   onExtend: () => void | Promise<void>;
   onDismiss: () => void;
@@ -227,14 +229,16 @@ export interface MeetingDurationDialogProps {
  */
 export function MeetingDurationDialog({
   open,
-  remainingSeconds,
-  remainingFraction,
+  endsAtMs,
+  serverClockOffsetMs,
   pending,
   onExtend,
   onDismiss,
 }: MeetingDurationDialogProps) {
-  const clampedSeconds = Math.max(0, Math.round(remainingSeconds));
-  const clampedFraction = Math.max(0, Math.min(1, remainingFraction));
+  const now = useNow(250, open && endsAtMs !== null);
+  const remainingMs = endsAtMs === null ? 0 : endsAtMs - (now + serverClockOffsetMs);
+  const clampedSeconds = Math.max(0, Math.ceil(remainingMs / 1_000));
+  const clampedFraction = Math.max(0, Math.min(1, remainingMs / MEETING_DURATION_WARNING_MS));
   const urgent = clampedSeconds <= URGENT_SECONDS;
 
   const [ticker, setTicker] = React.useState<{

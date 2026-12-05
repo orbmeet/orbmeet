@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useIsSpeaking, useParticipants } from "@livekit/components-react";
+import { useIsSpeaking, useParticipants } from "@/modules/meetings/client/livekit-react";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { Track, type Participant } from "livekit-client";
 import * as stylex from "@stylexjs/stylex";

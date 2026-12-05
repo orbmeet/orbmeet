@@ -45,6 +45,9 @@ export function useLiveKitScreenShare({
   );
   React.useEffect(() => {
     setFirstSeen((current) => {
+      if (current.size === requesters.length && requesters.every((participant) => current.has(participant.identity))) {
+        return current;
+      }
       const next = new Map<string, number>();
       for (const participant of requesters) {
         next.set(participant.identity, current.get(participant.identity) ?? Date.now());

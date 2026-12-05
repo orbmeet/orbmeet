@@ -13,7 +13,11 @@ import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { fonts, leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
 import type { StyleXStyles } from "@stylexjs/stylex";
-import type { CaptionTranscriptEntry } from "@/modules/meetings/client/captions/board";
+import {
+  readCaptionEntries,
+  useCaptionEntries,
+  type CaptionTranscriptSource,
+} from "@/modules/meetings/client/captions/use-live-transcriptions";
 import { useIOSKeyboard } from "@/lib/hooks/use-ios-keyboard";
 import { sidePanel } from "@/modules/meetings/client/meeting-styles";
 import { audienceKey, type AssistantAudienceRequest } from "@orbmeet/whiteboard-core/assistant";
@@ -427,7 +431,7 @@ export interface MeetingTimelineProps {
    */
   speech: {
     shown: boolean;
-    entries: readonly CaptionTranscriptEntry[];
+    entries: CaptionTranscriptSource;
     onToggle: () => void;
   };
   /** Pending raised hands, for a moderator to answer. Omit for anyone else. */
@@ -454,35 +458,53 @@ export interface MeetingTimelineProps {
   sx?: StyleXStyles;
 }
 
-/**
- * The meeting's running record: what was written, what was said, and who is
- * waiting to speak, in one column — and the private threads beside it, one
- * per person and one with Orb.
- */
-export function MeetingTimeline({
-  messages,
-  self,
-  onSendMessage,
+interface TimelineComposerProps {
+  thread: TimelineThread;
+  inRoom: boolean;
+  withOrb: boolean;
+  partnerName: string;
+  partnerAway: boolean;
+  orb: MeetingAssistant | null | undefined;
+  orbHere: boolean;
+  orbTeaching?: { transcribing: boolean; paletteShortcut?: string };
+  threads?: TimelineThreadsProps;
+  embeddedInSheet: boolean;
+  tipTurn: number;
+  externalError: string | null;
+  onClearExternalError: () => void;
+  onAskOrb: (question: string, target: TimelineThread) => Promise<{ error: string | null; offerBoard?: boolean }>;
+  onSendMessage: (text: string, to: { id: string; name: string } | undefined) => Promise<boolean>;
+  onSent: () => void;
+  onCatchUp?: () => void;
+  onOpenBoard?: () => void;
+  fillBoxRef: React.RefObject<((text: string) => void) | null>;
+}
+
+function TimelineComposer({
+  thread,
+  inRoom,
+  withOrb,
+  partnerName,
+  partnerAway,
   orb,
-  orbHistory,
-  threads,
-  onCatchUp,
+  orbHere,
   orbTeaching,
-  speech,
-  hands,
+  threads,
+  embeddedInSheet,
+  tipTurn,
+  externalError,
+  onClearExternalError,
+  onAskOrb,
+  onSendMessage,
+  onSent,
+  onCatchUp,
   onOpenBoard,
-  onClose,
-  hideHeader = false,
-  embedded = false,
-  embeddedInSheet = false,
-  sx,
-}: MeetingTimelineProps) {
+  fillBoxRef,
+}: TimelineComposerProps) {
   const [inputValue, setInputValue] = React.useState("");
   const composerId = React.useId();
   const mentionId = React.useId();
   const hintId = React.useId();
-  const [sharedIds, setSharedIds] = React.useState<ReadonlySet<string>>(() => new Set());
-  const [sharingIds, setSharingIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [sendError, setSendError] = React.useState<string | null>(null);
   /**
    * A send in flight. One message is one send: a second Enter before the first
@@ -493,8 +515,8 @@ export function MeetingTimeline({
   const [sending, setSending] = React.useState(false);
   const ownKeyboardOffset = useIOSKeyboard();
   const keyboardOffset = embeddedInSheet ? 0 : ownKeyboardOffset;
-  const streamRef = React.useRef<HTMLDivElement>(null);
   const inputRef = React.useRef<HTMLTextAreaElement>(null);
+
   // The box grows with what is written, a few lines at most, then scrolls: a
   // one-line field scrolled a long message sideways and hid its start.
   React.useLayoutEffect(() => {
@@ -503,58 +525,10 @@ export function MeetingTimeline({
     box.style.height = "auto";
     box.style.height = `${Math.min(box.scrollHeight, COMPOSER_MAX_HEIGHT_PX)}px`;
   }, [inputValue]);
-  // Follow new entries only while the reader is at the bottom, so scrolling
-  // back through the meeting is never yanked away by the next sentence.
-  const pinnedToBottomRef = React.useRef(true);
-
-  const thread = threads?.active ?? ROOM_THREAD;
-  const inRoom = thread.kind === "room";
-  const withOrb = thread.kind === "orb";
-  const partner =
-    thread.kind === "private" ? threads?.threads.find((candidate) => candidate.withId === thread.withId) : undefined;
-  const partnerName = partner?.withName ?? "them";
-  const partnerAway = thread.kind === "private" && !partner?.present;
-  const orbEntries = orb?.entries ?? orbHistory;
-  const items = React.useMemo(
-    () =>
-      buildTimeline({
-        chat: messages,
-        speech: speech.shown ? speech.entries : [],
-        orb: orbEntries ?? [],
-        self,
-        thread,
-      }),
-    [messages, speech.shown, speech.entries, orbEntries, self, thread],
-  );
-  // Orb works on one question per thread at a time; this thread's, if any.
-  const audience = threadAudience(thread, self);
-  const orbRun = orb?.runs.find((run) => audienceKey(run.audience) === audienceKey(audience)) ?? null;
-  // The newest of Orb's entries is the one it is working on while a run lasts.
-  const workingOrbItemId = orbRun ? lastOrbWorkId(items) : undefined;
-  const speechArriving = speech.shown && speech.entries.some((entry) => !entry.isFinal);
-  const pendingHands = React.useMemo(
-    () => [...(hands?.queue ?? [])].sort((a, b) => a.raisedAt - b.raisedAt),
-    [hands?.queue],
-  );
-
-  const handleScroll = React.useCallback(() => {
-    const container = streamRef.current;
-    if (!container) return;
-    pinnedToBottomRef.current = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
-  }, []);
-
-  React.useEffect(() => {
-    const container = streamRef.current;
-    // Nothing yet, nothing to follow: an empty thread is read from its top,
-    // where Orb's thread puts its title over the questions to try.
-    if (!container || !pinnedToBottomRef.current || items.length === 0) return;
-    container.scrollTop = container.scrollHeight;
-  }, [items]);
 
   // "@Orb" is offered while it is still being typed, where people write to
   // each other: in the room, Orb answers everyone; in private, the two of you.
   // In your own thread with Orb everything written is for Orb already.
-  const orbHere = orb !== undefined;
   const [mentionDismissedFor, setMentionDismissedFor] = React.useState<string | null>(null);
   const offerOrb =
     orbHere && !withOrb && !partnerAway && isOrbMentionPrefix(inputValue) && mentionDismissedFor !== inputValue;
@@ -562,17 +536,11 @@ export function MeetingTimeline({
   const completeMention = () => {
     setInputValue(withOrbMention(inputValue));
     setSendError(null);
+    onClearExternalError();
     inputRef.current?.focus();
   };
 
-  // One tip per opening of the Chat, and the next after each message you
-  // send; the next opening, here or in the next meeting, starts on the one
-  // after. Only in the room's stream, only while Orb is here to try it on.
-  const [tipTurn, setTipTurn] = React.useState(loadOrbTipTurn);
   const [tipsOff, setTipsOff] = React.useState(loadOrbTipsOff);
-  React.useEffect(() => {
-    saveOrbTipTurn(tipTurn + 1);
-  }, [tipTurn]);
   const tips =
     orb && orb.available && orbTeaching && inRoom && !tipsOff
       ? orbTips({
@@ -587,42 +555,15 @@ export function MeetingTimeline({
   const putInBox = (text: string) => {
     setInputValue(text);
     setSendError(null);
+    onClearExternalError();
     inputRef.current?.focus();
   };
+  React.useEffect(() => {
+    fillBoxRef.current = putInBox;
+  });
   const turnTipsOff = () => {
     saveOrbTipsOff();
     setTipsOff(true);
-  };
-  // Questions to try in your own thread with Orb: a different handful each
-  // time, and another on asking for one.
-  const [ideaShift, setIdeaShift] = React.useState(0);
-  const ideas = orbQuestionIdeas(tipTurn + ideaShift, orbTeaching?.transcribing ?? false);
-
-  // What was said and written to the room lately: "what did I miss?" is as
-  // much about the chat as about the call.
-  const saidLately = () => recentConversation({ said: speech.entries, chat: messages, orb: orbEntries }, Date.now());
-  const askOrb = async (question: string, target: TimelineThread): Promise<string | null> => {
-    if (!question) return withOrb ? "Write your question first." : `Write your question after @${ORB_NAME}.`;
-    if (!orb) {
-      if (onOpenBoard) {
-        setBoardAsk("offered");
-        return `${ORB_NAME} needs the board for this. Your question is saved.`;
-      }
-      return `${ORB_NAME} works on the board. Open the board, then ask again.`;
-    }
-    if (!orb.available) return `${ORB_NAME} isn't set up on this server.`;
-    if (!orb.live) return `${ORB_NAME} can't be reached right now. Try again in a moment.`;
-    const busy = orb.runs.find((run) => audienceKey(run.audience) === audienceKey(threadAudience(target, self)));
-    if (busy) {
-      return `${ORB_NAME} is answering ${busy.requesterUserId === self ? "you" : busy.requesterName}. Ask again in a moment.`;
-    }
-    const request: AssistantAudienceRequest =
-      target.kind === "room"
-        ? { kind: "room" }
-        : target.kind === "orb"
-          ? { kind: "private" }
-          : { kind: "private", with: target.withId };
-    return orb.prompt(question, { audience: request, said: saidLately() });
   };
 
   const submit = async () => {
@@ -632,14 +573,14 @@ export function MeetingTimeline({
     if (!trimmed || trimmed.length > MAX_MESSAGE_LENGTH) return;
     if (thread.kind === "private" && partnerAway) return;
     const question = withOrb ? trimmed : orbHere ? orbQuestion(trimmed) : null;
-    pinnedToBottomRef.current = true;
     sendingRef.current = true;
     setSending(true);
     try {
       if (question !== null) {
-        const error = await askOrb(question, thread);
-        if (error) {
-          setSendError(error);
+        const result = await onAskOrb(question, thread);
+        if (result.offerBoard) setBoardAsk("offered");
+        if (result.error) {
+          setSendError(result.error);
           inputRef.current?.focus();
           return;
         }
@@ -661,11 +602,11 @@ export function MeetingTimeline({
       setSending(false);
     }
     setSendError(null);
+    onClearExternalError();
     setBoardAsk(null);
     // What was typed while it was sending is the next message, not this one.
     setInputValue((current) => (current === sentText ? "" : current));
-    setTipTurn((turn) => turn + 1);
-    setIdeaShift((shift) => shift + 1);
+    onSent();
     inputRef.current?.focus();
   };
 
@@ -675,26 +616,6 @@ export function MeetingTimeline({
     onSubmit: submit,
     onTimeout: setSendError,
   });
-
-  // An answer seen in private can be put to the room, as yours — once, with
-  // inline confirmation so double-clicking does not spam duplicates.
-  const shareWithRoom = async (itemId: string, text: string) => {
-    if (sharedIds.has(itemId) || sharingIds.has(itemId)) return;
-    setSharingIds((current) => new Set(current).add(itemId));
-    try {
-      const sent = await onSendMessage(sharedOrbAnswer(text, MAX_MESSAGE_LENGTH), undefined);
-      setSendError(sent ? null : "Not shared. Wait a moment and try again.");
-      if (sent) {
-        setSharedIds((current) => new Set(current).add(itemId));
-      }
-    } finally {
-      setSharingIds((current) => {
-        const next = new Set(current);
-        next.delete(itemId);
-        return next;
-      });
-    }
-  };
 
   // Short enough to fit a phone or a 300px panel whole: who it goes to, no more.
   const placeholder = withOrb
@@ -719,6 +640,329 @@ export function MeetingTimeline({
     : !inRoom && orbHere
       ? `@${ORB_NAME} answers just you two`
       : null;
+  const activeError = sendError ?? externalError;
+
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (offerOrb) completeMention();
+        else void submit();
+      }}
+      {...stylex.props(
+        styles.composer,
+        styles.composerForm,
+        keyboardOffset > 0 && styles.composerKeyboardOffset(keyboardOffset),
+      )}
+    >
+      {offerOrb && (
+        <button
+          type="button"
+          id={mentionId}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={completeMention}
+          {...stylex.props(pressable.base, motion.tint, focus.ring, styles.mention, enter.fade)}
+        >
+          <OrbMark sizePx={28} />
+          <span {...stylex.props(styles.mentionText)}>
+            <span {...stylex.props(styles.mentionName)}>@{ORB_NAME}</span>
+            <span {...stylex.props(styles.mentionHint, layout.truncate)}>
+              {!orb
+                ? "Lives on the board. Open the board to ask."
+                : inRoom
+                  ? "Answers from the board and the call. Everyone sees the answer."
+                  : `Answers just you and ${partnerName}.`}
+            </span>
+          </span>
+        </button>
+      )}
+      <div
+        {...stylex.props(
+          styles.field,
+          withOrb || addressingOrb ? styles.fieldOrb : !inRoom && styles.fieldPrivate,
+        )}
+      >
+        {audienceLabel && (
+          <div {...stylex.props(styles.fieldHead)}>
+            <span {...stylex.props(styles.audience, !inRoom ? styles.audiencePrivate : styles.audienceOrb)}>
+              {!inRoom && <Lock size={10} strokeWidth={2.75} aria-hidden="true" />}
+              {audienceLabel}
+            </span>
+          </div>
+        )}
+        <div {...stylex.props(styles.composerRow)}>
+          <textarea
+            ref={inputRef}
+            id={composerId}
+            name="message"
+            rows={1}
+            value={inputValue}
+            disabled={partnerAway}
+            onChange={(event) => {
+              setInputValue(event.target.value);
+              if (sendError) setSendError(null);
+              if (externalError) onClearExternalError();
+              setBoardAsk(null);
+            }}
+            onInput={(event) => {
+              const next = event.currentTarget.value;
+              if (next !== inputValue) {
+                setInputValue(next);
+                if (sendError) setSendError(null);
+                if (externalError) onClearExternalError();
+                setBoardAsk(null);
+              }
+            }}
+            onKeyDown={(event) => {
+              // Enter sends, as it did in the one-line field; Shift+Enter
+              // starts a new line. (isKey ignores a key that finishes an IME word.)
+              if (isKey(event.nativeEvent, "Enter") && !event.shiftKey) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+                return;
+              }
+              if (offerOrb && isKey(event.nativeEvent, "Tab")) {
+                event.preventDefault();
+                completeMention();
+              } else if (offerOrb && isKey(event.nativeEvent, "Escape")) {
+                event.stopPropagation();
+                setMentionDismissedFor(inputValue);
+              }
+            }}
+            aria-label={
+              withOrb ? `Private question to ${ORB_NAME}` : inRoom ? "Message everyone" : `Private message to ${partnerName}`
+            }
+            aria-describedby={[offerOrb ? mentionId : null, hint ? hintId : null].filter(Boolean).join(" ") || undefined}
+            placeholder={placeholder}
+            maxLength={MAX_MESSAGE_LENGTH}
+            autoComplete="off"
+            {...stylex.props(styles.input)}
+          />
+          <button
+            type="submit"
+            aria-label={addressingOrb ? `Ask ${ORB_NAME}` : "Send message"}
+            disabled={!inputValue.trim() || partnerAway || sending}
+            {...stylex.props(
+              pressable.base,
+              motion.tint,
+              focus.ring,
+              styles.send,
+              !inRoom && styles.sendPrivate,
+              addressingOrb && styles.sendOrb,
+            )}
+          >
+            <Send size={16} />
+          </button>
+        </div>
+      </div>
+      {boardAsk ? (
+        <div role="status" {...stylex.props(styles.boardAsk)}>
+          <p {...stylex.props(styles.boardAskText)}>{activeError}</p>
+          <Button
+            size="sm"
+            disabled={boardAsk === "opening"}
+            onClick={() => {
+              setBoardAsk("opening");
+              onOpenBoard?.();
+            }}
+          >
+            {boardAsk === "opening" ? "Opening the board…" : "Open board and ask"}
+          </Button>
+        </div>
+      ) : activeError ? (
+        <p role="status" {...stylex.props(styles.sendError)}>
+          {activeError}
+        </p>
+      ) : hint ? (
+        <p id={hintId} {...stylex.props(styles.hint, withOrb && styles.hintOrb)}>
+          {withOrb && <Lock size={11} strokeWidth={2.5} aria-hidden="true" />}
+          {hint}
+        </p>
+      ) : (
+        tip && (
+          <div {...stylex.props(styles.tip, enter.fade)} key={tip.id}>
+            <span {...stylex.props(styles.tipMark)}>
+              <OrbMark sizePx={12} />
+            </span>
+            <p {...stylex.props(styles.tipText)}>
+              <span {...stylex.props(styles.tipLabel)}>Tip </span>
+              {tip.text}
+              {tip.action?.kind === "catch-up" && onCatchUp && (
+                <button
+                  type="button"
+                  onClick={onCatchUp}
+                  title={`Asks ${ORB_NAME} in your own thread. Nobody else sees it.`}
+                  {...stylex.props(focus.ring, styles.tipExample)}
+                >
+                  {tip.action.label}
+                </button>
+              )}
+              {tip.example && (
+                <button
+                  type="button"
+                  onClick={() => putInBox(tip.example ?? "")}
+                  title="Put this in the box"
+                  {...stylex.props(focus.ring, styles.tipExample)}
+                >
+                  {tip.example}
+                </button>
+              )}
+            </p>
+            <Tooltip content="Turn off tips" side="top">
+              <button
+                type="button"
+                onClick={turnTipsOff}
+                aria-label="Turn off tips"
+                {...stylex.props(pressable.base, motion.tint, focus.ring, styles.tipClose)}
+              >
+                <X size={13} strokeWidth={2} />
+              </button>
+            </Tooltip>
+          </div>
+        )
+      )}
+    </form>
+  );
+}
+
+/**
+ * The meeting's running record: what was written, what was said, and who is
+ * waiting to speak, in one column — and the private threads beside it, one
+ * per person and one with Orb.
+ */
+export function MeetingTimeline({
+  messages,
+  self,
+  onSendMessage,
+  orb,
+  orbHistory,
+  threads,
+  onCatchUp,
+  orbTeaching,
+  speech,
+  hands,
+  onOpenBoard,
+  onClose,
+  hideHeader = false,
+  embedded = false,
+  embeddedInSheet = false,
+  sx,
+}: MeetingTimelineProps) {
+  const [sharedIds, setSharedIds] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [sharingIds, setSharingIds] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [externalError, setExternalError] = React.useState<string | null>(null);
+  const streamRef = React.useRef<HTMLDivElement>(null);
+  const fillBoxRef = React.useRef<((text: string) => void) | null>(null);
+  // Follow new entries only while the reader is at the bottom, so scrolling
+  // back through the meeting is never yanked away by the next sentence.
+  const pinnedToBottomRef = React.useRef(true);
+
+  const thread = threads?.active ?? ROOM_THREAD;
+  const inRoom = thread.kind === "room";
+  const withOrb = thread.kind === "orb";
+  const partner =
+    thread.kind === "private" ? threads?.threads.find((candidate) => candidate.withId === thread.withId) : undefined;
+  const partnerName = partner?.withName ?? "them";
+  const partnerAway = thread.kind === "private" && !partner?.present;
+  const orbHere = orb !== undefined;
+  const orbEntries = orb?.entries ?? orbHistory;
+  const speechEntries = useCaptionEntries(speech.entries, speech.shown);
+  const items = React.useMemo(
+    () =>
+      buildTimeline({
+        chat: messages,
+        speech: speech.shown ? speechEntries : [],
+        orb: orbEntries ?? [],
+        self,
+        thread,
+      }),
+    [messages, speech.shown, speechEntries, orbEntries, self, thread],
+  );
+  // Orb works on one question per thread at a time; this thread's, if any.
+  const audience = threadAudience(thread, self);
+  const orbRun = orb?.runs.find((run) => audienceKey(run.audience) === audienceKey(audience)) ?? null;
+  // The newest of Orb's entries is the one it is working on while a run lasts.
+  const workingOrbItemId = orbRun ? lastOrbWorkId(items) : undefined;
+  const speechArriving = speech.shown && speechEntries.some((entry) => !entry.isFinal);
+  const pendingHands = React.useMemo(
+    () => [...(hands?.queue ?? [])].sort((a, b) => a.raisedAt - b.raisedAt),
+    [hands?.queue],
+  );
+
+  const handleScroll = React.useCallback(() => {
+    const container = streamRef.current;
+    if (!container) return;
+    pinnedToBottomRef.current = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  }, []);
+
+  React.useEffect(() => {
+    const container = streamRef.current;
+    // Nothing yet, nothing to follow: an empty thread is read from its top,
+    // where Orb's thread puts its title over the questions to try.
+    if (!container || !pinnedToBottomRef.current || items.length === 0) return;
+    container.scrollTop = container.scrollHeight;
+  }, [items]);
+
+  // One tip per opening of the Chat, and the next after each message you
+  // send; the next opening, here or in the next meeting, starts on the one
+  // after. Only in the room's stream, only while Orb is here to try it on.
+  const [tipTurn, setTipTurn] = React.useState(loadOrbTipTurn);
+  React.useEffect(() => {
+    saveOrbTipTurn(tipTurn + 1);
+  }, [tipTurn]);
+  // Questions to try in your own thread with Orb: a different handful each
+  // time, and another on asking for one.
+  const [ideaShift, setIdeaShift] = React.useState(0);
+  const ideas = orbQuestionIdeas(tipTurn + ideaShift, orbTeaching?.transcribing ?? false);
+
+  // What was said and written to the room lately: "what did I miss?" is as
+  // much about the chat as about the call.
+  const saidLately = () => recentConversation({ said: readCaptionEntries(speech.entries), chat: messages, orb: orbEntries }, Date.now());
+  const askOrb = async (question: string, target: TimelineThread): Promise<{ error: string | null; offerBoard?: boolean }> => {
+    if (!question) return { error: withOrb ? "Write your question first." : `Write your question after @${ORB_NAME}.` };
+    if (!orb) {
+      if (onOpenBoard) {
+        return { error: `${ORB_NAME} needs the board for this. Your question is saved.`, offerBoard: true };
+      }
+      return { error: `${ORB_NAME} works on the board. Open the board, then ask again.` };
+    }
+    if (!orb.available) return { error: `${ORB_NAME} isn't set up on this server.` };
+    if (!orb.live) return { error: `${ORB_NAME} can't be reached right now. Try again in a moment.` };
+    const busy = orb.runs.find((run) => audienceKey(run.audience) === audienceKey(threadAudience(target, self)));
+    if (busy) {
+      return {
+        error: `${ORB_NAME} is answering ${busy.requesterUserId === self ? "you" : busy.requesterName}. Ask again in a moment.`,
+      };
+    }
+    const request: AssistantAudienceRequest =
+      target.kind === "room"
+        ? { kind: "room" }
+        : target.kind === "orb"
+          ? { kind: "private" }
+          : { kind: "private", with: target.withId };
+    return { error: await orb.prompt(question, { audience: request, said: saidLately() }) };
+  };
+
+  // An answer seen in private can be put to the room, as yours — once, with
+  // inline confirmation so double-clicking does not spam duplicates.
+  const shareWithRoom = async (itemId: string, text: string) => {
+    if (sharedIds.has(itemId) || sharingIds.has(itemId)) return;
+    setSharingIds((current) => new Set(current).add(itemId));
+    try {
+      const sent = await onSendMessage(sharedOrbAnswer(text, MAX_MESSAGE_LENGTH), undefined);
+      setExternalError(sent ? null : "Not shared. Wait a moment and try again.");
+      if (sent) {
+        setSharedIds((current) => new Set(current).add(itemId));
+      }
+    } finally {
+      setSharingIds((current) => {
+        const next = new Set(current);
+        next.delete(itemId);
+        return next;
+      });
+    }
+  };
+
   const orbLabel = (item: Extract<TimelineItem, { kind: "orb-reply" }>) =>
     withOrb
       ? undefined
@@ -740,7 +984,7 @@ export function MeetingTimeline({
         created.length > 0 && item.askedBy?.participant === self && !undone.has(item.id)
           ? () => {
               const error = orb.removeShapes(created);
-              setSendError(error);
+              setExternalError(error);
               if (!error) setUndone((current) => new Set(current).add(item.id));
             }
           : undefined,
@@ -843,7 +1087,7 @@ export function MeetingTimeline({
                         <button
                           key={idea}
                           type="button"
-                          onClick={() => putInBox(idea)}
+                          onClick={() => fillBoxRef.current?.(idea)}
                           {...stylex.props(pressable.base, motion.tint, focus.ring, styles.idea)}
                         >
                           {idea}
@@ -938,183 +1182,33 @@ export function MeetingTimeline({
         />
       )}
 
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (offerOrb) completeMention();
-          else void submit();
+      <TimelineComposer
+        thread={thread}
+        inRoom={inRoom}
+        withOrb={withOrb}
+        partnerName={partnerName}
+        partnerAway={partnerAway}
+        orb={orb}
+        orbHere={orbHere}
+        orbTeaching={orbTeaching}
+        threads={threads}
+        embeddedInSheet={embeddedInSheet}
+        tipTurn={tipTurn}
+        externalError={externalError}
+        onClearExternalError={() => setExternalError(null)}
+        onAskOrb={askOrb}
+        onSendMessage={onSendMessage}
+        onSent={() => {
+          pinnedToBottomRef.current = true;
+          const container = streamRef.current;
+          if (container) container.scrollTop = container.scrollHeight;
+          setTipTurn((turn) => turn + 1);
+          setIdeaShift((shift) => shift + 1);
         }}
-        {...stylex.props(
-          styles.composer,
-          styles.composerForm,
-          keyboardOffset > 0 && styles.composerKeyboardOffset(keyboardOffset),
-        )}
-      >
-        {offerOrb && (
-          <button
-            type="button"
-            id={mentionId}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={completeMention}
-            {...stylex.props(pressable.base, motion.tint, focus.ring, styles.mention, enter.fade)}
-          >
-            <OrbMark sizePx={28} />
-            <span {...stylex.props(styles.mentionText)}>
-              <span {...stylex.props(styles.mentionName)}>@{ORB_NAME}</span>
-              <span {...stylex.props(styles.mentionHint, layout.truncate)}>
-                {!orb
-                  ? "Lives on the board. Open the board to ask."
-                  : inRoom
-                    ? "Answers from the board and the call. Everyone sees the answer."
-                    : `Answers just you and ${partnerName}.`}
-              </span>
-            </span>
-          </button>
-        )}
-        <div
-          {...stylex.props(
-            styles.field,
-            withOrb || addressingOrb ? styles.fieldOrb : !inRoom && styles.fieldPrivate,
-          )}
-        >
-          {audienceLabel && (
-            <div {...stylex.props(styles.fieldHead)}>
-              <span {...stylex.props(styles.audience, !inRoom ? styles.audiencePrivate : styles.audienceOrb)}>
-                {!inRoom && <Lock size={10} strokeWidth={2.75} aria-hidden="true" />}
-                {audienceLabel}
-              </span>
-            </div>
-          )}
-          <div {...stylex.props(styles.composerRow)}>
-            <textarea
-              ref={inputRef}
-              id={composerId}
-              name="message"
-              rows={1}
-              value={inputValue}
-              disabled={partnerAway}
-              onChange={(event) => {
-                setInputValue(event.target.value);
-                if (sendError) setSendError(null);
-                setBoardAsk(null);
-              }}
-              onInput={(event) => {
-                const next = event.currentTarget.value;
-                if (next !== inputValue) {
-                  setInputValue(next);
-                  if (sendError) setSendError(null);
-                  setBoardAsk(null);
-                }
-              }}
-              onKeyDown={(event) => {
-                // Enter sends, as it did in the one-line field; Shift+Enter
-                // starts a new line. (isKey ignores a key that finishes an IME word.)
-                if (isKey(event.nativeEvent, "Enter") && !event.shiftKey) {
-                  event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
-                  return;
-                }
-                if (offerOrb && isKey(event.nativeEvent, "Tab")) {
-                  event.preventDefault();
-                  completeMention();
-                } else if (offerOrb && isKey(event.nativeEvent, "Escape")) {
-                  event.stopPropagation();
-                  setMentionDismissedFor(inputValue);
-                }
-              }}
-              aria-label={
-                withOrb ? `Private question to ${ORB_NAME}` : inRoom ? "Message everyone" : `Private message to ${partnerName}`
-              }
-              aria-describedby={[offerOrb ? mentionId : null, hint ? hintId : null].filter(Boolean).join(" ") || undefined}
-              placeholder={placeholder}
-              maxLength={MAX_MESSAGE_LENGTH}
-              autoComplete="off"
-              {...stylex.props(styles.input)}
-            />
-            <button
-              type="submit"
-              aria-label={addressingOrb ? `Ask ${ORB_NAME}` : "Send message"}
-              disabled={!inputValue.trim() || partnerAway || sending}
-              {...stylex.props(
-                pressable.base,
-                motion.tint,
-                focus.ring,
-                styles.send,
-                !inRoom && styles.sendPrivate,
-                addressingOrb && styles.sendOrb,
-              )}
-            >
-              <Send size={16} />
-            </button>
-          </div>
-        </div>
-        {boardAsk ? (
-          <div role="status" {...stylex.props(styles.boardAsk)}>
-            <p {...stylex.props(styles.boardAskText)}>{sendError}</p>
-            <Button
-              size="sm"
-              disabled={boardAsk === "opening"}
-              onClick={() => {
-                setBoardAsk("opening");
-                onOpenBoard?.();
-              }}
-            >
-              {boardAsk === "opening" ? "Opening the board…" : "Open board and ask"}
-            </Button>
-          </div>
-        ) : sendError ? (
-          <p role="status" {...stylex.props(styles.sendError)}>
-            {sendError}
-          </p>
-        ) : hint ? (
-          <p id={hintId} {...stylex.props(styles.hint, withOrb && styles.hintOrb)}>
-            {withOrb && <Lock size={11} strokeWidth={2.5} aria-hidden="true" />}
-            {hint}
-          </p>
-        ) : (
-          tip && (
-            <div {...stylex.props(styles.tip, enter.fade)} key={tip.id}>
-              <span {...stylex.props(styles.tipMark)}>
-                <OrbMark sizePx={12} />
-              </span>
-              <p {...stylex.props(styles.tipText)}>
-                <span {...stylex.props(styles.tipLabel)}>Tip </span>
-                {tip.text}
-                {tip.action?.kind === "catch-up" && onCatchUp && (
-                  <button
-                    type="button"
-                    onClick={onCatchUp}
-                    title={`Asks ${ORB_NAME} in your own thread. Nobody else sees it.`}
-                    {...stylex.props(focus.ring, styles.tipExample)}
-                  >
-                    {tip.action.label}
-                  </button>
-                )}
-                {tip.example && (
-                  <button
-                    type="button"
-                    onClick={() => putInBox(tip.example ?? "")}
-                    title="Put this in the box"
-                    {...stylex.props(focus.ring, styles.tipExample)}
-                  >
-                    {tip.example}
-                  </button>
-                )}
-              </p>
-              <Tooltip content="Turn off tips" side="top">
-                <button
-                  type="button"
-                  onClick={turnTipsOff}
-                  aria-label="Turn off tips"
-                  {...stylex.props(pressable.base, motion.tint, focus.ring, styles.tipClose)}
-                >
-                  <X size={13} strokeWidth={2} />
-                </button>
-              </Tooltip>
-            </div>
-          )
-        )}
-      </form>
+        onCatchUp={onCatchUp}
+        onOpenBoard={onOpenBoard}
+        fillBoxRef={fillBoxRef}
+      />
     </div>
   );
 }

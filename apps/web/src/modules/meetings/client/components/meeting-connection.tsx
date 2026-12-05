@@ -1,5 +1,5 @@
 import * as React from "react";
-import { RoomContext } from "@livekit/components-react";
+import { RoomContext } from "@/modules/meetings/client/livekit-react";
 import {
   MediaDeviceFailure,
   Room,

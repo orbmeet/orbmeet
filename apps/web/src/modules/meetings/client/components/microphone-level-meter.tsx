@@ -63,13 +63,9 @@ export function MicrophoneLevelMeter({
       return;
     }
 
-    const AudioContextCtor =
-      window.AudioContext ??
-      (window as typeof window & { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioContextCtor) return;
+    if (typeof window.AudioContext !== "function") return;
 
-    const context = new AudioContextCtor();
+    const context = new window.AudioContext();
     const analyser = context.createAnalyser();
     const source = context.createMediaStreamSource(new MediaStream([track]));
     const samples = new Float32Array(256);

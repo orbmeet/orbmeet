@@ -12,7 +12,7 @@ import {
   speechLanguageDisplayName,
   SPEECH_LANGUAGE_OPTIONS,
 } from "./languages";
-import { useLiveTranscriptions } from "./use-live-transcriptions";
+import { useLiveTranscriptionsStore } from "./use-live-transcriptions";
 
 /**
  * Meeting captions are rendered from server-generated Deepgram transcripts.
@@ -53,7 +53,7 @@ export function useMeetingCaptions({
   const captionLanguageRef = React.useRef(captionLanguage);
   const confirmedLanguageRef = React.useRef(captionLanguage);
   const languageUpdateChainRef = React.useRef<Promise<void>>(Promise.resolve());
-  const captions = useLiveTranscriptions({ room: roomInstance });
+  const captions = useLiveTranscriptionsStore({ room: roomInstance });
 
   React.useEffect(() => {
     saveSpokenLanguage(captionLanguage);

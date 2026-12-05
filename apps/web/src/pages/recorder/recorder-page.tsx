@@ -11,11 +11,12 @@ import {
 } from "@/modules/whiteboards/client/meeting/whiteboard-recorder";
 import {
   LiveKitRoom,
+  RoomAudioRenderer,
   useConnectionState,
   useLocalParticipant,
   useRoomContext,
   useTracks,
-} from "@livekit/components-react";
+} from "@/modules/meetings/client/livekit-react";
 import { ConnectionState, RoomEvent, Track } from "livekit-client";
 import {
   isRecorderStartupBlockedByWhiteboard,
@@ -28,7 +29,6 @@ import {
   type RecorderStage,
 } from "@/modules/meetings/client/recorder-state";
 import { useMeetingRoomState } from "@/modules/meetings/client/use-meeting-live-state";
-import { RecorderAudioMixer } from "@/modules/meetings/client/recorder/recorder-audio";
 import { configureLiveKitLogging } from "@/modules/meetings/client/livekit-logging";
 import {
   MeetingStageLayout,
@@ -174,9 +174,6 @@ function RecorderPageInner() {
     <LiveKitRoom
       serverUrl={livekitUrl}
       token={livekitToken}
-      connect={true}
-      audio={false}
-      video={false}
       options={RECORDER_ROOM_MEDIA_OPTIONS}
       {...stylex.props(styles.recorderRoom)}
     >
@@ -403,7 +400,7 @@ function RecorderMeetingContent({
 
   return (
     <>
-      <RecorderAudioMixer />
+      <RoomAudioRenderer />
       <MeetingStageLayout
         code={meetingCode || "orbmeet"}
         meetingClock={recorderClock}

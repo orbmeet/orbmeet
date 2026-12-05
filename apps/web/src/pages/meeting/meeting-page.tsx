@@ -2,7 +2,7 @@ import { getRouteApi, Link } from "@tanstack/react-router";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import * as React from "react";
-import { RoomAudioRenderer } from "@livekit/components-react";
+import { RoomAudioRenderer } from "@/modules/meetings/client/livekit-react";
 
 import { useDocumentTitle } from "@/app/shell/use-document-title";
 import { MeetingConnection } from "@/modules/meetings/client/components/meeting-connection";
@@ -511,7 +511,7 @@ function LiveMeetingRoute() {
       serverUrl={link.serverUrl}
       token={link.token}
       connectOptions={MEETING_ROOM_CONNECT_OPTIONS}
-      options={buildMeetingRoomOptions(intent, link.peer)}
+      options={buildMeetingRoomOptions(intent)}
       videoEnabled={intent.videoEnabled}
       audioEnabled={intent.audioEnabled}
       backgroundEffect={{ mode: intent.bgMode, imagePath: intent.bgImagePath }}

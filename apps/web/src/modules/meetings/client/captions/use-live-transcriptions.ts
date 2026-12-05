@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   CAPTION_TOPIC,
   MAX_CAPTION_TEXT_LENGTH,
@@ -17,8 +17,62 @@ import {
   reduceCaptionBoard,
   type CaptionBoardEvent,
   type CaptionBoardState,
+  type CaptionTranscriptEntry,
 } from "./board";
 import { participantKeyOfAttributes } from "@/modules/meetings/contract/live-state";
+
+const EMPTY_CAPTION_ENTRIES: readonly CaptionTranscriptEntry[] = [];
+const NOOP_SUBSCRIBE = () => () => {};
+
+/**
+ * External store for live transcriptions so 10–30 Hz interim Deepgram updates
+ * re-render only the leaf caption/timeline components that are actually
+ * mounted and displaying speech — never `useLiveMeeting`, `LiveMeetingLayout`,
+ * or the whiteboard.
+ */
+export interface CaptionTranscriptStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => readonly CaptionTranscriptEntry[];
+  hasInterim: () => boolean;
+}
+
+export type CaptionTranscriptSource =
+  | readonly CaptionTranscriptEntry[]
+  | CaptionTranscriptStore;
+
+function isCaptionStore(source: CaptionTranscriptSource): source is CaptionTranscriptStore {
+  return !Array.isArray(source);
+}
+
+export function readCaptionEntries(source: CaptionTranscriptSource): readonly CaptionTranscriptEntry[] {
+  return isCaptionStore(source) ? source.getSnapshot() : source;
+}
+
+export function useCaptionEntries(
+  source: CaptionTranscriptSource,
+  enabled = true,
+): readonly CaptionTranscriptEntry[] {
+  const subscribe = enabled && isCaptionStore(source) ? source.subscribe : NOOP_SUBSCRIBE;
+  const getSnapshot = () =>
+    !enabled ? EMPTY_CAPTION_ENTRIES : isCaptionStore(source) ? source.getSnapshot() : source;
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useHasInterimCaption(
+  source: boolean | CaptionTranscriptSource,
+  enabled = true,
+): boolean {
+  const isStore = typeof source !== "boolean" && isCaptionStore(source);
+  const subscribe = enabled && isStore ? source.subscribe : NOOP_SUBSCRIBE;
+  const getSnapshot = () => {
+    if (!enabled) return false;
+    if (typeof source === "boolean") return source;
+    return isCaptionStore(source)
+      ? source.hasInterim()
+      : source.some((entry) => !entry.isFinal);
+  };
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
 
 export interface ValidatedCaptionStream {
   speaker: Participant;
@@ -77,17 +131,63 @@ export async function readBoundedCaption(reader: TextStreamReader): Promise<stri
   return text.trim();
 }
 
+function createCaptionTranscriptController() {
+  let board: CaptionBoardState = emptyCaptionBoard();
+  let hasInterimCached = false;
+  let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  const listeners = new Set<() => void>();
+
+  const clearExpiry = () => {
+    if (expiryTimer !== null) {
+      clearTimeout(expiryTimer);
+      expiryTimer = null;
+    }
+  };
+
+  const scheduleExpiry = () => {
+    clearExpiry();
+    const expiresAt = nextCaptionExpiry(board);
+    if (expiresAt === null) return;
+    expiryTimer = setTimeout(
+      () => {
+        expiryTimer = null;
+        dispatch({ type: "expire", now: Date.now() });
+      },
+      Math.max(0, expiresAt - Date.now()) + 10,
+    );
+  };
+
+  const dispatch = (event: CaptionBoardEvent) => {
+    const next = reduceCaptionBoard(board, event);
+    if (next === board) return;
+    board = next;
+    hasInterimCached = board.transcript.some((entry) => !entry.isFinal);
+    scheduleExpiry();
+    for (const listener of listeners) listener();
+  };
+
+  const store: CaptionTranscriptStore = {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => board.transcript,
+    hasInterim: () => hasInterimCached,
+  };
+
+  return { store, dispatch, clearExpiry };
+}
+
 /**
  * Receives server-generated Deepgram transcripts as LiveKit transcription
- * streams (`lk.transcription`), which the agent publishes on each speaker's
- * behalf.
+ * streams (`lk.transcription`), publishing updates to a stable external store
+ * so callers holding the store do not re-render on every interim caption.
  */
-export function useLiveTranscriptions({ room }: { room: Room | undefined }) {
-  const [board, dispatchBoard] = useReducer(
-    (state: CaptionBoardState, event: CaptionBoardEvent) => reduceCaptionBoard(state, event),
-    undefined,
-    emptyCaptionBoard,
-  );
+export function useLiveTranscriptionsStore({ room }: { room: Room | undefined }): CaptionTranscriptStore {
+  const controller = useMemo(() => createCaptionTranscriptController(), []);
+
   // Budget spent before a stream is read, keyed on the sender LiveKit asserts.
   // Interim updates, the bulk of the traffic, get a smaller share of it, so a
   // burst of them cannot starve the finals. The interim budget is checked
@@ -115,7 +215,7 @@ export function useLiveTranscriptions({ room }: { room: Room | undefined }) {
           isFinal: caption.isFinal,
         });
         if (!validated) return;
-        dispatchBoard({
+        controller.dispatch({
           type: "caption",
           update: {
             segmentId: caption.segmentId,
@@ -134,23 +234,18 @@ export function useLiveTranscriptions({ room }: { room: Room | undefined }) {
     return () => {
       active = false;
       room.unregisterTextStreamHandler(CAPTION_TOPIC);
+      controller.clearExpiry();
+      controller.dispatch({ type: "clear" });
     };
-  }, [interimLimiter, room, streamLimiter]);
+  }, [controller, interimLimiter, room, streamLimiter]);
 
-  useEffect(() => {
-    const expiresAt = nextCaptionExpiry(board);
-    if (expiresAt === null) return;
-    const timer = setTimeout(
-      () => dispatchBoard({ type: "expire", now: Date.now() }),
-      Math.max(0, expiresAt - Date.now()) + 10,
-    );
-    return () => clearTimeout(timer);
-  }, [board]);
+  return controller.store;
+}
 
-  // A speaker who leaves mid-sentence is closed by the silence timeout like
-  // any other. Not on their disconnect: a full reconnect drops and re-adds
-  // everyone, and would close every live caption under its speaker.
-  useEffect(() => () => dispatchBoard({ type: "clear" }), [room]);
-
-  return board.transcript;
+/**
+ * Convenience wrapper returning reactive transcript entries directly.
+ */
+export function useLiveTranscriptions({ room }: { room: Room | undefined }) {
+  const store = useLiveTranscriptionsStore({ room });
+  return useCaptionEntries(store);
 }

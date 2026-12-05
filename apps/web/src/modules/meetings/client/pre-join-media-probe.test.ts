@@ -12,14 +12,11 @@ function mediaError(name: string): Error {
 }
 
 describe("pre-join media probe policy", () => {
-  it.each(["NotAllowedError", "PermissionDeniedError"])(
-    "does not issue another prompt after %s",
-    (name) => {
-      const error = mediaError(name);
-      expect(isMediaPermissionFailure(error)).toBe(true);
-      expect(shouldRetryMediaKindsSeparately(error)).toBe(false);
-    },
-  );
+  it("does not issue another prompt after NotAllowedError", () => {
+    const error = mediaError("NotAllowedError");
+    expect(isMediaPermissionFailure(error)).toBe(true);
+    expect(shouldRetryMediaKindsSeparately(error)).toBe(false);
+  });
 
   it.each(["NotFoundError", "NotReadableError", "OverconstrainedError"])(
     "retries camera and microphone independently after %s",

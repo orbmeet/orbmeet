@@ -7,7 +7,7 @@ const room = vi.hoisted(() => ({
   cameras: [] as string[],
 }));
 
-vi.mock("@livekit/components-react", () => ({
+vi.mock("@/modules/meetings/client/livekit-react", () => ({
   useParticipants: () => room.participants,
   useSpeakingParticipants: () => room.participants.filter((p) => room.speaking.includes(p.identity)),
   useIsSpeaking: (participant: { identity: string }) => room.speaking.includes(participant.identity),

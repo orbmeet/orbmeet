@@ -182,8 +182,13 @@ export async function createBackgroundProcessor(
   const processorOptions = mode === "blur"
     ? { mode: "background-blur" as const, blurRadius: 12 }
     : { mode: "virtual-background" as const, imagePath: imagePath as string };
+  // Without Insertable Streams / Breakout Box (Safari, Firefox), LiveKit's
+  // ProcessorWrapper falls back to a main-thread 2D canvas timer polling at
+  // 2× maxFps. Capping to 15 fps there cuts main-thread contention in half.
+  const hasTrackProcessor = typeof (globalThis as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor === "function";
   return mod.BackgroundProcessor({
     ...processorOptions,
+    ...(hasTrackProcessor ? {} : { maxFps: 15 }),
     assetPaths: {
       tasksVisionFileSet: MEDIAPIPE_FILESET_PATH,
       modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH,

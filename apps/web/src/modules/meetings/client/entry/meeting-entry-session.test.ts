@@ -151,7 +151,7 @@ describe("joining", () => {
 
     await h.answer(joined(access({ admissionId: "admission-9" })));
     expect(h.snapshot().phase).toBe("connecting");
-    expect(h.snapshot().link).toMatchObject({ token: "token-1", peer: "standard" });
+    expect(h.snapshot().link).toMatchObject({ token: "token-1" });
     expect(h.admissionIds.persist).toHaveBeenCalledWith("admission-9");
 
     h.connect();
@@ -877,18 +877,13 @@ describe("recovery after losing an established connection", () => {
     });
   });
 
-  it("retries once in compatibility mode when the signal server is unreachable", async () => {
+  it("recovers immediately when the signal server is unreachable", async () => {
     const h = createHarness();
     h.session.submitPreJoin(submission);
     await vi.advanceTimersByTimeAsync(0);
     await h.answer(joined());
-    const standard = h.snapshot().link!;
-    h.session.linkError(standard.id, ConnectionError.serverUnreachable("no signal"));
-    const compat = h.snapshot().link!;
-    expect(compat).toMatchObject({ peer: "compat", token: standard.token });
-    expect(compat.id).not.toBe(standard.id);
-
-    h.session.linkError(compat.id, ConnectionError.serverUnreachable("still no signal"));
+    const link = h.snapshot().link!;
+    h.session.linkError(link.id, ConnectionError.serverUnreachable("no signal"));
     expect(h.snapshot()).toMatchObject({ phase: "recovering", link: null });
   });
 

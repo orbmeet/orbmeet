@@ -1,12 +1,5 @@
-const PERMISSION_FAILURE_NAMES = new Set([
-  "NotAllowedError",
-  "PermissionDeniedError",
-]);
-
 export function isMediaPermissionFailure(error: unknown): boolean {
-  return (
-    error instanceof Error && PERMISSION_FAILURE_NAMES.has(error.name)
-  );
+  return error instanceof Error && error.name === "NotAllowedError";
 }
 
 /**
@@ -42,14 +35,12 @@ export type MediaCaptureFailureKind =
 export function classifyMediaCaptureFailure(error: unknown): MediaCaptureFailureKind {
   const name = error instanceof Error ? error.name : "";
   if (isSystemPermissionDenial(error)) return "system-denied";
-  if (PERMISSION_FAILURE_NAMES.has(name) || name === "SecurityError") {
+  if (name === "NotAllowedError" || name === "SecurityError") {
     return "permission-denied";
   }
-  if (name === "NotFoundError" || name === "DevicesNotFoundError") return "not-found";
-  if (name === "NotReadableError" || name === "TrackStartError") return "device-in-use";
-  if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") {
-    return "constraints";
-  }
+  if (name === "NotFoundError") return "not-found";
+  if (name === "NotReadableError") return "device-in-use";
+  if (name === "OverconstrainedError") return "constraints";
   return "unknown";
 }
 

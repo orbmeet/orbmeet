@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import { useParticipantAttribute } from "@livekit/components-react";
+import { useParticipantAttribute } from "@/modules/meetings/client/livekit-react";
 import type { Participant } from "livekit-client";
 import { Hand } from "lucide-react";
 import { warning } from "@orbmeet/ui/tokens/colors.stylex";

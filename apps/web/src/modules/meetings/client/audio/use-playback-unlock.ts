@@ -1,6 +1,6 @@
 import * as React from "react";
 import { RoomEvent, type Room } from "livekit-client";
-import { useRoomContext } from "@livekit/components-react";
+import { useRoomContext } from "@/modules/meetings/client/livekit-react";
 import { PlaybackUnlock, type PlaybackUnlockPort } from "./playback-unlock";
 import { onNextUserGesture } from "./user-gesture";
 import { applyAudioSessionType, describeAudioPolicy } from "./audio-policy";

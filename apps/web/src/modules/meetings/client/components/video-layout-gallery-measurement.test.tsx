@@ -32,12 +32,14 @@ const harness = vi.hoisted(() => ({
   observe: vi.fn(),
 }));
 
-vi.mock("@livekit/components-react", () => ({
+vi.mock("@/modules/meetings/client/livekit-react", () => ({
   useTracks: harness.useTracks,
   useParticipants: harness.useParticipants,
   useIsMuted: () => false,
   useParticipantAttribute: () => undefined,
-  VideoTrack: () => null,
+}));
+vi.mock("./meeting-video-track", () => ({
+  MeetingVideoTrack: () => null,
 }));
 
 vi.mock("@/lib/hooks/use-responsive", () => ({

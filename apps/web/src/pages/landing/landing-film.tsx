@@ -375,6 +375,7 @@ export function LandingFilm() {
   const [paused, setPaused] = useState(false);
 
   useEffect(() => {
+    if (import.meta.env.SSR) return;
     let cancelled = false;
     import("./landing-film-director")
       .then(({ startFilm }) => {

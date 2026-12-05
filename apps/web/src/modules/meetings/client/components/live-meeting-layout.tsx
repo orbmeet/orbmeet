@@ -22,6 +22,7 @@ import { HostPermissionDock } from "./host-permission-dock";
 import { ParticipantPermissionBanner } from "./participant-permission-banner";
 import { MicrophoneInterruptedBanner } from "./microphone-interrupted-banner";
 import type { SharedCountdownState } from "@/modules/meetings/client/use-shared-countdown";
+import { readCaptionEntries } from "@/modules/meetings/client/captions/use-live-transcriptions";
 import { SharedTimerChip } from "./shared-timer-chip";
 import type {
   PhoneStageModes,
@@ -153,7 +154,7 @@ const PHONE_SHEET_BESIDE_RAIL = `calc(env(safe-area-inset-right, 0px) + ${PHONE_
 
 const INACTIVE_COUNTDOWN: SharedCountdownState = {
   endsAtMs: null,
-  remainingSeconds: 0,
+  serverClockOffsetMs: 0,
   active: false,
   done: false,
   canControl: false,
@@ -314,10 +315,9 @@ export function LiveMeetingLayout({
   });
   // "Catch me up": asked of Orb in your own thread with it, with what was
   // said and written to the room lately, so nobody else sees that you asked.
-  const captionEntries = meeting.captions.captions;
   const lately = () =>
     recentConversation(
-      { said: captionEntries, chat: meeting.chatMessages, orb: orbEntries },
+      { said: readCaptionEntries(meeting.captions.captions), chat: meeting.chatMessages, orb: orbEntries },
       Date.now(),
     );
   const catchUp = orbAssistant
@@ -358,8 +358,6 @@ export function LiveMeetingLayout({
     panel: openPanel,
   });
 
-  const speechArriving =
-    meeting.captions.showSpeech && meeting.captions.captions.some((entry) => !entry.isFinal);
   // The request tray hangs from the top of the board, below the toolbar the
   // surface paints there, so it cannot end up on top of the surface's tools.
   const requestTrayTopGap = `${showSurfaceStage ? `${surfaceToolbarHeightPx}px + ` : ""}0.75rem`;
@@ -507,7 +505,7 @@ export function LiveMeetingLayout({
         tabs={roomLayout.tabs.map((tab) => sideColumnTabSpec(tab))}
         active={roomLayout.active}
         onClose={meeting.ui.closePanel}
-        speech={{ shown: meeting.captions.showSpeech, arriving: speechArriving, onToggle: meeting.captions.toggleSpeech }}
+        speech={{ shown: meeting.captions.showSpeech, arriving: meeting.captions.captions, onToggle: meeting.captions.toggleSpeech }}
         top={placement === "side" ? facesColumn : undefined}
       >
         {roomLayout.active === null ? null : roomLayout.active === "timeline" ? (
@@ -696,7 +694,8 @@ export function LiveMeetingLayout({
             captions={{ shown: meeting.captions.showCaptions, onToggle: meeting.captions.toggleCaptions }}
             timeline={{
               open: openPanel === "timeline",
-              speechArriving,
+              speechArriving: meeting.captions.captions,
+              speechShown: meeting.captions.showSpeech,
               unreadCount: meeting.ui.timelineUnreadCount,
               waitingHands: meeting.canModerate ? pendingHandCount : 0,
               onToggle: timelineToggle,
@@ -889,8 +888,8 @@ export function LiveMeetingLayout({
       {meeting.durationLimit && (
         <MeetingDurationDialog
           open={meeting.durationLimit.open && !meeting.leaveEnd.showEndConfirm}
-          remainingSeconds={meeting.durationLimit.remainingSeconds}
-          remainingFraction={meeting.durationLimit.remainingFraction}
+          endsAtMs={meeting.durationLimit.endsAtMs}
+          serverClockOffsetMs={meeting.durationLimit.serverClockOffsetMs}
           pending={meeting.durationLimit.pending}
           onExtend={meeting.durationLimit.extend}
           onDismiss={meeting.durationLimit.dismiss}

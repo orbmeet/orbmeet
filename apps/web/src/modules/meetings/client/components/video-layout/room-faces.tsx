@@ -1,6 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { useMemo, useState } from "react";
-import { useIsMuted, useIsSpeaking, useParticipants, useSpeakingParticipants } from "@livekit/components-react";
+import { useIsMuted, useIsSpeaking, useParticipants, useSpeakingParticipants } from "@/modules/meetings/client/livekit-react";
 import { useResponsive } from "@/lib/hooks/use-responsive";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { Track, type Participant } from "livekit-client";

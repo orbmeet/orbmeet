@@ -24,11 +24,9 @@ function blocked(reason: DeviceUnavailableReason): MediaKindStatus {
 describe("classifyDeviceFailure", () => {
   it.each([
     ["NotAllowedError", "permission-denied"],
-    ["PermissionDeniedError", "permission-denied"],
     ["SecurityError", "permission-denied"],
     ["NotFoundError", "not-found"],
     ["NotReadableError", "in-use"],
-    ["TrackStartError", "in-use"],
     ["OverconstrainedError", "constraints"],
   ])("maps %s to %s", (name, expected) => {
     expect(classifyDeviceFailure({ error: mediaError(name), enumeratedCount: 1 })).toBe(expected);

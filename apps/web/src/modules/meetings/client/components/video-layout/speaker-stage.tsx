@@ -1,6 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { useMemo } from "react";
-import { useParticipants } from "@livekit/components-react";
+import { useParticipants } from "@/modules/meetings/client/livekit-react";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { MeetingVideoTrack } from "../meeting-video-track";
 import { Mic, MicOff, Monitor } from "lucide-react";

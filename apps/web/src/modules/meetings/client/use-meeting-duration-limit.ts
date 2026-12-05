@@ -8,18 +8,16 @@ import { extendMeetingDuration } from "@/modules/meetings/server/runtime/live.fu
 import type { MeetingClockSync } from "./meeting-clock";
 import { useMeetingRoomState } from "./use-meeting-live-state";
 
-/** How often to sample the clock while the 60-second warning dialog is active. */
-const WARNING_TICK_MS = 250;
 /** Upper bound on sleep timers while waiting for the warning window, so laptop wake-ups stay accurate. */
 const MAX_WAIT_TIMEOUT_MS = 60_000;
 
 export interface MeetingDurationLimitState {
   /** Whether the 60-second warning dialog should be shown. */
   open: boolean;
-  /** Whole seconds left before the meeting ends (60..0). */
-  remainingSeconds: number;
-  /** Fraction of the 60-second warning window left (1..0), for smooth progress indicators. */
-  remainingFraction: number;
+  /** Server-clock deadline in epoch ms; null when the meeting has no duration limit. */
+  endsAtMs: number | null;
+  /** Offset from `Date.now()` to the server clock in ms. */
+  serverClockOffsetMs: number;
   /** Whether an extension request is currently in flight. */
   pending: boolean;
   /** Request a 10-minute extension for everyone in the meeting. */
@@ -51,7 +49,7 @@ export function useMeetingDurationLimit({
   addToast: ReturnType<typeof useToast>["add"];
 }): MeetingDurationLimitState {
   const roomState = useMeetingRoomState(room, providedRoomState);
-  const [now, setNow] = React.useState(() => Date.now());
+  const [warningForEndsAtMs, setWarningForEndsAtMs] = React.useState<number | null>(null);
   const [confirmedEndsAtMs, setConfirmedEndsAtMs] = React.useState<number | null>(null);
   const [dismissedForEndsAtMs, setDismissedForEndsAtMs] = React.useState<number | null>(null);
   const [pending, setPending] = React.useState(false);
@@ -67,19 +65,16 @@ export function useMeetingDurationLimit({
       : Math.max(serverEndsAtMs, confirmedEndsAtMs ?? 0);
   const meetingEnded = roomState?.ended ?? false;
 
-  // Sleep quietly until the 60-second warning window opens, then tick at 4 Hz
-  // so each second flips right on the boundary. Also resync on tab wake-up.
-  React.useEffect(() => {
+  // Sleep quietly until the 60-second warning window opens; once open, the
+  // dialog owns its own 4 Hz countdown tick so LiveMeeting never re-renders.
+  React.useLayoutEffect(() => {
     if (endsAtMs === null || meetingEnded) return;
     let timer: number | undefined;
     const schedule = () => {
       if (timer !== undefined) window.clearTimeout(timer);
-      const currentNow = Date.now();
-      setNow(currentNow);
-      const remaining = endsAtMs - (currentNow + meetingClock.serverClockOffsetMs);
-      if (remaining <= 0) return;
+      const remaining = endsAtMs - (Date.now() + meetingClock.serverClockOffsetMs);
       if (remaining <= MEETING_DURATION_WARNING_MS) {
-        timer = window.setTimeout(schedule, Math.min(WARNING_TICK_MS, remaining));
+        setWarningForEndsAtMs(endsAtMs);
         return;
       }
       const waitMs = Math.min(remaining - MEETING_DURATION_WARNING_MS, MAX_WAIT_TIMEOUT_MS);
@@ -117,21 +112,6 @@ export function useMeetingDurationLimit({
     }
   }, [addToast, endsAtMs]);
 
-  const remainingMs =
-    endsAtMs === null ? null : endsAtMs - (now + meetingClock.serverClockOffsetMs);
-  const inWarningWindow =
-    !meetingEnded &&
-    endsAtMs !== null &&
-    remainingMs !== null &&
-    remainingMs <= MEETING_DURATION_WARNING_MS;
-
-  const remainingSeconds =
-    remainingMs === null ? 0 : Math.max(0, Math.ceil(remainingMs / 1_000));
-  const remainingFraction =
-    remainingMs === null
-      ? 0
-      : Math.max(0, Math.min(1, remainingMs / MEETING_DURATION_WARNING_MS));
-
   const extend = React.useCallback(async () => {
     if (pending || endsAtMs === null) return;
     setPending(true);
@@ -161,10 +141,12 @@ export function useMeetingDurationLimit({
     if (endsAtMs !== null) setDismissedForEndsAtMs(endsAtMs);
   }, [endsAtMs]);
 
+  const inWarningWindow = !meetingEnded && endsAtMs !== null && warningForEndsAtMs === endsAtMs;
+
   return {
     open: inWarningWindow && dismissedForEndsAtMs !== endsAtMs,
-    remainingSeconds,
-    remainingFraction,
+    endsAtMs,
+    serverClockOffsetMs: meetingClock.serverClockOffsetMs,
     pending,
     extend,
     dismiss,

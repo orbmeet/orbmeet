@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Captions, Hand, Mic, MicOff, MoreHorizontal, X, DoorOpen, Lock, LockOpen, MessageSquareLock, ShieldCheck, UserMinus, UserPlus } from "lucide-react";
-import { useParticipants, useSpeakingParticipants } from "@livekit/components-react";
+import { useParticipants, useSpeakingParticipants } from "@/modules/meetings/client/livekit-react";
 import { RoomEvent } from "livekit-client";
 import { enter, progress } from "@orbmeet/ui/styles/animations";
 import { focus, layout, motion, pressable, row, stack } from "@orbmeet/ui/styles/atoms";

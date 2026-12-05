@@ -1,5 +1,6 @@
 import * as React from "react";
-import { VideoTrack } from "@livekit/components-react";
+import { ParticipantEvent } from "livekit-client";
+import type { TrackReference } from "@/modules/meetings/client/livekit-react";
 import { isWebKit } from "@/modules/meetings/client/media-quality";
 
 /**
@@ -80,13 +81,54 @@ export function useRotationRepaintRef(): React.RefCallback<HTMLVideoElement> {
   );
 }
 
+export interface MeetingVideoTrackProps extends React.VideoHTMLAttributes<HTMLVideoElement> {
+  trackRef: TrackReference;
+}
+
 /**
- * A participant's video. Picture-in-picture is off: Safari otherwise lays a
- * large "Pop out this video" button across the middle of a tile on hover.
+ * A participant's video. Attaches the LiveKit track directly to `<video>`
+ * (avoiding `@livekit/components-react`'s `useImperativeHandle` ref churn).
+ * Picture-in-picture is off: Safari otherwise lays a large "Pop out this
+ * video" button across the middle of a tile on hover.
  */
-export function MeetingVideoTrack(
-  props: React.ComponentProps<typeof VideoTrack>,
-) {
+export function MeetingVideoTrack({ trackRef, ...videoProps }: MeetingVideoTrackProps) {
   const repaintRef = useRotationRepaintRef();
-  return <VideoTrack ref={repaintRef} disablePictureInPicture {...props} />;
+  const videoElRef = React.useRef<HTMLVideoElement | null>(null);
+  const { participant, publication } = trackRef;
+  const [, setVersion] = React.useState(0);
+
+  React.useEffect(() => {
+    const refresh = () => setVersion((v) => v + 1);
+    participant.on(ParticipantEvent.TrackSubscribed, refresh);
+    participant.on(ParticipantEvent.TrackUnsubscribed, refresh);
+    participant.on(ParticipantEvent.LocalTrackPublished, refresh);
+    participant.on(ParticipantEvent.LocalTrackUnpublished, refresh);
+    return () => {
+      participant.off(ParticipantEvent.TrackSubscribed, refresh);
+      participant.off(ParticipantEvent.TrackUnsubscribed, refresh);
+      participant.off(ParticipantEvent.LocalTrackPublished, refresh);
+      participant.off(ParticipantEvent.LocalTrackUnpublished, refresh);
+    };
+  }, [participant]);
+
+  const track = publication?.track;
+  React.useEffect(() => {
+    const el = videoElRef.current;
+    if (!el || !track) return;
+    track.attach(el);
+    return () => {
+      track.detach(el);
+    };
+  }, [track]);
+
+  const setRef = React.useCallback(
+    (el: HTMLVideoElement | null) => {
+      videoElRef.current = el;
+      repaintRef(el);
+    },
+    [repaintRef],
+  );
+
+  // oxlint-disable-next-line jsx-a11y/media-has-caption -- live meeting video stream; captions render separately
+  return <video ref={setRef} autoPlay playsInline muted disablePictureInPicture {...videoProps} />;
 }

@@ -1,9 +1,5 @@
 import { supportsAudioOutputSelection } from "livekit-client";
 
-type WebkitAudioWindow = typeof window & {
-  webkitAudioContext?: typeof AudioContext;
-};
-
 /**
  * Whether the meeting can play through a chosen speaker. That is LiveKit's
  * call, not the browser's: it plays every remote voice and declines to route
@@ -19,13 +15,11 @@ const TONE_SETTLE_TIMEOUT_MS = 2_000;
 
 /** Plays a short, quiet two-note tone through the requested output device. */
 export async function playSpeakerTestTone(deviceId?: string): Promise<void> {
-  const AudioContextCtor =
-    window.AudioContext ?? (window as WebkitAudioWindow).webkitAudioContext;
-  if (!AudioContextCtor) {
+  if (typeof window.AudioContext !== "function") {
     throw new Error("Audio playback is unavailable in this browser.");
   }
 
-  const context = new AudioContextCtor();
+  const context = new window.AudioContext();
   const destination = context.createMediaStreamDestination();
   const gain = context.createGain();
   const oscillator = context.createOscillator();

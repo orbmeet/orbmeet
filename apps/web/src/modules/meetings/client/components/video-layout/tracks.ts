@@ -2,7 +2,7 @@ import {
   type TrackReference,
   type TrackReferenceOrPlaceholder,
   useTracks,
-} from "@livekit/components-react";
+} from "@/modules/meetings/client/livekit-react";
 import {
   byLabel,
   chainComparators,
@@ -11,7 +11,30 @@ import {
   preferFlag,
   trackLabel,
 } from "../participant-order";
-import { Track } from "livekit-client";
+import { RoomEvent, Track } from "livekit-client";
+
+const VIDEO_TRACK_EVENTS: RoomEvent[] = [
+  RoomEvent.TrackPublished,
+  RoomEvent.TrackUnpublished,
+  RoomEvent.LocalTrackPublished,
+  RoomEvent.LocalTrackUnpublished,
+  RoomEvent.TrackSubscribed,
+  RoomEvent.TrackUnsubscribed,
+  RoomEvent.TrackMuted,
+  RoomEvent.TrackUnmuted,
+  RoomEvent.LocalTrackSubscribed,
+  RoomEvent.ParticipantDisconnected,
+];
+
+const SCREEN_SHARE_TRACK_EVENTS: RoomEvent[] = [
+  RoomEvent.TrackPublished,
+  RoomEvent.TrackUnpublished,
+  RoomEvent.LocalTrackPublished,
+  RoomEvent.LocalTrackUnpublished,
+  RoomEvent.TrackSubscribed,
+  RoomEvent.TrackUnsubscribed,
+  RoomEvent.ParticipantDisconnected,
+];
 
 function hasTrackPublication(
   trackRef: TrackReferenceOrPlaceholder,
@@ -49,6 +72,7 @@ export function useActiveVideoTracks(
 ) {
   const tracks = useTracks([Track.Source.Camera, Track.Source.ScreenShare], {
     onlySubscribed: false,
+    updateOnlyOn: VIDEO_TRACK_EVENTS,
   });
   return prioritizeTracks(filterActiveTracks(tracks, options));
 }
@@ -56,6 +80,7 @@ export function useActiveVideoTracks(
 export function useActiveScreenShareTracks() {
   const tracks = useTracks([Track.Source.ScreenShare], {
     onlySubscribed: false,
+    updateOnlyOn: SCREEN_SHARE_TRACK_EVENTS,
   });
   return prioritizeTracks(filterActiveTracks(tracks));
 }

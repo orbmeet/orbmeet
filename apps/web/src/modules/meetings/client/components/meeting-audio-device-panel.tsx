@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Check } from "lucide-react";
 import { RoomEvent, Track, TrackEvent, type LocalTrack } from "livekit-client";
-import { useMaybeRoomContext } from "@livekit/components-react";
+import { useMaybeRoomContext } from "@/modules/meetings/client/livekit-react";
 import { layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
 import { accent, ink, neutral } from "@orbmeet/ui/tokens/colors.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";

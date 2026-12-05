@@ -12,12 +12,26 @@ const MAX_COUNTDOWN_MINUTES = 999;
 
 export interface SharedCountdownState {
   endsAtMs: number | null;
-  remainingSeconds: number;
+  serverClockOffsetMs: number;
   active: boolean;
   done: boolean;
   canControl: boolean;
   start: (minutes: number) => boolean;
   stop: () => boolean;
+}
+
+/**
+ * Samples remaining countdown seconds inside a leaf display component so the
+ * 2 Hz clock tick never re-renders the root `LiveMeeting` or whiteboard tree.
+ */
+export function useCountdownRemainingSeconds(
+  countdown: Pick<SharedCountdownState, "endsAtMs" | "serverClockOffsetMs" | "active">,
+  enabled = true,
+): number {
+  const ticking = enabled && countdown.active && countdown.endsAtMs !== null;
+  const now = useNow(500, ticking);
+  if (countdown.endsAtMs === null) return 0;
+  return Math.max(0, Math.ceil((countdown.endsAtMs - (now + countdown.serverClockOffsetMs)) / 1_000));
 }
 
 /**
@@ -43,18 +57,33 @@ export function useSharedCountdown({
   const endsAtMs = roomState?.countdown.endsAt ?? null;
   const offsetMs = meetingClock.serverClockOffsetMs;
   const [expiredForEndsAt, setExpiredForEndsAt] = React.useState<number | null>(null);
-  const ticking = endsAtMs !== null && expiredForEndsAt !== endsAtMs;
-  const now = useNow(500, ticking);
-  const remainingSeconds =
-    endsAtMs === null ? 0 : Math.max(0, Math.ceil((endsAtMs - (now + offsetMs)) / 1_000));
 
-  // Stop ticking at 2 Hz once the countdown has reached 00:00 so LiveMeeting
-  // does not keep re-rendering indefinitely while "Time's up" stays up.
-  React.useEffect(() => {
-    if (endsAtMs !== null && remainingSeconds === 0 && expiredForEndsAt !== endsAtMs) {
-      setExpiredForEndsAt(endsAtMs);
-    }
-  }, [endsAtMs, expiredForEndsAt, remainingSeconds]);
+  // Schedule a single wake-up at expiry instead of polling at 2 Hz at the root
+  // of LiveMeeting. Leaf clock displays sample `useCountdownRemainingSeconds`.
+  React.useLayoutEffect(() => {
+    if (endsAtMs === null) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      const remainingMs = endsAtMs - (Date.now() + offsetMs);
+      if (remainingMs <= 0) {
+        setExpiredForEndsAt(endsAtMs);
+        return;
+      }
+      timer = window.setTimeout(schedule, Math.min(remainingMs, 60_000));
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") schedule();
+    };
+    schedule();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [endsAtMs, offsetMs]);
+
+  const expired = endsAtMs !== null && expiredForEndsAt === endsAtMs;
 
   const send = React.useCallback((endsAt: number | null) => {
     if (!canControl) return false;
@@ -66,9 +95,9 @@ export function useSharedCountdown({
 
   return {
     endsAtMs,
-    remainingSeconds,
-    active: endsAtMs !== null && remainingSeconds > 0,
-    done: endsAtMs !== null && remainingSeconds === 0,
+    serverClockOffsetMs: offsetMs,
+    active: endsAtMs !== null && !expired,
+    done: endsAtMs !== null && expired,
     canControl,
     start: React.useCallback((minutes: number) => {
       if (!Number.isFinite(minutes) || minutes <= 0 || minutes > MAX_COUNTDOWN_MINUTES) return false;

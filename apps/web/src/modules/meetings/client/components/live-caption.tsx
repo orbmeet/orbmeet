@@ -9,7 +9,10 @@ import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
 import { useNow } from "@/lib/hooks/use-now";
-import type { CaptionTranscriptEntry } from "@/modules/meetings/client/captions/board";
+import {
+  useCaptionEntries,
+  type CaptionTranscriptSource,
+} from "@/modules/meetings/client/captions/use-live-transcriptions";
 import { latestCaption } from "@/modules/meetings/client/captions/latest-caption";
 import { firstName } from "./meeting-format";
 
@@ -125,17 +128,18 @@ const styles = stylex.create({
  * button's badge in the dock, and is said once, there.
  */
 export function ConversationPeek({
-  entries,
+  entries: entriesSource,
   latestMessage,
   newCount,
   onOpen,
 }: {
-  entries: readonly CaptionTranscriptEntry[];
+  entries: CaptionTranscriptSource;
   /** The newest message to the room, if any. */
   latestMessage: { userName: string; text: string } | undefined;
   newCount: number;
   onOpen: () => void;
 }) {
+  const entries = useCaptionEntries(entriesSource);
   const now = useNow(1000, entries.length > 0);
   const caption = latestCaption(entries, now);
   const speaker = caption?.userName ?? latestMessage?.userName;
@@ -172,16 +176,17 @@ export function ConversationPeek({
  */
 export function LiveCaption({
   variant,
-  entries,
+  entries: entriesSource,
   newCount,
   onOpen,
 }: {
   variant: "stage" | "board" | "card";
-  entries: readonly CaptionTranscriptEntry[];
+  entries: CaptionTranscriptSource;
   /** Unread in the Conversation. */
   newCount: number;
   onOpen: () => void;
 }) {
+  const entries = useCaptionEntries(entriesSource);
   const now = useNow(1000, entries.length > 0);
   const caption = latestCaption(entries, now);
   if (!caption) return null;

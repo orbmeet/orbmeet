@@ -1,6 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { type TrackReference, useParticipants } from "@livekit/components-react";
+import { type TrackReference, useParticipants } from "@/modules/meetings/client/livekit-react";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import {
   byLabel,
@@ -13,7 +13,7 @@ import {
   preferFlag,
   trackLabel,
 } from "../participant-order";
-import { RoomEvent, type Participant } from "livekit-client";
+import { type Participant } from "livekit-client";
 import { Users } from "lucide-react";
 import { blur, glow } from "@orbmeet/ui/styles/surfaces";
 import { accent, decor, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
@@ -38,9 +38,6 @@ import { getTrackRenderKey, useActiveVideoTracks } from "./tracks";
 import { GridAvatarTile, ParticipantVideoTile } from "./tiles";
 import { TileHandBadge } from "./hand-badge";
 import { shared } from "./shared-styles";
-
-/** A tile shows who is speaking and muted straight off the participant, so it needs both. */
-const VIDEO_GRID_EVENTS = [...CONNECTION_EVENTS, RoomEvent.ActiveSpeakersChanged];
 
 const styles = stylex.create({
   /** The phone gallery lives inside the shell's stage rect, never edge to edge. */
@@ -203,7 +200,7 @@ export function VideoGrid({
   // the distinction moot, which is why `isTablet` is no longer consulted here.
   const { isPhone, isLandscape } = useResponsive();
   const rawActiveTracks = useActiveVideoTracks({ includeScreenShare });
-  const allParticipants = useParticipants({ updateOnlyOn: VIDEO_GRID_EVENTS });
+  const allParticipants = useParticipants({ updateOnlyOn: CONNECTION_EVENTS });
   const activeTracks = useMemo(
     () =>
       excludeLocalParticipant
@@ -408,7 +405,6 @@ export function VideoGrid({
       <ParticipantVideoTile
         track={track}
         participantName={track.participant.name || track.participant.identity}
-        isSpeaking={track.participant.isSpeaking}
         isLocal={track.participant.isLocal}
         isMicrophoneEnabled={track.participant.isMicrophoneEnabled}
         isPhone={isPhone}
@@ -416,7 +412,7 @@ export function VideoGrid({
         currentVideoDeviceId={currentVideoDeviceId}
         onSelectVideoDevice={onSelectVideoDevice}
         onRefreshVideoDevices={onRefreshVideoDevices}
-        actions={track.participant.isLocal ? undefined : renderTileActions?.(track.participant.identity)}
+        renderActions={renderTileActions}
         clearsCorner={clearsCorner}
       />
       {!isScreenShareTrack(track) && <TileHandBadge participant={track.participant} compact={isPhone} />}
@@ -425,14 +421,14 @@ export function VideoGrid({
   const avatarTile = (p: Participant) => (
     <>
       <GridAvatarTile
+        participant={p}
         identity={p.identity}
         name={p.name || ""}
         isLocal={p.isLocal}
-        isSpeaking={p.isSpeaking}
         isMicrophoneEnabled={p.isMicrophoneEnabled}
         isPhone={isPhone}
         tileHeight={galleryFit?.tileHeight ?? 0}
-        actions={p.isLocal ? undefined : renderTileActions?.(p.identity)}
+        renderActions={renderTileActions}
       />
       <TileHandBadge participant={p} compact={isPhone} />
     </>

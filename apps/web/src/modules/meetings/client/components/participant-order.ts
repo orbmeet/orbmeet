@@ -1,5 +1,5 @@
 import { Track, type Participant } from "livekit-client";
-import type { TrackReference } from "@livekit/components-react";
+import type { TrackReference } from "@/modules/meetings/client/livekit-react";
 
 /**
  * Composable ordering primitives for the video layout.

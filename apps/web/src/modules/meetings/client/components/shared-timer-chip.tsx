@@ -6,7 +6,10 @@ import * as stylex from "@stylexjs/stylex";
 import { useState } from "react";
 
 import { formatClock } from "@/modules/meetings/client/format-duration";
-import type { SharedCountdownState } from "@/modules/meetings/client/use-shared-countdown";
+import {
+  useCountdownRemainingSeconds,
+  type SharedCountdownState,
+} from "@/modules/meetings/client/use-shared-countdown";
 
 const RING_RADIUS = 7;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
@@ -50,28 +53,20 @@ const styles = stylex.create({
  * `role="timer"` is deliberately not a live region: a clock that announced
  * every second would talk over the meeting.
  */
-export function SharedTimerChip({
+function ActiveSharedTimerChip({
   countdown,
-  compact = false,
+  compact,
 }: {
-  countdown: Pick<SharedCountdownState, "active" | "done" | "remainingSeconds" | "endsAtMs">;
-  compact?: boolean;
+  countdown: Pick<SharedCountdownState, "active" | "done" | "endsAtMs" | "serverClockOffsetMs">;
+  compact: boolean;
 }) {
+  const remainingSeconds = useCountdownRemainingSeconds(countdown, countdown.active);
   // The ring drains from however long the countdown had when this device first
   // saw it — the length it was started with, unless you joined part-way.
-  // The largest remaining time seen for this countdown: the first render after
-  // a start can arrive before the first tick has filled the clock in.
-  const [seen, setSeen] = useState({ endsAtMs: countdown.endsAtMs, total: countdown.remainingSeconds });
-  if (seen.endsAtMs !== countdown.endsAtMs || countdown.remainingSeconds > seen.total) {
-    setSeen({
-      endsAtMs: countdown.endsAtMs,
-      total: seen.endsAtMs === countdown.endsAtMs ? Math.max(seen.total, countdown.remainingSeconds) : countdown.remainingSeconds,
-    });
-  }
-  if (!countdown.active && !countdown.done) return null;
-  const remaining = Math.max(0, countdown.remainingSeconds);
-  const total = Math.max(seen.endsAtMs === countdown.endsAtMs ? seen.total : 0, countdown.remainingSeconds);
-  const fraction = total > 0 ? Math.min(1, remaining / total) : 0;
+  const [total] = useState(remainingSeconds);
+  const remaining = Math.max(0, remainingSeconds);
+  const denominator = Math.max(total, remaining);
+  const fraction = denominator > 0 ? Math.min(1, remaining / denominator) : 0;
   const label = countdown.done ? "Time’s up" : formatClock(remaining);
   return (
     <span
@@ -97,4 +92,17 @@ export function SharedTimerChip({
       <span {...stylex.props(styles.clock)}>{label}</span>
     </span>
   );
+}
+
+export function SharedTimerChip({
+  countdown,
+  compact = false,
+}: {
+  countdown: Pick<SharedCountdownState, "active" | "done" | "endsAtMs" | "serverClockOffsetMs">;
+  compact?: boolean;
+}) {
+  if (!countdown.active && !countdown.done) return null;
+  // Keyed on `endsAtMs` so each countdown starts with a fresh `useNow` clock
+  // and initial total, never inheriting a stale timestamp from an idle mount.
+  return <ActiveSharedTimerChip key={countdown.endsAtMs ?? "done"} countdown={countdown} compact={compact} />;
 }

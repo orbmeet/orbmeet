@@ -7,6 +7,10 @@ import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
+import {
+  useHasInterimCaption,
+  type CaptionTranscriptSource,
+} from "@/modules/meetings/client/captions/use-live-transcriptions";
 import { SpeechWave } from "./dock-primitives";
 
 const styles = stylex.create({
@@ -63,14 +67,15 @@ const styles = stylex.create({
  */
 export function SpeechSwitch({
   shown,
-  arriving,
+  arriving: arrivingSource,
   onToggle,
 }: {
   shown: boolean;
   /** Someone is talking right now, and it is joining the Chat. */
-  arriving: boolean;
+  arriving: boolean | CaptionTranscriptSource;
   onToggle: () => void;
 }) {
+  const arriving = useHasInterimCaption(arrivingSource, shown);
   return (
     <Tooltip
       content={

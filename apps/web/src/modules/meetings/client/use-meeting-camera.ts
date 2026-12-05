@@ -411,7 +411,7 @@ export function useMeetingCamera({
 
       const viewportPortrait = window.innerHeight > window.innerWidth;
 
-      const { width, height } = rawCameraTrack(track)?.getSettings() ?? {};
+      const { width, height } = track.dimensions ?? rawCameraTrack(track)?.getSettings() ?? {};
       const decision = shouldRestartCameraAfterRotation({
         lastViewportPortrait,
         viewportPortrait,

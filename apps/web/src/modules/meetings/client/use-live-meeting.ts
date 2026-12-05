@@ -3,16 +3,17 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   ConnectionQuality,
   ConnectionState,
+  RoomEvent,
   Track,
   type Participant,
 } from "livekit-client";
 import {
-  useConnectionQualityIndicator,
+  useConnectionQuality,
   useConnectionState,
   useLocalParticipant,
   useParticipantAttribute,
   useTracks,
-} from "@livekit/components-react";
+} from "./livekit-react";
 import { isModerationRole } from "@/modules/meetings/contract/constants";
 import { PARTICIPANT_ATTRIBUTE, parseParticipantRole } from "@/modules/meetings/contract/live-state";
 
@@ -33,6 +34,16 @@ import { useMeetingUI } from "@/modules/meetings/client/use-meeting-ui";
 import { useMeetingScreenShare } from "@/modules/meetings/client/use-meeting-screen-share";
 import { useMeetingAdmissions } from "@/modules/meetings/client/use-meeting-admissions";
 import { setMeetingJoinPolicy } from "@/modules/meetings/server/runtime/live.functions";
+
+const SCREEN_SHARE_TRACK_EVENTS: RoomEvent[] = [
+  RoomEvent.TrackPublished,
+  RoomEvent.TrackUnpublished,
+  RoomEvent.LocalTrackPublished,
+  RoomEvent.LocalTrackUnpublished,
+  RoomEvent.TrackSubscribed,
+  RoomEvent.TrackUnsubscribed,
+  RoomEvent.ParticipantDisconnected,
+];
 import { useMeetingRoomState, useRoomParticipants } from "@/modules/meetings/client/use-meeting-live-state";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { useMeetingRecording, useMeetingStreaming } from "@/modules/meetings/client/use-egress-control";
@@ -401,7 +412,10 @@ export function useLiveMeeting(
   ]);
 
   // ── LiveKit track state ──
-  const screenShareTracks = useTracks([Track.Source.ScreenShare], { onlySubscribed: false });
+  const screenShareTracks = useTracks([Track.Source.ScreenShare], {
+    onlySubscribed: false,
+    updateOnlyOn: SCREEN_SHARE_TRACK_EVENTS,
+  });
   const hasScreenShare = screenShareTracks.length > 0;
   const remoteSharer = screenShareTracks.find((track) => !track.participant.isLocal)?.participant;
   const screenSharerName = remoteSharer ? remoteSharer.name || remoteSharer.identity : null;
@@ -675,7 +689,7 @@ export function useLiveMeeting(
  * known value is held instead.
  */
 function useLocalConnectionQuality(participant: Participant): LiveMeetingState["connectionQuality"] {
-  const { quality } = useConnectionQualityIndicator({ participant });
+  const quality = useConnectionQuality(participant);
   const [known, setKnown] = React.useState(ConnectionQuality.Excellent);
   if (quality !== ConnectionQuality.Unknown && quality !== known) setKnown(quality);
   switch (known) {

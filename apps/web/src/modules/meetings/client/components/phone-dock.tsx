@@ -45,7 +45,10 @@ import {
   type DockAction,
   type DockActionId,
 } from "@/modules/meetings/client/dock-actions";
-import type { SharedCountdownState } from "@/modules/meetings/client/use-shared-countdown";
+import {
+  useCountdownRemainingSeconds,
+  type SharedCountdownState,
+} from "@/modules/meetings/client/use-shared-countdown";
 import type { BackgroundMode } from "@/modules/meetings/client/use-background-effect";
 import { scrim } from "@orbmeet/ui/tokens/wash.stylex";
 import type {
@@ -411,6 +414,11 @@ export function PhoneDock({
     setPanel(null);
   }, []);
 
+  const countdownRemainingSeconds = useCountdownRemainingSeconds(
+    countdown,
+    isSheetOpen && countdown.active,
+  );
+
   const groups = selectDockGroups({
     isHost: isHost,
     surfaceActive: surfaceActive,
@@ -439,7 +447,7 @@ export function PhoneDock({
     isStreaming: Boolean(isStreaming),
     streamingDisabled: Boolean(streamingDisabled),
     countdownActive: countdown.active,
-    countdownLabel: `${formatClock(countdown.remainingSeconds)} left`,
+    countdownLabel: `${formatClock(countdownRemainingSeconds)} left`,
   });
   const handleSelect = (action: DockAction) => {
     switch (action.id) {

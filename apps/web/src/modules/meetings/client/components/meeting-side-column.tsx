@@ -13,6 +13,7 @@ import { stage } from "@orbmeet/ui/tokens/stage.stylex";
 import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
 import type { MeetingSideColumnTab } from "@/modules/meetings/client/room-layout";
+import type { CaptionTranscriptSource } from "@/modules/meetings/client/captions/use-live-transcriptions";
 import { SpeechSwitch } from "./speech-switch";
 
 const styles = stylex.create({
@@ -142,7 +143,7 @@ export function MeetingSideColumn({
   /** A control for the tab showing, before the close button — People's invite link. */
   action?: SideColumnActionSpec;
   /** While Chat shows: whether what is said joins it, as a switch in the header. */
-  speech?: { shown: boolean; arriving: boolean; onToggle: () => void };
+  speech?: { shown: boolean; arriving: boolean | CaptionTranscriptSource; onToggle: () => void };
   /** Above the tabs, for what belongs to the column whatever tab shows: the faces. */
   top?: React.ReactNode;
   children?: React.ReactNode;

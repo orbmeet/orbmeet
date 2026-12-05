@@ -9,10 +9,6 @@ import * as stylex from "@stylexjs/stylex";
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { useEffect, useRef } from "react";
-import { MediaPlayer, MediaProvider, type MediaPlayerInstance } from "@vidstack/react";
-import { DefaultVideoLayout, defaultLayoutIcons } from "@vidstack/react/player/layouts/default";
-import "@vidstack/react/player/styles/default/theme.css";
-import "@vidstack/react/player/styles/default/layouts/video.css";
 import { downloadRecording } from "@/modules/meetings/client/components/recording-download";
 import { recordingPlaybackQueryOptions } from "@/modules/meetings/client/meetings.queries";
 import { glass } from "@orbmeet/ui/tokens/wash.stylex";
@@ -46,7 +42,7 @@ const styles = stylex.create({
   },
   loading: { display: "flex", height: 192, alignItems: "center", justifyContent: "center" },
   /** The player itself must keep the camera's own shape or the poster letterboxes. */
-  player: { aspectRatio: "16 / 9", width: "100%", overflow: "hidden" },
+  player: { display: "block", aspectRatio: "16 / 9", width: "100%", backgroundColor: neutral.n950 },
 });
 
 interface RecordingPlayerProps {
@@ -68,15 +64,23 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
   const playbackQuery = useQuery(recordingPlaybackQueryOptions(artifactId));
   const url = playbackQuery.data?.url;
   const handleDownload = () => downloadRecording(artifactId);
-  const player = useRef<MediaPlayerInstance>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
 
   // A key moment picked on the page plays the recording from where it began.
   useEffect(() => {
-    const instance = player.current;
-    if (!seek || !instance) return;
-    instance.currentTime = seek.seconds;
-    void instance.play().catch(() => {});
-  }, [seek]);
+    const video = videoRef.current;
+    if (!seek || !video) return;
+    const applySeek = () => {
+      video.currentTime = seek.seconds;
+      void video.play().catch(() => {});
+    };
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      applySeek();
+      return;
+    }
+    video.addEventListener("loadedmetadata", applySeek, { once: true });
+    return () => video.removeEventListener("loadedmetadata", applySeek);
+  }, [seek, url]);
 
   return (
     // `surfaces.card`, overflow included.
@@ -94,19 +98,17 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
             </button>
           </div>
         ) : url ? (
-          <MediaPlayer
-            ref={player}
+          // oxlint-disable-next-line jsx-a11y/media-has-caption -- transcript is rendered alongside the player on the summary page
+          <video
+            ref={videoRef}
             key={url}
-            title="Meeting recording"
-            src={{ src: url, type: "video/mp4" }}
+            src={url}
+            controls
             playsInline
-            load="visible"
-            posterLoad="visible"
+            preload="metadata"
+            aria-label="Meeting recording"
             {...stylex.props(styles.player)}
-          >
-            <MediaProvider />
-            <DefaultVideoLayout icons={defaultLayoutIcons} />
-          </MediaPlayer>
+          />
         ) : (
           <div {...stylex.props(styles.loading)}>
             <Spinner size="md" brand />

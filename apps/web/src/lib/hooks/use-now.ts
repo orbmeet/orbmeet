@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
+
+const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
 /**
  * Returns a `Date.now()` value that updates on an interval, so components that
@@ -9,7 +11,9 @@ import { useEffect, useState } from "react";
 export function useNow(intervalMs = 1000, enabled = true): number {
   const [now, setNow] = useState(() => Date.now());
 
-  useEffect(() => {
+  // Sync before paint when enabled turns on after a long idle period so the
+  // user never sees a frame computed from a stale mount-time timestamp.
+  useIsomorphicLayoutEffect(() => {
     if (!enabled) return;
     setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), intervalMs);

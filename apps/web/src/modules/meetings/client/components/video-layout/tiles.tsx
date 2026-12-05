@@ -1,7 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
-import { memo, type ReactNode } from "react";
+import { memo, useCallback, useSyncExternalStore, type ReactNode } from "react";
 import { MeetingVideoTrack } from "../meeting-video-track";
-import { Track } from "livekit-client";
+import { ParticipantEvent, Track, type Participant } from "livekit-client";
 import { MicOff, Monitor } from "lucide-react";
 import { eqByIndex, stagger } from "@orbmeet/ui/styles/animations";
 import { layout } from "@orbmeet/ui/styles/atoms";
@@ -246,10 +246,24 @@ function SpeakingBars({ sx }: { sx?: StyleXStyles }) {
   );
 }
 
+function useParticipantIsSpeaking(participant: Participant): boolean {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (typeof participant.on !== "function") return () => {};
+      participant.on(ParticipantEvent.IsSpeakingChanged, onStoreChange);
+      return () => {
+        participant.off(ParticipantEvent.IsSpeakingChanged, onStoreChange);
+      };
+    },
+    [participant],
+  );
+  const getSnapshot = useCallback(() => participant.isSpeaking, [participant]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
 interface ParticipantVideoTileProps {
   track: VideoTrackRef;
   participantName: string;
-  isSpeaking: boolean;
   isLocal: boolean;
   isMicrophoneEnabled: boolean;
   isPhone: boolean;
@@ -258,15 +272,14 @@ interface ParticipantVideoTileProps {
   onSelectVideoDevice?: (deviceId: string | undefined) => void;
   onRefreshVideoDevices?: () => void;
   /** A moderator's actions on this person; see `railActions`. */
-  actions?: ReactNode;
+  renderActions?: (identity: string) => ReactNode;
   /** Your own picture sits over this tile's bottom-right corner; the nameplate stops short of it. */
   clearsCorner?: boolean;
 }
 
-export function ParticipantVideoTile({
+export const ParticipantVideoTile = memo(function ParticipantVideoTile({
   track,
   participantName,
-  isSpeaking,
   isLocal,
   isMicrophoneEnabled,
   isPhone,
@@ -274,10 +287,12 @@ export function ParticipantVideoTile({
   currentVideoDeviceId,
   onSelectVideoDevice,
   onRefreshVideoDevices,
-  actions,
+  renderActions,
   clearsCorner = false,
 }: ParticipantVideoTileProps) {
+  const isSpeaking = useParticipantIsSpeaking(track.participant);
   const isScreen = track.source === Track.Source.ScreenShare;
+  const actions = !isLocal && !isScreen ? renderActions?.(track.participant.identity) : undefined;
   const showSpeaking = isSpeaking && isMicrophoneEnabled;
   return (
     <div
@@ -346,35 +361,37 @@ export function ParticipantVideoTile({
           </div>
         )}
 
-      {actions && !isScreen && <div {...stylex.props(styles.railActions)}>{actions}</div>}
+      {actions && <div {...stylex.props(styles.railActions)}>{actions}</div>}
     </div>
   );
-}
+});
 
 interface GridAvatarTileProps {
+  participant: Participant;
   identity: string;
   name: string;
   isLocal: boolean;
-  isSpeaking: boolean;
   isMicrophoneEnabled: boolean;
   isPhone: boolean;
   /** The height the gallery fit gave this tile, or 0 when unmeasured. */
   tileHeight: number;
   /** A moderator's actions on this person; see `railActions`. */
-  actions?: ReactNode;
+  renderActions?: (identity: string) => ReactNode;
 }
 
 export const GridAvatarTile = memo(
   function GridAvatarTile({
+    participant,
     identity,
     name,
     isLocal,
-    isSpeaking,
     isMicrophoneEnabled,
     isPhone,
     tileHeight,
-    actions,
+    renderActions,
   }: GridAvatarTileProps) {
+    const isSpeaking = useParticipantIsSpeaking(participant);
+    const actions = !isLocal ? renderActions?.(identity) : undefined;
     // The tile is fitted to the stage, so its contents are fitted to the tile.
     // Phones fill rather than fit, and keep the fixed sizes.
     const scale = getAvatarTileScale(isPhone ? 0 : tileHeight);
@@ -437,12 +454,12 @@ export const GridAvatarTile = memo(
     );
   },
   (prev, next) =>
+    prev.participant === next.participant &&
     prev.identity === next.identity &&
     prev.name === next.name &&
     prev.isLocal === next.isLocal &&
-    prev.isSpeaking === next.isSpeaking &&
     prev.isMicrophoneEnabled === next.isMicrophoneEnabled &&
     prev.isPhone === next.isPhone &&
     prev.tileHeight === next.tileHeight &&
-    prev.actions === next.actions,
+    prev.renderActions === next.renderActions,
 );

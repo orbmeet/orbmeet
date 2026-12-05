@@ -2,12 +2,12 @@ import type { Plugin } from "vite";
 
 const forbiddenDependencies = new Map<string, string>([
   ["livekit-client", "LiveKit browser capture belongs in the browser entry."],
-  ["@livekit/components-react", "LiveKit components belong in the browser entry."],
   ["@livekit/track-processors", "Media processors belong in the browser entry."],
   ["@simplewebauthn/browser", "WebAuthn browser code belongs in the browser entry."],
   ["tldraw", "The editor belongs in the browser entry."],
   ["@tldraw/sync", "The sync client belongs in the browser entry."],
-  ["@vidstack/react", "The media player belongs in the browser entry."],
+  ["three", "The landing WebGL scene belongs in the browser entry."],
+  ["gsap", "The landing animation director belongs in the browser entry."],
 ]);
 
 /** Return the package name from either a flat or pnpm real path. */

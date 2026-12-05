@@ -125,23 +125,12 @@ describe("useMeetingDurationLimit", () => {
     });
     expect(current().open).toBe(false);
 
-    // 1 more second: exactly 60s left -> opens showing 60s.
+    // 1 more second: exactly 60s left -> opens with deadline intact.
     act(() => {
       vi.advanceTimersByTime(1_000);
     });
     expect(current().open).toBe(true);
-    expect(current().remainingSeconds).toBe(60);
-
-    // Next two seconds count down smoothly: 59s, then 58s.
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    expect(current().remainingSeconds).toBe(59);
-
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    expect(current().remainingSeconds).toBe(58);
+    expect(current().endsAtMs).toBe(firstEndsAt);
 
     // Extend by 10 minutes: dialog closes immediately and notifies once.
     extendMeetingDuration.mockResolvedValueOnce({ success: true, endsAtMs: secondEndsAt });
@@ -160,18 +149,18 @@ describe("useMeetingDurationLimit", () => {
     });
     expect(addToast).toHaveBeenCalledTimes(1);
 
-    // Advance 9 minutes (still > 60s before secondEndsAt: 58s + 10m - 9m = 1m 58s left).
+    // Advance 9 minutes (still > 60s before secondEndsAt: 1m + 10m - 9m = 2m left).
     act(() => {
       vi.advanceTimersByTime(9 * 60_000);
     });
     expect(current().open).toBe(false);
 
-    // Advance 58s -> now 60s before secondEndsAt -> dialog opens again!
+    // Advance 60s -> now 60s before secondEndsAt -> dialog opens again!
     act(() => {
-      vi.advanceTimersByTime(58_000);
+      vi.advanceTimersByTime(60_000);
     });
     expect(current().open).toBe(true);
-    expect(current().remainingSeconds).toBe(60);
+    expect(current().endsAtMs).toBe(secondEndsAt);
   });
 
   it("closes automatically and notifies when another participant extends the call", () => {
@@ -182,7 +171,7 @@ describe("useMeetingDurationLimit", () => {
     const { current, addToast } = mountHook({ room, initialEndsAtMs: firstEndsAt });
 
     expect(current().open).toBe(true);
-    expect(current().remainingSeconds).toBe(45);
+    expect(current().endsAtMs).toBe(firstEndsAt);
 
     // Another participant clicks Extend -> room metadata updates.
     act(() => {
@@ -208,15 +197,17 @@ describe("useMeetingDurationLimit", () => {
     });
     expect(current().open).toBe(false);
 
-    // Someone else extends -> 10 minutes later, the warning reopens cleanly.
+    // Someone else extends -> dialog stays closed during the extension render,
+    // then 10 minutes later, the warning reopens cleanly.
     act(() => {
       setEndsAt(secondEndsAt);
     });
+    expect(current().open).toBe(false);
     act(() => {
       vi.advanceTimersByTime(MEETING_DURATION_EXTENSION_MS);
     });
     expect(current().open).toBe(true);
-    expect(current().remainingSeconds).toBe(60);
+    expect(current().endsAtMs).toBe(secondEndsAt);
   });
 
   it("accounts for server clock offset", () => {
@@ -231,7 +222,7 @@ describe("useMeetingDurationLimit", () => {
     });
 
     expect(current().open).toBe(true);
-    expect(current().remainingSeconds).toBe(45);
+    expect(current().serverClockOffsetMs).toBe(15_000);
   });
 
   it("preserves initialEndsAtMs when older LiveKit metadata omits endsAt", () => {
@@ -253,6 +244,6 @@ describe("useMeetingDurationLimit", () => {
 
     const { current } = mountHook({ room: legacyRoom, initialEndsAtMs: endsAt });
     expect(current().open).toBe(true);
-    expect(current().remainingSeconds).toBe(40);
+    expect(current().endsAtMs).toBe(endsAt);
   });
 });

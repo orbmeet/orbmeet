@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useMaybeRoomContext } from "@livekit/components-react";
+import { useMaybeRoomContext } from "./livekit-react";
 import type { Room } from "livekit-client";
 import { stopAllLocalTracks, stopMediaElementsInScope } from "@/lib/media-cleanup";
 

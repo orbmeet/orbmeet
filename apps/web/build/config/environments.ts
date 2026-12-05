@@ -1,5 +1,5 @@
 import { BUILD_TARGET } from "../../src/app/shell/browser-support.ts";
-import { classifyWhiteboardChunk, isWhiteboardVendor } from "./whiteboard-chunks";
+import { classifyWhiteboardChunk, isWhiteboardVendor } from "./whiteboard-chunks.ts";
 
 /**
  * Build settings that must remain scoped to one Vite environment. Top-level
@@ -55,6 +55,7 @@ export function createBuildEnvironments(analyze: boolean) {
                   priority: 8.5,
                 },
                 {
+                  debugName: "whiteboard-surface-chunks",
                   name: (id: string) => classifyWhiteboardChunk(id) ?? null,
                   priority: 8,
                   entriesAware: true,

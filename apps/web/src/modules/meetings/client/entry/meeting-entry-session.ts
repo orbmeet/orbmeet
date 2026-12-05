@@ -74,11 +74,10 @@ export type MeetingEntryPhase =
  * keyed by `id`; its events carry the id back, so an event from a connection
  * the session has moved past is ignored by construction.
  */
-export interface MeetingEntryLink {
+interface MeetingEntryLink {
   id: number;
   token: string;
   serverUrl: string;
-  peer: "standard" | "compat";
 }
 
 export interface MeetingEntrySnapshot {
@@ -238,8 +237,6 @@ export class MeetingEntrySession {
   private linkSeq = 0;
 
   private submitLocked = false;
-  private peer: MeetingEntryLink["peer"] = "standard";
-  private compatTried = false;
   private displayName: string | null = null;
   private lastRemovalRecheckAt: number | null = null;
   /** The first join under way, until the server names its admission. */
@@ -358,8 +355,6 @@ export class MeetingEntrySession {
     this.submitLocked = true;
     this.intent.replace(intentFromPreJoin(submission));
     this.displayName = submission.displayName ?? null;
-    this.peer = "standard";
-    this.compatTried = false;
     this.lastRemovalRecheckAt = null;
     this.access = null;
     this.clock = null;
@@ -385,8 +380,6 @@ export class MeetingEntrySession {
     if (!this.active) return;
     this.endEpisode();
     this.submitLocked = false;
-    this.peer = "standard";
-    this.compatTried = false;
     this.lastRemovalRecheckAt = null;
     this.access = null;
     this.clock = null;
@@ -443,7 +436,6 @@ export class MeetingEntrySession {
     // A connected room ends the episode that produced it: the next loss
     // starts a fresh recovery with its full schedule.
     this.endEpisode();
-    this.compatTried = false;
     this.deps.metric?.("liveKitConnectedAt");
     this.diagnostic("livekit_connected");
     this.phase = "connected";
@@ -456,24 +448,6 @@ export class MeetingEntrySession {
     const reason = error instanceof ConnectionError ? error.reason : null;
     // A cancelled connect is our own teardown (unmount or disconnect).
     if (reason === ConnectionErrorReason.Cancelled) return;
-
-    // ServerUnreachable: the signal WebSocket never came up. Try once more
-    // in compatibility peer-connection mode before treating it as lost.
-    if (
-      !link.connected &&
-      !this.compatTried &&
-      link.peer === "standard" &&
-      reason === ConnectionErrorReason.ServerUnreachable
-    ) {
-      this.compatTried = true;
-      this.peer = "compat";
-      this.deps.logWarn?.(
-        "[Meeting] Signal connect failed; retrying with compatibility peer-connection mode",
-      );
-      this.openLink();
-      this.changed();
-      return;
-    }
 
     const message = error instanceof Error ? error.message : String(error);
     this.diagnostic("livekit_error", { message: message.slice(0, 200) });
@@ -805,7 +779,6 @@ export class MeetingEntrySession {
       id: ++this.linkSeq,
       token: access.token,
       serverUrl: access.serverUrl,
-      peer: this.peer,
       connected: false,
     };
     this.phase = "connecting";
@@ -899,7 +872,7 @@ export class MeetingEntrySession {
       access: this.access,
       clock: this.clock,
       link: link
-        ? { id: link.id, token: link.token, serverUrl: link.serverUrl, peer: link.peer }
+        ? { id: link.id, token: link.token, serverUrl: link.serverUrl }
         : null,
     };
   }

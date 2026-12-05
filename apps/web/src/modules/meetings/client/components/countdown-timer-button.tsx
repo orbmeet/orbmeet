@@ -7,7 +7,10 @@ import * as stylex from "@stylexjs/stylex";
 import { useState } from "react";
 
 import { dockPopover } from "@/modules/meetings/client/meeting-styles";
-import type { SharedCountdownState } from "@/modules/meetings/client/use-shared-countdown";
+import {
+  useCountdownRemainingSeconds,
+  type SharedCountdownState,
+} from "@/modules/meetings/client/use-shared-countdown";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { formatClock } from "@/modules/meetings/client/format-duration";
 
@@ -85,6 +88,7 @@ export function CountdownTimerPanel({
   onClose?: () => void;
 }) {
   const [customMinutes, setCustomMinutes] = useState("");
+  const remainingSeconds = useCountdownRemainingSeconds(countdown, countdown.active);
 
   const start = (minutes: number) => {
     if (!countdown.canControl || minutes <= 0) return;
@@ -103,7 +107,7 @@ export function CountdownTimerPanel({
       <p {...stylex.props(styles.heading)}>Shared countdown</p>
       {countdown.active && (
         <p {...stylex.props(styles.readout)}>
-          {formatClock(countdown.remainingSeconds)}
+          {formatClock(remainingSeconds)}
         </p>
       )}
       {!countdown.canControl && (

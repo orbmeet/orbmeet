@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { RoomContext } from "@livekit/components-react";
+import { RoomContext } from "./livekit-react";
 import type { Room } from "livekit-client";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { useMeetingLifecycle } from "./use-meeting-lifecycle";
