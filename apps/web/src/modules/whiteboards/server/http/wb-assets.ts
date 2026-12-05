@@ -8,16 +8,8 @@ import { extractWhiteboardDocumentAssetIdentity } from "@orbmeet/whiteboard-core
 import { getWhiteboardAssetTokenFromCookie } from "@/platform/http/whiteboard-cookies.server";
 import { verifySessionFromRawRequest } from "@/modules/identity/server/session";
 import { canAccessMeetingHistory, guestCanAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
-import {
-  canActiveParticipantReadWhiteboardAsset,
-  canRecorderReadWhiteboardAsset,
-} from "@/modules/whiteboards/server/meeting/asset-access";
-import {
-  canUserReadWhiteboardDocument,
-  isWhiteboardRoomIdentity,
-  resolveOpenMeetingPresentingWhiteboard,
-  resolveMeetingIdForWhiteboardConnection,
-} from "@/modules/whiteboards/server/documents";
+import { canWhiteboardTokenReadAsset } from "@/modules/whiteboards/server/meeting/asset-access";
+import { canUserReadWhiteboardDocument } from "@/modules/whiteboards/server/documents";
 import { getGuestCookieSecretFromCookie } from "@/platform/http/cookies.server";
 import { enforceWhiteboardAssetRateLimit } from "@/platform/http/rate-limit.server";
 
@@ -186,24 +178,10 @@ async function verifyWhiteboardAssetToken(
     if (claims.service === "solo") return "forbidden";
     const syncRoomId = syncRoomIdFromWhiteboardRoomId(claims.sid);
     if (!syncRoomId) return "forbidden";
-    const activeMeetingId =
-      claims.service === "recorder"
-        ? await resolveOpenMeetingPresentingWhiteboard(db, syncRoomId)
-        : await resolveMeetingIdForWhiteboardConnection(db, syncRoomId, claims.connectionId);
-    const sameDocument = activeMeetingId
-      ? await isWhiteboardRoomIdentity(db, whiteboardId, syncRoomId)
-      : false;
-    const authorizedMeetingId = activeMeetingId;
-    if (!authorizedMeetingId || !sameDocument) {
-      return "forbidden";
-    }
-    if (claims.service === "recorder") {
-      return (await canRecorderReadWhiteboardAsset(db, authorizedMeetingId))
-        ? "allowed"
-        : "forbidden";
-    }
-    return (await canActiveParticipantReadWhiteboardAsset(db, {
-      meetingId: authorizedMeetingId,
+    return (await canWhiteboardTokenReadAsset(db, {
+      whiteboardId,
+      syncRoomId,
+      service: claims.service === "recorder" ? "recorder" : undefined,
       connectionId: claims.connectionId,
       participantIdentity: claims.sub,
     }))
@@ -240,51 +218,29 @@ export async function handleWbAssets(request: Request, env: Env, key: string): P
   const revisionId = requestUrl.searchParams.get("revisionId");
   const queryWhiteboardId = requestUrl.searchParams.get("whiteboardId");
   const requestedWhiteboardId = queryWhiteboardId ?? documentAsset.whiteboardId;
-  if (requestedWhiteboardId === documentAsset.whiteboardId) {
-    // The owning board reads through the registry, not the key alone: a key
-    // this board never registered is not this board's to serve.
-    //
-    // `deleting` is the status that must not serve — a rolled-back upload or
-    // a requested deletion, whose bytes are on their way out. `pending` is
-    // not a trust state, though it reads like one. No browser can PUT to a
-    // key under this prefix: presigned uploads all target `staging/`, and the
-    // server promotes them here with a validated copy, so every byte at a
-    // final key was written by us. What `pending` means is "the object may
-    // not be here yet", and R2 is the authority on that — it answers 404 on
-    // the miss, which is the same answer for an honest reason.
-    //
-    // Refusing `pending` outright cost us a real bug. A PDF import commits
-    // its rows at finalize, which lands *after* the page shapes reach the
-    // canvas, so the page the importing user is already looking at requests
-    // its image inside that window. A 404 there is permanent for the
-    // session — an <img> that fails never retries — and the first imported
-    // page stayed blank until a reload.
-    const asset = await db.query.whiteboardAssets.findFirst({
-      where: { r2Key: key, status: { in: ["pending", "committed"] } },
-      columns: { id: true },
-    });
-    if (!asset)
-      return new Response("Not found", { headers: ERROR_RESPONSE_HEADERS, status: 404 });
-  } else {
-    const reference = await db.query.whiteboardAssetReferences.findFirst({
-      where: {
-        whiteboardId: requestedWhiteboardId,
-        r2Key: key,
+  // Run the asset registry/reference check and whiteboard JWT check in parallel
+  // so every live board image pays 1 D1 RTT instead of 5 sequential queries.
+  const [registered, tokenStatus] = await Promise.all([
+    requestedWhiteboardId === documentAsset.whiteboardId
+      ? db.query.whiteboardAssets.findFirst({
+          where: { r2Key: key, status: { in: ["pending", "committed"] } },
+          columns: { id: true },
+        })
+      : db.query.whiteboardAssetReferences.findFirst({
+          where: { whiteboardId: requestedWhiteboardId, r2Key: key },
+          columns: { id: true },
+        }),
+    verifyWhiteboardAssetToken(request, env, db, requestedWhiteboardId, queryWhiteboardId),
+  ]);
+  if (!registered) {
+    return new Response(
+      requestedWhiteboardId === documentAsset.whiteboardId ? "Not found" : "Forbidden",
+      {
+        headers: ERROR_RESPONSE_HEADERS,
+        status: requestedWhiteboardId === documentAsset.whiteboardId ? 404 : 403,
       },
-      columns: { id: true },
-    });
-    if (!reference)
-      return new Response("Forbidden", { headers: ERROR_RESPONSE_HEADERS, status: 403 });
+    );
   }
-  // A Whiteboard token proves an active session in this exact document.
-  // Authenticated sessions without one fall through to history authorization.
-  const tokenStatus = await verifyWhiteboardAssetToken(
-    request,
-    env,
-    db,
-    requestedWhiteboardId,
-    queryWhiteboardId,
-  );
 
   if (tokenStatus !== "allowed") {
     const session = await verifySessionFromRawRequest(request, env);

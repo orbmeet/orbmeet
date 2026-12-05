@@ -252,6 +252,9 @@ export const meetingWhiteboards = sqliteTable(
     index("meeting_whiteboards_space_idx").on(table.spaceId),
     index("meeting_whiteboards_board_attached_idx").on(table.whiteboardId, table.attachedAt),
     index("meeting_whiteboards_captured_revision_idx").on(table.capturedRevisionId),
+    index("meeting_whiteboards_last_shared_snapshot_idx")
+      .on(table.lastSharedSnapshotR2Key)
+      .where(sql`${table.lastSharedSnapshotR2Key} is not null`),
     check("meeting_whiteboards_title_at_use_length_check", optionalTextLength(table.titleAtUse, 200)),
     check("meeting_whiteboards_title_at_end_length_check", optionalTextLength(table.titleAtEnd, 200)),
     check("meeting_whiteboards_last_shared_hash_check", optionalExactTextLength(table.lastSharedSnapshotHash, 32)),
@@ -363,6 +366,7 @@ export const whiteboardAssets = sqliteTable(
   (table) => [
     index("whiteboard_assets_board_status_idx").on(table.whiteboardId, table.status),
     index("whiteboard_assets_space_created_idx").on(table.spaceId, table.createdAt),
+    index("whiteboard_assets_space_status_size_idx").on(table.spaceId, table.status, table.size),
     index("whiteboard_assets_uploader_status_size_idx").on(
       table.uploadedByUserId,
       table.status,
@@ -474,6 +478,7 @@ export const whiteboardAssetReferences = sqliteTable(
       .on(table.whiteboardId, table.r2Key),
     index("whiteboard_asset_references_source_idx")
       .on(table.sourceWhiteboardId, table.r2Key),
+    index("whiteboard_asset_references_r2_key_idx").on(table.r2Key),
     check(
       "whiteboard_asset_references_different_board_check",
       sql`${table.whiteboardId} <> ${table.sourceWhiteboardId}`,

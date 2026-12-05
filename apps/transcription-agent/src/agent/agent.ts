@@ -171,7 +171,7 @@ export default defineAgent({
     const handleEvent = (event: TranscriptEvent) => {
       const step = reduceTranscript(assembler, event, jobId);
       assembler = step.state;
-      if (pendingFinals.length > 0) flushPendingFinals();
+      if (pendingFinals.length > 0 && !flushPendingFinals()) scheduleRetryFlush();
       for (const final of step.finals) {
         if (pendingFinals.length > 0) {
           if (pendingFinals.length >= MAX_PENDING_FINALS) {

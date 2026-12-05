@@ -206,13 +206,16 @@ export async function handleRoomAuthority(request: Request, env: Env): Promise<R
   }
 
   const db = createDb(env.DB);
-  // A node the board is not on, or a room or token from a generation it has
-  // moved on from: everyone re-mints, and the new token names the node
-  // holding the board now. A node learns nothing of boards it does not hold.
-  if (await boardIsElsewhere(db, syncRoomId, nodeId, generation)) {
+  // Check placement and evaluate claims in parallel (1 D1 RTT instead of 2).
+  // If the board moved to another node or generation, discard the verdicts so
+  // the displaced node learns nothing and asks every client to re-mint.
+  const [elsewhere, verdicts] = await Promise.all([
+    boardIsElsewhere(db, syncRoomId, nodeId, generation),
+    verdictsForClaims(db, syncRoomId, claims),
+  ]);
+  if (elsewhere) {
     return Response.json({ verdicts: claims.map((): AuthorityVerdict => "refresh") });
   }
-  const verdicts = await verdictsForClaims(db, syncRoomId, claims);
   return Response.json({ verdicts });
 }
 

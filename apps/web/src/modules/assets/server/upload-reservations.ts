@@ -67,11 +67,6 @@ export async function reserveUploadBytes(
   const id = input.id ?? crypto.randomUUID();
   const principalKey = `${input.principal.type}:${input.principal.id}`;
 
-  await withD1Retry(
-    () => db.delete(uploadReservations).where(lte(uploadReservations.expiresAt, now)),
-    { idempotent: true },
-  );
-
   const committedUsage = principalStoredBytesSql(input.principal);
   const withinLimit = input.limitBytes === null
     ? sql`1`
@@ -88,7 +83,9 @@ export async function reserveUploadBytes(
         <= ${input.limitBytes}
       `;
 
-  const result = await db.run(sql`
+  const [, result] = await db.batch([
+    db.delete(uploadReservations).where(lte(uploadReservations.expiresAt, now)),
+    db.run(sql`
       INSERT INTO upload_reservations
         (id, principal, scope, bytes, expires_at, created_at)
       SELECT
@@ -105,7 +102,8 @@ export async function reserveUploadBytes(
         created_at = excluded.created_at
       WHERE upload_reservations.principal = excluded.principal
         AND upload_reservations.scope = excluded.scope
-    `);
+    `),
+  ]);
 
   if (getRunChanges(result) === 0) {
     throw new Error("upload_quota_exceeded");

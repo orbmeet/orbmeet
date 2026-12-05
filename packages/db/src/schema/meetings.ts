@@ -142,6 +142,10 @@ export const meetings = sqliteTable(
       .where(sql`${table.status} = 'open' AND ${table.spaceKind} = 'shared'`),
     // As above, per Space.
     index("meetings_space_status_started_idx").on(table.spaceId, table.status, table.startedAt, table.id),
+    index("meetings_space_status_ended_idx").on(table.spaceId, table.status, table.endedAt, table.id),
+    index("meetings_open_updated_at_idx")
+      .on(table.updatedAt)
+      .where(sql`${table.status} = 'open'`),
     index("meetings_started_by_user_id_status_idx").on(table.startedByUserId, table.status),
     // Backs the organizer_user_id FK set-null on account deletion.
     index("meetings_organizer_user_id_idx").on(table.organizerUserId),

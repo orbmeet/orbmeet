@@ -2,7 +2,6 @@ import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
 import { spaceMembers, spaces } from "@orbmeet/db/schema";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { getSpaceAccess } from "@/modules/spaces/server/helpers";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { sendMeetingRoomRpc } from "@/platform/realtime/meeting-room-rpc.server";
 import { getGuestCookieSecret } from "../access/guest-cookie.server";
@@ -32,9 +31,8 @@ export function callCoordinator(env: Env, request: CoordinatorRequest): Promise<
  * for anyone else, who enters a personal meeting through its link policy.
  */
 export async function spaceRoleFor(db: Database, meeting: { spaceId: string }, userId: string): Promise<SpaceRole> {
-  const access = await getSpaceAccess(db, meeting.spaceId, userId);
-  if (!access?.capabilities.canView) return "visitor";
-  return access.capabilities.canManage ? "admin" : "member";
+  const [entry] = await spaceRolesFor(db, meeting, [userId]);
+  return entry?.spaceRole ?? "visitor";
 }
 
 /**
@@ -65,8 +63,8 @@ export async function spaceRolesFor(
         inArray(spaceMembers.userId, ids),
       )),
   );
-  for (const statement of statements) {
-    for (const row of await statement) {
+  for (const chunkRows of await Promise.all(statements)) {
+    for (const row of chunkRows) {
       const spaceRole: SpaceRole = row.spaceKind === "personal"
         ? (row.ownerUserId === row.userId ? "admin" : "visitor")
         : (row.role === "admin" ? "admin" : "member");

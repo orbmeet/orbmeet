@@ -141,9 +141,10 @@ export async function selectMyMeetings(
     return { meetings: [], nextCursor: undefined };
   }
 
+  const openMeetingIds = page.filter((row) => row.status === "open").map((row) => row.id);
   const [counts, liveCounts, artifacts, admissions] = await Promise.all([
     selectApprovedAdmissionCounts(db, meetingIds),
-    selectLiveConnectionCounts(db, meetingIds),
+    openMeetingIds.length ? selectLiveConnectionCounts(db, openMeetingIds) : Promise.resolve([]),
     selectMeetingArtifactTypes(db, meetingIds),
     selectParticipantDisplayNames(db, meetingIds),
   ]);

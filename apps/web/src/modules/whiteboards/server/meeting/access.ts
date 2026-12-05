@@ -11,12 +11,6 @@ import {
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { alias } from "drizzle-orm/sqlite-core";
-import { assertSharedSpaceMembership } from "@/modules/meetings/server/access/access-assertions";
-import {
-  findWhiteboardEligibleConnectionById,
-  type ActiveConnectionRecord,
-} from "@/modules/meetings/server/room/connection-queries";
-import { findWhiteboardIdForSyncRoom } from "@/modules/whiteboards/server/documents";
 import type { WhiteboardRole } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import {
   whiteboardCapabilitiesForMeetingRole,
@@ -24,10 +18,6 @@ import {
 } from "@/modules/whiteboards/server/meeting/role";
 import type { WhiteboardCapabilities } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import type { WhiteboardGrantPrincipal } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
-import {
-  resolveWhiteboardCapabilities,
-  whiteboardGrantPrincipalForConnection,
-} from "@/modules/whiteboards/server/meeting/grants";
 import { isUnfinishedConnection } from "@/modules/meetings/server/connection/state";
 
 export interface ActiveWhiteboardParticipantAccess {
@@ -64,77 +54,6 @@ export function areWhiteboardCapabilitiesStillAllowed(
 }
 
 /**
- * Everything in this module is a query, never an assertion: each "not
- * currently active" condition — an ended or deleted meeting included — must
- * resolve to null so `/api/whiteboard/access` answers `{ active: false }`.
- * A throw here surfaces as a 5xx, which the sync server deliberately reads as
- * "validation infrastructure is down" and answers with a bounded stale-allow
- * instead of revoking sockets — the wrong outcome when the Worker is healthy
- * and the meeting is simply over.
- */
-async function findOpenMeetingForWhiteboard(db: Database, meetingId: string) {
-  const meeting = await db.query.meetings.findFirst({
-    where: { RAW: (row) => and(eq(row.id, meetingId), eq(row.status, "open"))! },
-    columns: {
-      id: true,
-      startedByUserId: true,
-      spaceId: true,
-      spaceKind: true,
-      billingPrincipalType: true,
-      billingPrincipalId: true,
-    },
-  });
-  return meeting ?? null;
-}
-
-async function resolveParticipantAccess(
-  db: Database,
-  meeting: {
-    id: string;
-    startedByUserId: string | null;
-    spaceId: string;
-    spaceKind: "personal" | "shared";
-    billingPrincipalType: "user" | "organization";
-    billingPrincipalId: string;
-  },
-  participant: ActiveConnectionRecord,
-): Promise<ActiveWhiteboardParticipantAccess | null> {
-  if (participant.userId) {
-    try {
-      await assertSharedSpaceMembership(db, meeting, participant.userId);
-    } catch {
-      return null;
-    }
-  }
-
-  const role: WhiteboardRole = whiteboardRoleForMeetingConnection(participant);
-  // The role the meeting's room decided and projected onto the connection.
-  const baseCapabilities = whiteboardCapabilitiesForMeetingRole(participant.role);
-  const grantPrincipal = whiteboardGrantPrincipalForConnection(participant);
-  if (!grantPrincipal) return null;
-  const { capabilities, whiteboardEditGranted } = await resolveWhiteboardCapabilities(db, {
-    meetingId: meeting.id,
-    principal: grantPrincipal,
-    base: baseCapabilities,
-  });
-
-  return {
-    meetingId: meeting.id,
-    billingPrincipalType: meeting.billingPrincipalType,
-    billingPrincipalId: meeting.billingPrincipalId,
-    connectionId: participant.connectionId,
-    admissionId: participant.admissionId,
-    participantIdentity: participant.livekitIdentity,
-    userId: participant.userId,
-    role,
-    capabilities,
-    grantPrincipal,
-    whiteboardEditGranted,
-    canEditWhiteboard: capabilities.canEditWhiteboard,
-  };
-}
-
-/**
  * Why resolving whiteboard authority for one connection lease failed.
  *
  * `retired` is the only recoverable outcome, and keeping it separate is the
@@ -159,24 +78,29 @@ export type WhiteboardSocketAccessLookup =
   | { status: "unauthorized" };
 
 /**
- * Validate one participant socket with one D1 statement.
- *
- * Generic meeting actions compose the domain queries below because they need
- * Resolve socket access for many sockets of one room, one statement per chunk
- * of connections rather than one per socket: a large room revalidates hundreds
- * of sockets on every authority sweep. Answers come back in request order.
+ * Resolve socket access for many sockets of one room in one D1 batch rather
+ * than sequential round-trips: a large room revalidates hundreds of sockets on
+ * every authority sweep. Answers come back in request order.
  */
 export async function lookupWhiteboardSocketAccesses(
   db: Database,
   syncRoomId: string,
   requests: readonly { connectionId: string; documentId?: string }[],
+  options: { allowClosing?: boolean } = {},
 ): Promise<WhiteboardSocketAccessLookup[]> {
   const connectionIds = [...new Set(requests.map((request) => request.connectionId))];
+  const statements = boundedStatements(connectionIds, (chunk) =>
+    selectSocketAccessRows(db, syncRoomId, chunk, options.allowClosing ?? true),
+  );
   const rows = new Map<string, SocketAccessRow>();
-  for (const lookup of boundedStatements(connectionIds, (chunk) => selectSocketAccessRows(db, syncRoomId, chunk))) {
+  // Run chunks in parallel rather than `db.batch()`: D1's `client.batch()`
+  // returns keyed objects that collapse duplicate column names (`id`, `role`)
+  // across multi-table JOINs before Drizzle's positional mapper runs.
+  const batches = await Promise.all(statements);
+  for (const chunkRows of batches) {
     // Ordered so each connection's first row is its most recently focused
     // use of this room, the one a single lookup would take.
-    for (const row of await lookup) {
+    for (const row of chunkRows) {
       if (!rows.has(row.connectionId)) rows.set(row.connectionId, row);
     }
   }
@@ -187,7 +111,12 @@ export async function lookupWhiteboardSocketAccesses(
 
 type SocketAccessRow = Awaited<ReturnType<typeof selectSocketAccessRows>>[number];
 
-function selectSocketAccessRows(db: Database, syncRoomId: string, connectionIds: string[]) {
+function selectSocketAccessRows(
+  db: Database,
+  syncRoomId: string,
+  connectionIds: string[],
+  allowClosing: boolean,
+) {
   // Build aliases on call: this module backs browser-imported server functions,
   // whose client transform stubs schema exports during module evaluation.
   const currentMeetingWhiteboard = alias(meetingWhiteboards, "current_meeting_whiteboard");
@@ -229,6 +158,7 @@ function selectSocketAccessRows(db: Database, syncRoomId: string, connectionIds:
     .innerJoin(meetings, and(
       eq(meetings.id, meetingConnections.meetingId),
       eq(meetings.status, "open"),
+      ...(allowClosing ? [] : [isNull(meetings.closingAt)]),
     ))
     .innerJoin(meetingAdmissions, and(
       eq(meetingAdmissions.id, meetingConnections.admissionId),
@@ -357,6 +287,7 @@ export async function canAccessWhiteboardRoomAsRecorder(
 }
 
 /**
+ * Single-query participant access lookup for one meeting + connection lease.
  * `syncRoomId` names the specific room being validated; a room that resolves
  * to no document is refused. Edit approval is for the Meeting, so it applies
  * to whichever of its boards the room is.
@@ -367,25 +298,103 @@ export async function lookupWhiteboardParticipantAccess(
   connectionId: string,
   syncRoomId?: string,
 ): Promise<WhiteboardParticipantAccessLookup> {
-  const meeting = await findOpenMeetingForWhiteboard(db, meetingId);
-  if (!meeting) return { status: "unauthorized" };
-
   const normalizedConnectionId = connectionId.trim();
   if (!normalizedConnectionId) return { status: "unauthorized" };
 
-  // A named room that resolves to no document denies rather than falling
-  // back to the surfaced document.
-  if (syncRoomId && !(await findWhiteboardIdForSyncRoom(db, syncRoomId))) {
+  const syncRoomExists = syncRoomId
+    ? sql<number>`exists (select 1 from ${whiteboards} where ${whiteboards.syncRoomId} = ${syncRoomId})`
+    : sql<number>`1`;
+
+  const [row] = await db
+    .select({
+      meetingId: meetings.id,
+      billingPrincipalType: meetings.billingPrincipalType,
+      billingPrincipalId: meetings.billingPrincipalId,
+      spaceKind: meetings.spaceKind,
+      spaceArchivedAt: spaces.archivedAt,
+      syncRoomExists,
+      connectionId: meetingConnections.id,
+      connectionStatus: meetingConnections.connectionStatus,
+      connectionRole: meetingConnections.role,
+      participantIdentity: meetingConnections.livekitIdentity,
+      userId: meetingConnections.userId,
+      admissionId: meetingAdmissions.id,
+      admissionStatus: meetingAdmissions.admissionStatus,
+      whiteboardEditGranted: meetingAdmissions.whiteboardEditGranted,
+      membershipRole: spaceMembers.role,
+    })
+    .from(meetings)
+    .innerJoin(spaces, eq(spaces.id, meetings.spaceId))
+    .leftJoin(
+      meetingConnections,
+      and(
+        eq(meetingConnections.meetingId, meetings.id),
+        eq(meetingConnections.id, normalizedConnectionId),
+      ),
+    )
+    .leftJoin(
+      meetingAdmissions,
+      and(
+        eq(meetingAdmissions.id, meetingConnections.admissionId),
+        eq(meetingAdmissions.meetingId, meetings.id),
+      ),
+    )
+    .leftJoin(
+      spaceMembers,
+      and(
+        eq(spaceMembers.spaceId, meetings.spaceId),
+        eq(spaceMembers.userId, meetingConnections.userId),
+      ),
+    )
+    .where(and(eq(meetings.id, meetingId), eq(meetings.status, "open")))
+    .limit(1);
+
+  if (!row || !row.syncRoomExists) return { status: "unauthorized" };
+  if (
+    !row.connectionId
+    || !row.admissionId
+    || !row.connectionStatus
+    || !row.connectionRole
+    || !row.participantIdentity
+    || row.admissionStatus !== "approved"
+    || !isUnfinishedConnection(row.connectionStatus)
+  ) {
+    return { status: "retired" };
+  }
+  if (row.userId && row.spaceKind === "shared" && (row.spaceArchivedAt !== null || row.membershipRole === null)) {
     return { status: "unauthorized" };
   }
 
-  const participant = await findWhiteboardEligibleConnectionById(db, meetingId, normalizedConnectionId);
-  // The Meeting is open but this lease is not the current one, so the caller
-  // holds credentials for a join that has already been superseded.
-  if (!participant) return { status: "retired" };
+  const baseCapabilities = whiteboardCapabilitiesForMeetingRole(row.connectionRole);
+  const whiteboardEditGranted = Boolean(row.whiteboardEditGranted);
+  const capabilities: WhiteboardCapabilities = {
+    ...baseCapabilities,
+    canEditWhiteboard: baseCapabilities.canEditWhiteboard || whiteboardEditGranted,
+  };
+  const grantPrincipal: WhiteboardGrantPrincipal = row.userId
+    ? { type: "user", id: row.userId }
+    : { type: "guest_admission", id: row.admissionId };
 
-  const access = await resolveParticipantAccess(db, meeting, participant);
-  return access ? { status: "seated", access } : { status: "unauthorized" };
+  return {
+    status: "seated",
+    access: {
+      meetingId: row.meetingId,
+      billingPrincipalType: row.billingPrincipalType,
+      billingPrincipalId: row.billingPrincipalId,
+      connectionId: row.connectionId,
+      admissionId: row.admissionId,
+      participantIdentity: row.participantIdentity,
+      userId: row.userId,
+      role: whiteboardRoleForMeetingConnection({
+        role: row.connectionRole,
+        userId: row.userId,
+      }),
+      capabilities,
+      grantPrincipal,
+      whiteboardEditGranted,
+      canEditWhiteboard: capabilities.canEditWhiteboard,
+    },
+  };
 }
 
 /**

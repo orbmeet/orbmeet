@@ -63,7 +63,7 @@ export async function assertSpaceMembership(
  * Membership is the entry boundary for shared-space meetings only. Personal
  * meetings admit non-members through their link's policy.
  */
-export async function assertSharedSpaceMembership(
+async function assertSharedSpaceMembership(
   db: Database,
   meeting: { spaceId: string; spaceKind: "personal" | "shared" },
   userId: string,

@@ -7,12 +7,7 @@ const createDbMock = vi.fn();
 const findCommittedAsset = vi.fn();
 const verifySessionFromRawRequestMock = vi.fn();
 const canAccessMeetingHistoryMock = vi.fn();
-const canRecorderReadWhiteboardAssetMock = vi.fn();
-const canActiveParticipantReadWhiteboardAssetMock = vi.fn();
-const resolveMeetingIdForWhiteboardConnectionMock = vi.fn();
-const resolveOpenMeetingPresentingWhiteboardMock = vi.fn();
-const isMeetingAttachedToWhiteboardRoomMock = vi.fn();
-const isWhiteboardRoomIdentityMock = vi.fn();
+const canWhiteboardTokenReadAssetMock = vi.fn();
 const canUserReadWhiteboardDocumentMock = vi.fn();
 const guestCanAccessMeetingHistoryMock = vi.fn();
 
@@ -54,15 +49,10 @@ vi.mock("@/modules/meetings/server/access/resource-access", () => ({
 }));
 
 vi.mock("@/modules/whiteboards/server/meeting/asset-access", () => ({
-  canRecorderReadWhiteboardAsset: canRecorderReadWhiteboardAssetMock,
-  canActiveParticipantReadWhiteboardAsset: canActiveParticipantReadWhiteboardAssetMock,
+  canWhiteboardTokenReadAsset: canWhiteboardTokenReadAssetMock,
 }));
 
 vi.mock("@/modules/whiteboards/server/documents", () => ({
-  resolveMeetingIdForWhiteboardConnection: resolveMeetingIdForWhiteboardConnectionMock,
-  resolveOpenMeetingPresentingWhiteboard: resolveOpenMeetingPresentingWhiteboardMock,
-  isMeetingAttachedToWhiteboardRoom: isMeetingAttachedToWhiteboardRoomMock,
-  isWhiteboardRoomIdentity: isWhiteboardRoomIdentityMock,
   canUserReadWhiteboardDocument: canUserReadWhiteboardDocumentMock,
 }));
 
@@ -157,7 +147,7 @@ describe("handleWbAssets", () => {
     );
 
     expect(response.status).toBe(401);
-    expect(canRecorderReadWhiteboardAssetMock).not.toHaveBeenCalled();
+    expect(canWhiteboardTokenReadAssetMock).not.toHaveBeenCalled();
     expect(bucket.get).not.toHaveBeenCalled();
   });
 
@@ -257,9 +247,7 @@ describe("handleWbAssets", () => {
   it("serves an asset for the active Meeting Whiteboard", async () => {
     const { handleWbAssets } = await import("@/modules/whiteboards/server/http/wb-assets");
     createDbMock.mockReturnValue({ select: vi.fn() });
-    resolveMeetingIdForWhiteboardConnectionMock.mockResolvedValue("meeting_current");
-    isWhiteboardRoomIdentityMock.mockResolvedValue(true);
-    canActiveParticipantReadWhiteboardAssetMock.mockResolvedValue(true);
+    canWhiteboardTokenReadAssetMock.mockResolvedValue(true);
     const token = await createWhiteboardJWT(TEST_JWT_KEYRING, {
       sub: "usr_1",
       name: "Alice",
@@ -292,20 +280,12 @@ describe("handleWbAssets", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(resolveMeetingIdForWhiteboardConnectionMock).toHaveBeenCalledWith(
-      expect.anything(),
-      "board_sync",
-      "conn_current",
-    );
-    expect(isWhiteboardRoomIdentityMock).toHaveBeenCalledWith(
-      expect.anything(),
-      "whiteboard_1",
-      "board_sync",
-    );
-    expect(canActiveParticipantReadWhiteboardAssetMock).toHaveBeenCalledWith(
+    expect(canWhiteboardTokenReadAssetMock).toHaveBeenCalledWith(
       expect.anything(),
       {
-        meetingId: "meeting_current",
+        whiteboardId: "whiteboard_1",
+        syncRoomId: "board_sync",
+        service: undefined,
         connectionId: "conn_current",
         participantIdentity: "usr_1",
       },
@@ -316,9 +296,7 @@ describe("handleWbAssets", () => {
   it("serves an active Whiteboard asset to its recorder service token", async () => {
     const { handleWbAssets } = await import("@/modules/whiteboards/server/http/wb-assets");
     createDbMock.mockReturnValue({ select: vi.fn() });
-    resolveOpenMeetingPresentingWhiteboardMock.mockResolvedValue("meeting_current");
-    isWhiteboardRoomIdentityMock.mockResolvedValue(true);
-    canRecorderReadWhiteboardAssetMock.mockResolvedValue(true);
+    canWhiteboardTokenReadAssetMock.mockResolvedValue(true);
     const token = await createWhiteboardJWT(TEST_JWT_KEYRING, {
       sub: "recorder",
       name: "Recorder",
@@ -348,13 +326,15 @@ describe("handleWbAssets", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(resolveOpenMeetingPresentingWhiteboardMock).toHaveBeenCalledWith(
+    expect(canWhiteboardTokenReadAssetMock).toHaveBeenCalledWith(
       expect.anything(),
-      "board_sync",
-    );
-    expect(canRecorderReadWhiteboardAssetMock).toHaveBeenCalledWith(
-      expect.anything(),
-      "meeting_current",
+      {
+        whiteboardId: "whiteboard_1",
+        syncRoomId: "board_sync",
+        service: "recorder",
+        connectionId: "recorder",
+        participantIdentity: "recorder",
+      },
     );
   });
 
@@ -380,9 +360,7 @@ describe("handleWbAssets", () => {
   it("serves a document-owned asset using its scoped HttpOnly cookie", async () => {
     const { handleWbAssets } = await import("@/modules/whiteboards/server/http/wb-assets");
     createDbMock.mockReturnValue({});
-    resolveMeetingIdForWhiteboardConnectionMock.mockResolvedValue("meeting_current");
-    isWhiteboardRoomIdentityMock.mockResolvedValue(true);
-    canActiveParticipantReadWhiteboardAssetMock.mockResolvedValue(true);
+    canWhiteboardTokenReadAssetMock.mockResolvedValue(true);
     const token = await createWhiteboardJWT(TEST_JWT_KEYRING, {
       sub: "usr_1",
       name: "Alice",
@@ -415,10 +393,15 @@ describe("handleWbAssets", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(isWhiteboardRoomIdentityMock).toHaveBeenCalledWith(
+    expect(canWhiteboardTokenReadAssetMock).toHaveBeenCalledWith(
       expect.anything(),
-      "whiteboard_1",
-      "board_sync",
+      {
+        whiteboardId: "whiteboard_1",
+        syncRoomId: "board_sync",
+        service: undefined,
+        connectionId: "conn_current",
+        participantIdentity: "usr_1",
+      },
     );
     expect(bucket.get).toHaveBeenCalledWith(key);
   });
@@ -552,9 +535,7 @@ describe("handleWbAssets", () => {
     const { handleWbAssets } = await import("@/modules/whiteboards/server/http/wb-assets");
     createDbMock.mockReturnValue({});
     verifySessionFromRawRequestMock.mockResolvedValue(null);
-    canActiveParticipantReadWhiteboardAssetMock.mockResolvedValue(true);
-    resolveMeetingIdForWhiteboardConnectionMock.mockResolvedValue("mtg_123");
-    isWhiteboardRoomIdentityMock.mockResolvedValue(true);
+    canWhiteboardTokenReadAssetMock.mockResolvedValue(true);
     const token = await createWhiteboardJWT(TEST_JWT_KEYRING, {
       sub: "usr_1",
       name: "Alice",

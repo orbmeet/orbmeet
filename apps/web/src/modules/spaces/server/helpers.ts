@@ -280,6 +280,103 @@ export async function getSpaceAccess(
   };
 }
 
+/**
+ * Single-query Space detail + access + member/live-meeting counts lookup,
+ * keyed by either `id` or `slug`. Collapses 3 sequential D1 RTTs (5 queries)
+ * on Space page navigation into 1 D1 query.
+ */
+export async function getSpaceWithAccessAndCounts(
+  db: Database,
+  lookup: { id: string } | { slug: string },
+  userId: string,
+) {
+  const [row] = await db
+    .select({
+      id: spaces.id,
+      kind: spaces.kind,
+      name: spaces.name,
+      description: spaces.description,
+      slug: spaces.slug,
+      timeZone: spaces.timeZone,
+      transcribeMeetings: spaces.transcribeMeetings,
+      ownerUserId: spaces.ownerUserId,
+      organizationId: spaces.organizationId,
+      organizationName: organizations.name,
+      createdAt: spaces.createdAt,
+      updatedAt: spaces.updatedAt,
+      membershipRole: spaceMembers.role,
+      organizationOwnerId: organizations.ownerId,
+      delegatedOrganizationRole: organizationMembers.role,
+      organizationAdminCount: sql<number>`(
+        select count(*) from space_members capability_admin
+        where capability_admin.space_id = ${spaces.id}
+          and capability_admin.role = 'admin'
+      )`,
+      memberCount: sql<number>`(
+        select count(*) from space_members count_member
+        where count_member.space_id = ${spaces.id}
+      )`,
+      activeMeetingCount: sql<number>`(
+        select count(*) from meetings open_meeting
+        where open_meeting.space_id = ${spaces.id}
+          and open_meeting.status = 'open'
+      )`,
+    })
+    .from(spaces)
+    .leftJoin(organizations, eq(organizations.id, spaces.organizationId))
+    .leftJoin(
+      spaceMembers,
+      and(eq(spaceMembers.spaceId, spaces.id), eq(spaceMembers.userId, userId)),
+    )
+    .leftJoin(
+      organizationMembers,
+      and(
+        eq(organizationMembers.organizationId, spaces.organizationId),
+        eq(organizationMembers.userId, userId),
+      ),
+    )
+    .where(
+      and(
+        "id" in lookup ? eq(spaces.id, lookup.id) : eq(spaces.slug, lookup.slug),
+        isNull(spaces.archivedAt),
+      ),
+    )
+    .limit(1);
+
+  if (!row) return null;
+  const organizationRole = effectiveOrganizationRole(
+    row.organizationOwnerId,
+    userId,
+    row.delegatedOrganizationRole ?? null,
+  );
+  const access = buildSpaceAccess(
+    row,
+    row.membershipRole ?? null,
+    organizationRole,
+    userId,
+    row.organizationAdminCount,
+  );
+  return {
+    space: {
+      id: row.id,
+      kind: row.kind,
+      name: row.name,
+      description: row.description,
+      slug: row.slug,
+      timeZone: row.timeZone,
+      transcribeMeetings: row.transcribeMeetings,
+      ownerUserId: row.ownerUserId,
+      organizationId: row.organizationId,
+      organizationName: row.organizationName,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    },
+    access,
+    memberCount: Number(row.memberCount),
+    activeMeetingCount: Number(row.activeMeetingCount),
+  };
+}
+
 export type SpaceCapability =
   | "canView"
   | "canManage"

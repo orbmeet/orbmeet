@@ -171,62 +171,91 @@ export async function cleanupQueuedR2Objects(
     .where(lte(r2ObjectCleanupTasks.notBefore, now))
     .orderBy(asc(r2ObjectCleanupTasks.notBefore), asc(r2ObjectCleanupTasks.r2Key))
     .limit(R2_OBJECT_CLEANUP_BATCH_SIZE);
-  let cleaned = 0;
-  for (const task of tasks) {
-    try {
-      const marked = await withD1Retry(
-        () =>
-          db
-            .update(r2ObjectCleanupTasks)
-            .set({ deletingAt: sql`coalesce(${r2ObjectCleanupTasks.deletingAt}, unixepoch())`, updatedAt: now })
-            .where(and(eq(r2ObjectCleanupTasks.r2Key, task.r2Key), unreferencedR2KeySql(task.r2Key)))
-            .returning({ r2Key: r2ObjectCleanupTasks.r2Key }),
-        { idempotent: true },
-      );
-      if (marked.length > 0) {
-        await bucket.delete(task.r2Key);
-        cleaned += 1;
-        await withD1Retry(
-          () => db.delete(r2ObjectCleanupTasks).where(eq(r2ObjectCleanupTasks.r2Key, task.r2Key)),
-          { idempotent: true },
-        );
-      } else {
-        // References can disappear later through an FK cascade that does not
-        // know the underlying object key. Preserve that safety net, but move
-        // healthy objects far out of the hot queue and spread their rechecks.
-        // A mark a purge left stays: that purge is deleting the object.
-        await withD1Retry(
-          () =>
-            db
-              .update(r2ObjectCleanupTasks)
-              .set({
-                notBefore: new Date(now.getTime() + r2ReferencedRecheckDelayMs(task.r2Key)),
-                lastError: null,
-                updatedAt: now,
-              })
-              .where(eq(r2ObjectCleanupTasks.r2Key, task.r2Key)),
-          { idempotent: true },
-        );
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const nextAttempt = task.attempts + 1;
-      await withD1Retry(
-        () =>
-          db
-            .update(r2ObjectCleanupTasks)
-            .set({
-              attempts: nextAttempt,
-              notBefore: new Date(now.getTime() + r2CleanupRetryDelayMs(nextAttempt)),
-              lastError: message.slice(0, 1000),
-              updatedAt: now,
-            })
-            .where(eq(r2ObjectCleanupTasks.r2Key, task.r2Key)),
-        { idempotent: true },
-      );
+  if (tasks.length === 0) return 0;
+
+  // Step 1: Atomically mark every unreferenced key as deleting in one D1 batch.
+  const markStatements = tasks.map((task) =>
+    db
+      .update(r2ObjectCleanupTasks)
+      .set({ deletingAt: sql`coalesce(${r2ObjectCleanupTasks.deletingAt}, unixepoch())`, updatedAt: now })
+      .where(and(eq(r2ObjectCleanupTasks.r2Key, task.r2Key), unreferencedR2KeySql(task.r2Key)))
+      .returning({ r2Key: r2ObjectCleanupTasks.r2Key }),
+  );
+  const [firstMark, ...restMarks] = markStatements;
+  const markResults = await withD1Retry(
+    () => db.batch([firstMark, ...restMarks]),
+    { idempotent: true },
+  );
+
+  const markedTasks: typeof tasks = [];
+  const referencedTasks: typeof tasks = [];
+  for (let i = 0; i < tasks.length; i += 1) {
+    if ((markResults[i] as Array<{ r2Key: string }>).length > 0) {
+      markedTasks.push(tasks[i]);
+    } else {
+      referencedTasks.push(tasks[i]);
     }
   }
-  return cleaned;
+
+  // Step 2: Delete all marked keys in one R2 batch call, falling back to
+  // per-key deletes only if the batch call fails so one bad key doesn't block
+  // the rest.
+  const deletedKeys: string[] = [];
+  const failedTasks: Array<{ task: (typeof tasks)[number]; message: string }> = [];
+  if (markedTasks.length > 0) {
+    try {
+      await bucket.delete(
+        markedTasks.length === 1 ? markedTasks[0].r2Key : markedTasks.map((task) => task.r2Key),
+      );
+      for (const task of markedTasks) deletedKeys.push(task.r2Key);
+    } catch {
+      for (const task of markedTasks) {
+        try {
+          await bucket.delete(task.r2Key);
+          deletedKeys.push(task.r2Key);
+        } catch (error) {
+          failedTasks.push({
+            task,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  }
+
+  // Step 3: Finalize deleted, still-referenced, and failed tasks in one D1 batch.
+  const finalizeStatements: BatchStatement[] = [
+    ...deletedKeys.map((r2Key) =>
+      db.delete(r2ObjectCleanupTasks).where(eq(r2ObjectCleanupTasks.r2Key, r2Key)),
+    ),
+    ...referencedTasks.map((task) =>
+      db
+        .update(r2ObjectCleanupTasks)
+        .set({
+          notBefore: new Date(now.getTime() + r2ReferencedRecheckDelayMs(task.r2Key)),
+          lastError: null,
+          updatedAt: now,
+        })
+        .where(eq(r2ObjectCleanupTasks.r2Key, task.r2Key)),
+    ),
+    ...failedTasks.map(({ task, message }) => {
+      const nextAttempt = task.attempts + 1;
+      return db
+        .update(r2ObjectCleanupTasks)
+        .set({
+          attempts: nextAttempt,
+          notBefore: new Date(now.getTime() + r2CleanupRetryDelayMs(nextAttempt)),
+          lastError: message.slice(0, 1000),
+          updatedAt: now,
+        })
+        .where(eq(r2ObjectCleanupTasks.r2Key, task.r2Key));
+    }),
+  ];
+  if (finalizeStatements.length > 0) {
+    const [firstFinalize, ...restFinalizes] = finalizeStatements;
+    await withD1Retry(() => db.batch([firstFinalize, ...restFinalizes]), { idempotent: true });
+  }
+  return deletedKeys.length;
 }
 
 /**

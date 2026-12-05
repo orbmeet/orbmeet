@@ -5,9 +5,8 @@ import {
 } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { whiteboardJwtKeyring } from "@/platform/realtime/nodes";
 import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
-import { resolveMeetingIdForWhiteboardConnection } from "@/modules/whiteboards/server/documents";
 import {
-  getActiveWhiteboardParticipantAccess,
+  lookupWhiteboardSocketAccesses,
   resolveSoloWhiteboardEditor,
   type ActiveWhiteboardParticipantAccess,
 } from "@/modules/whiteboards/server/meeting/access";
@@ -85,17 +84,16 @@ export async function verifyActiveWhiteboardBearer(
       },
     };
   }
-  const meetingId = await resolveMeetingIdForWhiteboardConnection(
+  if (claims.service === "recorder") return new Response("Forbidden", { status: 403 });
+  const [lookup] = await lookupWhiteboardSocketAccesses(
     db,
     syncRoomId,
-    claims.service === "recorder" ? null : claims.connectionId,
+    [{ connectionId: claims.connectionId }],
+    { allowClosing: false },
   );
-  if (!meetingId) return new Response("Forbidden", { status: 403 });
-
-  const access = await getActiveWhiteboardParticipantAccess(db, meetingId, claims.connectionId, syncRoomId);
-  if (!access || access.participantIdentity !== claims.sub) {
+  if (lookup?.status !== "seated" || lookup.access.participantIdentity !== claims.sub) {
     return new Response("Forbidden", { status: 403 });
   }
 
-  return { meetingId, syncRoomId, token, access };
+  return { meetingId: lookup.access.meetingId, syncRoomId, token, access: lookup.access };
 }

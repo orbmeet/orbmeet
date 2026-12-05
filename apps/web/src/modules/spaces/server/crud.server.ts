@@ -5,8 +5,8 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { meetingLinks, organizations, spaceDefaultMeetingLinks, spaces, spaceInvites, spaceMembers, meetings, users } from "@orbmeet/db/schema";
-import { eq, and, sql, count, isNull } from "drizzle-orm";
+import { meetingLinks, spaceDefaultMeetingLinks, spaces, spaceInvites, spaceMembers, users } from "@orbmeet/db/schema";
+import { eq, and, sql, isNull } from "drizzle-orm";
 import type * as v from "valibot";
 import { createSpaceSchema, updateSpaceSchema, getSpaceSchema } from "@/modules/spaces/contract/schemas";
 import { generateId } from "@/lib/ids";
@@ -16,7 +16,7 @@ import { getPlanLimits } from "@/modules/billing/contract/plan-limits";
 import { loadOrganizationPlan, organizationPlanSql } from "@/modules/billing/server/entitlements.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { getRunChanges, isUniqueConstraintError } from "@/platform/database/db-utils";
-import { assertSpaceCapability, activeOwnedSharedSpaceCountSql, getSpaceAccess, retainsSpaceManagerSql, selectSpacesForUser } from "./helpers";
+import { assertSpaceCapability, activeOwnedSharedSpaceCountSql, getSpaceWithAccessAndCounts, retainsSpaceManagerSql, selectSpacesForUser } from "./helpers";
 import { assertOrganizationRole, retainsOrganizationAdminSql } from "@/modules/organizations/server/authority.server";
 import { generateInviteCode } from "@/platform/crypto/tokens.server";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
@@ -342,69 +342,21 @@ export async function updateSpaceImpl({
 }
 
 
-type SpaceDetailAccess = NonNullable<Awaited<ReturnType<typeof getSpaceAccess>>>;
-
-// Shared by getSpace and getSpaceBySlug so both endpoints return the identical
-// space-detail payload from a single request. `access` must already be
-// capability-checked for canView by the caller.
-async function selectSpaceDetail(
-  db: Database,
-  spaceId: string,
+function formatSpaceDetail(
+  result: NonNullable<Awaited<ReturnType<typeof getSpaceWithAccessAndCounts>>>,
   viewerId: string,
-  access: SpaceDetailAccess,
 ) {
-  // L6/M2: member records are fetched separately via listSpaceMembers so this
-  // endpoint stays O(1) regardless of space size — we only need the counts here.
-  const [
-    space,
-    [{ value: memberCount } = { value: 0 }],
-    [{ value: activeMeetingCount } = { value: 0 }],
-  ] = await Promise.all([
-    db
-      .select({
-        id: spaces.id,
-        kind: spaces.kind,
-        name: spaces.name,
-        description: spaces.description,
-        slug: spaces.slug,
-        timeZone: spaces.timeZone,
-        transcribeMeetings: spaces.transcribeMeetings,
-        ownerUserId: spaces.ownerUserId,
-        organizationId: spaces.organizationId,
-        organizationName: organizations.name,
-        createdAt: spaces.createdAt,
-        updatedAt: spaces.updatedAt,
-      })
-      .from(spaces)
-      .leftJoin(organizations, eq(organizations.id, spaces.organizationId))
-      .where(eq(spaces.id, spaceId))
-      .then((rows) => rows[0]),
-    db.select({ value: count() }).from(spaceMembers).where(eq(spaceMembers.spaceId, spaceId)),
-    db
-      .select({ value: count() })
-      .from(meetings)
-      .where(and(eq(meetings.spaceId, spaceId), eq(meetings.status, "open"))),
-  ]);
-  // Defensive: a membership without its space shouldn't exist (FK cascade), but
-  // guard rather than return a half-populated payload. Personal spaces are not
-  // addressable as spaces — the UI surfaces them as "your" views instead.
-  if (!space || space.kind === "personal") throw Errors.NOT_FOUND("Space");
-  const canonicalSpace = { ...space, slug: requireSpaceSlug(space.slug) };
-
+  if (result.space.kind === "personal") throw Errors.NOT_FOUND("Space");
   return {
-    space: canonicalSpace,
-    directRole: access.directRole,
-    organizationRole: access.organizationRole,
-    capabilities: access.capabilities,
-    memberCount,
-    // Live-meeting count drives the "N live" badge on the Meetings tab without
-    // the client having to load the full meetings list up front.
-    activeMeetingCount,
-    // Expose the viewer's own userId so the client can identify their own row
-    // (needed for the Remove / role-change button guards in MembersList).
+    space: { ...result.space, slug: requireSpaceSlug(result.space.slug) },
+    directRole: result.access.directRole,
+    organizationRole: result.access.organizationRole,
+    capabilities: result.access.capabilities,
+    memberCount: result.memberCount,
+    activeMeetingCount: result.activeMeetingCount,
     viewerId,
-    canTransferOwnership: access.capabilities.canTransferOwnership,
-    canLeaveSpace: access.capabilities.canLeave,
+    canTransferOwnership: result.access.capabilities.canTransferOwnership,
+    canLeaveSpace: result.access.capabilities.canLeave,
   };
 }
 
@@ -415,11 +367,11 @@ export async function getSpaceImpl({
   data: v.InferOutput<typeof getSpaceSchema>;
   context: AuthFnContext;
 }) {
-  // Resolve the caller's membership first. This both gates access and avoids a
-  // space-existence oracle: non-members get FORBIDDEN before any space lookup,
-  // so the endpoint never reveals whether an arbitrary spaceId exists.
-  const access = await assertSpaceCapability(db, data.spaceId, user.id, "canView");
-  return selectSpaceDetail(db, data.spaceId, user.id, access);
+  const result = await getSpaceWithAccessAndCounts(db, { id: data.spaceId }, user.id);
+  // Keep non-members and missing spaceIds indistinguishable (FORBIDDEN) so
+  // this endpoint never acts as a space-existence oracle.
+  if (!result?.access.capabilities.canView) throw Errors.FORBIDDEN();
+  return formatSpaceDetail(result, user.id);
 }
 
 export async function getMySpacesImpl({ context: { user, db } }: { context: AuthFnContext }) {
@@ -444,8 +396,7 @@ export async function findViewableSpaceIdBySlug(
   return row?.id ?? null;
 }
 
-// Returns the same detail payload as getSpace so the space route resolves a
-// slug and loads the page surface in one round trip instead of two.
+// Returns the same detail payload as getSpace in a single D1 query.
 export async function getSpaceBySlugImpl({
   data,
   context: { user, db },
@@ -453,12 +404,7 @@ export async function getSpaceBySlugImpl({
   data: GetSpaceBySlugInput;
   context: AuthFnContext;
 }) {
-  const spaceId = await findViewableSpaceIdBySlug(db, data.slug, user.id);
-  if (!spaceId) throw Errors.NOT_FOUND("Space");
-  const access = await getSpaceAccess(db, spaceId, user.id);
-  // The joined lookup above makes missing and inaccessible slugs identical.
-  // Keep this defensive check normalized too in case membership changes
-  // between lookup and detail selection.
-  if (!access?.capabilities.canView) throw Errors.NOT_FOUND("Space");
-  return selectSpaceDetail(db, spaceId, user.id, access);
+  const result = await getSpaceWithAccessAndCounts(db, { slug: data.slug }, user.id);
+  if (!result?.access.capabilities.canView) throw Errors.NOT_FOUND("Space");
+  return formatSpaceDetail(result, user.id);
 }

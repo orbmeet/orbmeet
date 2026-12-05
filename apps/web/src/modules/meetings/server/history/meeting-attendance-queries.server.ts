@@ -31,15 +31,16 @@ export async function selectMeetingAttendance(
   });
   if (!meeting) throw Errors.NOT_FOUND("Meeting");
 
-  await assertMeetingHistoryAccess(db, meeting.id, userId);
-
   const limit = Math.min(100, Math.max(1, options.limit ?? 100));
-  const cursor = options.cursor
-    ? await db.query.meetingAdmissions.findFirst({
-        where: { id: options.cursor, meetingId: meeting.id },
-        columns: { id: true, createdAt: true },
-      })
-    : undefined;
+  const [, cursor] = await Promise.all([
+    assertMeetingHistoryAccess(db, meeting.id, userId),
+    options.cursor
+      ? db.query.meetingAdmissions.findFirst({
+          where: { id: options.cursor, meetingId: meeting.id },
+          columns: { id: true, createdAt: true },
+        })
+      : Promise.resolve(undefined),
+  ]);
   if (options.cursor && !cursor) throw Errors.VALIDATION("Invalid attendance cursor");
 
   // One row per admission, however many connections it made (every rejoin

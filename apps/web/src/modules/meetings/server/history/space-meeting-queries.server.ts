@@ -93,9 +93,10 @@ export async function listSpaceMeetingsImpl({
   const page = [...open, ...endedPage];
   const meetingIds = page.map((m) => m.id);
 
+  const openMeetingIds = open.map((m) => m.id);
   const [counts, liveCounts, participantNames, artifacts] = await Promise.all([
     meetingIds.length ? selectApprovedAdmissionCounts(db, meetingIds) : Promise.resolve([]),
-    meetingIds.length ? selectLiveConnectionCounts(db, meetingIds) : Promise.resolve([]),
+    openMeetingIds.length ? selectLiveConnectionCounts(db, openMeetingIds) : Promise.resolve([]),
     meetingIds.length ? selectParticipantDisplayNames(db, meetingIds) : Promise.resolve([]),
     meetingIds.length ? selectMeetingArtifactTypes(db, meetingIds) : Promise.resolve([]),
   ]);

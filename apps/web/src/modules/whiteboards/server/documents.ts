@@ -515,33 +515,6 @@ export async function resolveMeetingIdForWhiteboardConnection(
   return (await isMeetingWhiteboardRoom(db, meetingId, syncRoomId)) ? meetingId : null;
 }
 
-/**
- * The open Meeting currently presenting this document, for service callers
- * (the recorder) that hold a room id and no participant connection.
- *
- * This is a read of presentation state, not a lease: it grants nothing and
- * excludes nobody. Where several open Meetings present the same board, the
- * focused one wins.
- */
-export async function resolveOpenMeetingPresentingWhiteboard(
-  db: Database,
-  syncRoomId: string,
-): Promise<string | null> {
-  const [row] = await db
-    .select({ meetingId: meetingWhiteboards.meetingId })
-    .from(meetingWhiteboards)
-    .innerJoin(whiteboards, eq(whiteboards.id, meetingWhiteboards.whiteboardId))
-    .innerJoin(meetings, eq(meetings.id, meetingWhiteboards.meetingId))
-    .where(and(
-      eq(whiteboards.syncRoomId, syncRoomId),
-      eq(whiteboards.status, "active"),
-      and(eq(meetings.status, "open"), sql`${meetings.closingAt} is null`),
-    ))
-    .orderBy(desc(meetingWhiteboards.focusedAt), desc(meetingWhiteboards.lastPresentedAt))
-    .limit(1);
-  return row?.meetingId ?? null;
-}
-
 async function isMeetingWhiteboardRoom(
   db: Database,
   meetingId: string,
@@ -557,18 +530,6 @@ async function isMeetingWhiteboardRoom(
       eq(whiteboards.status, "active"),
     ))
     .limit(1);
-  return Boolean(row);
-}
-
-export async function isWhiteboardRoomIdentity(
-  db: Database,
-  whiteboardId: string,
-  syncRoomId: string,
-): Promise<boolean> {
-  const row = await db.query.whiteboards.findFirst({
-    where: { id: whiteboardId, syncRoomId, status: "active" },
-    columns: { id: true },
-  });
   return Boolean(row);
 }
 

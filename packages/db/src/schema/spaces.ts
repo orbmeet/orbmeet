@@ -126,6 +126,9 @@ export const spaceMembers = sqliteTable(
   (table) => [
     index("space_members_user_id_idx").on(table.userId),
     uniqueIndex("space_members_unique_idx").on(table.spaceId, table.userId),
+    index("space_members_space_admin_idx")
+      .on(table.spaceId)
+      .where(sql`${table.role} = 'admin'`),
     check("space_members_role_check", oneOf(table.role, SPACE_MEMBERSHIP_ROLE_VALUES)),
   ]
 );

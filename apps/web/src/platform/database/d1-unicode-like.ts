@@ -1,5 +1,4 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { buildD1ContainsPattern } from "@orbmeet/public-api-contract/search-pattern";
 
 /**
  * `char(…)` over the code points of `value`.
@@ -68,5 +67,5 @@ export function d1UnicodeContains(column: SQLWrapper, query: string): SQL {
     foldedColumn = sql`replace(${foldedColumn}, ${charLiteral(variant)}, ${charLiteral(target)})`;
   }
 
-  return sql`${foldedColumn} LIKE ${buildD1ContainsPattern(foldedQuery)} ESCAPE '\\'`;
+  return sql`instr(${foldedColumn}, ${foldedQuery}) > 0`;
 }

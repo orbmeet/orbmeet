@@ -10,7 +10,7 @@ import { filterCapturedHandoutPageIds } from "@/modules/whiteboards/server/hando
 import { Errors } from "@/lib/app-errors";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { canAccessMeetingHistory, guestCanAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
-import { getTranscriptSnapshot, summaryMatchesTranscriptSnapshot } from "./transcript-chunks";
+import { summaryMatchesTranscriptSnapshot } from "./transcript-chunks";
 import type { RequestFnContext } from "@/app/bootstrap/middleware";
 import { getGuestCookieSecret } from "@/modules/meetings/server/access/guest-cookie.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
@@ -110,38 +110,45 @@ export async function getParticipantHandoffSummaryImpl({
       summaryStatus: true,
       summarySkipReason: true,
       endedAt: true,
+      transcriptSegmentCount: true,
+      transcriptLastIngestedAt: true,
     },
   });
   if (!meeting) throw Errors.NOT_FOUND("Meeting");
 
   await assertParticipantHandoffAccess(db, user, meeting.id, data.admissionId);
-  const whiteboards = await listParticipantHandoffWhiteboards(db, meeting.id);
-
-  const row = await db
-    .select({
-      id: meetingSummaries.id,
-      summary: meetingSummaries.summary,
-      durationSeconds: meetingSummaries.durationSeconds,
-      participantCount: meetingSummaries.participantCount,
-      transcribedParticipantCount: meetingSummaries.transcribedParticipantCount,
-      transcriptSegmentCount: meetingSummaries.transcriptSegmentCount,
-      transcriptLastUpdatedAt: meetingSummaries.transcriptLastUpdatedAt,
-      createdAt: meetingSummaries.createdAt,
-    })
-    .from(meetingSummaries)
-    .where(eq(meetingSummaries.meetingId, meeting.id))
-    .orderBy(desc(meetingSummaries.createdAt))
-    .get();
 
   if (meeting.status !== "ended") {
+    const whiteboards = await listParticipantHandoffWhiteboards(db, meeting.id);
     return { status: "active" as const, summary: null, whiteboards };
   }
 
+  const [whiteboards, row] = await Promise.all([
+    listParticipantHandoffWhiteboards(db, meeting.id),
+    db
+      .select({
+        id: meetingSummaries.id,
+        summary: meetingSummaries.summary,
+        durationSeconds: meetingSummaries.durationSeconds,
+        participantCount: meetingSummaries.participantCount,
+        transcribedParticipantCount: meetingSummaries.transcribedParticipantCount,
+        transcriptSegmentCount: meetingSummaries.transcriptSegmentCount,
+        transcriptLastUpdatedAt: meetingSummaries.transcriptLastUpdatedAt,
+        createdAt: meetingSummaries.createdAt,
+      })
+      .from(meetingSummaries)
+      .where(eq(meetingSummaries.meetingId, meeting.id))
+      .orderBy(desc(meetingSummaries.createdAt))
+      .get(),
+  ]);
+
   // A summary written for an earlier transcript is not this meeting's
   // summary, so a stale row reads exactly as no row: whether one is still
-  // coming depends only on the meeting's Summary status. Deciding the stale
-  // case separately answered "pending" after a final outcome, forever.
-  const transcript = await getTranscriptSnapshot(db, meeting.id);
+  // coming depends only on the meeting's Summary status.
+  const transcript = {
+    segmentCount: meeting.transcriptSegmentCount,
+    lastUpdatedAt: meeting.transcriptLastIngestedAt,
+  };
   const current = row && summaryMatchesTranscriptSnapshot(row, transcript)
     ? row
     : null;
@@ -204,16 +211,15 @@ export async function getParticipantHandoffWhiteboardImpl({
     )
     .limit(1);
   if (!captured) throw Errors.NOT_FOUND("Meeting Whiteboard version");
-  const snapshot = await readStoredSnapshot<WhiteboardSnapshotExport>(
-    env,
-    captured.r2Key,
-  );
+  const [snapshot, pages] = await Promise.all([
+    readStoredSnapshot<WhiteboardSnapshotExport>(env, captured.r2Key),
+    db
+      .select({ pageId: meetingWhiteboardPages.pageId })
+      .from(meetingWhiteboardPages)
+      .where(eq(meetingWhiteboardPages.meetingWhiteboardId, captured.meetingWhiteboardId))
+      .orderBy(asc(meetingWhiteboardPages.handoutOrder)),
+  ]);
   if (!snapshot) throw Errors.NOT_FOUND("Meeting Whiteboard version");
-  const pages = await db
-    .select({ pageId: meetingWhiteboardPages.pageId })
-    .from(meetingWhiteboardPages)
-    .where(eq(meetingWhiteboardPages.meetingWhiteboardId, captured.meetingWhiteboardId))
-    .orderBy(asc(meetingWhiteboardPages.handoutOrder));
   return {
     revisionId: captured.revisionId,
     pageIds: filterCapturedHandoutPageIds(

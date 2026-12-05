@@ -10,6 +10,7 @@ import {
   users,
 } from "@orbmeet/db/schema";
 import { and, asc, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { mapWithConcurrency } from "@orbmeet/primitives";
 import { escapeHtml } from "@/platform/email/html";
 
 import { AUTOMATED_EMAIL_HEADERS, deliverEmail, isEmailConfigured } from "@/platform/email/delivery";
@@ -24,6 +25,7 @@ import { buildUnsubscribeHeaders } from "@/platform/email/unsubscribe-token";
  * queued when its meeting starts and is dropped as late.
  */
 const DELIVERY_BATCH_SIZE = 40;
+export const NOTIFICATION_DELIVERY_CONCURRENCY = 8;
 const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 const DELIVERY_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const MAX_DELIVERY_ATTEMPTS = 8;
@@ -197,6 +199,8 @@ export async function runMeetingScheduleNotificationMaintenance(
     .orderBy(asc(meetingScheduleNotifications.nextAttemptAt))
     .limit(DELIVERY_BATCH_SIZE);
 
+  if (due.length === 0) return 0;
+
   // One lookup for the batch: an address we already know is dead should never
   // cost a send to rediscover.
   const suppressed = await loadSuppressedEmails(
@@ -204,13 +208,21 @@ export async function runMeetingScheduleNotificationMaintenance(
     due.map((item) => item.attendeeEmail),
   );
 
-  let sent = 0;
+  // Reject known-suppressed recipients in one batch before claiming so they
+  // never burn a delivery claim, re-SELECT schedule state, or fail as
+  // OUTCOME_UNKNOWN on a crash.
+  const suppressedItems: typeof due = [];
+  const candidates: typeof due = [];
   for (const item of due) {
-    // Reject known-suppressed recipients before claiming `deliveryStartedAt` so
-    // they never burn a delivery claim, re-SELECT schedule state, or fail as
-    // OUTCOME_UNKNOWN on a crash.
     if (suppressed.has(normalizeEmailAddress(item.attendeeEmail))) {
-      await db
+      suppressedItems.push(item);
+    } else {
+      candidates.push(item);
+    }
+  }
+  if (suppressedItems.length > 0) {
+    const stmts = suppressedItems.map((item) =>
+      db
         .update(meetingScheduleNotifications)
         .set({
           status: "failed",
@@ -223,170 +235,181 @@ export async function runMeetingScheduleNotificationMaintenance(
             eq(meetingScheduleNotifications.status, "pending"),
             isNull(meetingScheduleNotifications.deliveryStartedAt),
           ),
-        );
-      continue;
-    }
-
-    // The claim pushes `nextAttemptAt` out by one lease, and that exact value
-    // is this attempt's identity. Every settlement below is fenced on it:
-    // delivery can outlive the lease, and once it expires another worker
-    // legitimately claims the row — an unfenced "sent"/"failed"/retry write
-    // from the older worker would then settle the *newer* worker's attempt.
-    const claimedAt = clock();
-    const leaseExpiresAt = new Date(claimedAt.getTime() + DELIVERY_CLAIM_LEASE_MS);
-    const [claimed] = await db
-      .update(meetingScheduleNotifications)
-      // Claiming is an attempt. Counting it atomically means a Worker crash
-      // after this write cannot retry forever without consuming the budget.
-      // Claiming also starts delivery. A worker lost before the send leaves
-      // a message that was never sent settled as unknown: rare, and the
-      // price of never sending one twice.
-      .set({
-        nextAttemptAt: leaseExpiresAt,
-        deliveryStartedAt: claimedAt,
-        attempts: sql`${meetingScheduleNotifications.attempts} + 1`,
-      })
-      .where(
-        and(
-          eq(meetingScheduleNotifications.id, item.notification.id),
-          eq(meetingScheduleNotifications.status, "pending"),
-          isNull(meetingScheduleNotifications.deliveryStartedAt),
-          lte(meetingScheduleNotifications.nextAttemptAt, claimedAt),
         ),
-      )
-      .returning({ attempts: meetingScheduleNotifications.attempts });
-    if (!claimed) continue;
-    const ownsClaim = and(
-      eq(meetingScheduleNotifications.id, item.notification.id),
-      eq(meetingScheduleNotifications.status, "pending"),
-      eq(meetingScheduleNotifications.nextAttemptAt, leaseExpiresAt),
     );
+    const [first, ...rest] = stmts;
+    await db.batch([first, ...rest]);
+  }
+  if (candidates.length === 0) return 0;
 
-    const current = await db
-      .select({
-        schedule: meetingSchedules,
-        linkArchivedAt: meetingLinks.archivedAt,
-        spaceArchivedAt: spaces.archivedAt,
-      })
-      .from(meetingSchedules)
-      .innerJoin(meetingLinks, eq(meetingLinks.id, meetingSchedules.meetingLinkId))
-      .leftJoin(spaces, eq(spaces.id, meetingSchedules.spaceId))
-      .where(eq(meetingSchedules.id, item.schedule.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    const currentSchedule = current?.schedule;
-    const reminderIsLate = Boolean(
-      item.notification.kind === "reminder" &&
-      currentSchedule &&
-      (currentSchedule.meetingId !== null || claimedAt >= currentSchedule.startsAt),
-    );
-    const invalidNonCancellation =
-      item.notification.kind !== "canceled" &&
-      Boolean(
-        current?.linkArchivedAt ||
-        currentSchedule?.canceledAt ||
-        (currentSchedule?.spaceId && current?.spaceArchivedAt),
+  // Deliver concurrently while claiming and settling each notification
+  // independently, so one slow or failing provider call never stalls
+  // settlements or eats into the claim lease of any other item.
+  const results = await mapWithConcurrency(
+    candidates,
+    NOTIFICATION_DELIVERY_CONCURRENCY,
+    async (item) => {
+      // The claim pushes `nextAttemptAt` out by one lease, and that exact value
+      // is this attempt's identity. Every settlement below is fenced on it:
+      // delivery can outlive the lease, and once it expires another worker
+      // legitimately claims the row — an unfenced "sent"/"failed"/retry write
+      // from the older worker would then settle the *newer* worker's attempt.
+      const claimedAt = clock();
+      const leaseExpiresAt = new Date(claimedAt.getTime() + DELIVERY_CLAIM_LEASE_MS);
+      const [claimed] = await db
+        .update(meetingScheduleNotifications)
+        // Claiming is an attempt. Counting it atomically means a Worker crash
+        // after this write cannot retry forever without consuming the budget.
+        // Claiming also starts delivery. A worker lost before the send leaves
+        // a message that was never sent settled as unknown: rare, and the
+        // price of never sending one twice.
+        .set({
+          nextAttemptAt: leaseExpiresAt,
+          deliveryStartedAt: claimedAt,
+          attempts: sql`${meetingScheduleNotifications.attempts} + 1`,
+        })
+        .where(
+          and(
+            eq(meetingScheduleNotifications.id, item.notification.id),
+            eq(meetingScheduleNotifications.status, "pending"),
+            isNull(meetingScheduleNotifications.deliveryStartedAt),
+            lte(meetingScheduleNotifications.nextAttemptAt, claimedAt),
+          ),
+        )
+        .returning({ attempts: meetingScheduleNotifications.attempts });
+      if (!claimed) return 0;
+      const ownsClaim = and(
+        eq(meetingScheduleNotifications.id, item.notification.id),
+        eq(meetingScheduleNotifications.status, "pending"),
+        eq(meetingScheduleNotifications.nextAttemptAt, leaseExpiresAt),
       );
-    if (
-      !currentSchedule ||
-      item.notification.revision < currentSchedule.revision ||
-      invalidNonCancellation ||
-      reminderIsLate
-    ) {
+
+      const current = await db
+        .select({
+          schedule: meetingSchedules,
+          linkArchivedAt: meetingLinks.archivedAt,
+          spaceArchivedAt: spaces.archivedAt,
+        })
+        .from(meetingSchedules)
+        .innerJoin(meetingLinks, eq(meetingLinks.id, meetingSchedules.meetingLinkId))
+        .leftJoin(spaces, eq(spaces.id, meetingSchedules.spaceId))
+        .where(eq(meetingSchedules.id, item.schedule.id))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      const currentSchedule = current?.schedule;
+      const reminderIsLate = Boolean(
+        item.notification.kind === "reminder" &&
+        currentSchedule &&
+        (currentSchedule.meetingId !== null || claimedAt >= currentSchedule.startsAt),
+      );
+      const invalidNonCancellation =
+        item.notification.kind !== "canceled" &&
+        Boolean(
+          current?.linkArchivedAt ||
+          currentSchedule?.canceledAt ||
+          (currentSchedule?.spaceId && current?.spaceArchivedAt),
+        );
+      if (
+        !currentSchedule ||
+        item.notification.revision < currentSchedule.revision ||
+        invalidNonCancellation ||
+        reminderIsLate
+      ) {
+        await db
+          .update(meetingScheduleNotifications)
+          .set({
+            status: "failed",
+            sentAt: null,
+            lastError: reminderIsLate
+              ? "Suppressed because the meeting has already started"
+              : invalidNonCancellation
+                ? "Suppressed because the meeting is no longer available"
+                : "Superseded by a newer revision",
+          })
+          .where(ownsClaim);
+        return 0;
+      }
+
+      const email = buildScheduleEmail({
+        kind: item.notification.kind,
+        organizerName: item.organizerName,
+        title: currentSchedule.title,
+        startsAt: currentSchedule.startsAt,
+        endsAt: currentSchedule.endsAt,
+        timeZone: currentSchedule.timeZone,
+        joinUrl: `${env.APP_URL.replace(/\/$/, "")}/${item.code}`,
+        cancelReason: currentSchedule.cancelReason,
+      });
+      // Scheduling mail reaches attendees who never signed up for Orb Meet, so
+      // it carries a working one-click opt-out: Gmail and Yahoo expect one from
+      // any sender at volume, and `platform/limits.md` requires it for compliance.
+      const unsubscribeHeaders = env.AUTH_SECRET
+        ? await buildUnsubscribeHeaders({
+            email: item.attendeeEmail,
+            appUrl: env.APP_URL,
+            secret: env.AUTH_SECRET,
+          })
+        : {};
+      const delivery = await deliverEmail(env.EMAIL, {
+        to: item.attendeeEmail,
+        from: env.EMAIL_FROM_ADDRESS,
+        // The sending address is an unattended mailbox, so point replies at the
+        // person who actually called the meeting. Attendees already know the
+        // organizer invited them; the body says so too.
+        replyTo: { email: item.organizerEmail, name: item.organizerName },
+        headers: { ...AUTOMATED_EMAIL_HEADERS, ...unsubscribeHeaders },
+        ...email,
+      });
+
+      if (delivery.accepted) {
+        await db
+          .update(meetingScheduleNotifications)
+          .set({ status: "sent", sentAt: clock(), lastError: null })
+          .where(ownsClaim);
+        return 1;
+      }
+
+      // A failure that blames the address, not the attempt: mirror it locally so
+      // the next meeting skips this recipient instead of spending another send —
+      // and another hard bounce against the <2% reputation target — to learn the
+      // same thing. See docs/email-service/concepts/suppressions.md.
+      if (delivery.suppression) {
+        await recordEmailSuppression(db, {
+          email: item.attendeeEmail,
+          reason: delivery.suppression,
+          providerCode: delivery.code,
+          now: clock(),
+        });
+      }
+
+      // A failure the provider did not answer (no error code) may still have
+      // been accepted.
+      if (delivery.code === null && delivery.failure === "transient") {
+        await db
+          .update(meetingScheduleNotifications)
+          .set({ status: "failed", lastError: OUTCOME_UNKNOWN })
+          .where(ownsClaim);
+        return 0;
+      }
+
+      // Refused outright: nothing was sent, so it may be tried again. From the
+      // claim, not from the earlier batch SELECT: another worker may have
+      // retried this row between the two.
+      const attempts = claimed.attempts;
+      const terminal = !delivery.retryable || attempts >= MAX_DELIVERY_ATTEMPTS;
+      const delayMs = Math.min(MAX_RETRY_DELAY_MS, 60_000 * 2 ** Math.min(attempts - 1, 6));
       await db
         .update(meetingScheduleNotifications)
         .set({
-          status: "failed",
-          sentAt: null,
-          lastError: reminderIsLate
-            ? "Suppressed because the meeting has already started"
-            : invalidNonCancellation
-              ? "Suppressed because the meeting is no longer available"
-              : "Superseded by a newer revision",
+          attempts,
+          status: terminal ? "failed" : "pending",
+          deliveryStartedAt: null,
+          nextAttemptAt: new Date(clock().getTime() + delayMs),
+          lastError: delivery.error ?? "Email provider did not accept the message",
         })
         .where(ownsClaim);
-      continue;
-    }
-
-    const email = buildScheduleEmail({
-      kind: item.notification.kind,
-      organizerName: item.organizerName,
-      title: currentSchedule.title,
-      startsAt: currentSchedule.startsAt,
-      endsAt: currentSchedule.endsAt,
-      timeZone: currentSchedule.timeZone,
-      joinUrl: `${env.APP_URL.replace(/\/$/, "")}/${item.code}`,
-      cancelReason: currentSchedule.cancelReason,
-    });
-    // Scheduling mail reaches attendees who never signed up for Orb Meet, so it
-    // carries a working one-click opt-out: Gmail and Yahoo expect one from any
-    // sender at volume, and `platform/limits.md` requires it for compliance.
-    const unsubscribeHeaders = env.AUTH_SECRET
-      ? await buildUnsubscribeHeaders({
-          email: item.attendeeEmail,
-          appUrl: env.APP_URL,
-          secret: env.AUTH_SECRET,
-        })
-      : {};
-    const delivery = await deliverEmail(env.EMAIL, {
-      to: item.attendeeEmail,
-      from: env.EMAIL_FROM_ADDRESS,
-      // The sending address is an unattended mailbox, so point replies at the
-      // person who actually called the meeting. Attendees already know the
-      // organizer invited them; the body says so too.
-      replyTo: { email: item.organizerEmail, name: item.organizerName },
-      headers: { ...AUTOMATED_EMAIL_HEADERS, ...unsubscribeHeaders },
-      ...email,
-    });
-
-    if (delivery.accepted) {
-      await db
-        .update(meetingScheduleNotifications)
-        .set({ status: "sent", sentAt: clock(), lastError: null })
-        .where(ownsClaim);
-      sent += 1;
-      continue;
-    }
-
-    // A failure that blames the address, not the attempt: mirror it locally so
-    // the next meeting skips this recipient instead of spending another send —
-    // and another hard bounce against the <2% reputation target — to learn the
-    // same thing. See docs/email-service/concepts/suppressions.md.
-    if (delivery.suppression) {
-      await recordEmailSuppression(db, {
-        email: item.attendeeEmail,
-        reason: delivery.suppression,
-        providerCode: delivery.code,
-        now: clock(),
-      });
-    }
-
-    // A failure the provider did not answer (no error code) may still have
-    // been accepted.
-    if (delivery.code === null && delivery.failure === "transient") {
-      await db
-        .update(meetingScheduleNotifications)
-        .set({ status: "failed", lastError: OUTCOME_UNKNOWN })
-        .where(ownsClaim);
-      continue;
-    }
-
-    // Refused outright: nothing was sent, so it may be tried again. From the
-    // claim, not from the earlier batch SELECT: another worker may have
-    // retried this row between the two.
-    const attempts = claimed.attempts;
-    const terminal = !delivery.retryable || attempts >= MAX_DELIVERY_ATTEMPTS;
-    const delayMs = Math.min(MAX_RETRY_DELAY_MS, 60_000 * 2 ** Math.min(attempts - 1, 6));
-    await db
-      .update(meetingScheduleNotifications)
-      .set({
-        attempts,
-        status: terminal ? "failed" : "pending",
-        deliveryStartedAt: null,
-        nextAttemptAt: new Date(clock().getTime() + delayMs),
-        lastError: delivery.error ?? "Email provider did not accept the message",
-      })
-      .where(ownsClaim);
-  }
-  return sent;
+      return 0;
+    },
+  );
+  return results.reduce<number>((sum, count) => sum + count, 0);
 }

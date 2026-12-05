@@ -215,8 +215,10 @@ function dispatch(
  * is never planned again, so nothing else would clear its entry.
  */
 function pruneRetries(state: MeetingState, now: number): void {
+  const keys = Object.keys(state.retries);
+  if (keys.length === 0) return;
   const wanted = wantedEffectKeys(state, now);
-  for (const key of Object.keys(state.retries)) {
+  for (const key of keys) {
     if (!wanted.has(key)) delete state.retries[key];
   }
 }

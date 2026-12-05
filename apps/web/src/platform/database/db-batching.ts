@@ -42,9 +42,36 @@ export function boundedStatements<T, S extends MeasurableStatement>(
 ): S[] {
   if (items.length === 0) return [];
   const costOf = (chunk: T[]) => boundParameterCount(build(chunk));
-  const reserved = items.length === 1
-    ? 0
-    : costOf([items[0]]) + costOf([items[1]]) - costOf([items[0], items[1]]);
+  if (items.length === 1) {
+    const statement = build([items[0]]);
+    const bound = boundParameterCount(statement);
+    if (bound > D1_MAX_BOUND_PARAMETERS) {
+      throw new Error(`One item binds ${bound} parameters; D1 allows ${D1_MAX_BOUND_PARAMETERS} per statement`);
+    }
+    return [statement];
+  }
+  const firstCost = costOf([items[0]]);
+  const secondCost = costOf([items[1]]);
+  const pairCost = costOf([items[0], items[1]]);
+  const reserved = firstCost + secondCost - pairCost;
+
+  // Fast O(1) path when the first two items have identical cost (true for all
+  // uniform ID/row batches): try fixed-size chunking first, and fall back to
+  // per-item measurement only if a later item turns out to have a higher cost.
+  const firstItemCost = firstCost - reserved;
+  if (firstCost === secondCost) {
+    if (reserved + firstItemCost > D1_MAX_BOUND_PARAMETERS) {
+      throw new Error(`One item binds ${reserved + firstItemCost} parameters; D1 allows ${D1_MAX_BOUND_PARAMETERS} per statement`);
+    }
+    const maxPerChunk = firstItemCost <= 0
+      ? items.length
+      : Math.floor((D1_MAX_BOUND_PARAMETERS - reserved) / firstItemCost);
+    const fastChunks = chunkArray([...items], Math.max(1, maxPerChunk));
+    const fastStatements = fastChunks.map((part) => build(part));
+    if (fastStatements.every((stmt) => boundParameterCount(stmt) <= D1_MAX_BOUND_PARAMETERS)) {
+      return fastStatements;
+    }
+  }
 
   const chunks: T[][] = [];
   let chunk: T[] = [];

@@ -85,24 +85,10 @@ export async function selectMeetingLookupByCode(
     .then((rows) => rows[0] ?? null);
 
   const meetingLink = row?.meetingLink;
-  const isSpaceDefault = Boolean(row?.defaultMeetingLinkId);
-  // A schedule gates its dedicated one-time link. Reusable personal and Space
-  // links remain available for ad-hoc Meetings outside a scheduled window.
-  const schedule = meetingLink?.reusePolicy === "one_time"
-    ? await db.query.meetingSchedules.findFirst({
-        where: { meetingLinkId: meetingLink.id },
-        columns: {
-          title: true,
-          startsAt: true,
-          endsAt: true,
-          timeZone: true,
-          canceledAt: true,
-        },
-      })
-    : null;
-  if (!row || !meetingLink || meetingLink.archivedAt || schedule?.canceledAt) {
+  if (!row || !meetingLink || meetingLink.archivedAt) {
     return { exists: false } as const;
   }
+  const isSpaceDefault = Boolean(row.defaultMeetingLinkId);
   const now = new Date();
   // Expiry only kills a link with no occurrence running; an open meeting must
   // keep reading as joinable even when the link's expiry lapses mid-meeting.
@@ -110,81 +96,97 @@ export async function selectMeetingLookupByCode(
     return { exists: false } as const;
   }
 
+  // Run every independent post-link D1 lookup in parallel so pre-join never
+  // pays a 3–4 query waterfall.
+  const [schedule, priorMeeting, claimedSchedule, spaceAccess, viewerAdmissionsInMeeting] =
+    await Promise.all([
+      // A schedule gates its dedicated one-time link. Reusable personal and
+      // Space links remain available for ad-hoc Meetings outside a scheduled window.
+      meetingLink.reusePolicy === "one_time"
+        ? db.query.meetingSchedules.findFirst({
+            where: { meetingLinkId: meetingLink.id },
+            columns: {
+              title: true,
+              startsAt: true,
+              endsAt: true,
+              timeZone: true,
+              canceledAt: true,
+            },
+          })
+        : Promise.resolve(null),
+      // A never-used one-time link is startable only by someone with the
+      // space's start capability; once its occurrence has ended the link is
+      // consumed and reads as gone.
+      meetingLink.reusePolicy === "one_time" && !row.openMeeting
+        ? db.query.meetings.findFirst({
+            where: { meetingLinkId: meetingLink.id },
+            columns: { id: true, title: true, status: true },
+          })
+        : Promise.resolve(null),
+      // A reusable link's next meeting takes the title and join policy of the
+      // schedule it would claim, exactly as `joinMeeting` starts it.
+      !row.openMeeting && meetingLink.reusePolicy === "reusable"
+        ? findClaimableSchedule(db, meetingLink, now)
+        : Promise.resolve(null),
+      // Starting a meeting is a Space capability, whatever the space kind: the
+      // personal space grants it to its owner only.
+      !row.openMeeting && viewerUserId
+        ? getSpaceAccess(db, meetingLink.spaceId, viewerUserId)
+        : Promise.resolve(null),
+      // The admissions the viewer is in this meeting with right now, on any
+      // tab or device.
+      row.openMeeting && viewerUserId
+        ? db
+            .selectDistinct({ admissionId: meetingConnections.admissionId })
+            .from(meetingConnections)
+            .where(and(
+              eq(meetingConnections.meetingId, row.openMeeting.id),
+              eq(meetingConnections.userId, viewerUserId),
+              connectionIsPresent(),
+            ))
+            .then((rows) => rows.map((connection) => connection.admissionId))
+        : Promise.resolve([] as string[]),
+    ]);
+
+  if (schedule?.canceledAt) {
+    return { exists: false } as const;
+  }
+
   // A personal space is not addressable as a space; only shared spaces
   // surface a space identity in lookup results.
   const sharedSpace = row.space.kind === "shared" ? row.space : null;
 
-  // A never-used one-time link is startable only by someone with the space's
-  // start capability; once its occurrence has ended the link is consumed and
-  // reads as gone.
-  if (meetingLink.reusePolicy === "one_time" && !row.openMeeting) {
-    const priorMeeting = await db.query.meetings.findFirst({
-      where: { meetingLinkId: meetingLink.id },
-      columns: { id: true, title: true, status: true },
-    });
-    if (priorMeeting?.status === "ended") {
-      return {
-        exists: true,
-        ended: true,
-        meetingId: priorMeeting.id,
-        reusePolicy: meetingLink.reusePolicy,
-        title: priorMeeting.title,
-        joinPolicy: meetingLink.joinPolicy,
-        allowGuests: false,
-        hasOpenMeeting: false,
-        canStartMeeting: false,
-        ownerName: row.owner?.name ?? null,
-        spaceId: null,
-        spaceName: null,
-        requiresAuth: true,
-        scheduledStartsAt: schedule?.startsAt.toISOString() ?? null,
-        scheduledEndsAt: schedule?.endsAt.toISOString() ?? null,
-        scheduledTimeZone: schedule?.timeZone ?? null,
-        scheduledNotOpenYet: false,
-        viewerAdmissionsInMeeting: [],
-      } as const;
-    }
+  if (priorMeeting?.status === "ended") {
+    return {
+      exists: true,
+      ended: true,
+      meetingId: priorMeeting.id,
+      reusePolicy: meetingLink.reusePolicy,
+      title: priorMeeting.title,
+      joinPolicy: meetingLink.joinPolicy,
+      allowGuests: false,
+      hasOpenMeeting: false,
+      canStartMeeting: false,
+      ownerName: row.owner?.name ?? null,
+      spaceId: null,
+      spaceName: null,
+      requiresAuth: true,
+      scheduledStartsAt: schedule?.startsAt.toISOString() ?? null,
+      scheduledEndsAt: schedule?.endsAt.toISOString() ?? null,
+      scheduledTimeZone: schedule?.timeZone ?? null,
+      scheduledNotOpenYet: false,
+      viewerAdmissionsInMeeting: [],
+    } as const;
   }
-
-  // A reusable link's next meeting takes the title and join policy of the
-  // schedule it would claim, exactly as `joinMeeting` starts it.
-  const claimedSchedule = !row.openMeeting && meetingLink.reusePolicy === "reusable"
-    ? await findClaimableSchedule(db, meetingLink, now)
-    : null;
 
   const scheduledNotOpenYet = Boolean(
     !row.openMeeting
       && schedule
       && now.getTime() < schedule.startsAt.getTime() - SCHEDULED_MEETING_EARLY_JOIN_MS,
   );
-
-  // Starting a meeting is a Space capability, whatever the space kind: the
-  // personal space grants it to its owner only.
-  let canStartMeeting = false;
-  if (!row.openMeeting && viewerUserId) {
-    const access = await getSpaceAccess(db, meetingLink.spaceId, viewerUserId);
-    canStartMeeting = access?.capabilities.canStartMeetings ?? false;
-  }
-  if (scheduledNotOpenYet) canStartMeeting = false;
-
-  // The admissions the viewer is in this meeting with right now, on any tab
-  // or device. A signed-in person is one participant however many devices
-  // they join from, so joining here moves them; the join screen says so first
-  // rather than letting the other device be dropped without a word. Ids, not a
-  // yes/no: a reloaded tab resumes its own admission, and only the browser
-  // knows which one that is (it is kept per tab), so only it can tell "you are
-  // in this meeting elsewhere" from "you were in it here a moment ago".
-  const viewerAdmissionsInMeeting: string[] = row.openMeeting && viewerUserId
-    ? await db
-      .selectDistinct({ admissionId: meetingConnections.admissionId })
-      .from(meetingConnections)
-      .where(and(
-        eq(meetingConnections.meetingId, row.openMeeting.id),
-        eq(meetingConnections.userId, viewerUserId),
-        connectionIsPresent(),
-      ))
-      .then((rows) => rows.map((connection) => connection.admissionId))
-    : [];
+  const canStartMeeting = scheduledNotOpenYet
+    ? false
+    : (spaceAccess?.capabilities.canStartMeetings ?? false);
   const allowGuests = row.openMeeting?.allowGuests ?? meetingLink.allowGuests;
 
   return {

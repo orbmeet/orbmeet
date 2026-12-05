@@ -42,6 +42,12 @@ export const billingSubscriptions = sqliteTable(
   (table) => [
     index("billing_subscriptions_user_idx").on(table.userId),
     index("billing_subscriptions_organization_idx").on(table.organizationId),
+    index("billing_subscriptions_org_status_idx")
+      .on(table.organizationId, table.status, table.plan)
+      .where(sql`${table.organizationId} is not null`),
+    index("billing_subscriptions_user_status_idx")
+      .on(table.userId, table.status, table.plan)
+      .where(sql`${table.userId} is not null`),
     check(
       "billing_subscriptions_one_customer_check",
       sql`(${table.userId} IS NULL) <> (${table.organizationId} IS NULL)`,
