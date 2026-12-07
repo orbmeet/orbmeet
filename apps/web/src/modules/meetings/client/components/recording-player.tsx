@@ -8,7 +8,7 @@ import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { downloadRecording } from "@/modules/meetings/client/components/recording-download";
 import { recordingPlaybackQueryOptions } from "@/modules/meetings/client/meetings.queries";
 import { glass } from "@orbmeet/ui/tokens/wash.stylex";
@@ -66,27 +66,113 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
   const handleDownload = () => downloadRecording(artifactId);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  // A key moment picked on the page plays the recording from where it began.
+  // Playback position preserved across signed-URL refreshes (both background
+  // TanStack Query refetches and error-triggered recoveries after URL expiry).
+  const savedPositionRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
+  const lastKnownRef = useRef<{ time: number; playing: boolean }>({ time: 0, playing: false });
+  const consecutiveErrorRefreshesRef = useRef(0);
+  const previousUrlRef = useRef<string | undefined>(undefined);
+  const [mediaState, setMediaState] = useState<{
+    artifactId: string;
+    status: "ready" | "recovering" | "failed";
+  }>({ artifactId, status: "ready" });
+
+  const mediaStatus = mediaState.artifactId === artifactId ? mediaState.status : "ready";
+
+  useEffect(() => {
+    savedPositionRef.current = null;
+    lastKnownRef.current = { time: 0, playing: false };
+    consecutiveErrorRefreshesRef.current = 0;
+    previousUrlRef.current = undefined;
+  }, [artifactId]);
+
+  // Carry the viewer's position over if a background refetch replaces the URL.
+  useEffect(() => {
+    const previousUrl = previousUrlRef.current;
+    previousUrlRef.current = url;
+    if (previousUrl && url && previousUrl !== url && !savedPositionRef.current && lastKnownRef.current.time > 0) {
+      savedPositionRef.current = {
+        time: lastKnownRef.current.time,
+        shouldPlay: lastKnownRef.current.playing,
+      };
+    }
+  }, [url]);
+
+  const showFailure = playbackQuery.isError || mediaStatus === "failed";
+  const showVideo = !showFailure && mediaStatus === "ready" && Boolean(url);
+
+  // Restore position after a URL refresh, or jump to an explicit `seek` target.
   useEffect(() => {
     const video = videoRef.current;
-    if (!seek || !video) return;
-    const applySeek = () => {
-      video.currentTime = seek.seconds;
-      void video.play().catch(() => {});
+    if (!showVideo || !video || !url) return;
+    const target = seek
+      ? { time: seek.seconds, shouldPlay: true, consumeSaved: true }
+      : savedPositionRef.current
+        ? { ...savedPositionRef.current, consumeSaved: true }
+        : null;
+    if (!target) return;
+
+    const applyTarget = () => {
+      if (target.consumeSaved) savedPositionRef.current = null;
+      video.currentTime = target.time;
+      if (target.shouldPlay) void video.play().catch(() => {});
     };
     if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
-      applySeek();
+      applyTarget();
       return;
     }
-    video.addEventListener("loadedmetadata", applySeek, { once: true });
-    return () => video.removeEventListener("loadedmetadata", applySeek);
-  }, [seek, url]);
+    video.addEventListener("loadedmetadata", applyTarget, { once: true });
+    return () => video.removeEventListener("loadedmetadata", applyTarget);
+  }, [seek, showVideo, url]);
+
+  const handleTimeUpdate = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    lastKnownRef.current = {
+      time: video.currentTime,
+      playing: !video.paused && !video.ended,
+    };
+  };
+
+  const handleLoadedData = () => {
+    consecutiveErrorRefreshesRef.current = 0;
+  };
+
+  const handleMediaError = () => {
+    const video = videoRef.current;
+    const resumeTime = video && video.currentTime > 0 ? video.currentTime : lastKnownRef.current.time;
+    const shouldPlay = video ? (!video.paused && !video.ended) || lastKnownRef.current.playing : lastKnownRef.current.playing;
+
+    if (consecutiveErrorRefreshesRef.current >= 1) {
+      setMediaState({ artifactId, status: "failed" });
+      return;
+    }
+
+    consecutiveErrorRefreshesRef.current += 1;
+    if (resumeTime > 0) {
+      savedPositionRef.current = { time: resumeTime, shouldPlay };
+    }
+    setMediaState({ artifactId, status: "recovering" });
+    const erroredUrl = url;
+    void playbackQuery.refetch().then(
+      (result) => {
+        if (result.isError || !result.data?.url || result.data.url === erroredUrl) {
+          setMediaState({ artifactId, status: "failed" });
+          return;
+        }
+        setMediaState({ artifactId, status: "ready" });
+      },
+      () => {
+        setMediaState({ artifactId, status: "failed" });
+      },
+    );
+  };
 
   return (
     // `surfaces.card`, overflow included.
     <div {...stylex.props(surfaces.card, styles.card)}>
       <div {...stylex.props(styles.playerBed)}>
-        {playbackQuery.isError ? (
+        {showFailure ? (
           <div {...stylex.props(styles.failure)}>
             <p {...stylex.props(styles.failureCopy)}>This recording couldn&apos;t be played here.</p>
             <button
@@ -97,7 +183,7 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
               Download it instead
             </button>
           </div>
-        ) : url ? (
+        ) : showVideo ? (
           // oxlint-disable-next-line jsx-a11y/media-has-caption -- transcript is rendered alongside the player on the summary page
           <video
             ref={videoRef}
@@ -107,6 +193,11 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
             playsInline
             preload="metadata"
             aria-label="Meeting recording"
+            onTimeUpdate={handleTimeUpdate}
+            onPlay={handleTimeUpdate}
+            onPause={handleTimeUpdate}
+            onLoadedData={handleLoadedData}
+            onError={handleMediaError}
             {...stylex.props(styles.player)}
           />
         ) : (

@@ -18,9 +18,12 @@ import {
   applyProcessorToTrack,
   describeProcessorError,
   destroyBackgroundProcessor,
+  isBackgroundEffectActive,
   isCameraCapturing,
   loadBackgroundPreference,
+  processorMatchesEffect,
   rawCameraTrack,
+  readProcessorEffect,
   saveBackgroundPreference,
   watchProcessorContextLoss,
   type BackgroundEffectSelection,
@@ -247,13 +250,14 @@ export function useBackgroundEffect(
         if (superseded()) return;
         logError("[BackgroundEffect] Failed to rebuild effect after GPU context loss:", err);
         setLastError(describeProcessorError(err));
-        setMode("none");
-        recordPreference("none", null);
+        // Keep the user's selected effect intact while the camera stays paused:
+        // clearing it to "none" would cause the next camera toggle to broadcast
+        // raw video without the participant ever choosing to remove the effect.
       } finally {
         if (!superseded()) setIsProcessing(false);
       }
     },
-    [applyToTrack, dropProcessor, pauseCameraForPrivacy, recordPreference, setMode],
+    [applyToTrack, dropProcessor, pauseCameraForPrivacy],
   );
 
   useLayoutEffect(() => {
@@ -318,8 +322,20 @@ export function useBackgroundEffect(
 
     const adoptProcessor = (track: LocalVideoTrack, processor: BackgroundProcessorWrapper) => {
       if (processorRef.current === processor) return;
-      appliedRef.current = { mode: modeRef.current, imagePath: imagePathRef.current };
+      const actualEffect = readProcessorEffect(processor);
+      appliedRef.current = actualEffect ?? { mode: modeRef.current, imagePath: imagePathRef.current };
       attachContextWatcher(track, processor);
+
+      // Reconcile if the user changed their selection while this track was
+      // being published (e.g. switched blur -> image or turned effects off).
+      const desired = getSelection();
+      if (!isBackgroundEffectActive(desired)) {
+        void applyEffect("none", null);
+        return;
+      }
+      if (!processorMatchesEffect(processor, desired)) {
+        void applyEffect(desired.mode, desired.imagePath);
+      }
     };
 
     const reapplyPending = () => {
@@ -334,13 +350,13 @@ export function useBackgroundEffect(
     };
 
     const syncTrack = (track: LocalVideoTrack | undefined, reason: string) => {
-      if (!track || modeRef.current === "none") return;
+      if (!track) return;
       const existing = track.getProcessor() as BackgroundProcessorWrapper | undefined;
       if (existing) {
         adoptProcessor(track, existing);
         return;
       }
-      if (!isCameraCapturing(track)) return;
+      if (modeRef.current === "none" || !isCameraCapturing(track)) return;
       logInfo(`[BackgroundEffect] ${reason}, applying pending effect`);
       reapplyPending();
     };
@@ -360,10 +376,7 @@ export function useBackgroundEffect(
     room.on(RoomEvent.TrackUnmuted, handleTrackUnmuted);
 
     const existingTrack = getCameraTrack();
-    const attached = existingTrack?.getProcessor() as BackgroundProcessorWrapper | undefined;
-    if (existingTrack && attached && !processorRef.current) {
-      adoptProcessor(existingTrack, attached);
-    } else if (existingTrack && !processorRef.current) {
+    if (existingTrack && !processorRef.current) {
       syncTrack(existingTrack, "Camera already live");
     }
 
@@ -371,7 +384,7 @@ export function useBackgroundEffect(
       room.off(RoomEvent.LocalTrackPublished, handleTrackPublished);
       room.off(RoomEvent.TrackUnmuted, handleTrackUnmuted);
     };
-  }, [applyEffect, attachContextWatcher, dropProcessor, getCameraTrack, room]);
+  }, [applyEffect, attachContextWatcher, dropProcessor, getCameraTrack, getSelection, room]);
 
   const invalidateApplyWork = useCallback(() => {
     applyIdRef.current++;

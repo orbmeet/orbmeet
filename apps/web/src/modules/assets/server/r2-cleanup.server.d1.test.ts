@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@orbmeet/db/schema";
-import { files, r2ObjectCleanupTasks, spaces, users } from "@orbmeet/db/schema";
+import {
+  files,
+  r2ObjectCleanupTasks,
+  spaces,
+  users,
+  whiteboardAssetReferences,
+  whiteboardAssets,
+  whiteboards,
+} from "@orbmeet/db/schema";
 import { eq, getTableColumns, getTableName, is, sql } from "drizzle-orm";
 import { SQLiteTable } from "drizzle-orm/sqlite-core";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -10,6 +18,7 @@ import {
   deleteR2Prefix,
   enqueueR2ObjectCleanup,
   keepR2ObjectStatement,
+  purgeSpaceWhiteboardR2Objects,
   r2CleanupRetryDelayMs,
   r2KeyBeingDeletedSql,
   r2ReferencedRecheckDelayMs,
@@ -103,6 +112,90 @@ describe("deleteR2Prefix progress", () => {
 
     expect(refusedDuringDelete).toEqual([true]);
     await expect(beingDeleted(key)).resolves.toBe(false);
+  });
+
+  it("retains keys atomically when a cross-Space reference commits before prefix mark", async () => {
+    const now = new Date("2026-08-23T00:00:00Z");
+    const sharedKey = "whiteboards/wb_source/assets/shared.png";
+    const privateKey = "whiteboards/wb_source/assets/private.png";
+    await db.insert(users).values({
+      id: "owner",
+      name: "Owner",
+      email: "owner@example.com",
+      normalizedEmail: "owner@example.com",
+      role: "user",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(spaces).values([
+      { id: "space_deleting", slug: "space-deleting", name: "Deleting", kind: "shared", ownerUserId: "owner", createdAt: now, updatedAt: now },
+      { id: "space_surviving", slug: "space-surviving", name: "Surviving", kind: "shared", ownerUserId: "owner", createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(whiteboards).values([
+      {
+        id: "wb_source",
+        syncRoomId: "wb_source",
+        spaceId: "space_deleting",
+        title: "Source",
+        status: "active",
+        createdByUserId: "owner",
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "wb_copy",
+        syncRoomId: "wb_copy",
+        spaceId: "space_surviving",
+        title: "Copy",
+        status: "active",
+        createdByUserId: "owner",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    await db.insert(whiteboardAssets).values({
+      id: "asset_shared",
+      whiteboardId: "wb_source",
+      spaceId: "space_deleting",
+      r2Key: sharedKey,
+      filename: "shared.png",
+      mimeType: "image/png",
+      size: 128,
+      status: "committed",
+      uploadedByUserId: "owner",
+      committedAt: now,
+      createdAt: now,
+    });
+
+    const bucket = {
+      list: vi.fn(async ({ prefix }: { prefix: string }) => ({
+        objects: prefix === "whiteboards/wb_source/"
+          ? [{ key: sharedKey }, { key: privateKey }]
+          : [],
+        truncated: false,
+      })),
+      delete: vi.fn(async () => undefined),
+    } as unknown as R2Bucket;
+
+    await purgeSpaceWhiteboardR2Objects(appDb(), bucket, {
+      spaceId: "space_deleting",
+      whiteboardId: "wb_source",
+      budget: createR2CleanupBudget(),
+      // Simulate a cross-Space copy committing its reference during the purge.
+      beforePrefixDelete: async () => {
+        await db.insert(whiteboardAssetReferences).values({
+          id: "ref_surviving",
+          whiteboardId: "wb_copy",
+          sourceWhiteboardId: "wb_source",
+          r2Key: sharedKey,
+          createdAt: now,
+        });
+      },
+    });
+
+    expect(bucket.delete).toHaveBeenCalledTimes(1);
+    expect(bucket.delete).toHaveBeenCalledWith([privateKey]);
+    await expect(beingDeleted(sharedKey)).resolves.toBe(false);
   });
 });
 
@@ -239,6 +332,35 @@ describe("durable object cleanup", () => {
       r2Key: key,
       notBefore: new Date(now.getTime() + r2ReferencedRecheckDelayMs(key)),
       lastError: null,
+    });
+  });
+
+  it("does not delete or overwrite a task whose grace period was renewed before marking", async () => {
+    const queuedAt = new Date("2026-08-22T00:00:00Z");
+    const dueAt = new Date(queuedAt.getTime() + 11 * 60_000);
+    const key = "meetings/mtg_1/handouts/upload_1.pdf";
+    await enqueueR2ObjectCleanup(appDb(), [key], queuedAt);
+
+    const bucket = { delete: vi.fn(async () => undefined) } as unknown as R2Bucket;
+    const renewedAt = new Date(dueAt.getTime() + 1_000);
+    const expectedNotBefore = new Date(renewedAt.getTime() + 20 * 60_000);
+
+    await expect(cleanupQueuedR2Objects(
+      appDb(),
+      bucket,
+      dueAt,
+      async () => {
+        await enqueueR2ObjectCleanup(appDb(), [key], renewedAt, {
+          referenceWithinMs: 10 * 60_000,
+        });
+      },
+    )).resolves.toBe(0);
+
+    expect(bucket.delete).not.toHaveBeenCalled();
+    await expect(db.query.r2ObjectCleanupTasks.findFirst()).resolves.toMatchObject({
+      r2Key: key,
+      notBefore: expectedNotBefore,
+      deletingAt: null,
     });
   });
 });

@@ -25,7 +25,6 @@ import {
   deleteMeetingR2Namespaces,
   deleteR2Prefix,
   purgeSpaceWhiteboardR2Objects,
-  referencedWhiteboardAssetKeys,
   type R2CleanupBudget,
 } from "@/modules/assets/server/r2-cleanup.server";
 
@@ -253,8 +252,15 @@ export async function runAccountCleanup(
   for (const [index, batch] of chunkArray(prefixes, perStep).entries()) {
     await step.do(`R2 prefixes, batch ${index + 1}`, PREFIX_STEP, async () => {
       for (const prefix of batch) {
-        const retained = prefix.whiteboardId ? await referencedWhiteboardAssetKeys(db, prefix.whiteboardId) : undefined;
-        await deleteR2Prefix(db, env.R2_BUCKET, prefix.key, createR2CleanupBudget(), retained);
+        await deleteR2Prefix(
+          db,
+          env.R2_BUCKET,
+          prefix.key,
+          createR2CleanupBudget(),
+          prefix.whiteboardId
+            ? { kind: "whiteboard_references", sourceWhiteboardId: prefix.whiteboardId }
+            : undefined,
+        );
       }
       return null;
     });

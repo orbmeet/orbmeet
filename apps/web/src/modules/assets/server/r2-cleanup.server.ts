@@ -18,7 +18,7 @@ import {
   meetingPrefix,
   whiteboardPrefix,
 } from "@/platform/storage/r2-keys";
-import { and, asc, eq, inArray, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import type { BatchStatement } from "@/platform/database/db-batching";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
@@ -161,6 +161,8 @@ export async function cleanupQueuedR2Objects(
   db: Database,
   bucket: R2Bucket,
   now = new Date(),
+  /** Test hook invoked between candidate selection and the atomic deletion claim. */
+  onBeforeMark?: () => Promise<void>,
 ): Promise<number> {
   const tasks = await db
     .select({
@@ -173,12 +175,20 @@ export async function cleanupQueuedR2Objects(
     .limit(R2_OBJECT_CLEANUP_BATCH_SIZE);
   if (tasks.length === 0) return 0;
 
-  // Step 1: Atomically mark every unreferenced key as deleting in one D1 batch.
+  if (onBeforeMark) await onBeforeMark();
+
+  // Step 1: Atomically mark every still-due, unreferenced key as deleting in one
+  // D1 batch. Rechecking `notBefore <= now` ensures an upload retry that renewed
+  // its grace window after candidate selection is never deleted out from under it.
   const markStatements = tasks.map((task) =>
     db
       .update(r2ObjectCleanupTasks)
       .set({ deletingAt: sql`coalesce(${r2ObjectCleanupTasks.deletingAt}, unixepoch())`, updatedAt: now })
-      .where(and(eq(r2ObjectCleanupTasks.r2Key, task.r2Key), unreferencedR2KeySql(task.r2Key)))
+      .where(and(
+        eq(r2ObjectCleanupTasks.r2Key, task.r2Key),
+        lte(r2ObjectCleanupTasks.notBefore, now),
+        unreferencedR2KeySql(task.r2Key),
+      ))
       .returning({ r2Key: r2ObjectCleanupTasks.r2Key }),
   );
   const [firstMark, ...restMarks] = markStatements;
@@ -188,12 +198,12 @@ export async function cleanupQueuedR2Objects(
   );
 
   const markedTasks: typeof tasks = [];
-  const referencedTasks: typeof tasks = [];
+  const skippedTasks: typeof tasks = [];
   for (let i = 0; i < tasks.length; i += 1) {
     if ((markResults[i] as Array<{ r2Key: string }>).length > 0) {
       markedTasks.push(tasks[i]);
     } else {
-      referencedTasks.push(tasks[i]);
+      skippedTasks.push(tasks[i]);
     }
   }
 
@@ -224,11 +234,18 @@ export async function cleanupQueuedR2Objects(
   }
 
   // Step 3: Finalize deleted, still-referenced, and failed tasks in one D1 batch.
+  // Each update is fenced to rows this pass owns: rescheduled tasks (notBefore > now)
+  // are left untouched rather than overwritten with a 24h referenced-recheck delay.
   const finalizeStatements: BatchStatement[] = [
     ...deletedKeys.map((r2Key) =>
-      db.delete(r2ObjectCleanupTasks).where(eq(r2ObjectCleanupTasks.r2Key, r2Key)),
+      db
+        .delete(r2ObjectCleanupTasks)
+        .where(and(
+          eq(r2ObjectCleanupTasks.r2Key, r2Key),
+          isNotNull(r2ObjectCleanupTasks.deletingAt),
+        )),
     ),
-    ...referencedTasks.map((task) =>
+    ...skippedTasks.map((task) =>
       db
         .update(r2ObjectCleanupTasks)
         .set({
@@ -236,7 +253,11 @@ export async function cleanupQueuedR2Objects(
           lastError: null,
           updatedAt: now,
         })
-        .where(eq(r2ObjectCleanupTasks.r2Key, task.r2Key)),
+        .where(and(
+          eq(r2ObjectCleanupTasks.r2Key, task.r2Key),
+          lte(r2ObjectCleanupTasks.notBefore, now),
+          isNull(r2ObjectCleanupTasks.deletingAt),
+        )),
     ),
     ...failedTasks.map(({ task, message }) => {
       const nextAttempt = task.attempts + 1;
@@ -248,7 +269,10 @@ export async function cleanupQueuedR2Objects(
           lastError: message.slice(0, 1000),
           updatedAt: now,
         })
-        .where(eq(r2ObjectCleanupTasks.r2Key, task.r2Key));
+        .where(and(
+          eq(r2ObjectCleanupTasks.r2Key, task.r2Key),
+          isNotNull(r2ObjectCleanupTasks.deletingAt),
+        ));
     }),
   ];
   if (finalizeStatements.length > 0) {
@@ -300,23 +324,89 @@ export async function deleteUnreferencedR2ObjectNow(
 }
 
 /**
- * Mark keys deleting outright, for a purge that has already decided their
- * owner is gone (see `r2KeyBeingDeletedSql`).
+ * Atomic SQL retention rule checked inside the same statement that marks each
+ * prefix key as `deleting_at`: a concurrent reference commit either lands first
+ * (so the key is skipped here) or runs second and is refused by `r2KeyBeingDeletedSql`.
  */
-async function markR2KeysDeleting(db: Database, r2Keys: readonly string[], now: Date): Promise<void> {
+export type R2PrefixRetainPolicy = {
+  kind: "whiteboard_references";
+  sourceWhiteboardId: string;
+  /** When purging a whole Space, only references from other Spaces retain the key. */
+  excludeSpaceId?: string;
+};
+
+function prefixKeyRetainedSql(policy: R2PrefixRetainPolicy, keyExpr: SQL): SQL {
+  if (policy.excludeSpaceId) {
+    return sql`exists (
+      select 1 from ${whiteboardAssetReferences}
+      inner join ${whiteboards} on ${whiteboards.id} = ${whiteboardAssetReferences.whiteboardId}
+      where ${whiteboardAssetReferences.sourceWhiteboardId} = ${policy.sourceWhiteboardId}
+        and ${whiteboardAssetReferences.r2Key} = ${keyExpr}
+        and ${whiteboards.spaceId} != ${policy.excludeSpaceId}
+    )`;
+  }
+  return sql`exists (
+    select 1 from ${whiteboardAssetReferences}
+    where ${whiteboardAssetReferences.sourceWhiteboardId} = ${policy.sourceWhiteboardId}
+      and ${whiteboardAssetReferences.r2Key} = ${keyExpr}
+  )`;
+}
+
+/**
+ * Mark keys deleting outright, for a purge that has already decided their
+ * owner is gone (see `r2KeyBeingDeletedSql`). When `retain` is given, keys
+ * matching a surviving reference are skipped atomically in the same SQL
+ * statement, and only the keys actually marked are returned for R2 deletion.
+ */
+async function markR2KeysDeleting(
+  db: Database,
+  r2Keys: readonly string[],
+  now: Date,
+  retain?: R2PrefixRetainPolicy,
+): Promise<string[]> {
+  if (!retain) {
+    const marks = boundedStatements(r2Keys, (chunk) =>
+      db
+        .insert(r2ObjectCleanupTasks)
+        .values(chunk.map((r2Key) => ({
+          r2Key,
+          notBefore: now,
+          attempts: 0,
+          deletingAt: now,
+          createdAt: now,
+          updatedAt: now,
+        })))
+        .onConflictDoUpdate({
+          target: r2ObjectCleanupTasks.r2Key,
+          set: {
+            deletingAt: sql`coalesce(${r2ObjectCleanupTasks.deletingAt}, excluded.deleting_at)`,
+            updatedAt: now,
+          },
+        }));
+    for (const mark of marks) await withD1Retry(() => mark, { idempotent: true });
+    return [...r2Keys];
+  }
+
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const marked: string[] = [];
   const marks = boundedStatements(r2Keys, (chunk) =>
-    db
-      .insert(r2ObjectCleanupTasks)
-      .values(chunk.map((r2Key) => ({
-        r2Key,
-        notBefore: now,
-        attempts: 0,
-        deletingAt: now,
-        createdAt: now,
-        updatedAt: now,
-      })))
-      .onConflictDoUpdate({ target: r2ObjectCleanupTasks.r2Key, set: { deletingAt: now, updatedAt: now } }));
-  for (const mark of marks) await withD1Retry(() => mark, { idempotent: true });
+    db.all<{ r2_key: string }>(sql`
+      insert into ${r2ObjectCleanupTasks}
+        (r2_key, not_before, attempts, last_error, deleting_at, created_at, updated_at)
+      select column1, ${nowSeconds}, 0, null, ${nowSeconds}, ${nowSeconds}, ${nowSeconds}
+      from (values ${sql.join(chunk.map((key) => sql`(${key})`), sql`, `)})
+      where not ${prefixKeyRetainedSql(retain, sql`column1`)}
+      on conflict (r2_key) do update set
+        deleting_at = coalesce(${r2ObjectCleanupTasks.deletingAt}, excluded.deleting_at),
+        updated_at = excluded.updated_at
+      where not ${prefixKeyRetainedSql(retain, sql`excluded.r2_key`)}
+      returning r2_key
+    `));
+  for (const mark of marks) {
+    const rows = await withD1Retry(() => mark, { idempotent: true });
+    for (const row of rows) marked.push(row.r2_key);
+  }
+  return marked;
 }
 
 async function forgetR2Keys(db: Database, r2Keys: readonly string[]): Promise<void> {
@@ -352,7 +442,7 @@ export async function deleteR2Prefix(
   bucket: R2Bucket,
   prefix: string,
   budget = createR2CleanupBudget(),
-  retainedKeys: ReadonlySet<string> = new Set(),
+  retain?: R2PrefixRetainPolicy,
 ): Promise<void> {
   const cursorJob = `r2:${prefix}`;
   if (cursorJob.length > 100) {
@@ -366,16 +456,17 @@ export async function deleteR2Prefix(
       limit: R2_PREFIX_DELETE_PAGE_SIZE,
       ...(cursor ? { cursor } : {}),
     });
-    const deletableKeys = listed.objects
-      .map((object) => object.key)
-      .filter((key) => !retainedKeys.has(key));
-    if (deletableKeys.length > 0) {
-      // Marked first, so nothing starts referencing a key while its object
-      // goes; a crash leaves the marks for the cleanup queue to finish.
-      await markR2KeysDeleting(db, deletableKeys, new Date());
-      consumeR2CleanupOperation(budget);
-      await bucket.delete(deletableKeys);
-      await forgetR2Keys(db, deletableKeys);
+    const candidateKeys = listed.objects.map((object) => object.key);
+    if (candidateKeys.length > 0) {
+      // Marked first (atomically excluding retained keys), so nothing starts
+      // referencing a key while its object goes; a crash leaves the marks for
+      // the cleanup queue to finish.
+      const deletableKeys = await markR2KeysDeleting(db, candidateKeys, new Date(), retain);
+      if (deletableKeys.length > 0) {
+        consumeR2CleanupOperation(budget);
+        await bucket.delete(deletableKeys);
+        await forgetR2Keys(db, deletableKeys);
+      }
     }
     if (!listed.truncated) {
       await writeMaintenanceCursor(db, cursorJob, null);
@@ -459,16 +550,6 @@ export async function purgeSpaceWhiteboardR2Objects(
     borrowedAssets.map((row) => row.r2Key),
   );
 
-  const retainedAssets = await db
-    .select({ r2Key: whiteboardAssetReferences.r2Key })
-    .from(whiteboardAssetReferences)
-    .innerJoin(whiteboards, eq(whiteboards.id, whiteboardAssetReferences.whiteboardId))
-    .where(
-      and(
-        eq(whiteboardAssetReferences.sourceWhiteboardId, options.whiteboardId),
-        ne(whiteboards.spaceId, options.spaceId),
-      ),
-    );
   if (options.beforePrefixDelete) {
     await options.beforePrefixDelete();
   }
@@ -483,18 +564,10 @@ export async function purgeSpaceWhiteboardR2Objects(
     bucket,
     whiteboardPrefix(options.whiteboardId),
     options.budget,
-    new Set(retainedAssets.map((row) => row.r2Key)),
+    {
+      kind: "whiteboard_references",
+      sourceWhiteboardId: options.whiteboardId,
+      excludeSpaceId: options.spaceId,
+    },
   );
-}
-
-/**
- * A deleted whiteboard's assets that another board's copy still references:
- * what a purge of its prefix must keep.
- */
-export async function referencedWhiteboardAssetKeys(db: Database, whiteboardId: string): Promise<Set<string>> {
-  const retained = await db
-    .select({ r2Key: whiteboardAssetReferences.r2Key })
-    .from(whiteboardAssetReferences)
-    .where(eq(whiteboardAssetReferences.sourceWhiteboardId, whiteboardId));
-  return new Set(retained.map((asset) => asset.r2Key));
 }

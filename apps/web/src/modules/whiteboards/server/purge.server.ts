@@ -3,7 +3,6 @@ import { internalWhiteboardPrefix, whiteboardPrefix } from "@/platform/storage/r
 import {
   createR2CleanupBudget,
   deleteR2Prefix,
-  referencedWhiteboardAssetKeys,
 } from "@/modules/assets/server/r2-cleanup.server";
 import { generateId } from "@/lib/ids";
 import { startJob, type Job, type JobStep, type JobStepConfig } from "@/platform/jobs/jobs";
@@ -109,7 +108,7 @@ export async function runWhiteboardPurge(
       env.R2_BUCKET,
       whiteboardPrefix(job.whiteboardId),
       createR2CleanupBudget(),
-      await referencedWhiteboardAssetKeys(db, job.whiteboardId),
+      { kind: "whiteboard_references", sourceWhiteboardId: job.whiteboardId },
     );
     return null;
   });

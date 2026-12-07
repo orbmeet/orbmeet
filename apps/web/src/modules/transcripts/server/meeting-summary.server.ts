@@ -6,7 +6,7 @@
 
 import type { Database } from "@orbmeet/db";
 import { meetingArtifacts, meetingWhiteboards, meetings, meetingSummaries, spaces, whiteboards } from "@orbmeet/db/schema";
-import { and, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { canManagePastMeeting } from "@/modules/meetings/server/access/access-assertions";
 import { deriveWhiteboardCaptureState } from "@/modules/whiteboards/server/meeting/capture";
@@ -112,9 +112,11 @@ async function buildEndedMeeting(db: Database, resolved: ResolvedMeeting, userId
         r2Key: meetingArtifacts.r2Key,
         filename: meetingArtifacts.filename,
         size: meetingArtifacts.size,
+        createdAt: meetingArtifacts.createdAt,
       })
       .from(meetingArtifacts)
-      .where(eq(meetingArtifacts.meetingId, meeting.meetingId)),
+      .where(eq(meetingArtifacts.meetingId, meeting.meetingId))
+      .orderBy(asc(meetingArtifacts.createdAt), asc(meetingArtifacts.id)),
     // Every Whiteboard this Meeting presented, not merely whether it presented
     // one: a Meeting may present several, and each gets its own Snapshot when
     // the Meeting ends. `titleAtEnd` is what the board was called at the time,
@@ -139,7 +141,7 @@ async function buildEndedMeeting(db: Database, resolved: ResolvedMeeting, userId
   ]);
 
   const artifactTypes = new Set(artifactRows.map((artifact) => artifact.type));
-  const recording = artifactRows.find((a) => a.type === "recording") ?? null;
+  const recordings = artifactRows.filter((a) => a.type === "recording");
   const hasWhiteboardState =
     documentStates.some(
       (state) => state.captureStatus === "captured" || Boolean(state.lastSharedSnapshotR2Key),
@@ -153,8 +155,8 @@ async function buildEndedMeeting(db: Database, resolved: ResolvedMeeting, userId
       captureStatuses: documentStates.map((state) => state.captureStatus),
     }),
     hasWhiteboardPdf: artifactTypes.has("whiteboard_pdf"),
-    hasRecording: artifactTypes.has("recording"),
-    recording,
+    hasRecording: recordings.length > 0,
+    recordings,
     whiteboardsShown: toWhiteboardsShown(documentStates),
   };
 }

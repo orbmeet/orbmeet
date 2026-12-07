@@ -82,6 +82,26 @@ const styles = stylex.create({
   },
   tabOn: { color: accent.a700, backgroundColor: accent.a100 },
   tabAction: { marginInlineStart: "auto" },
+  clipBar: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: space.s1_5 },
+  clipButton: {
+    height: 32,
+    paddingInline: space.s3,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n200,
+    borderRadius: 8,
+    cursor: "pointer",
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    fontWeight: weight.medium,
+    color: ink.body,
+    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n100 } },
+  },
+  clipButtonActive: {
+    borderColor: accent.a300,
+    color: accent.a700,
+    backgroundColor: accent.a100,
+  },
   panel: { display: "flex", flexDirection: "column", gap: space.s4, minWidth: 0 },
   panelHidden: { display: "none" },
 
@@ -125,15 +145,19 @@ export function EndedMeetingPage({
   const { meeting, meetingError, hasTranscript, retryMeetingLoad } = useEndedMeeting({ meetingId });
   const [openedPdfMeetingId, setOpenedPdfMeetingId] = useState<string | null>(null);
   const [picked, setPicked] = useState<MeetingView | undefined>(view);
+  const [selectedRecordingId, setSelectedRecordingId] = useState<string | null>(null);
   useEffect(() => {
     setPicked(view);
   }, [meetingId, view]);
+  useEffect(() => {
+    setSelectedRecordingId(null);
+  }, [meetingId]);
   const hasPdfView = Boolean(meeting && meeting.whiteboardCaptureState !== "none");
   const activeView = meeting
     ? (() => {
         const availableViews = [
           hasPdfView && "pdf",
-          meeting.recording && "recording",
+          meeting.recordings.length > 0 && "recording",
           hasTranscript && "transcript",
         ].filter((item): item is MeetingView => Boolean(item));
         return picked && availableViews.includes(picked) ? picked : availableViews[0];
@@ -191,12 +215,14 @@ export function EndedMeetingPage({
     );
   }
 
-  const recording = meeting.recording ?? null;
+  const recordings = meeting.recordings;
+  const activeRecording =
+    recordings.find((clip) => clip.id === selectedRecordingId) ?? recordings[0] ?? null;
   const startedAt = meeting.startedAt ? new Date(meeting.startedAt) : null;
   const endedAt = meeting.endedAt ? new Date(meeting.endedAt) : null;
   const title = meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName);
   const hasPdf = meeting.whiteboardCaptureState !== "none";
-  const views = [hasPdf && "pdf", recording && "recording", hasTranscript && "transcript"].filter(
+  const views = [hasPdf && "pdf", activeRecording && "recording", hasTranscript && "transcript"].filter(
     (item): item is MeetingView => Boolean(item),
   );
   const active = picked && views.includes(picked) ? picked : views[0];
@@ -258,9 +284,9 @@ export function EndedMeetingPage({
                 </button>
               ))}
             </div>
-            {active === "recording" && recording ? (
+            {active === "recording" && activeRecording ? (
               <span {...stylex.props(styles.tabAction)}>
-                <RecordingDownloadButton artifactId={recording.id} filename={recording.filename} />
+                <RecordingDownloadButton artifactId={activeRecording.id} filename={activeRecording.filename} />
               </span>
             ) : null}
           </div>
@@ -275,10 +301,28 @@ export function EndedMeetingPage({
               <MeetingWhiteboardPanel key={meeting.meetingId} meeting={meeting} onGenerated={refreshMeetingLists} />
             </div>
           ) : null}
-          {active === "recording" && recording ? (
+          {active === "recording" && activeRecording ? (
             <div role="tabpanel" id="meeting-panel-recording" aria-labelledby="meeting-tab-recording" {...stylex.props(styles.panel)}>
+              {recordings.length > 1 ? (
+                <div role="group" aria-label="Recording parts" {...stylex.props(styles.clipBar)}>
+                  {recordings.map((clip, index) => {
+                    const isSelected = clip.id === activeRecording.id;
+                    return (
+                      <button
+                        key={clip.id}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedRecordingId(clip.id)}
+                        {...stylex.props(styles.clipButton, motion.tint, focus.ring, isSelected && styles.clipButtonActive)}
+                      >
+                        Part {index + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
               <Suspense fallback={<Spinner size="md" brand />}>
-                <RecordingPlayer artifactId={recording.id} seek={null} />
+                <RecordingPlayer key={activeRecording.id} artifactId={activeRecording.id} seek={null} />
               </Suspense>
             </div>
           ) : null}

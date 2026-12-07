@@ -4,19 +4,38 @@ import { createRoot, type Root } from "react-dom/client";
 import { EventEmitter } from "events";
 import { ConnectionState, RoomEvent, Track, TrackEvent, type Room } from "livekit-client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { useBackgroundEffect } from "./use-background-effect";
+import { useBackgroundEffect, loadBackgroundPreference } from "./use-background-effect";
+import { BackgroundProcessorError, enableCameraWithBackground } from "./camera-background";
 
 class FakeProcessor {
+  mode: string;
+  transformer: {
+    options: { imagePath?: string };
+    loadAndSetBackground?: (path: string) => Promise<void>;
+  };
   canvas = new EventTarget();
-  switchTo = vi.fn(async () => {});
+  switchTo = vi.fn(async (opts?: { mode?: string; imagePath?: string }) => {
+    if (opts?.mode) this.mode = opts.mode;
+    this.transformer.options.imagePath = opts?.imagePath;
+  });
   destroy = vi.fn(async () => {});
+
+  constructor(opts?: { mode?: string; imagePath?: string }) {
+    this.mode = opts?.mode ?? "background-blur";
+    this.transformer = { options: { imagePath: opts?.imagePath } };
+  }
 }
 const created: FakeProcessor[] = [];
+let nextLoadAndSetBackground: ((path: string) => Promise<void>) | undefined;
 
 vi.mock("@livekit/track-processors", () => ({
   supportsBackgroundProcessors: () => true,
-  BackgroundProcessor: () => {
-    const processor = new FakeProcessor();
+  BackgroundProcessor: (opts?: { mode?: string; imagePath?: string }) => {
+    const processor = new FakeProcessor(opts);
+    if (nextLoadAndSetBackground) {
+      processor.transformer.loadAndSetBackground = nextLoadAndSetBackground;
+      nextLoadAndSetBackground = undefined;
+    }
     created.push(processor);
     return processor;
   },
@@ -63,6 +82,8 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   created.length = 0;
+  nextLoadAndSetBackground = undefined;
+  window.localStorage.clear();
 });
 
 async function mountWithBlur() {
@@ -238,7 +259,9 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
     expect(track.isMuted).toBe(true);
     expect(track.processor).toBeUndefined();
     expect(first.destroy).toHaveBeenCalledTimes(1);
-    expect(effect!.mode).toBe("none");
+    expect(effect!.mode).toBe("blur");
+    expect(effect!.getSelection()).toEqual({ mode: "blur", imagePath: null });
+    expect(loadBackgroundPreference()).toEqual({ mode: "blur", imagePath: null });
     expect(effect!.lastError).toBe("WebGL context still lost");
   });
 
@@ -378,5 +401,86 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
 
     expect(track.stopProcessor).not.toHaveBeenCalled();
     expect(track.processor).toBe(created[0]);
+  });
+
+  it("reconciles an adopted processor when the user picks an image while camera publication is pending", async () => {
+    const track = new FakeCameraTrack();
+    const room = fakeRoom(track);
+    let publication: { source: Track.Source; track: FakeCameraTrack } | undefined;
+    room.localParticipant.getTrackPublication = (() => publication) as never;
+
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "blur", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+
+    // User switches to an image before the blurred track finishes publishing.
+    await act(async () => {
+      await effect!.setImage("/images/backgrounds/office.svg");
+    });
+
+    const blurProcessor = new FakeProcessor({ mode: "background-blur" });
+    track.processor = blurProcessor;
+    publication = { source: Track.Source.Camera, track };
+    await act(async () => {
+      room.emit(RoomEvent.LocalTrackPublished, publication as never, room.localParticipant);
+    });
+
+    expect(blurProcessor.switchTo).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "virtual-background", imagePath: "/images/backgrounds/office.svg" }),
+    );
+    expect(effect!.mode).toBe("image");
+    expect(effect!.imagePath).toBe("/images/backgrounds/office.svg");
+  });
+
+  it("stops an adopted processor when the user clears effects while camera publication is pending", async () => {
+    const track = new FakeCameraTrack();
+    const room = fakeRoom(track);
+    let publication: { source: Track.Source; track: FakeCameraTrack } | undefined;
+    room.localParticipant.getTrackPublication = (() => publication) as never;
+
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "blur", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+
+    await act(async () => {
+      await effect!.clearEffect();
+    });
+
+    const blurProcessor = new FakeProcessor({ mode: "background-blur" });
+    track.processor = blurProcessor;
+    publication = { source: Track.Source.Camera, track };
+    await act(async () => {
+      room.emit(RoomEvent.LocalTrackPublished, publication as never, room.localParticipant);
+    });
+
+    expect(track.stopProcessor).toHaveBeenCalledTimes(1);
+    expect(track.processor).toBeUndefined();
+    expect(effect!.mode).toBe("none");
+  });
+
+  it("fails closed before enabling the camera when a virtual background image cannot be loaded", async () => {
+    const track = new FakeCameraTrack();
+    const room = fakeRoom(track);
+    nextLoadAndSetBackground = vi.fn(async () => {
+      throw new Error("Failed to load background image from /images/backgrounds/missing.svg");
+    });
+
+    await expect(
+      enableCameraWithBackground(room.localParticipant, {
+        backgroundEffect: { mode: "image", imagePath: "/images/backgrounds/missing.svg" },
+      }),
+    ).rejects.toBeInstanceOf(BackgroundProcessorError);
+
+    expect(room.localParticipant.setCameraEnabled).not.toHaveBeenCalled();
+    expect(created).toHaveLength(1);
+    expect(created[0].destroy).toHaveBeenCalledTimes(1);
   });
 });

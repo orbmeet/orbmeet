@@ -150,14 +150,48 @@ function toSwitchOptions(effect: ActiveBackgroundEffect): SwitchBackgroundProces
     : { mode: "virtual-background", imagePath: effect.imagePath };
 }
 
-function processorMatchesEffect(
+export function readProcessorEffect(
+  processor: BackgroundProcessorWrapper,
+): BackgroundEffectSelection | null {
+  const mode = (processor as { mode?: string }).mode;
+  if (mode === "background-blur") return { mode: "blur", imagePath: null };
+  if (mode === "disabled") return { mode: "none", imagePath: null };
+  const imagePath = (processor as { transformer?: { options?: { imagePath?: string } } }).transformer?.options?.imagePath;
+  if (mode === "virtual-background" && typeof imagePath === "string") {
+    return { mode: "image", imagePath };
+  }
+  return null;
+}
+
+export function processorMatchesEffect(
   processor: BackgroundProcessorWrapper,
   effect: ActiveBackgroundEffect,
 ): boolean {
-  const mode = (processor as { mode?: string }).mode;
-  if (effect.mode === "blur") return mode === "background-blur";
-  const imagePath = (processor as { transformer?: { options?: { imagePath?: string } } }).transformer?.options?.imagePath;
-  return mode === "virtual-background" && imagePath === effect.imagePath;
+  const active = readProcessorEffect(processor);
+  if (!active || active.mode !== effect.mode) return false;
+  return effect.mode === "blur" || active.imagePath === effect.imagePath;
+}
+
+/**
+ * LiveKit's BackgroundTransformer.init() catches and logs image-load errors
+ * instead of rejecting, which leaves the WebGL composite passing raw camera
+ * frames through as the background. Pre-loading the image directly on the
+ * transformer surfaces load/decode failures before any frames are published,
+ * and caches the ImageBitmap so init() reuses it without a second fetch.
+ */
+async function preloadBackgroundImage(
+  processor: BackgroundProcessorWrapper,
+  imagePath: string,
+): Promise<void> {
+  const transformer = (
+    processor as {
+      transformer?: {
+        loadAndSetBackground?: (path: string) => Promise<void>;
+      };
+    }
+  ).transformer;
+  if (typeof transformer?.loadAndSetBackground !== "function") return;
+  await transformer.loadAndSetBackground(imagePath);
 }
 
 /**
@@ -186,7 +220,7 @@ async function createBackgroundProcessor(
   // 2× maxFps. Capping to 15 fps there cuts main-thread contention in half.
   const hasTrackProcessor =
     typeof (globalThis as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor === "function";
-  return mod.BackgroundProcessor({
+  const processor = mod.BackgroundProcessor({
     ...processorOptions,
     ...(hasTrackProcessor ? {} : { maxFps: 15 }),
     assetPaths: {
@@ -194,6 +228,15 @@ async function createBackgroundProcessor(
       modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH,
     },
   });
+  if (mode === "image") {
+    try {
+      await preloadBackgroundImage(processor, imagePath as string);
+    } catch (error) {
+      await destroyBackgroundProcessor(processor);
+      throw error;
+    }
+  }
+  return processor;
 }
 
 async function switchBackgroundProcessor(
