@@ -2,8 +2,8 @@ import * as React from "react";
 import { useCommittedRef } from "@orbmeet/ui/react";
 import { ParticipantEvent, Track, TrackEvent, type LocalVideoTrack } from "livekit-client";
 import type { TrackReference } from "@/modules/meetings/client/livekit-react";
-import { shouldMirrorCameraTrack } from "@/modules/meetings/client/camera-background";
-import { isWebKit } from "@/modules/meetings/client/media-quality";
+import { shouldMirrorCameraTrack } from "@/modules/meetings/client/media/camera-channel";
+import { isWebKit } from "@/modules/meetings/client/media/constraints";
 
 /**
  * Whether a rendered `TrackReference` should mirror horizontally.

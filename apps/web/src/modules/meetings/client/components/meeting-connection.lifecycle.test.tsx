@@ -52,11 +52,8 @@ describe("MeetingConnection connect/disconnect lifecycle (N1-12)", () => {
           serverUrl="wss://media.example.test"
           token="tok"
           options={{}}
-          audioEnabled={false}
-          videoEnabled={false}
           fallback={null}
           onConnected={() => {}}
-          onInitialMediaSettled={() => {}}
           onDisconnected={() => {}}
           onPageUnload={() => {}}
           onError={() => {}}

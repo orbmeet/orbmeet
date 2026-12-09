@@ -36,7 +36,7 @@ import {
 } from "@/modules/meetings/client/components/meeting-stage-layout";
 import { useLiveKitConnections } from "@/modules/meetings/client/use-livekit-connections";
 import { useResponsive } from "@/lib/hooks/use-responsive";
-import { RECORDER_ROOM_MEDIA_OPTIONS } from "@/modules/meetings/client/media-quality";
+import { RECORDER_ROOM_MEDIA_OPTIONS } from "@/modules/meetings/client/media/constraints";
 import { getWhiteboardClientCapabilities } from "@/lib/browser-capabilities";
 import { ToastProvider, TooltipProvider } from "@orbmeet/ui/react";
 

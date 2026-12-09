@@ -15,7 +15,7 @@
  * told us about.
  */
 
-import { classifyMediaCaptureFailure } from "@/modules/meetings/client/pre-join-media-probe";
+import { classifyMediaCaptureFailure } from "@/modules/meetings/client/media/devices";
 
 export type MediaKind = "camera" | "microphone";
 

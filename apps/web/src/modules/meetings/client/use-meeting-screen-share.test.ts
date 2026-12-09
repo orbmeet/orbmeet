@@ -6,11 +6,20 @@ import {
   type TrackPublishOptions,
 } from "livekit-client";
 import { publishScreenTracksPerKind, settleEndedScreenSharePart } from "./use-meeting-screen-share";
-import { SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS, SCREEN_SHARE_PUBLISH_OPTIONS } from "./media-quality";
+import { SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS, SCREEN_SHARE_PUBLISH_OPTIONS } from "./media/constraints";
 
 function makeTrack(kind: Track.Kind): LocalTrack {
-  // Only the fields the helper reads; publishTrack/unpublishTrack are spied.
-  return { kind } as unknown as LocalTrack;
+  const mediaStreamTrack = Object.assign(new EventTarget(), {
+    readyState: "live",
+    stop: vi.fn(),
+  });
+  return {
+    kind,
+    mediaStreamTrack,
+    stop: vi.fn(() => {
+      mediaStreamTrack.readyState = "ended";
+    }),
+  } as unknown as LocalTrack;
 }
 
 function makeParticipant(behaviour: {
@@ -96,7 +105,38 @@ describe("publishScreenTracksPerKind", () => {
     await expect(publishScreenTracksPerKind(participant, [video, audio])).rejects.toThrow(
       "publish failed",
     );
-    expect(unpublishSpy).toHaveBeenCalledWith(video);
+    expect(unpublishSpy).toHaveBeenCalledWith(video, true);
+  });
+
+  it("tears down screen-share audio if video ends while audio publication is in flight", async () => {
+    const video = makeTrack(Track.Kind.Video);
+    const audio = makeTrack(Track.Kind.Audio);
+    let resolveAudio!: (pub: LocalTrackPublication) => void;
+    const unpublished: LocalTrack[] = [];
+
+    const participant = {
+      publishTrack: vi.fn((track: LocalTrack) => {
+        if (track.kind === Track.Kind.Video) return Promise.resolve({} as LocalTrackPublication);
+        return new Promise<LocalTrackPublication>((resolve) => {
+          resolveAudio = resolve;
+        });
+      }),
+      unpublishTrack: vi.fn((track: LocalTrack) => {
+        unpublished.push(track);
+      }),
+    };
+
+    const pending = publishScreenTracksPerKind(participant, [video, audio]);
+    await Promise.resolve();
+    // Video ends while audio publish is still in flight.
+    (video.mediaStreamTrack as unknown as { readyState: string }).readyState = "ended";
+    video.mediaStreamTrack.dispatchEvent(new Event("ended"));
+
+    resolveAudio({} as LocalTrackPublication);
+    await pending;
+
+    expect(unpublished).toEqual([audio]);
+    expect(audio.stop).toHaveBeenCalled();
   });
 });
 

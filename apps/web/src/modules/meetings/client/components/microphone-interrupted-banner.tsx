@@ -4,7 +4,7 @@ import * as stylex from "@stylexjs/stylex";
 import { MicOff } from "lucide-react";
 
 import { banner, bannerLayer, bannerTone } from "@/modules/meetings/client/meeting-styles";
-import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/audio/microphone-interruption";
+import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/media/mic-channel";
 
 /**
  * Says that the microphone the user has on is not reaching anyone.

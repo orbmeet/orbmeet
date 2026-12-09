@@ -16,7 +16,7 @@ import type { StyleXStyles } from "@stylexjs/stylex";
 import { Select } from "@orbmeet/ui/react";
 import { MicrophoneLevelMeter } from "@/modules/meetings/client/components/microphone-level-meter";
 import { PreJoinCaptionRow } from "@/modules/meetings/client/components/pre-join-caption-row";
-import type { usePreJoinDevices } from "@/modules/meetings/client/use-pre-join-devices";
+import type { PreJoinDevicesView } from "@/modules/meetings/client/media/use-meeting-media";
 import {
   canSelectAudioOutput,
   playSpeakerTestTone,
@@ -133,7 +133,7 @@ const styles = stylex.create({
 });
 
 interface PreJoinDeviceFormProps {
-  devices: ReturnType<typeof usePreJoinDevices>;
+  devices: PreJoinDevicesView;
   captionLanguage: string;
   onCaptionLanguageChange: (language: string) => void;
   /**

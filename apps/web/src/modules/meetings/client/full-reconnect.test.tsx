@@ -31,13 +31,20 @@ vi.mock("@/modules/meetings/server/runtime/live.functions", () => ({
 }));
 
 const { useMeetingScreenShare } = await import("./use-meeting-screen-share");
-const { useMeetingMicrophone } = await import("./use-meeting-microphone");
+const { MicChannel } = await import("./media/mic-channel");
 
 let root: Root | null = null;
 beforeAll(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-  // livekit-client's isLocalTrack() does `track instanceof MediaStreamTrack`.
+  // livekit-client's isLocalTrack() does `track instanceof MediaStreamTrack`,
+  // and LocalTrack's constructor creates `new MediaStream([track])`.
   (globalThis as { MediaStreamTrack?: unknown }).MediaStreamTrack ??= class {};
+  (globalThis as { MediaStream?: unknown }).MediaStream ??= class {
+    constructor(public readonly tracks: unknown[] = []) {}
+    getTracks() {
+      return this.tracks;
+    }
+  };
 });
 afterEach(() => {
   act(() => root?.unmount());
@@ -183,61 +190,36 @@ describe("a LiveKit full reconnect while sharing a screen", () => {
 });
 
 describe("a LiveKit full reconnect and the microphone", () => {
-  function mountMicrophone(room: Room) {
-    const addToast = vi.fn();
-    let latest: ReturnType<typeof useMeetingMicrophone> | null = null;
-    function Probe() {
-      latest = useMeetingMicrophone({ roomInstance: room, code: "abc-defg-hij", addToast });
-      return null;
-    }
-    root = createRoot(document.createElement("div"));
-    act(() => root!.render(<Probe />));
-    return { addToast, latest: () => latest! };
-  }
-
-  it("keeps the microphone on through the republish", async () => {
+  it("keeps a user-provided microphone live across republish without restarting", async () => {
     const room = connectedRoom();
-    addPublication(room, fakeLocalTrack(Track.Kind.Audio, Track.Source.Microphone));
-    const mic = mountMicrophone(room);
-    await act(async () => {});
+    const raw = Object.assign(new EventTarget(), {
+      kind: "audio",
+      id: "mic-1",
+      readyState: "live",
+      muted: false,
+      enabled: true,
+      getConstraints: () => ({}),
+      getSettings: () => ({}),
+      stop: vi.fn(),
+    }) as unknown as MediaStreamTrack;
 
-    await act(async () => {
-      await room.localParticipant.republishAllTracks(undefined, true);
-      room.emit(RoomEvent.Reconnected);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({ getAudioTracks: () => [raw], getTracks: () => [raw] })),
+      },
     });
 
-    expect(mic.latest().isMicOn).toBe(true);
-    expect(mic.addToast).not.toHaveBeenCalled();
-  });
+    const mic = new MicChannel();
+    await mic.attachRoom(room);
+    expect(mic.getSnapshot().isOn).toBe(true);
+    expect(mic.getSnapshot().localTrack?.isUserProvided).toBe(true);
 
-  it("asks for the microphone again when the republish lost it, and says so if that fails", async () => {
-    const room = connectedRoom();
-    const track = fakeLocalTrack(Track.Kind.Audio, Track.Source.Microphone);
-    addPublication(room, track);
-    const mic = mountMicrophone(room);
-    await act(async () => {});
+    await room.localParticipant.republishAllTracks(undefined, true);
+    room.emit(RoomEvent.Reconnected);
 
-    // Back from sleep, the capture cannot be restarted: LiveKit gives up on
-    // publishing it again, and logs the failure.
-    (track as unknown as { restartTrack: () => Promise<void> }).restartTrack = async () => {
-      throw Object.assign(new Error("Could not start audio source"), { name: "NotReadableError" });
-    };
-    await act(async () => {
-      await room.localParticipant.republishAllTracks(undefined, true).catch(() => undefined);
-    });
-    expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)).toBeUndefined();
-    // Not taken for the user muting.
-    expect(mic.latest().isMicOn).toBe(true);
-
-    const enable = vi
-      .spyOn(room.localParticipant, "setMicrophoneEnabled")
-      .mockRejectedValue(Object.assign(new Error("Could not start audio source"), { name: "NotReadableError" }));
-    await act(async () => {
-      room.emit(RoomEvent.Reconnected);
-    });
-
-    expect(enable).toHaveBeenCalledWith(true);
-    expect(mic.addToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Could not unmute" }));
-    expect(mic.latest().isMicOn).toBe(false);
+    expect(mic.getSnapshot().isOn).toBe(true);
+    expect(raw.stop).not.toHaveBeenCalled();
+    mic.dispose();
   });
 });

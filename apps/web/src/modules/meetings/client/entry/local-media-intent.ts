@@ -1,4 +1,4 @@
-import type { BackgroundMode } from "@/modules/meetings/client/use-background-effect";
+import type { BackgroundMode } from "@/modules/meetings/client/media/background";
 import type { PreJoinSubmission } from "@/modules/meetings/client/types";
 
 /**

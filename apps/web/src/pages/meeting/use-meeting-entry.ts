@@ -3,7 +3,6 @@ import {
   isBrowserSupported,
   type MediaDeviceFailure,
   type RoomConnectOptions,
-  type RoomOptions,
 } from "livekit-client";
 import { useCommittedRef } from "@orbmeet/ui/react";
 import { joinMeeting } from "@/app/rpc/meeting-join.functions";
@@ -14,19 +13,12 @@ import {
   emitMeetingEntryDiagnostic,
   setMeetingDiagnosticScope,
 } from "@/modules/meetings/client/entry/diagnostics";
-import type { LocalMediaIntent } from "@/modules/meetings/client/entry/local-media-intent";
 import {
   MeetingEntrySession,
   type MeetingEntrySnapshot,
 } from "@/modules/meetings/client/entry/meeting-entry-session";
 import { releaseMeetingAccess } from "@/modules/meetings/server/runtime/live.functions";
 import { loadStoredMeetingDisplayName } from "@/modules/meetings/client/display-name-storage";
-import {
-  getAudioCaptureOptions,
-  getCameraCaptureOptions,
-  getInteractiveRoomMediaOptions,
-} from "@/modules/meetings/client/media-quality";
-import { MeetingReconnectPolicy } from "@/modules/meetings/client/meeting-reconnect-policy";
 import {
   clearReconnectAdmissionId,
   loadReconnectAdmissionId,
@@ -138,26 +130,6 @@ export const MEETING_ROOM_CONNECT_OPTIONS: RoomConnectOptions = {
   websocketTimeout: 20_000,
   peerConnectionTimeout: 20_000,
 };
-
-/** Room options for a new link, from the participant's choices as they stand now. */
-export function buildMeetingRoomOptions(
-  intent: Pick<LocalMediaIntent, "videoDeviceId" | "audioDeviceId" | "audioOutputDeviceId">,
-): RoomOptions {
-  return {
-    ...getInteractiveRoomMediaOptions(),
-    disconnectOnPageLeave: false,
-    reconnectPolicy: new MeetingReconnectPolicy(),
-    ...(intent.videoDeviceId
-      ? { videoCaptureDefaults: getCameraCaptureOptions(intent.videoDeviceId) }
-      : {}),
-    ...(intent.audioDeviceId
-      ? { audioCaptureDefaults: getAudioCaptureOptions(intent.audioDeviceId) }
-      : {}),
-    ...(intent.audioOutputDeviceId
-      ? { audioOutput: { deviceId: intent.audioOutputDeviceId } }
-      : {}),
-  };
-}
 
 export function reportMeetingMediaDeviceFailure(
   code: string,

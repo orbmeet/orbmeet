@@ -4,7 +4,7 @@ import * as stylex from "@stylexjs/stylex";
 import { Video, Volume2 } from "lucide-react";
 
 import { banner, bannerLayer, bannerTone } from "@/modules/meetings/client/meeting-styles";
-import { usePlaybackUnlock } from "@/modules/meetings/client/audio/use-playback-unlock";
+import { usePlaybackUnlock } from "@/modules/meetings/client/media/playback-unlock";
 
 const COPY = {
   audio: { title: "Audio is paused", body: "Enable audio to hear everyone in this meeting.", action: "Enable audio" },

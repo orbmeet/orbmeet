@@ -14,7 +14,7 @@ import {
   getScreenShareCaptureOptions,
   SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS,
   SCREEN_SHARE_PUBLISH_OPTIONS,
-} from "./media-quality";
+} from "./media/constraints";
 import { ScreenShareCapture, type ScreenShareNotice } from "./screen-share-capture";
 import { useLiveKitScreenShare } from "./use-livekit-screen-share";
 import {
@@ -107,31 +107,54 @@ function hasScreenSharePublishPermission(
 export async function publishScreenTracksPerKind(
   participant: {
     publishTrack: (track: LocalTrack, options?: TrackPublishOptions) => Promise<LocalTrackPublication>;
-    unpublishTrack: (track: LocalTrack) => void | Promise<unknown>;
+    unpublishTrack: (track: LocalTrack, stopOnUnpublish?: boolean) => void | Promise<unknown>;
   },
   tracks: LocalTrack[],
 ): Promise<void> {
   const published: LocalTrack[] = [];
+  const videoTrack = tracks.find((t) => t.kind === Track.Kind.Video);
+  let videoEndedDuringPublish = videoTrack?.mediaStreamTrack.readyState === "ended";
+  const onVideoEnded = () => {
+    videoEndedDuringPublish = true;
+  };
+  videoTrack?.mediaStreamTrack.addEventListener("ended", onVideoEnded, { once: true });
+
   try {
     for (const track of tracks) {
+      if (videoEndedDuringPublish && track !== videoTrack) {
+        track.stop();
+        continue;
+      }
       const options =
         track.kind === Track.Kind.Video
           ? SCREEN_SHARE_PUBLISH_OPTIONS
           : SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS;
       await participant.publishTrack(track, options);
       published.push(track);
+
+      // If the picture ended while screen-share audio was publishing, tear down
+      // the orphaned audio immediately so it cannot broadcast without a Stop control.
+      if (
+        track.kind !== Track.Kind.Video &&
+        (videoEndedDuringPublish || videoTrack?.mediaStreamTrack.readyState === "ended")
+      ) {
+        await participant.unpublishTrack(track, true);
+        track.stop();
+      }
     }
   } catch (err) {
     await Promise.allSettled(
       published.map(async (track) => {
         try {
-          await participant.unpublishTrack(track);
+          await participant.unpublishTrack(track, true);
         } catch {
           /* best-effort cleanup */
         }
       }),
     );
     throw err;
+  } finally {
+    videoTrack?.mediaStreamTrack.removeEventListener("ended", onVideoEnded);
   }
 }
 

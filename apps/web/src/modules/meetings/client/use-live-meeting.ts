@@ -11,6 +11,7 @@ import {
   useConnectionQuality,
   useConnectionState,
   useLocalParticipant,
+  useMaybeRoomContext,
   useParticipantAttribute,
   useTracks,
 } from "./livekit-react";
@@ -25,11 +26,13 @@ import {
   type LiveKitChatMessage,
   type HandRaise,
 } from "@/modules/meetings/client";
-import { useBackgroundEffect, type BackgroundMode } from "@/modules/meetings/client/use-background-effect";
+import type { BackgroundMode } from "@/modules/meetings/client/media/background";
+import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/media/mic-channel";
+import { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
+import { useMeetingMediaSnapshot } from "@/modules/meetings/client/media/use-meeting-media";
 import { logError } from "@/lib/logger";
 import { useResponsive } from "@/lib/hooks/use-responsive";
 import { useToast } from "@orbmeet/ui/react";
-import { useMeetingLifecycle } from "@/modules/meetings/client/use-meeting-lifecycle";
 import { useMeetingUI } from "@/modules/meetings/client/use-meeting-ui";
 import { useMeetingScreenShare } from "@/modules/meetings/client/use-meeting-screen-share";
 import { useMeetingAdmissions } from "@/modules/meetings/client/use-meeting-admissions";
@@ -48,14 +51,9 @@ import { useMeetingRoomState, useRoomParticipants } from "@/modules/meetings/cli
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { useMeetingRecording, useMeetingStreaming } from "@/modules/meetings/client/use-egress-control";
 import { useMeetingCaptions } from "@/modules/meetings/client/captions/use-meeting-captions";
-import { MediaOperationQueue } from "@/modules/meetings/client/media-operation-queue";
-import { useMeetingCamera } from "@/modules/meetings/client/use-meeting-camera";
-import { useMeetingAudioDevice } from "@/modules/meetings/client/use-meeting-audio-device";
 import { useTrackSubscriptionFailures } from "@/modules/meetings/client/use-track-subscription-failures";
 import { useMeetingLeaveEnd } from "@/modules/meetings/client/use-meeting-leave-end";
-import { useMeetingMicrophone } from "@/modules/meetings/client/use-meeting-microphone";
 import { useMeetingTranscription } from "@/modules/meetings/client/use-meeting-transcription";
-import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/audio/microphone-interruption";
 import { useSharedCountdown } from "@/modules/meetings/client/use-shared-countdown";
 import { useMeetingDurationLimit } from "@/modules/meetings/client/use-meeting-duration-limit";
 import { useMeetingModerators } from "@/modules/meetings/client/use-meeting-moderators";
@@ -66,6 +64,7 @@ import type { JoinResult } from "@/modules/meetings/contract/types";
 import type { MeetingLifecycleHooks, HostPermissionRequest } from "@/modules/meetings/client/types";
 import type { MeetingEntrySession } from "@/modules/meetings/client/entry/meeting-entry-session";
 import type { LocalMediaIntent } from "@/modules/meetings/client/entry/local-media-intent";
+import type { Room } from "livekit-client";
 
 configureLiveKitLogging();
 
@@ -75,13 +74,9 @@ export type { MeetingLifecycleHooks, HostPermissionRequest };
 export interface LiveMeetingProps {
   code: string;
   joinResult: JoinResult;
-  /**
-   * The entry session this connection belongs to. The meeting reports what
-   * happens to the participant's access here, and records every media choice
-   * in `entry.intent` so the next connection starts from it.
-   */
   entry: MeetingEntrySession;
-  /** The server's clock, read by the entry session when `joinResult` arrived. */
+  /** Route-scoped media engine shared with PreJoinScreen and MeetingConnection. */
+  media?: MeetingMedia;
   meetingClock: MeetingClockSync;
   isAuthenticated: boolean;
 }
@@ -100,8 +95,8 @@ export interface LiveMeetingState {
   isEgress?: boolean;
 
   // ── Core lifecycle ──
-  roomInstance: ReturnType<typeof useMeetingLifecycle>["roomInstance"];
-  mediaScope: ReturnType<typeof useMeetingLifecycle>["mediaScope"];
+  roomInstance: Room | undefined;
+  mediaScope: (element: HTMLDivElement | null) => void;
   /** This connection's LiveKit identity: what media, moderation and removal act on. */
   currentIdentity: string;
   /** Who this viewer is in the conversation, across reconnects (`participantKeyOf`). */
@@ -201,8 +196,21 @@ export interface LiveMeetingState {
   };
 
   // ── Media device switching (slices) ──
-  audioDevice: ReturnType<typeof useMeetingAudioDevice>;
-  camera: ReturnType<typeof useMeetingCamera>;
+  audioDevice: {
+    audioDevices: MediaDeviceInfo[];
+    currentAudioDeviceId: string | undefined;
+    handleSelectAudioDevice: (deviceId: string | undefined) => Promise<void>;
+    audioOutputDevices: MediaDeviceInfo[];
+    currentAudioOutputDeviceId: string | undefined;
+    handleSelectAudioOutputDevice: (deviceId: string | undefined) => Promise<void>;
+  };
+  camera: {
+    videoDevices: MediaDeviceInfo[];
+    currentVideoDeviceId: string | undefined;
+    refreshVideoDevices: () => Promise<void>;
+    handleSelectVideoDevice: (deviceId: string | undefined) => Promise<void>;
+    handleToggleCamera: () => Promise<void>;
+  };
 
   // ── Leave / End (slice) ──
   leaveEnd: ReturnType<typeof useMeetingLeaveEnd>;
@@ -223,12 +231,19 @@ export function useLiveMeeting(
     code,
     joinResult,
     entry,
+    media: providedMedia,
     meetingClock,
     isAuthenticated,
   } = props;
 
-  // What this connection starts from. Later choices go back into the store and
-  // reach the next connection; this one is already running with them.
+  const [fallbackMedia] = React.useState(() => (providedMedia ? null : new MeetingMedia({ code })));
+  const media = providedMedia ?? (fallbackMedia as MeetingMedia);
+  React.useEffect(() => {
+    if (!fallbackMedia) return;
+    return () => fallbackMedia.dispose();
+  }, [fallbackMedia]);
+
+  // What this connection starts from (captions language).
   const [initialIntent] = React.useState(() => requireIntent(entry));
   const recordChoice = React.useCallback(
     (choice: Partial<LocalMediaIntent>) => entry.intent.update(choice),
@@ -255,12 +270,36 @@ export function useLiveMeeting(
     useBottomSheet,
   } = useResponsive();
 
-  // ── Core lifecycle ──
-  const {
-    roomInstance,
-    mediaScope,
-    disconnectMeetingNow,
-  } = useMeetingLifecycle();
+  // ── Core lifecycle & unified local media ──
+  const contextRoom = useMaybeRoomContext();
+  const [disconnected, setDisconnected] = React.useState(false);
+  const roomInstance = disconnected ? undefined : contextRoom;
+  const mediaScopeRef = React.useRef<HTMLDivElement | null>(null);
+  const mediaScope = React.useCallback((element: HTMLDivElement | null) => {
+    mediaScopeRef.current = element;
+  }, []);
+
+  React.useEffect(() => {
+    media.setCode(code);
+    media.setToastHandler(addToast);
+    return () => media.setToastHandler(null);
+  }, [addToast, code, media]);
+
+  const mediaSnapshot = useMeetingMediaSnapshot(media);
+
+  const disconnectMeetingNow = React.useCallback(async () => {
+    setDisconnected(true);
+    await media.disconnectAndStopAll();
+    const scope = mediaScopeRef.current;
+    if (typeof document !== "undefined" && scope) {
+      scope.querySelectorAll<HTMLVideoElement | HTMLAudioElement>("video, audio").forEach((el) => {
+        if (el.srcObject instanceof MediaStream) {
+          el.srcObject.getTracks().forEach((t) => t.stop());
+          el.srcObject = null;
+        }
+      });
+    }
+  }, [media]);
   const { localParticipant } = useLocalParticipant();
   const currentIdentity = localParticipant.identity;
   const participantKey = joinResult.participantKey;
@@ -428,29 +467,9 @@ export function useLiveMeeting(
     liveKitConnectionState === ConnectionState.SignalReconnecting;
   const connectionOverlayLabel = isLiveKitReconnecting ? "Reconnecting meeting..." : "Joining meeting...";
 
-  // Shared per-kind queues so mic toggles + mic device switches never race,
-  // and camera toggles/switches + background effects never race.
-  const [audioOperationQueue] = React.useState(() => new MediaOperationQueue());
-  const [cameraOperationQueue] = React.useState(() => new MediaOperationQueue());
-  React.useEffect(() => {
-    return () => {
-      audioOperationQueue.dispose();
-      cameraOperationQueue.dispose();
-    };
-  }, [audioOperationQueue, cameraOperationQueue]);
-
-  const isCameraOn = localParticipant.isCameraEnabled;
+  const isCameraOn = mediaSnapshot.isCameraOn;
   const isScreenSharing = localParticipant.isScreenShareEnabled;
-  const microphone = useMeetingMicrophone({
-    roomInstance,
-    code,
-    operationQueue: audioOperationQueue,
-    addToast,
-    onChoice: recordChoice,
-  });
-  // Intent, not the published track: the control reflects what the user asked
-  // for and stays responsive while reconciliation catches up.
-  const isMicOn = microphone.isMicOn;
+  const isMicOn = mediaSnapshot.isMicOn;
 
   // ── Recording ──
   const recording = useMeetingRecording({
@@ -518,50 +537,56 @@ export function useLiveMeeting(
     }
   }, [handRaiseQueue, canModerate, ui.panel, addToast]);
 
-  // ── Background effect ──
-  // Seeded from the pre-join selection so blur / virtual background survives
-  // the pre-join → room handoff (the preview track's processor is released at
-  // join and LiveKit publishes a fresh, unprocessed capture).
-  const initialBgPreference = React.useMemo(
-    () => ({ mode: initialIntent.bgMode, imagePath: initialIntent.bgImagePath }),
-    [initialIntent],
-  );
-  const bgEffect = useBackgroundEffect(
-    roomInstance,
-    initialBgPreference,
-    recordChoice,
-    cameraOperationQueue,
+  // ── Local media slices (projected from the unified MeetingMedia store) ──
+  const bgEffect = React.useMemo(
+    () => ({
+      mode: mediaSnapshot.bgMode,
+      imagePath: mediaSnapshot.bgImagePath,
+      isSupported: mediaSnapshot.bgSupported,
+      isProcessing: mediaSnapshot.bgProcessing,
+      lastError: mediaSnapshot.bgError,
+      setBlur: media.setBlur,
+      setImage: media.setImage,
+      clearEffect: media.clearBackground,
+    }),
+    [
+      media,
+      mediaSnapshot.bgError,
+      mediaSnapshot.bgImagePath,
+      mediaSnapshot.bgMode,
+      mediaSnapshot.bgProcessing,
+      mediaSnapshot.bgSupported,
+    ],
   );
 
-  React.useEffect(() => {
-    if (!bgEffect.lastError) return;
-    addToast({
-      title: "Background effect failed",
-      description: bgEffect.lastError,
-      data: { variant: "error" },
-    });
-  }, [bgEffect.lastError, addToast]);
+  const camera = React.useMemo(
+    () => ({
+      videoDevices: mediaSnapshot.videoDevices,
+      currentVideoDeviceId: mediaSnapshot.selectedVideoDevice,
+      refreshVideoDevices: media.refreshDevices,
+      handleSelectVideoDevice: media.selectVideoDevice,
+      handleToggleCamera: () => media.camera.toggle(),
+    }),
+    [media, mediaSnapshot.selectedVideoDevice, mediaSnapshot.videoDevices],
+  );
 
-  // ── Camera ──
-  const camera = useMeetingCamera({
-    roomInstance,
-    isCameraOn,
-    initialVideoDeviceId: initialIntent.videoDeviceId,
-    operationQueue: cameraOperationQueue,
-    background: bgEffect,
-    addToast,
-    onChoice: recordChoice,
-  });
-  const audioDevice = useMeetingAudioDevice({
-    roomInstance,
-    initialAudioDeviceId: initialIntent.audioDeviceId,
-    initialAudioOutputDeviceId: initialIntent.audioOutputDeviceId,
-    operationQueue: audioOperationQueue,
-    addToast,
-    onChoice: recordChoice,
-    onInputAvailable: microphone.restoreMicAfterDeviceLoss,
-    onSwitchFailure: microphone.checkInterruption,
-  });
+  const audioDevice = React.useMemo(
+    () => ({
+      audioDevices: mediaSnapshot.audioDevices,
+      currentAudioDeviceId: mediaSnapshot.selectedAudioDevice,
+      handleSelectAudioDevice: media.selectAudioDevice,
+      audioOutputDevices: mediaSnapshot.audioOutputDevices,
+      currentAudioOutputDeviceId: mediaSnapshot.selectedAudioOutputDevice,
+      handleSelectAudioOutputDevice: media.selectAudioOutputDevice,
+    }),
+    [
+      media,
+      mediaSnapshot.audioDevices,
+      mediaSnapshot.audioOutputDevices,
+      mediaSnapshot.selectedAudioDevice,
+      mediaSnapshot.selectedAudioOutputDevice,
+    ],
+  );
 
   // ── Remote track subscription failures ──
   // Surfaces + best-effort recovers when a remote participant's audio/video
@@ -674,10 +699,10 @@ export function useLiveMeeting(
     hasScreenShare,
     screenSharerName,
     isMicOn,
-    isMicPending: microphone.isMicPending,
-    handleToggleMic: microphone.handleToggleMic,
-    micInterruption: microphone.micInterruption,
-    resumeMic: microphone.resumeMic,
+    isMicPending: mediaSnapshot.isMicPending,
+    handleToggleMic: media.toggleMic,
+    micInterruption: mediaSnapshot.micInterruption,
+    resumeMic: media.resumeMic,
     isCameraOn,
     isScreenSharing,
 

@@ -4,7 +4,7 @@ import { ink, live, neutral } from "@orbmeet/ui/tokens/colors.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { text } from "@orbmeet/ui/tokens/typography.stylex";
-import { onNextUserGesture } from "@/modules/meetings/client/audio/user-gesture";
+import { onNextUserGesture } from "@/modules/meetings/client/media/user-gesture";
 
 const styles = stylex.create({
   row: {
@@ -108,7 +108,13 @@ export function MicrophoneLevelMeter({
     let lastPercentage = -1;
     let frame = 0;
     const activeAnalyser = analyser;
+    const activeContext = context;
+
     const update = () => {
+      if (activeContext.state !== "running") {
+        frame = 0;
+        return;
+      }
       activeAnalyser.getFloatTimeDomainData(samples);
       let sum = 0;
       for (const sample of samples) sum += sample * sample;
@@ -122,11 +128,19 @@ export function MicrophoneLevelMeter({
       }
       frame = window.requestAnimationFrame(update);
     };
-    frame = window.requestAnimationFrame(update);
+
+    const startLoopIfRunning = () => {
+      if (activeContext.state === "running" && frame === 0) {
+        frame = window.requestAnimationFrame(update);
+      }
+    };
+    activeContext.addEventListener("statechange", startLoopIfRunning);
+    startLoopIfRunning();
 
     return () => {
       disarmGesture?.();
-      window.cancelAnimationFrame(frame);
+      activeContext.removeEventListener("statechange", startLoopIfRunning);
+      if (frame !== 0) window.cancelAnimationFrame(frame);
       source?.disconnect();
       analyser?.disconnect();
       void context?.close().catch(() => undefined);

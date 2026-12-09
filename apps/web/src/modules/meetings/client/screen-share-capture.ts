@@ -1,7 +1,7 @@
-import type { LocalTrack } from "livekit-client";
+import { Track, type LocalTrack } from "livekit-client";
 import type { ScreenShareAsk } from "@/modules/meetings/contract/live-state";
 import { MediaOperationQueue } from "./media-operation-queue";
-import { isSystemPermissionDenial } from "./pre-join-media-probe";
+import { isSystemPermissionDenial } from "./media/devices";
 
 /** How long captured tracks are held while no moderator answers. */
 export const SCREEN_SHARE_DECISION_TIMEOUT_MS = 15_000;
@@ -156,6 +156,7 @@ export class ScreenShareCapture {
 
   /** Give up on a request, or on a grant whose share has not started. */
   cancel = (): void => {
+    this.generation += 1;
     this.releaseTracks();
     this.flow = IDLE;
     this.withdraw();
@@ -318,7 +319,11 @@ export class ScreenShareCapture {
 
   private hold(tracks: LocalTrack[]): void {
     this.flow = { kind: "held", tracks };
-    for (const track of tracks) {
+    // Only the picture ending cancels the held share (matching settleEndedScreenSharePart:
+    // a loopback audio-device reset during the approval wait leaves the picture valid).
+    const videoTracks = tracks.filter((track) => track.kind === Track.Kind.Video);
+    const watched = videoTracks.length > 0 ? videoTracks : tracks;
+    for (const track of watched) {
       const mediaTrack = track.mediaStreamTrack;
       mediaTrack.addEventListener("ended", this.cancel, { once: true });
       this.removeTrackListeners.push(() => mediaTrack.removeEventListener("ended", this.cancel));

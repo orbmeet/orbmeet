@@ -1,5 +1,5 @@
 import type { MeetingRole } from "../contract/constants";
-import type { BackgroundMode } from "./use-background-effect";
+import type { BackgroundMode } from "./media/background";
 
 /** What the pre-join screen submits when the user clicks Join. */
 export interface PreJoinSubmission {

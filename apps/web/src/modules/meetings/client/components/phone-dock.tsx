@@ -1,5 +1,5 @@
 import type { MeetingUIState } from "@/modules/meetings/client/use-meeting-ui";
-import { selectedDeviceLabel } from "@/modules/meetings/client/device-selection";
+import { selectedDeviceLabel } from "@/modules/meetings/client/media/devices";
 import * as React from "react";
 import {
   AudioWaveform,
@@ -49,7 +49,7 @@ import {
   useCountdownRemainingSeconds,
   type SharedCountdownState,
 } from "@/modules/meetings/client/use-shared-countdown";
-import type { BackgroundMode } from "@/modules/meetings/client/use-background-effect";
+import type { BackgroundMode } from "@/modules/meetings/client/media/background";
 import { scrim } from "@orbmeet/ui/tokens/wash.stylex";
 import type {
   DockAudioDeviceControls,

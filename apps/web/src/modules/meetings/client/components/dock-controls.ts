@@ -1,4 +1,4 @@
-import type { BackgroundMode } from "@/modules/meetings/client/use-background-effect";
+import type { BackgroundMode } from "@/modules/meetings/client/media/background";
 
 // Control groups shared by the desktop control dock and the phone dock. Each
 // dock renders the subset its layout has room for, but both receive the same

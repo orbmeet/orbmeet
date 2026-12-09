@@ -1,0 +1,261 @@
+// @vitest-environment jsdom
+import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConnectionState, RoomEvent, Track, type LocalAudioTrack, type Room } from "livekit-client";
+import { MicChannel } from "./mic-channel";
+
+function makeRawAudioTrack(id = "raw-audio-1", settings: MediaTrackSettings = {}) {
+  const track = Object.assign(new EventTarget(), {
+    kind: "audio",
+    id,
+    readyState: "live",
+    enabled: true,
+    muted: false,
+    contentHint: "",
+    getConstraints: () => ({}),
+    getSettings: () => settings,
+    stop: vi.fn(function (this: { readyState: string }) {
+      this.readyState = "ended";
+    }),
+  });
+  return track as unknown as MediaStreamTrack & {
+    readyState: MediaStreamTrackState;
+    muted: boolean;
+    stop: ReturnType<typeof vi.fn>;
+  };
+}
+
+function makeStream(track: MediaStreamTrack): MediaStream {
+  return {
+    getAudioTracks: () => [track],
+    getTracks: () => [track],
+  } as unknown as MediaStream;
+}
+
+function makeFakeRoom() {
+  const room = Object.assign(new EventEmitter(), {
+    state: ConnectionState.Connected,
+    localParticipant: {
+      publications: new Map<Track.Source, { track: LocalAudioTrack }>(),
+      getTrackPublication(source: Track.Source) {
+        return this.publications.get(source);
+      },
+      publishTrack: vi.fn(async (track: LocalAudioTrack) => {
+        room.localParticipant.publications.set(Track.Source.Microphone, { track });
+        return { track };
+      }),
+      unpublishTrack: vi.fn(async () => {
+        room.localParticipant.publications.delete(Track.Source.Microphone);
+      }),
+    },
+  });
+  return room as unknown as Room & EventEmitter & {
+    localParticipant: {
+      publications: Map<Track.Source, { track: LocalAudioTrack }>;
+      publishTrack: ReturnType<typeof vi.fn>;
+      unpublishTrack: ReturnType<typeof vi.fn>;
+    };
+  };
+}
+
+describe("MicChannel", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.stubGlobal(
+      "MediaStream",
+      class FakeMediaStream {
+        constructor(public readonly tracks: MediaStreamTrack[] = []) {}
+        getTracks() {
+          return this.tracks;
+        }
+      },
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("stops raw track on pre-join mute and keeps raw track live on in-call mute (userProvidedTrack: true)", async () => {
+    const raw1 = makeRawAudioTrack("mic-1");
+    const raw2 = makeRawAudioTrack("mic-2");
+    const getUserMedia = vi
+      .fn()
+      .mockResolvedValueOnce(makeStream(raw1))
+      .mockResolvedValueOnce(makeStream(raw2));
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    const mic = new MicChannel();
+    await mic.setEnabled(true);
+    expect(raw1.contentHint).toBe("speech");
+    expect(mic.getSnapshot().mediaTrack).toBe(raw1);
+
+    // Pre-join mute turns hardware off immediately.
+    await mic.setEnabled(false);
+    expect(raw1.stop).toHaveBeenCalled();
+    expect(mic.getSnapshot().mediaTrack).toBeNull();
+
+    // Join room muted → nothing published.
+    const room = makeFakeRoom();
+    await mic.attachRoom(room);
+    expect(room.localParticipant.publishTrack).not.toHaveBeenCalled();
+
+    // Unmute in call → synchronously captures, sets speech hint, publishes userProvidedTrack.
+    await mic.setEnabled(true, { fromUserGesture: true });
+    expect(raw2.contentHint).toBe("speech");
+    expect(mic.getSnapshot().localTrack?.isUserProvided).toBe(true);
+    expect(room.localParticipant.publishTrack).toHaveBeenCalledTimes(1);
+
+    // Mute in call → flips enabled = false without stopping hardware.
+    await mic.setEnabled(false);
+    expect(raw2.stop).not.toHaveBeenCalled();
+    expect(raw2.enabled).toBe(false);
+    expect(mic.getSnapshot().isOn).toBe(false);
+
+    // Unmute again → 0ms, zero new getUserMedia calls.
+    await mic.setEnabled(true);
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(raw2.enabled).toBe(true);
+    mic.dispose();
+  });
+
+  it("discards a superseded gesture capture stream without leaking or leaving unhandled rejections", async () => {
+    let resolveSlow!: (stream: MediaStream) => void;
+    const slowRaw = makeRawAudioTrack("slow-mic");
+    const getUserMedia = vi.fn(
+      () => new Promise<MediaStream>((resolve) => {
+        resolveSlow = resolve;
+      }),
+    );
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    const mic = new MicChannel();
+    mic.setDesiredWithoutCapture(false);
+    const enablePromise = mic.setEnabled(true, { fromUserGesture: true });
+    // User immediately clicks Mute while getUserMedia is still pending.
+    const disablePromise = mic.setEnabled(false);
+
+    resolveSlow(makeStream(slowRaw));
+    await Promise.all([enablePromise, disablePromise]);
+
+    expect(slowRaw.stop).toHaveBeenCalledTimes(1);
+    expect(mic.getSnapshot().isOn).toBe(false);
+    mic.dispose();
+  });
+
+  it("rolls desiredEnabled back to false on failed unmute so replacement rooms stay muted", async () => {
+    const onFailure = vi.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockRejectedValue(new DOMException("denied", "NotAllowedError")),
+      },
+    });
+
+    const mic = new MicChannel({ onFailure });
+    mic.setDesiredWithoutCapture(false);
+    const room1 = makeFakeRoom();
+    await mic.attachRoom(room1);
+
+    await mic.setEnabled(true, { fromUserGesture: true });
+    expect(mic.getSnapshot().desiredEnabled).toBe(false);
+    expect(onFailure).toHaveBeenCalledWith("enable", expect.any(DOMException));
+
+    // Replacement room must not auto-open the mic.
+    const room2 = makeFakeRoom();
+    await mic.attachRoom(room2);
+    expect(room2.localParticipant.publishTrack).not.toHaveBeenCalled();
+    mic.dispose();
+  });
+
+  it("adopts external server mute even while an operation is queued", async () => {
+    const raw = makeRawAudioTrack("mic-1");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockResolvedValue(makeStream(raw)) },
+    });
+
+    const mic = new MicChannel();
+    const room = makeFakeRoom();
+    await mic.attachRoom(room);
+    expect(mic.getSnapshot().isOn).toBe(true);
+
+    room.emit(
+      RoomEvent.TrackMuted,
+      { source: Track.Source.Microphone },
+      room.localParticipant,
+    );
+    expect(mic.getSnapshot().isOn).toBe(false);
+    expect(mic.getSnapshot().desiredEnabled).toBe(false);
+    mic.dispose();
+  });
+
+  it("republishes cleanly on resume() when replaceTrack fails and applies speech contentHint", async () => {
+    const raw1 = makeRawAudioTrack("mic-1");
+    const raw2 = makeRawAudioTrack("mic-2");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi
+          .fn()
+          .mockResolvedValueOnce(makeStream(raw1))
+          .mockResolvedValueOnce(makeStream(raw2)),
+      },
+    });
+
+    const mic = new MicChannel();
+    const room = makeFakeRoom();
+    await mic.attachRoom(room);
+
+    const localTrack = mic.getSnapshot().localTrack!;
+    vi.spyOn(localTrack, "replaceTrack").mockRejectedValue(new Error("sender wedged"));
+
+    await mic.resume();
+    expect(raw2.contentHint).toBe("speech");
+    expect(room.localParticipant.unpublishTrack).toHaveBeenCalledWith(localTrack, false);
+    expect(room.localParticipant.publishTrack).toHaveBeenCalledTimes(2);
+    expect(mic.getSnapshot().mediaTrack).toBe(raw2);
+    mic.dispose();
+  });
+
+  it("tracks hardware loss and restores automatically when a microphone returns", async () => {
+    const raw1 = makeRawAudioTrack("mic-1");
+    const raw2 = makeRawAudioTrack("mic-2");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi
+          .fn()
+          .mockResolvedValueOnce(makeStream(raw1))
+          .mockResolvedValueOnce(makeStream(raw2)),
+      },
+    });
+
+    const onDeviceLost = vi.fn();
+    const onDeviceRestored = vi.fn();
+    const mic = new MicChannel({ onDeviceLost, onDeviceRestored });
+    const room = makeFakeRoom();
+    await mic.attachRoom(room);
+
+    raw1.readyState = "ended";
+    raw1.dispatchEvent(new Event("ended"));
+    expect(mic.getSnapshot().lostToDevice).toBe(true);
+    expect(mic.getSnapshot().isOn).toBe(false);
+    expect(onDeviceLost).toHaveBeenCalledTimes(1);
+
+    mic.reconcileInventory(
+      [{ deviceId: "usb-mic", kind: "audioinput", label: "USB Mic", groupId: "g1" } as MediaDeviceInfo],
+      false,
+    );
+    await vi.waitFor(() => expect(mic.getSnapshot().isOn).toBe(true));
+    expect(onDeviceRestored).toHaveBeenCalledTimes(1);
+    mic.dispose();
+  });
+});

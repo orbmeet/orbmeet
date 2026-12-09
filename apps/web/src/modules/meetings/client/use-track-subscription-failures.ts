@@ -102,6 +102,9 @@ export function useTrackSubscriptionFailures({
         const publication = participant.getTrackPublicationBySid(trackSid);
         if (publication && !publication.isSubscribed) {
           try {
+            // Toggle desired subscription off then on so the SFU re-runs binding
+            // instead of treating a duplicate `subscribe: true` as a no-op.
+            publication.setSubscribed(false);
             publication.setSubscribed(true);
           } catch (err) {
             logWarn("[Meeting] Re-subscribe attempt failed:", err);

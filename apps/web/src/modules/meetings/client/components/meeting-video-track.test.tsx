@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/modules/meetings/client/media-quality", () => ({
+vi.mock("@/modules/meetings/client/media/constraints", () => ({
   isWebKit: () => true,
 }));
 

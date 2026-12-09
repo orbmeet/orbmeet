@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { PRESET_BACKGROUNDS } from "./use-background-effect";
+import { PRESET_BACKGROUNDS } from "./media/background";
 
 const PUBLIC = join(import.meta.dirname, "../../../../public");
 

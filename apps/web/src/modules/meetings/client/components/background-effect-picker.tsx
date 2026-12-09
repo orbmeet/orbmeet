@@ -7,7 +7,7 @@ import * as stylex from "@stylexjs/stylex";
 import type { StyleXStyles } from "@stylexjs/stylex";
 import { ImageOff, Sparkles } from "lucide-react";
 
-import { PRESET_BACKGROUNDS, type BackgroundMode } from "@/modules/meetings/client/use-background-effect";
+import { PRESET_BACKGROUNDS, type BackgroundMode } from "@/modules/meetings/client/media/background";
 import { glass, scrim } from "@orbmeet/ui/tokens/wash.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 

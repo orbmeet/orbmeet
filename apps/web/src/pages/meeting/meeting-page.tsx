@@ -11,15 +11,13 @@ import { MeetingViewBoundary } from "@/modules/meetings/client/components/meetin
 import { useLiveCallPage } from "@/modules/meetings/client/use-live-call-page";
 import { PlaybackBlockedBanner } from "@/modules/meetings/client/components/playback-blocked-banner";
 import { PreJoinScreen } from "@/modules/meetings/client/components/pre-join-screen";
-import { MeetingAudioSession } from "@/modules/meetings/client/audio/audio-session";
-import { PreJoinMediaHandoff } from "@/modules/meetings/client/media-handoff";
+import { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
 import { MeetingStatusScreen } from "@/modules/meetings/client/components/meeting-status-screen";
 import { selectJoinErrorPresentation } from "@/modules/meetings/client/join-error-presentation";
 import { markMeetingEntryMetric } from "@/modules/meetings/client/entry-metrics";
 import { emitMeetingEntryDiagnostic } from "@/modules/meetings/client/entry/diagnostics";
 import {
   MEETING_ROOM_CONNECT_OPTIONS,
-  buildMeetingRoomOptions,
   reportMeetingMediaDeviceFailure,
   useMeetingEntry,
 } from "./use-meeting-entry";
@@ -334,24 +332,18 @@ function LiveMeetingRoute() {
     authenticatedUserName: authenticatedUser?.name,
   });
   const { phase, access, link, clock } = entry;
-  const audioSession = React.useMemo(() => new MeetingAudioSession(), []);
-  const mediaHandoff = React.useMemo(() => new PreJoinMediaHandoff(), []);
-  const canHandoffMedia = React.useCallback(
-    () => session.getSnapshot().phase === "connecting",
-    [session],
-  );
-  const handlePrepareJoin = React.useCallback(
-    (submission: Parameters<typeof session.submitPreJoin>[0]) => {
-      audioSession.prepareForJoin(buildMeetingRoomOptions(submission));
-    },
-    [audioSession],
-  );
-
-  React.useEffect(() => {
-    if (phase === "failed" || phase === "ended") {
-      audioSession.discardPreUnlockedRoom();
-    }
-  }, [audioSession, phase]);
+  const [mediaState, setMediaState] = React.useState(() => ({
+    code,
+    media: new MeetingMedia({ code }),
+  }));
+  let media = mediaState.media;
+  if (mediaState.code !== code) {
+    media = new MeetingMedia({ code });
+    setMediaState({ code, media });
+  }
+  const handlePrepareJoin = React.useCallback(() => {
+    media.prepareForJoin();
+  }, [media]);
 
   // The route head is fixed at "Join Meeting" because one head covers the join
   // screen, the room and the ended state, so the tab has to be set here.
@@ -375,10 +367,9 @@ function LiveMeetingRoute() {
     const cancelPreload = scheduleMeetingUiPreload();
     return () => {
       cancelPreload();
-      mediaHandoff.dispose();
-      audioSession.release();
+      media.dispose();
     };
-  }, [audioSession, code, mediaHandoff]);
+  }, [code, media]);
 
   // The join screen's facts — is the meeting open, can you start it — come
   // from the route's loader, which ran when you first arrived. Coming back to
@@ -408,17 +399,18 @@ function LiveMeetingRoute() {
   // From the first connect through every reconnect the page belongs to the call.
   useLiveCallPage(phase === "connecting" || phase === "connected" || phase === "recovering", router.history);
 
-  // Clean up any staged pre-join handoff or pre-unlocked Room if the join
-  // failed, ended, or moved into recovery without mounting a connection.
+  // Clean up audio session & hardware tracks when the join fails, recovers, or ends.
   React.useEffect(() => {
-    if (phase === "failed" || phase === "recovering" || phase === "ended") {
-      mediaHandoff.dispose();
-      audioSession.discardPreUnlockedRoom();
+    if (phase === "recovering") {
+      media.audioSession.discardPreUnlockedRoom();
+    } else if (phase === "failed") {
+      media.audioSession.release();
+    } else if (phase === "ended") {
+      media.mic.stopHardwareNow();
+      media.camera.stopHardwareNow();
+      media.audioSession.release();
     }
-    if (phase === "ended") {
-      audioSession.release();
-    }
-  }, [audioSession, mediaHandoff, phase]);
+  }, [media, phase]);
 
   // The meeting ended around this participant: a member goes to the Meeting's
   // record, a guest to the handoff page their admission can open.
@@ -448,11 +440,10 @@ function LiveMeetingRoute() {
           meetingTitle={lookup.title ?? undefined}
           spaceName={lookup.spaceName ?? null}
           hostName={lookup.ownerName ?? null}
+          media={media}
           onJoin={(submission) => session.submitPreJoin(submission)}
           onPrepareJoin={handlePrepareJoin}
           onWaitingSettingsChange={(submission) => session.updateLobbyChoices(submission)}
-          handoff={mediaHandoff}
-          canHandoff={canHandoffMedia}
           waitingForHost={entry.lobby !== null}
           waitingReason={entry.lobby?.reason ?? null}
           waitingRequestId={entry.lobby?.requestId ?? null}
@@ -541,12 +532,8 @@ function LiveMeetingRoute() {
       serverUrl={link.serverUrl}
       token={link.token}
       connectOptions={MEETING_ROOM_CONNECT_OPTIONS}
-      options={buildMeetingRoomOptions(intent)}
-      audioSession={audioSession}
-      handoff={mediaHandoff}
-      videoEnabled={intent.videoEnabled}
-      audioEnabled={intent.audioEnabled}
-      backgroundEffect={{ mode: intent.bgMode, imagePath: intent.bgImagePath }}
+      options={media.buildRoomOptions()}
+      media={media}
       fallback={<ConnectingCard message={waitingMessage} />}
       onConnected={() => session.linkConnected(link.id)}
       onDisconnected={(reason) => session.linkDisconnected(link.id, reason)}
@@ -564,7 +551,7 @@ function LiveMeetingRoute() {
       onMediaDeviceFailure={(failure, kind) => reportMeetingMediaDeviceFailure(code, failure, kind)}
     >
       <RoomAudioRenderer />
-      <PlaybackBlockedBanner onUnlockAttempt={() => audioSession.unlockAnchor()} />
+      <PlaybackBlockedBanner onUnlockAttempt={() => media.audioSession.unlockAnchor()} />
       {/* The board keeps its pager and zoom along the bottom edge. */}
       <MeetingViewBoundary>
         <ToastProvider liftAboveBottomControls>
@@ -574,6 +561,7 @@ function LiveMeetingRoute() {
                 code={code}
                 joinResult={access}
                 entry={session}
+                media={media}
                 meetingClock={clock}
                 isAuthenticated={isSignedIn}
               />

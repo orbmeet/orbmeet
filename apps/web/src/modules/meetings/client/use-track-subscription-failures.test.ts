@@ -125,8 +125,9 @@ describe("useTrackSubscriptionFailures", () => {
       emitter.emit(RoomEvent.TrackSubscriptionFailed, "TR_1", participant, new Error("timeout again"));
     });
 
-    expect(setSubscribed).toHaveBeenCalledTimes(1);
-    expect(setSubscribed).toHaveBeenCalledWith(true);
+    expect(setSubscribed).toHaveBeenCalledTimes(2);
+    expect(setSubscribed).toHaveBeenNthCalledWith(1, false);
+    expect(setSubscribed).toHaveBeenNthCalledWith(2, true);
     expect(addToast).toHaveBeenCalledTimes(1);
     expect(addToast).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -139,6 +140,6 @@ describe("useTrackSubscriptionFailures", () => {
       emitter.emit(RoomEvent.TrackUnpublished, { trackSid: "TR_1" }, participant);
       emitter.emit(RoomEvent.TrackSubscriptionFailed, "TR_1", participant, new Error("timeout 3"));
     });
-    expect(setSubscribed).toHaveBeenCalledTimes(2);
+    expect(setSubscribed).toHaveBeenCalledTimes(4);
   });
 });

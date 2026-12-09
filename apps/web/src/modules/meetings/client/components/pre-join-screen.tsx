@@ -31,7 +31,7 @@ import { useRotationRepaintRef } from "@/modules/meetings/client/components/meet
 import { videoTrack } from "@/modules/meetings/client/meeting-styles";
 import type { MeetingWaitingReason } from "@/modules/meetings/client/entry/join-outcome";
 import type { PreJoinSubmission } from "@/modules/meetings/client/types";
-import { resolvePreJoinMediaEnabled, selectedDeviceLabel } from "@/modules/meetings/client/device-selection";
+import { selectedDeviceLabel } from "@/modules/meetings/client/media/devices";
 import {
   getDevicePickerPlaceholder,
   getToggleBlockedReason,
@@ -48,9 +48,8 @@ import {
   SPEECH_LANGUAGE_OPTIONS,
   speechLanguageDisplayName,
 } from "@/modules/meetings/client/captions/languages";
-import { usePreJoinDevices } from "@/modules/meetings/client/use-pre-join-devices";
-import { shouldMirrorCameraTrack } from "@/modules/meetings/client/camera-background";
-import type { PreJoinMediaHandoff } from "@/modules/meetings/client/media-handoff";
+import type { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
+import { usePreJoinMedia } from "@/modules/meetings/client/media/use-meeting-media";
 
 const styles = stylex.create({
   /**
@@ -482,12 +481,10 @@ export interface PreJoinScreenProps {
   onJoin: (submission: PreJoinSubmission) => void;
   /** Runs synchronously inside the Join click handler to unlock audio/session. */
   onPrepareJoin?: (submission: PreJoinSubmission) => void;
-  /** Device changes made while waiting to be admitted. */
+  /** Device/caption changes made while waiting in the lobby or while joining. */
   onWaitingSettingsChange?: (submission: PreJoinSubmission) => void;
-  /** Live pre-join track handoff container owned by the meeting route. */
-  handoff?: PreJoinMediaHandoff;
-  /** True only when unmounting into `MeetingConnection`. */
-  canHandoff?: () => boolean;
+  /** Route-scoped media engine shared with MeetingConnection and LiveMeeting. */
+  media?: MeetingMedia;
 }
 
 /**
@@ -532,10 +529,9 @@ export function PreJoinScreen({
   onJoin,
   onPrepareJoin,
   onWaitingSettingsChange,
-  handoff,
-  canHandoff,
+  media,
 }: PreJoinScreenProps) {
-  const devices = usePreJoinDevices({ handoff, canHandoff });
+  const devices = usePreJoinMedia(media);
   // Measure media devices before join.
   // Read out before use: a value handed to a JSX `ref` makes React Compiler
   // treat the object it came from as a ref, which would bail out this screen.
@@ -544,11 +540,11 @@ export function PreJoinScreen({
   const previewVideoRef = React.useCallback(
     (el: HTMLVideoElement | null) => {
       previewVideo(el);
-      const cleanup = rotationRepaintRef(el);
+      rotationRepaintRef(el);
       // Returning a cleanup means React never calls this ref with null, so the
-      // detach is reported to the device hook here.
+      // detach is reported to both hooks here.
       return () => {
-        if (typeof cleanup === "function") cleanup();
+        rotationRepaintRef(null);
         previewVideo(null);
       };
     },
@@ -594,16 +590,8 @@ export function PreJoinScreen({
   // device verdict is still pending. The camera preview stays open after Join
   // while waiting to be admitted; unmounting hands the camera to the room.
   const allowMedia = (typeof window === "undefined" || window.isSecureContext) && !!navigator.mediaDevices;
-  const videoDecision = resolvePreJoinMediaEnabled({
-    isLoadingDevices: devices.isLoadingDevices,
-    desiredEnabled: allowMedia && devices.videoEnabled,
-    available: devices.videoAvailable,
-  });
-  const audioDecision = resolvePreJoinMediaEnabled({
-    isLoadingDevices: devices.isLoadingDevices,
-    desiredEnabled: allowMedia && devices.audioEnabled,
-    available: devices.audioAvailable,
-  });
+  const videoDecision = devices.isLoadingDevices ? null : allowMedia && devices.videoEnabled && devices.videoAvailable;
+  const audioDecision = devices.isLoadingDevices ? null : allowMedia && devices.audioEnabled && devices.audioAvailable;
   const resolvedDisplayName = (user ? user.name : displayName.trim()) || undefined;
   const currentSubmission = React.useMemo<PreJoinSubmission | null>(() => {
     if (videoDecision === null || audioDecision === null) return null;
@@ -634,9 +622,9 @@ export function PreJoinScreen({
     devices.bgImagePath,
   ]);
   React.useEffect(() => {
-    if (!waitingForHost || currentSubmission === null) return;
+    if ((!waitingForHost && !isJoining) || currentSubmission === null) return;
     onWaitingSettingsChange?.(currentSubmission);
-  }, [waitingForHost, onWaitingSettingsChange, currentSubmission]);
+  }, [waitingForHost, isJoining, onWaitingSettingsChange, currentSubmission]);
 
   const handleJoin = () => {
     // This is a synchronous ownership gate, not just button styling. React can
@@ -777,7 +765,7 @@ export function PreJoinScreen({
               disablePictureInPicture
               {...stylex.props(
                 videoTrack.fill,
-                shouldMirrorCameraTrack(devices.localVideoTrack) && videoTrack.mirrored,
+                devices.isCameraMirrored && videoTrack.mirrored,
                 styles.previewFill,
               )}
             />

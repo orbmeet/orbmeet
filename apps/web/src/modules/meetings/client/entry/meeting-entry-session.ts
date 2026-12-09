@@ -369,9 +369,10 @@ export class MeetingEntrySession {
     this.changed();
   }
 
-  /** The lobby's device and language choices changed while waiting to be admitted. */
+  /** The participant's choices changed while waiting in the lobby or while joining. */
   updateLobbyChoices(submission: PreJoinSubmission): void {
-    if (this.phase !== "prejoin" || !this.lobby) return;
+    const inLobby = this.phase === "prejoin" && this.lobby !== null;
+    if (!inLobby && this.phase !== "joining") return;
     this.intent.replace(intentFromPreJoin(submission));
   }
 

@@ -1,0 +1,241 @@
+// @vitest-environment jsdom
+import { EventEmitter } from "node:events";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ConnectionState, Track, type Room } from "livekit-client";
+import { MeetingMedia } from "./meeting-media";
+
+function makeTrack(kind: "audio" | "video", id: string) {
+  const track = Object.assign(new EventTarget(), {
+    kind,
+    id,
+    readyState: "live",
+    enabled: true,
+    muted: false,
+    contentHint: "",
+    getConstraints: () => ({}),
+    getSettings: () => ({ deviceId: id, facingMode: "user" }),
+    stop: vi.fn(function (this: { readyState: string }) {
+      this.readyState = "ended";
+    }),
+  });
+  return track as unknown as MediaStreamTrack & {
+    readyState: MediaStreamTrackState;
+    stop: ReturnType<typeof vi.fn>;
+  };
+}
+
+function makeRoom() {
+  const room = Object.assign(new EventEmitter(), {
+    state: ConnectionState.Connected,
+    disconnect: vi.fn(async () => undefined),
+    switchActiveDevice: vi.fn(async () => true),
+    localParticipant: {
+      publications: new Map<Track.Source, { track: unknown }>(),
+      getTrackPublication(source: Track.Source) {
+        return this.publications.get(source);
+      },
+      publishTrack: vi.fn(async (track: unknown, opts: { source: Track.Source }) => {
+        room.localParticipant.publications.set(opts.source, { track });
+        return { track };
+      }),
+      unpublishTrack: vi.fn(async () => undefined),
+    },
+  });
+  return room as unknown as Room & {
+    disconnect: ReturnType<typeof vi.fn<() => Promise<void>>>;
+    switchActiveDevice: ReturnType<typeof vi.fn>;
+    localParticipant: {
+      publishTrack: ReturnType<typeof vi.fn>;
+      unpublishTrack: ReturnType<typeof vi.fn>;
+    };
+  };
+}
+
+describe("MeetingMedia", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+    vi.stubGlobal(
+      "MediaStream",
+      class FakeMediaStream {
+        constructor(public readonly tracks: MediaStreamTrack[] = []) {}
+        getTracks() {
+          return this.tracks;
+        }
+      },
+    );
+  });
+
+  it("single-kind mic retry does not tear down camera preview or open an off camera", async () => {
+    const camTrack1 = makeTrack("video", "cam-1");
+    const micTrack1 = makeTrack("audio", "mic-1");
+
+    const getUserMedia = vi.fn(async (constraints: MediaStreamConstraints) => {
+      if (constraints.audio && constraints.video) {
+        throw new DOMException("no mic", "NotFoundError");
+      }
+      if (constraints.video) {
+        return { getVideoTracks: () => [camTrack1], getAudioTracks: () => [], getTracks: () => [camTrack1] };
+      }
+      // First separate audio probe fails; retry succeeds!
+      if (getUserMedia.mock.calls.filter((c) => c[0]?.audio && !c[0]?.video).length === 1) {
+        throw new DOMException("no mic", "NotFoundError");
+      }
+      return { getAudioTracks: () => [micTrack1], getVideoTracks: () => [], getTracks: () => [micTrack1] };
+    });
+
+    const enumerateDevices = vi.fn(async () => [
+      { deviceId: "cam-1", kind: "videoinput", label: "FaceTime HD", groupId: "g1" } as MediaDeviceInfo,
+    ]);
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia,
+        enumerateDevices,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    media.startPreJoin();
+    await vi.waitFor(() => expect(media.getSnapshot().isLoadingDevices).toBe(false));
+
+    expect(media.getSnapshot().cameraStatus).toEqual({ state: "ready" });
+    expect(media.getSnapshot().microphoneStatus).toEqual({ state: "unavailable", reason: "not-found" });
+
+    // User turns camera off before retrying mic.
+    media.toggleCamera();
+    await vi.waitFor(() => expect(media.getSnapshot().videoEnabled).toBe(false));
+    const videoCallsBeforeRetry = getUserMedia.mock.calls.filter((c) => Boolean(c[0]?.video)).length;
+
+    // Retrying mic probes ONLY audio, leaves isLoadingDevices false, and never activates camera.
+    media.retryDevices();
+    expect(media.getSnapshot().isLoadingDevices).toBe(false);
+    await vi.waitFor(() => expect(media.getSnapshot().microphoneStatus).toEqual({ state: "ready" }));
+
+    const videoCallsAfterRetry = getUserMedia.mock.calls.filter((c) => Boolean(c[0]?.video)).length;
+    expect(videoCallsAfterRetry).toBe(videoCallsBeforeRetry);
+    media.dispose();
+  });
+
+  it("toggling mic/camera off while joining prevents attachRoom from reopening them", async () => {
+    const camTrack = makeTrack("video", "cam-1");
+    const micTrack = makeTrack("audio", "mic-1");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async (c: MediaStreamConstraints) => {
+          const tracks = [
+            ...(c.video ? [camTrack] : []),
+            ...(c.audio ? [micTrack] : []),
+          ];
+          return {
+            getVideoTracks: () => (c.video ? [camTrack] : []),
+            getAudioTracks: () => (c.audio ? [micTrack] : []),
+            getTracks: () => tracks,
+          };
+        }),
+        enumerateDevices: vi.fn(async () => [
+          { deviceId: "cam-1", kind: "videoinput", label: "Cam", groupId: "g1" } as MediaDeviceInfo,
+          { deviceId: "mic-1", kind: "audioinput", label: "Mic", groupId: "g2" } as MediaDeviceInfo,
+        ]),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    media.startPreJoin();
+    await vi.waitFor(() => expect(media.getSnapshot().isLoadingDevices).toBe(false));
+
+    // User clicks Join (prepareForJoin), then immediately mutes both mic & camera while joining!
+    media.toggleMic();
+    media.toggleCamera();
+    await vi.waitFor(() => {
+      expect(media.getSnapshot().audioEnabled).toBe(false);
+      expect(media.getSnapshot().videoEnabled).toBe(false);
+    });
+
+    const room = makeRoom();
+    media.attachRoom(room);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(room.localParticipant.publishTrack).not.toHaveBeenCalled();
+    media.dispose();
+  });
+
+  it("a stalled enumerateDevices() never blocks mute or camera-off actions", async () => {
+    const micTrack = makeTrack("audio", "mic-1");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({
+          getAudioTracks: () => [micTrack],
+          getVideoTracks: () => [],
+          getTracks: () => [micTrack],
+        })),
+        // Never-resolving device scan!
+        enumerateDevices: vi.fn(() => new Promise(() => {})),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    const room = makeRoom();
+    media.attachRoom(room);
+    await vi.waitFor(() => expect(room.localParticipant.publishTrack).toHaveBeenCalledTimes(1));
+
+    // Kick off a stalled refresh, then immediately mute.
+    void media.refreshDevices();
+    await media.mic.setEnabled(false);
+
+    expect(media.getSnapshot().isMicOn).toBe(false);
+    expect(micTrack.enabled).toBe(false);
+    media.dispose();
+  });
+
+  it("disconnectAndStopAll stops raw tracks immediately before disconnecting the room", async () => {
+    const micTrack = makeTrack("audio", "mic-1");
+    const camTrack = makeTrack("video", "cam-1");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async (c: MediaStreamConstraints) => ({
+          getAudioTracks: () => (c.audio ? [micTrack] : []),
+          getVideoTracks: () => (c.video ? [camTrack] : []),
+          getTracks: () => [...(c.audio ? [micTrack] : []), ...(c.video ? [camTrack] : [])],
+        })),
+        enumerateDevices: vi.fn(async () => []),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    const room = makeRoom();
+    media.attachRoom(room);
+    await vi.waitFor(() => expect(room.localParticipant.publishTrack).toHaveBeenCalledTimes(2));
+
+    const order: string[] = [];
+    micTrack.stop.mockImplementation(() => {
+      order.push("mic-stop");
+    });
+    camTrack.stop.mockImplementation(() => {
+      order.push("cam-stop");
+    });
+    room.disconnect.mockImplementation(() => {
+      order.push("room-disconnect");
+      return Promise.resolve();
+    });
+
+    await media.disconnectAndStopAll();
+    const disconnectIdx = order.indexOf("room-disconnect");
+    expect(disconnectIdx).toBeGreaterThan(0);
+    expect(order.indexOf("mic-stop")).toBeLessThan(disconnectIdx);
+    expect(order.indexOf("cam-stop")).toBeLessThan(disconnectIdx);
+    media.dispose();
+  });
+});
