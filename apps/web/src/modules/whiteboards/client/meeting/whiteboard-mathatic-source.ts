@@ -31,7 +31,7 @@ async function fetchMathaticJson<T>(
   if (!response.ok) {
     let message = `Could not load problems from Mathatic (${response.status})`;
     try {
-      const payload = (await response.json()) as { error?: unknown };
+      const payload = await response.json<{ error?: unknown }>();
       if (typeof payload.error === "string" && payload.error.trim()) {
         message = payload.error;
       }

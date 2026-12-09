@@ -11,7 +11,12 @@ const rows = sqliteTable("rows", {
   note: text("note"),
   size: integer("size").notNull(),
 });
-const db = drizzle(async () => ({ rows: [] }));
+// Statements are only built and measured here, never executed.
+const db = drizzle({
+  run: async () => ({}),
+  all: async () => [],
+  get: async () => undefined,
+});
 
 describe("db-batching", () => {
   describe("chunkArray", () => {

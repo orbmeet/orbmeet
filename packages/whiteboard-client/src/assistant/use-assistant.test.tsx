@@ -157,7 +157,7 @@ describe("AssistantPanel and SelectionAsk error recovery", () => {
     );
 
     const input = screen.getByLabelText("Message to Orb");
-    const sendButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    const sendButton = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
 
     fireEvent.change(input, { target: { value: "Hello Orb" } });
     expect(sendButton.disabled).toBe(false);
@@ -206,7 +206,7 @@ describe("AssistantPanel and SelectionAsk error recovery", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Ask Orb" }));
-    const explainBtn = screen.getByRole("button", { name: "Explain" }) as HTMLButtonElement;
+    const explainBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Explain" });
     fireEvent.click(explainBtn);
 
     await waitFor(() => {

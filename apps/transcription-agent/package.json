@@ -10,10 +10,10 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
-    "@deepgram/sdk": "5.18.0",
-    "@livekit/agents": "1.9.5",
-    "@livekit/protocol": "1.53.4",
-    "@livekit/rtc-node": "1.2.2",
+    "@deepgram/sdk": "5.21.0",
+    "@livekit/agents": "1.11.1",
+    "@livekit/protocol": "1.56.0",
+    "@livekit/rtc-node": "1.2.4",
     "@orbmeet/caption-protocol": "workspace:*",
     "@orbmeet/primitives": "workspace:*",
     "livekit-server-sdk": "catalog:",

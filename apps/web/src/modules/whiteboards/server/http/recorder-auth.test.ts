@@ -108,12 +108,12 @@ describe("handleRecorderAuth", () => {
 
     expect(response.status).toBe(200);
     expect(canAccessWhiteboardAsRecorderMock).toHaveBeenCalledWith(db, "mtg_123");
-    const payload = await response.json() as {
+    const payload = await response.json<{
       token: string;
       whiteboardUrl: string;
       documentId: string;
       expiresIn: number;
-    };
+    }>();
     expect(payload.whiteboardUrl).toBe("https://sg1.whiteboard.example");
     expect(payload.documentId).toBe("whiteboard_123");
     expect(payload.expiresIn).toBe(3600);
@@ -178,7 +178,7 @@ describe("handleRecorderAuth", () => {
     findMeetingWhiteboardDocumentMock.mockResolvedValue(presentedBoard("whiteboard_456"));
     const response = await handleRecorderAuth(recorderAuthRequest({ recorderToken }), env());
     expect(response.status).toBe(200);
-    const payload = await response.json() as { token: string; documentId: string };
+    const payload = await response.json<{ token: string; documentId: string }>();
     expect(payload.documentId).toBe("whiteboard_456");
     expect(await verifyWhiteboardJWT(payload.token, TEST_JWT_KEYRING)).toMatchObject({ sid: "meet-whiteboard_456" });
   });

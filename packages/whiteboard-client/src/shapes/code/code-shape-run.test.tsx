@@ -225,7 +225,7 @@ describe("running a cell", () => {
       </WhiteboardTokenContext.Provider>,
     );
 
-    const button = screen.getByRole("button", { name: /run/i }) as HTMLButtonElement;
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: /run/i });
     expect(button.disabled).toBe(true);
     fireEvent.click(button);
     expect(runCodeMock).not.toHaveBeenCalled();

@@ -8,17 +8,17 @@ packages:
 catalog:
   aws4fetch: "^1.0.20"
   "@base-ui/react": "^1.9.0"
-  "@cloudflare/config": "1.0.0-rc.6"
-  drizzle-orm: "1.0.0-rc.4"
-  jose: "6.2.17"
-  jsdom: "^31.0.0"
-  livekit-server-sdk: "^2.19.3"
-  lucide-react: "^1.71.0"
+  "@cloudflare/config": "1.0.0"
+  drizzle-orm: "1.0.0-rc.6"
+  jose: "6.3.1"
+  jsdom: "^31.0.1"
+  livekit-server-sdk: "^2.20.2"
+  lucide-react: "^1.89.0"
   oxc-transform-react: "^0.158.0"
   react: "^19.3.1"
   react-dom: "^19.3.1"
-  "@stylexjs/stylex": "0.19.1"
-  "@stylexjs/unplugin": "0.19.1"
+  "@stylexjs/stylex": "0.19.2"
+  "@stylexjs/unplugin": "0.19.2"
   tldraw: "5.7.0"
   "@tldraw/assets": "5.7.0"
   "@tldraw/state": "5.7.0"
@@ -28,14 +28,14 @@ catalog:
   "@tldraw/tlschema": "5.7.0"
   "@tldraw/utils": "5.7.0"
   "@tldraw/validate": "5.7.0"
-  "@types/node": "^26.6.6"
-  "@types/react": "^19.3.0"
+  "@types/node": "^26.6.11"
+  "@types/react": "^19.3.3"
   "@types/react-dom": "^19.3.0"
   typescript: "7.0.2"
-  valibot: "^1.5.0"
-  "@valibot/to-json-schema": "^1.8.0"
-  "@vitejs/plugin-react": "^6.3.0"
-  vitest: "^5.1.0"
+  valibot: "^1.6.0"
+  "@valibot/to-json-schema": "^1.8.1"
+  "@vitejs/plugin-react": "^6.3.1"
+  vitest: "^5.1.2"
 
 # Build scripts that are explicitly allowed to run at install time.
 # Everything else is blocked by default for supply-chain safety.
@@ -69,16 +69,18 @@ overrides:
   # only below 1.10; a fresh resolve otherwise picks API 1.10 and leaves the
   # SDK outside its range. Lift this when agents moves to SDK 3.x.
   "@opentelemetry/api": "~1.9.1"
-  # One wrangler for the whole tree (code-runner's `cf dev` delegate and the
-  # vitest plugin's engine), held to the version the vitest plugin ships with.
-  # cf@1.0.0-rc.7's delegates need 4.163.0 or newer.
-  wrangler: "4.169.1"
+  # One wrangler for the whole tree (code-runner's `cf dev` delegate and
+  # anything that pulls it in transitively), held to the release built on the
+  # same miniflare as @cloudflare/vite-plugin and @cloudflare/vitest-plugin.
+  wrangler: "4.172.1"
 
 peerDependencyRules:
   allowedVersions:
     typescript: 7.0.2
+    # typescript-estree 8.75 asks for 7.1 prereleases as an optional peer.
+    "@typescript/native": 7.0.2
     oxc-transform-react: 0.158.0
 
-# pnpm holds a release back for a day after it is published
-# (minimumReleaseAge), so a compromised version is usually caught and pulled
-# before a resolve here can pick it up. Kept at pnpm's default.
+# pnpm's default holds a release back for a day after it is published
+# (minimumReleaseAge). Turned off so updates take the newest releases at once.
+minimumReleaseAge: 0

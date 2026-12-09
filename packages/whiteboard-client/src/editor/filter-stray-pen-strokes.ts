@@ -46,7 +46,7 @@ export function registerStrayPenStrokeFilter(editor: Editor): () => void {
         const frameId = requestAnimationFrame(() => {
           pendingFrames.delete(frameId);
           if (disposed) return;
-          const current = editor.getShape(shapeId) as DrawableShape | undefined;
+          const current = editor.getShape<DrawableShape>(shapeId);
           if (!current) return;
           if (!current.props.isComplete) return;
           if (!isStrayPenStroke(current)) return;

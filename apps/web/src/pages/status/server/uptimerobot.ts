@@ -257,7 +257,7 @@ async function urFetch(apiKey: string, params: Record<string, string>): Promise<
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error(`UptimeRobot ${res.status}: ${res.statusText}`);
-  const data = (await res.json()) as UrResponse;
+  const data = await res.json<UrResponse>();
   if (data.stat !== "ok") throw new Error(`UptimeRobot error: ${data.error?.message ?? "unknown"}`);
   return data;
 }

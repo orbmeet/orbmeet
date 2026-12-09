@@ -247,7 +247,7 @@ export async function exchangeAndVerifyGoogleCode(
   });
   if (!tokenRes.ok) throw Errors.OAUTH_ERROR("Failed to exchange code for tokens");
 
-  const tokens = (await tokenRes.json()) as { id_token?: unknown };
+  const tokens = await tokenRes.json<{ id_token?: unknown }>();
   if (typeof tokens.id_token !== "string" || tokens.id_token.length === 0) {
     throw Errors.OAUTH_ERROR("Google did not return an ID token");
   }

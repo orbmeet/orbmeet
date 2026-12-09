@@ -16,10 +16,10 @@ export async function uploadMeetingWhiteboardPdf(
   if (!grantResponse.ok) {
     throw new Error(`PDF upload grant failed: ${grantResponse.status}`);
   }
-  const grant = (await grantResponse.json()) as {
+  const grant = await grantResponse.json<{
     uploadId: string;
     uploadUrl: string;
-  };
+  }>();
 
   const uploadResponse = await fetch(grant.uploadUrl, {
     method: "PUT",
