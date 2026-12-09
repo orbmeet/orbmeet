@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PlatformEnvironment } from "@/lib/browser-capabilities";
-import { resolveAudioPolicy } from "./audio-policy";
+import { describeAudioPolicy, resolveAudioPolicy } from "./audio-policy";
 
 const CHROME_ON_WINDOWS: PlatformEnvironment = {
   userAgent:
@@ -29,28 +29,38 @@ describe("resolveAudioPolicy", () => {
     expect(policy.stopMicTrackOnMute).toBe(false);
     expect(policy.echoCancellation).toBe(true);
     expect(policy.audioSessionType).toBeNull();
-    expect(policy.warmCaptureBeforeJoin).toBe(false);
+    expect(policy.needsSilentPlaybackAnchor).toBe(false);
   });
 
-  it("stops capture on mute for WebKit's playback bug", () => {
+  it("keeps mic capture live across mute on macOS Safari without an iOS audio session", () => {
     const policy = resolveAudioPolicy(SAFARI_ON_MACOS);
 
-    expect(policy.stopMicTrackOnMute).toBe(true);
-    expect(policy.warmCaptureBeforeJoin).toBe(true);
-    // Not an Apple *touch* device, so no session type is declared.
+    expect(policy.stopMicTrackOnMute).toBe(false);
     expect(policy.audioSessionType).toBeNull();
+    expect(policy.needsSilentPlaybackAnchor).toBe(false);
   });
 
-  it("declares a stable session type on iPadOS in desktop mode", () => {
+  it("declares play-and-record and silent playback anchor on iPadOS in desktop mode", () => {
     const policy = resolveAudioPolicy(SAFARI_ON_IPADOS);
 
     expect(policy.audioSessionType).toBe("play-and-record");
-    expect(policy.stopMicTrackOnMute).toBe(true);
+    expect(policy.stopMicTrackOnMute).toBe(false);
+    expect(policy.needsSilentPlaybackAnchor).toBe(true);
     expect(policy.reasons.join(" ")).toContain("ios/ipados");
   });
 
-  it("records why each choice was made", () => {
-    expect(resolveAudioPolicy(CHROME_ON_WINDOWS).reasons).toEqual([]);
-    expect(resolveAudioPolicy(SAFARI_ON_IPADOS).reasons.length).toBeGreaterThan(0);
+  it("records why each choice was made and formats diagnostics", () => {
+    const winPolicy = resolveAudioPolicy(CHROME_ON_WINDOWS);
+    const ipadPolicy = resolveAudioPolicy(SAFARI_ON_IPADOS);
+
+    expect(winPolicy.reasons).toEqual([]);
+    expect(ipadPolicy.reasons.length).toBeGreaterThan(0);
+    expect(describeAudioPolicy(SAFARI_ON_IPADOS, ipadPolicy)).toMatchObject({
+      os: "ipados",
+      engine: "webkit",
+      stopMicTrackOnMute: false,
+      audioSessionType: "play-and-record",
+      needsSilentPlaybackAnchor: true,
+    });
   });
 });

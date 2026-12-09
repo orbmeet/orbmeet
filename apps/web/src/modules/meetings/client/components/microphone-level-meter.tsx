@@ -1,100 +1,139 @@
+import * as React from "react";
+import * as stylex from "@stylexjs/stylex";
 import { ink, live, neutral } from "@orbmeet/ui/tokens/colors.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { text } from "@orbmeet/ui/tokens/typography.stylex";
-import * as stylex from "@stylexjs/stylex";
-import * as React from "react";
+import { onNextUserGesture } from "@/modules/meetings/client/audio/user-gesture";
 
 const styles = stylex.create({
-  row: { marginTop: space.s2, display: "flex", alignItems: "center", gap: space.s2 },
+  row: {
+    marginTop: space.s2,
+    display: "flex",
+    alignItems: "center",
+    gap: space.s2,
+  },
   track: {
-    height: 6,
+    position: "relative",
     flexGrow: 1,
+    height: 6,
     overflow: "hidden",
     borderRadius: radii.pill,
     backgroundColor: neutral.n200,
   },
-  /**
-   * Driven by `transform: scaleX()` written straight to the node from a
-   * requestAnimationFrame loop — never through React state. At 60fps a
-   * re-render per frame would cost more than the meter is worth, and a
-   * composited transform is the one property that can keep up.
-   */
   fill: {
+    width: "100%",
     height: "100%",
-    transformOrigin: "left",
     borderRadius: radii.pill,
+    transform: "scaleX(0)",
+    transformOrigin: "left",
     transitionProperty: "transform, background-color",
     transitionDuration: "80ms",
     transitionTimingFunction: "linear",
   },
-  fillLive: { backgroundColor: live.l500 },
-  fillIdle: { backgroundColor: neutral.n300 },
+  fillLive: {
+    backgroundColor: live.l500,
+  },
+  fillIdle: {
+    backgroundColor: neutral.n300,
+  },
   caption: {
     width: 56,
     textAlign: "end",
+    flexShrink: 0,
     fontSize: text.xs2,
     color: ink.muted,
+    fontVariantNumeric: "tabular-nums",
   },
 });
 
-interface MicrophoneLevelMeterProps {
-  track: MediaStreamTrack | null;
-  enabled: boolean;
-}
-
+/** Maps a raw PCM RMS value into a 0..1 bar fill, suppressing room-tone floor. */
 export function normalizeMicrophoneLevel(rms: number): number {
+  if (!Number.isFinite(rms)) return 0;
   return Math.min(1, Math.max(0, (rms - 0.008) * 10));
 }
 
+/** Live microphone input meter driven directly on a DOM ref without React re-renders. */
 export function MicrophoneLevelMeter({
   track,
   enabled,
-}: MicrophoneLevelMeterProps) {
+}: {
+  track: MediaStreamTrack | null;
+  enabled: boolean;
+}) {
   const fillRef = React.useRef<HTMLDivElement>(null);
   const meterRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
     const fill = fillRef.current;
     const meter = meterRef.current;
-    if (!enabled || !track || !fill || !meter) {
+    if (!enabled || !track || track.readyState === "ended" || !fill || !meter) {
       fill?.style.setProperty("transform", "scaleX(0)");
       meter?.setAttribute("aria-valuenow", "0");
       return;
     }
 
-    if (typeof window.AudioContext !== "function") return;
+    if (typeof window.AudioContext !== "function") {
+      fill.style.setProperty("transform", "scaleX(0)");
+      return;
+    }
 
-    const context = new window.AudioContext();
-    const analyser = context.createAnalyser();
-    const source = context.createMediaStreamSource(new MediaStream([track]));
+    let context: AudioContext | null = null;
+    let analyser: AnalyserNode | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    try {
+      context = new window.AudioContext();
+      analyser = context.createAnalyser();
+      analyser.fftSize = 256;
+      source = context.createMediaStreamSource(new MediaStream([track]));
+      source.connect(analyser);
+    } catch {
+      source?.disconnect();
+      analyser?.disconnect();
+      void context?.close().catch(() => undefined);
+      return;
+    }
+
+    let disarmGesture: (() => void) | null = null;
+    const ensureRunning = () => {
+      if (!context || context.state === "running" || context.state === "closed") return;
+      void context.resume().catch(() => undefined);
+    };
+    ensureRunning();
+    if (context.state === "suspended") {
+      disarmGesture = onNextUserGesture(ensureRunning);
+    }
+
     const samples = new Float32Array(256);
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.72;
-    source.connect(analyser);
-    void context.resume().catch(() => undefined);
-
+    let lastPercentage = -1;
     let frame = 0;
+    const activeAnalyser = analyser;
     const update = () => {
-      analyser.getFloatTimeDomainData(samples);
+      activeAnalyser.getFloatTimeDomainData(samples);
       let sum = 0;
       for (const sample of samples) sum += sample * sample;
       const rms = Math.sqrt(sum / samples.length);
       const level = normalizeMicrophoneLevel(rms);
       const percentage = Math.round(level * 100);
       fill.style.transform = `scaleX(${level})`;
-      meter.setAttribute("aria-valuenow", String(percentage));
+      if (percentage !== lastPercentage) {
+        lastPercentage = percentage;
+        meter.setAttribute("aria-valuenow", String(percentage));
+      }
       frame = window.requestAnimationFrame(update);
     };
     frame = window.requestAnimationFrame(update);
 
     return () => {
+      disarmGesture?.();
       window.cancelAnimationFrame(frame);
-      source.disconnect();
-      analyser.disconnect();
-      void context.close();
+      source?.disconnect();
+      analyser?.disconnect();
+      void context?.close().catch(() => undefined);
     };
   }, [enabled, track]);
+
+  const isLive = enabled && Boolean(track) && track?.readyState !== "ended";
 
   return (
     <div {...stylex.props(styles.row)}>
@@ -109,11 +148,11 @@ export function MicrophoneLevelMeter({
       >
         <div
           ref={fillRef}
-          {...stylex.props(styles.fill, enabled && track ? styles.fillLive : styles.fillIdle)}
+          {...stylex.props(styles.fill, isLive ? styles.fillLive : styles.fillIdle)}
         />
       </div>
       <span {...stylex.props(styles.caption)}>
-        {!enabled ? "Muted" : track ? "Mic level" : "Starting…"}
+        {!enabled ? "Muted" : isLive ? "Mic level" : "Starting…"}
       </span>
     </div>
   );

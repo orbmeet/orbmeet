@@ -1,6 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { memo, useCallback, useSyncExternalStore, type ReactNode } from "react";
-import { MeetingVideoTrack } from "../meeting-video-track";
+import { MeetingVideoTrack, shouldMirrorTrackRef } from "../meeting-video-track";
 import { ParticipantEvent, Track, type Participant } from "livekit-client";
 import { MicOff, Monitor } from "lucide-react";
 import { eqByIndex, stagger } from "@orbmeet/ui/styles/animations";
@@ -310,7 +310,7 @@ export const ParticipantVideoTile = memo(function ParticipantVideoTile({
         trackRef={track}
         {...stylex.props(
           videoTrack.fill,
-          isScreen ? styles.screenVideo : isLocal && videoTrack.mirrored,
+          isScreen ? styles.screenVideo : shouldMirrorTrackRef(track) && videoTrack.mirrored,
         )}
       />
 

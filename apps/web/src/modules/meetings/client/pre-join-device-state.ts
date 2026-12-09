@@ -266,8 +266,6 @@ export function preJoinDeviceReducer(state: PreJoinDeviceState, action: PreJoinD
     case "probe-settled":
       return { ...state, isLoadingDevices: false };
     case "devices-changed": {
-      // Hot-plug refreshes availability at once; the capture effects stay the
-      // authority on whether a present device can actually be opened.
       const next = withDeviceLists(state, action.devices);
       const availability = resolvePreJoinDeviceAvailability({
         videoDevices: next.videoDevices,
@@ -277,19 +275,31 @@ export function preJoinDeviceReducer(state: PreJoinDeviceState, action: PreJoinD
       const noMicrophone = next.audioDevices.length === 0;
       const missingCamera = availability.missing === "all" || availability.missing === "videoinput";
       const missingMicrophone = availability.missing === "all" || availability.missing === "audioinput";
+      // Preserve unlisted-but-working capture when a browser withholds device IDs
+      // (both before and after the change: 0 -> 0 should not kill a live preview).
+      const cameraWasUnlistedReady =
+        state.cameraStatus.state === "ready" && state.videoDevices.length === 0 && noCamera;
+      const micWasUnlistedReady =
+        state.microphoneStatus.state === "ready" && state.audioDevices.length === 0 && noMicrophone;
+      const nextCameraStatus = cameraWasUnlistedReady
+        ? state.cameraStatus
+        : applyDeviceChangeToStatus(next.cameraStatus, !missingCamera);
+      const nextMicrophoneStatus = micWasUnlistedReady
+        ? state.microphoneStatus
+        : applyDeviceChangeToStatus(next.microphoneStatus, !missingMicrophone);
       return reconcileSelections({
         ...next,
-        videoAvailable: availability.videoAvailable,
-        audioAvailable: availability.audioAvailable,
+        // Keep availability aligned with status so an unrelated hotplug never
+        // re-triggers capture on a system-denied, timed-out, or permission-blocked device.
+        videoAvailable: nextCameraStatus.state === "ready",
+        audioAvailable: nextMicrophoneStatus.state === "ready",
         selectedVideoDevice: noCamera ? undefined : next.selectedVideoDevice,
         previewVideoDeviceId: noCamera ? undefined : next.previewVideoDeviceId,
         probedVideoDeviceId: noCamera ? undefined : next.probedVideoDeviceId,
         selectedAudioDevice: noMicrophone ? undefined : next.selectedAudioDevice,
         probedAudioDeviceId: noMicrophone ? undefined : next.probedAudioDeviceId,
-        // `applyDeviceChangeToStatus` keeps a truthful permission block from
-        // being overwritten with "not detected".
-        cameraStatus: applyDeviceChangeToStatus(next.cameraStatus, !missingCamera),
-        microphoneStatus: applyDeviceChangeToStatus(next.microphoneStatus, !missingMicrophone),
+        cameraStatus: nextCameraStatus,
+        microphoneStatus: nextMicrophoneStatus,
       });
     }
     case "select":

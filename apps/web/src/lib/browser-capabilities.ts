@@ -145,6 +145,7 @@ export function canCaptureDisplay(env: PlatformEnvironment): boolean {
  * explicitly or the request throws there too.
  */
 export function canCaptureDisplayAudio(env: PlatformEnvironment): boolean {
+  if (env.displayMedia === false) return false;
   if (isAppleTouchDevice(env)) return false;
   if (detectOS(env) === "android") return false;
   return detectEngine(env) === "chromium";
@@ -165,23 +166,16 @@ export function prefersLowRasterMemory(env: PlatformEnvironment): boolean {
 }
 
 /**
- * WebKit routes the entire audio session through OS voice processing while a
- * mic track captures, degrading speaker playback (and on iPadOS 27 beta,
- * emitting intermittent bursts on the built-in route). Callers stop the mic
- * track on mute to fall back to the clean media route.
- */
-export function hasVoiceProcessingPlaybackBug(env: PlatformEnvironment): boolean {
-  return detectEngine(env) === "webkit";
-}
-
-/**
- * Whether a camera the system stopped while the page was in the background
- * must be re-acquired by the app. LiveKit does it itself only where it detects
- * a mobile browser, by user agent, and a desktop-mode iPad reads to it as a
- * Mac, so there it never happens.
+ * Whether a camera the OS may kill while the page is backgrounded must be
+ * re-acquired when returning to foreground. LiveKit's own visibility listener
+ * already handles mobile UAs (`Tablet|iPad|Mobile|Android|BlackBerry`), but
+ * misses desktop-mode iPad because its UA reports `Macintosh`.
  */
 export function needsForegroundCameraReacquire(env: PlatformEnvironment): boolean {
-  return detectOS(env) === "ipados" && !/\bMobile\//.test(env.userAgent ?? "");
+  return (
+    detectOS(env) === "ipados" &&
+    !/Tablet|iPad|Mobile|Android|BlackBerry/.test(env.userAgent ?? "")
+  );
 }
 
 /**

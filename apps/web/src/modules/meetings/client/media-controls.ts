@@ -20,19 +20,23 @@ export function mediaControlsAvailability(
   meeting: Pick<LiveMeetingState, "recordingEnabled" | "canManageMeeting" | "recording" | "streaming">,
 ): MediaControlsAvailability {
   const { recordingEnabled, canManageMeeting, recording, streaming } = meeting;
+  const streamingBusy = streaming.isStreaming || streaming.streamingPending;
+  const recordingBusy = recording.isRecording || recording.recordingPending;
   return {
     recordingDisabled:
-      !recordingEnabled || !canManageMeeting || recording.recordingPending || streaming.isStreaming,
+      !recordingEnabled || !canManageMeeting || recording.recordingPending || streamingBusy,
     recordingDisabledReason: !recordingEnabled
       ? "Recording isn't included in this meeting's plan"
       : !canManageMeeting
         ? "Only a Meeting manager can record"
         : streaming.isStreaming
           ? "Stop the live stream first"
-          : recording.recordingPending
+          : streaming.streamingPending
             ? "Finishing the last request…"
-            : null,
+            : recording.recordingPending
+              ? "Finishing the last request…"
+              : null,
     streamingDisabled:
-      !canManageMeeting || streaming.streamingPending || (!streaming.isStreaming && recording.isRecording),
+      !canManageMeeting || streaming.streamingPending || (!streaming.isStreaming && recordingBusy),
   };
 }

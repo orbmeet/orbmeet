@@ -12,9 +12,9 @@ import {
 } from "livekit-client";
 import type { useToast } from "@orbmeet/ui/react";
 import { logWarn } from "@/lib/logger";
-import { getLocalMicrophoneRecoverySnapshot } from "@/modules/meetings/client/microphone-recovery";
 import {
   MicrophoneController,
+  type GestureAudioCapture,
   type MicrophoneFailure,
 } from "@/modules/meetings/client/audio/microphone-controller";
 import {
@@ -28,17 +28,17 @@ import {
   InitialMeetingMediaContext,
   type InitialMeetingMediaResult,
 } from "@/modules/meetings/client/initial-meeting-media";
+import { getAudioCaptureOptions } from "@/modules/meetings/client/media-quality";
+import type { MediaOperationQueue } from "@/modules/meetings/client/media-operation-queue";
 import { isPageVisible, whenPageVisible } from "@/modules/meetings/client/page-visibility";
 
 interface UseMeetingMicrophoneParams {
   roomInstance: Room | undefined;
   code: string;
   addToast: ReturnType<typeof useToast>["add"];
-  /**
-   * The participant chose to mute or unmute. Only explicit choices are
-   * reported: a mute the controller adopts from LiveKit also happens when a
-   * connection is torn down, and must not decide how the next one starts.
-   */
+  /** Shared audio queue so mic toggles and mic device switches never interleave. */
+  operationQueue?: MediaOperationQueue;
+  /** The participant chose to mute or unmute. */
   onChoice?: (choice: { audioEnabled: boolean }) => void;
 }
 
@@ -81,24 +81,10 @@ const FAILURE_TOASTS: Record<
     title: "Could not mute",
     fallback: "The microphone state could not be updated.",
   },
-  heal: {
-    title: "Microphone didn't start cleanly",
-    fallback:
-      "Your mic unmuted but its audio track wasn't healthy. Try unmuting again or rejoin the meeting.",
-  },
 };
 
-/**
- * What each join's first microphone still owes the joiner, kept across
- * rebuilds of the view: a failure is reported once, by the first view to see
- * it; a microphone refused to a hidden page is asked for again once the page
- * shows, by whichever view is mounted then. Owed until that retry runs, so a
- * view rebuilt while the page is hidden takes the retry over rather than
- * dropping it.
- */
 const initialMicrophoneOutcomes = new WeakMap<Promise<InitialMeetingMediaResult>, "answered" | "retry-owed">();
 
-/** Surfaces a failed first microphone, and says whether it is owed a retry when the page shows. */
 function reportInitialMicrophoneFailure(
   error: Error,
   callbacks: Pick<UseMeetingMicrophoneParams, "addToast" | "code">,
@@ -113,10 +99,6 @@ function reportInitialMicrophoneFailure(
     pageVisible: !wasHidden,
   });
 
-  // A browser refuses capture to a page that is not showing: Chrome on
-  // Android denies a backgrounded tab, and that is exactly when an automatic
-  // rejoin runs. Only retry when the page was actually hidden when capture ran;
-  // a PermissionDenied on a visible tab is a real refusal, not a background block.
   if (failure === MediaDeviceFailure.PermissionDenied && wasHidden) return "retry-owed";
 
   callbacks.addToast({
@@ -129,22 +111,49 @@ function reportInitialMicrophoneFailure(
 }
 
 /**
- * Binds the microphone controller to React and to LiveKit's events.
- *
- * The hook holds no microphone state of its own: `MicrophoneController` owns
- * intent, and everything here is either an event feeding into it or a
- * projection coming out of it.
+ * Initiates `getUserMedia` synchronously inside a user click handler when no
+ * live published microphone track exists yet, preserving WebKit's
+ * `UserGestureIndicator::currentUserGesture()` (`isUserGesturePriviledged`).
+ */
+function startGestureAudioCaptureIfNeeded(room: Room): GestureAudioCapture | undefined {
+  const existingTrack = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
+  if (existingTrack && existingTrack.mediaStreamTrack?.readyState === "live") {
+    return undefined;
+  }
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+    return undefined;
+  }
+  const activeDeviceId = room.getActiveDevice("audioinput");
+  const deviceId = activeDeviceId && activeDeviceId !== "default" ? activeDeviceId : undefined;
+  const constraints = getAudioCaptureOptions(deviceId);
+  const audioConstraints: MediaTrackConstraints = {
+    ...(constraints.autoGainControl !== undefined ? { autoGainControl: constraints.autoGainControl } : {}),
+    ...(constraints.channelCount !== undefined ? { channelCount: constraints.channelCount } : {}),
+    ...(constraints.echoCancellation !== undefined ? { echoCancellation: constraints.echoCancellation } : {}),
+    ...(constraints.noiseSuppression !== undefined ? { noiseSuppression: constraints.noiseSuppression } : {}),
+    ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
+  };
+  return {
+    stream: navigator.mediaDevices.getUserMedia({ audio: audioConstraints }),
+    constraints,
+  };
+}
+
+/**
+ * Binds `MicrophoneController` and `MicrophoneInterruption` to React and LiveKit.
  */
 export function useMeetingMicrophone({
   roomInstance,
   code,
   addToast,
+  operationQueue,
   onChoice,
 }: UseMeetingMicrophoneParams) {
   const [, bumpRenderVersion] = React.useReducer((version: number) => version + 1, 0);
   const [controller, setController] = React.useState<MicrophoneController | null>(null);
   const [interruption, setInterruption] = React.useState<MicrophoneInterruption | null>(null);
   const initialMedia = React.useContext(InitialMeetingMediaContext);
+  const initialMediaRef = useCommittedRef(initialMedia);
 
   const callbacksRef = useCommittedRef({ addToast, code, onChoice });
 
@@ -155,28 +164,21 @@ export function useMeetingMicrophone({
     }
 
     const participant = roomInstance.localParticipant;
+    const waitForInitialMedia = async () => {
+      const pending = initialMediaRef.current;
+      if (!pending) return;
+      await Promise.race([
+        pending.catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+      ]);
+    };
     const next = new MicrophoneController(
       participant,
-      // Seed from what the join actually published: someone who joined muted,
-      // or whose initial publish failed, starts muted by intent too.
       participant.isMicrophoneEnabled ? "on" : "off",
       {
+        queue: operationQueue,
+        waitForInitialMedia,
         onStateChange: bumpRenderVersion,
-        onRecoveryAttempt: (snapshot) => {
-          emitMeetingEntryDiagnostic("local_mic_unmute_recovery", {
-            code: callbacksRef.current.code,
-            ...snapshot,
-          });
-        },
-        onRecoveryResult: (result) => {
-          // "ok": the check after an unmute found nothing to repair.
-          if (result === "ok") return;
-          emitMeetingEntryDiagnostic("local_mic_recovery_result", {
-            code: callbacksRef.current.code,
-            result,
-            ...getLocalMicrophoneRecoverySnapshot(participant),
-          });
-        },
         onFailure: (failure, error) => {
           logWarn(`[Meeting] Microphone ${failure} failed:`, error);
           emitMeetingEntryDiagnostic("local_mic_failure", {
@@ -208,20 +210,8 @@ export function useMeetingMicrophone({
       next.dispose();
       setController(null);
     };
-  }, [callbacksRef, roomInstance]);
+  }, [callbacksRef, initialMediaRef, operationQueue, roomInstance]);
 
-  // LiveKit is the authority on what the track is actually doing. Mute events
-  // the controller did not cause are adopted as intent so reconciliation never
-  // fights teardown or a server-side mute. A publish counts too: the join's
-  // first publish often lands after this controller was seeded "off", and a
-  // first publish emits no unmute. A mute that follows the device ending is
-  // adopted as a loss, not a choice.
-  //
-  // An unpublish is not adopted: nothing here unpublishes the microphone, and
-  // LiveKit does so only to publish it again after a full reconnect. If that
-  // republish fails, the reconnect's end is where the track has drifted from
-  // what the user wants, so the controller drives it back — and says so if
-  // the microphone cannot start.
   React.useEffect(() => {
     if (!roomInstance || !controller) return;
     const deviceLoss = watchLocalDeviceLoss(roomInstance, Track.Source.Microphone);
@@ -243,9 +233,6 @@ export function useMeetingMicrophone({
       handleTrackMuteChanged(publication, roomInstance.localParticipant);
     };
 
-    // A browser refuses capture to a hidden page (e.g. backgrounded mobile tab
-    // completing a full reconnect): defer driving back to intent until the page
-    // is visible so a background reconnect never forces the user's mic intent off.
     let cancelReconnectDrive = () => {};
     const handleReconnected = () => {
       cancelReconnectDrive();
@@ -257,7 +244,6 @@ export function useMeetingMicrophone({
       .on(RoomEvent.TrackUnmuted, handleTrackMuteChanged)
       .on(RoomEvent.LocalTrackPublished, handleLocalPublicationChanged)
       .on(RoomEvent.Reconnected, handleReconnected);
-    // A publish that landed between seeding and subscribing.
     controller.syncFromPort();
     return () => {
       cancelReconnectDrive();
@@ -280,19 +266,17 @@ export function useMeetingMicrophone({
         Boolean(microphoneError && microphoneError === error);
 
       emitMeetingEntryDiagnostic("media_devices_error", {
-        code,
+        code: callbacksRef.current.code,
         failure: getDeviceFailure(error),
         kind: isLikelyMicrophone ? "audioinput" : kind ?? "unknown",
         errorName: error.name,
         errorMessage: error.message,
       });
-
-      if (isLikelyMicrophone) controller.invalidateHealth();
     };
 
     const handleLocalAudioSilence = () => {
       if (!controller.intentOn) return;
-      emitMeetingEntryDiagnostic("local_audio_silence_detected", { code });
+      emitMeetingEntryDiagnostic("local_audio_silence_detected", { code: callbacksRef.current.code });
     };
 
     roomInstance.on(RoomEvent.MediaDevicesError, handleMediaDevicesError);
@@ -301,12 +285,8 @@ export function useMeetingMicrophone({
       roomInstance.off(RoomEvent.MediaDevicesError, handleMediaDevicesError);
       roomInstance.off(RoomEvent.LocalAudioSilenceDetected, handleLocalAudioSilence);
     };
-  }, [code, roomInstance, controller]);
+  }, [callbacksRef, roomInstance, controller]);
 
-  // A microphone the system stopped — an iPadOS call took the audio session,
-  // or capture stalled without a word — while the user still wants it on.
-  // `MicrophoneInterruption` owns noticing and recovery; this binds it to the
-  // room, the controller and the page.
   React.useEffect(() => {
     if (!roomInstance || !controller) return;
 
@@ -324,30 +304,32 @@ export function useMeetingMicrophone({
           const track = microphoneTrack();
           return {
             trackMuted: track ? track.mediaStreamTrack.muted : null,
+            trackEnded: track ? track.mediaStreamTrack.readyState === "ended" : false,
             upstreamPaused: track?.isUpstreamPaused ?? false,
             audioSession: readAudioSessionState(),
           };
         },
         pageVisible: isPageVisible,
-        restart: () => controller.restartCapture(),
+        restart: (trigger) => controller.restartCapture({ force: trigger === "explicit" }),
       },
       {
         onStateChange: bumpRenderVersion,
         onDiagnostic: (diagnostic) => {
-          const code = callbacksRef.current.code;
+          const currentCode = callbacksRef.current.code;
           switch (diagnostic.event) {
             case "interrupted":
               emitMeetingEntryDiagnostic("local_mic_interrupted", {
-                code,
+                code: currentCode,
                 cause: diagnostic.cause,
                 trackMuted: diagnostic.observation.trackMuted,
+                trackEnded: diagnostic.observation.trackEnded,
                 upstreamPaused: diagnostic.observation.upstreamPaused,
                 audioSession: diagnostic.observation.audioSession ?? "unsupported",
               });
               return;
             case "resume_failed":
               emitMeetingEntryDiagnostic("local_mic_resume_failed", {
-                code,
+                code: currentCode,
                 trigger: diagnostic.trigger,
                 attempts: diagnostic.attempts,
                 errorName: errorName(diagnostic.error),
@@ -356,7 +338,7 @@ export function useMeetingMicrophone({
               return;
             case "resumed":
               emitMeetingEntryDiagnostic("local_mic_resumed", {
-                code,
+                code: currentCode,
                 via: diagnostic.via,
                 cause: diagnostic.cause,
                 trigger: diagnostic.trigger ?? undefined,
@@ -375,6 +357,7 @@ export function useMeetingMicrophone({
       if (!boundMediaTrack) return;
       boundMediaTrack.removeEventListener("mute", check);
       boundMediaTrack.removeEventListener("unmute", check);
+      boundMediaTrack.removeEventListener("ended", check);
       boundMediaTrack = null;
     };
     const unbindLocalTrack = () => {
@@ -402,6 +385,7 @@ export function useMeetingMicrophone({
       if (boundMediaTrack) {
         boundMediaTrack.addEventListener("mute", check);
         boundMediaTrack.addEventListener("unmute", check);
+        boundMediaTrack.addEventListener("ended", check);
       }
     };
 
@@ -450,18 +434,12 @@ export function useMeetingMicrophone({
     };
   }, [callbacksRef, controller, roomInstance]);
 
-  // A change of intent or pending state settles/re-evaluates an interruption
-  // immediately (muting ends it; finishing a pending toggle re-checks if the
-  // track is still interrupted).
   const intentOn = controller?.intentOn ?? false;
   const isMicPending = controller?.pending ?? false;
   React.useEffect(() => {
     interruption?.check();
   }, [interruption, intentOn, isMicPending]);
 
-  // The join's own publish usually settles after this view mounted, so its
-  // outcome is waited for, not sampled: a failure that lands a moment after
-  // mount is still this join's failure.
   React.useEffect(() => {
     if (!roomInstance || !controller || !initialMedia) return;
     let disposed = false;
@@ -470,9 +448,10 @@ export function useMeetingMicrophone({
       if (disposed) return;
       let outcome = initialMicrophoneOutcomes.get(initialMedia);
       if (outcome === undefined) {
-        outcome = audioError instanceof Error && !roomInstance.localParticipant.isMicrophoneEnabled
-          ? reportInitialMicrophoneFailure(audioError, callbacksRef.current, wasHidden ?? !isPageVisible())
-          : "answered";
+        outcome =
+          audioError instanceof Error && !roomInstance.localParticipant.isMicrophoneEnabled
+            ? reportInitialMicrophoneFailure(audioError, callbacksRef.current, wasHidden ?? !isPageVisible())
+            : "answered";
         initialMicrophoneOutcomes.set(initialMedia, outcome);
       }
       if (outcome !== "retry-owed") return;
@@ -492,8 +471,10 @@ export function useMeetingMicrophone({
     interruption?.resumeFromUserGesture();
   }, [interruption]);
 
-  // A microphone is available again (the device refresh has settled which
-  // one): bring back a microphone that only went off with its device.
+  const checkInterruption = React.useCallback(() => {
+    interruption?.check();
+  }, [interruption]);
+
   const restoreMicAfterDeviceLoss = React.useCallback(() => {
     if (!controller?.restoreAfterDeviceLoss()) return;
     emitMeetingEntryDiagnostic("local_mic_device_restored", { code: callbacksRef.current.code });
@@ -505,23 +486,18 @@ export function useMeetingMicrophone({
   }, [callbacksRef, controller]);
 
   const handleToggleMic = React.useCallback(() => {
-    if (!controller) return;
-    controller.toggle();
+    if (!controller || !roomInstance) return;
+    const gestureCapture = controller.intentOn ? undefined : startGestureAudioCaptureIfNeeded(roomInstance);
+    controller.toggle(gestureCapture);
     callbacksRef.current.onChoice?.({ audioEnabled: controller.intentOn });
-  }, [callbacksRef, controller]);
+  }, [callbacksRef, controller, roomInstance]);
 
   return {
-    /** The user's intent, so the control flips on click instead of on I/O. */
     isMicOn: controller?.intentOn ?? false,
     isMicPending: controller?.pending ?? false,
-    /**
-     * Why the microphone the user has on is not reaching the meeting — the
-     * system stopped it — or null while it is. Recovery runs on its own; this
-     * is for saying so.
-     */
     micInterruption: interruption?.interruptionCause ?? null,
-    /** Restart the stopped microphone from inside a click. */
     resumeMic: resumeMicrophone,
+    checkInterruption,
     restoreMicAfterDeviceLoss,
     handleToggleMic,
   };

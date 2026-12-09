@@ -133,12 +133,6 @@ export function useMeetingEntry({
 
 // ── LiveKit configuration for one link ──────────────────────────────────────
 
-const BASE_ROOM_OPTIONS: RoomOptions = {
-  ...getInteractiveRoomMediaOptions(),
-  disconnectOnPageLeave: false,
-  reconnectPolicy: new MeetingReconnectPolicy(),
-};
-
 export const MEETING_ROOM_CONNECT_OPTIONS: RoomConnectOptions = {
   maxRetries: 4,
   websocketTimeout: 20_000,
@@ -147,10 +141,12 @@ export const MEETING_ROOM_CONNECT_OPTIONS: RoomConnectOptions = {
 
 /** Room options for a new link, from the participant's choices as they stand now. */
 export function buildMeetingRoomOptions(
-  intent: LocalMediaIntent,
+  intent: Pick<LocalMediaIntent, "videoDeviceId" | "audioDeviceId" | "audioOutputDeviceId">,
 ): RoomOptions {
   return {
-    ...BASE_ROOM_OPTIONS,
+    ...getInteractiveRoomMediaOptions(),
+    disconnectOnPageLeave: false,
+    reconnectPolicy: new MeetingReconnectPolicy(),
     ...(intent.videoDeviceId
       ? { videoCaptureDefaults: getCameraCaptureOptions(intent.videoDeviceId) }
       : {}),

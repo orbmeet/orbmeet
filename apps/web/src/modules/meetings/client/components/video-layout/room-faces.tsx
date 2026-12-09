@@ -16,7 +16,7 @@ import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import { scrim } from "@orbmeet/ui/tokens/wash.stylex";
 import { videoTrack } from "@/modules/meetings/client/meeting-styles";
 import { firstName } from "../meeting-format";
-import { MeetingVideoTrack } from "../meeting-video-track";
+import { MeetingVideoTrack, shouldMirrorTrackRef } from "../meeting-video-track";
 import { PeopleFacepile } from "../people-facepile";
 import { useHandRaised } from "./hand-badge";
 import { useActiveVideoTracks, type VideoTrackRef } from "./tracks";
@@ -485,7 +485,7 @@ function Face({
         {track ? (
           // Yours mirrored, as in the gallery: a camera that moves the other
           // way from your hand reads as someone else's.
-          <MeetingVideoTrack trackRef={track} {...stylex.props(videoTrack.fill, self && videoTrack.mirrored)} />
+          <MeetingVideoTrack trackRef={track} {...stylex.props(videoTrack.fill, shouldMirrorTrackRef(track) && videoTrack.mirrored)} />
         ) : (
           <div {...stylex.props(styles.avatarBed)}>
             <Avatar name={name} sizePx={isStrip ? 22 : variant === "row" ? 32 : 40} />

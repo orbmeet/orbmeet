@@ -4,7 +4,6 @@ import { logError } from "@/lib/logger";
 import {
   getConcreteMediaDevices,
   getConcreteTrackDeviceId,
-  mediaDeviceIdentityKey,
   resolveJoinMediaDeviceId,
 } from "@/modules/meetings/client/device-selection";
 import { markMeetingEntryMetric } from "@/modules/meetings/client/entry-metrics";
@@ -22,14 +21,22 @@ import {
   type PreJoinMediaKind,
   type ProbedKind,
 } from "@/modules/meetings/client/pre-join-device-state";
+import type { PreJoinMediaHandoff } from "@/modules/meetings/client/media-handoff";
 import { usePreJoinBackground, type PreJoinBackground } from "@/modules/meetings/client/use-pre-join-background";
 import { stopStream, usePreJoinPreview } from "@/modules/meetings/client/use-pre-join-preview";
 
-export { stopWarmupAudio } from "@/modules/meetings/client/use-pre-join-preview";
-
 const MEDIA_PROBE_TIMEOUT_MS = 8_000;
 
-export interface PreJoinDevicesResult extends Omit<PreJoinBackground, "applyToPreview" | "releasePreview"> {
+export interface UsePreJoinDevicesOptions {
+  handoff?: PreJoinMediaHandoff;
+  canHandoff?: () => boolean;
+}
+
+export interface PreJoinDevicesResult
+  extends Omit<
+    PreJoinBackground,
+    "applyToPreview" | "releasePreview" | "detachPreview" | "isReadyForHandoff"
+  > {
   /** Callback ref for the camera preview's `<video>` element. */
   previewVideo: (element: HTMLVideoElement | null) => void;
   localVideoTrack: LocalVideoTrack | null;
@@ -65,12 +72,11 @@ export interface PreJoinDevicesResult extends Omit<PreJoinBackground, "applyToPr
 }
 
 /**
- * The pre-join screen's devices: the permission probe, hot-plug, the pickers
- * and toggles, the camera and microphone previews, and the background effect.
- * What the devices are and why each kind is or is not usable lives in
- * `preJoinDeviceReducer`; this hook runs the browser calls that feed it.
+ * The pre-join screen's devices: permission settlement, hot-plug, pickers and
+ * toggles, live camera/microphone previews, background effect, and seamless
+ * track handoff into the live meeting.
  */
-export function usePreJoinDevices(): PreJoinDevicesResult {
+export function usePreJoinDevices(options: UsePreJoinDevicesOptions = {}): PreJoinDevicesResult {
   const [state, dispatch] = React.useReducer(preJoinDeviceReducer, initialPreJoinDeviceState);
   const {
     videoDesired,
@@ -98,14 +104,6 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
     };
   }, []);
 
-  /**
-   * `answered` marks the probe a late answer started: the person settled the
-   * prompt after the probe it belonged to stopped waiting, so asking again
-   * reads their answer at once. That probe does not start another one on a
-   * late answer of its own — a device that always answers after the deadline
-   * (a wedged camera rejecting at ten seconds) would otherwise be probed for
-   * as long as the page stays open.
-   */
   const probeDevices = React.useCallback(async function probeDevices(
     { answered = false }: { answered?: boolean } = {},
   ): Promise<void> {
@@ -133,11 +131,6 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
       let audioProbeTimedOut = false;
       let enumerateTimedOut = false;
 
-      // The common path uses one combined request, producing one permission
-      // prompt and one browser capture transaction. If hardware acquisition
-      // fails for a non-permission reason, or a refusal is about one kind only
-      // (see `kindsWorthRetrying`), retry the kinds independently so a busy,
-      // missing or blocked camera does not take a healthy microphone with it.
       const acquisition = await acquirePreJoinMedia(
         (constraints, kind) =>
           withProbeTimeout(
@@ -154,6 +147,7 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
             },
           ),
         queryMediaPermission,
+        signal,
       );
       probeStreams.push(...acquisition.streams);
 
@@ -174,8 +168,7 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
 
       if (signal.aborted) return;
 
-      // Enumerate while streams are still active — macOS clears labels once
-      // all tracks are stopped, so this must happen before we release them.
+      // Enumerate while streams are still active so OS/browser exposes device labels.
       const devices = await withProbeTimeout(
         navigator.mediaDevices.enumerateDevices(),
         MEDIA_PROBE_TIMEOUT_MS,
@@ -192,8 +185,6 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
       stopProbeStreams();
       if (signal.aborted) return;
 
-      // Enumeration is corroborating information, not the authority on whether
-      // capture works; the reducer keeps the last known lists when it timed out.
       dispatch({ type: "probe-finished", video, audio, devices });
       const errorName = (error: unknown) => (error instanceof Error ? error.name : null);
       emitMeetingEntryDiagnostic("device_probe_completed", {
@@ -236,11 +227,14 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.addEventListener) return;
     const handleDeviceChange = () => {
       const generation = ++deviceChangeGenerationRef.current;
-      void navigator.mediaDevices.enumerateDevices().then((devices) => {
-        if (generation === deviceChangeGenerationRef.current) dispatch({ type: "devices-changed", devices });
-      }, (err: unknown) => {
-        logError("Failed to refresh devices after devicechange:", err);
-      });
+      void navigator.mediaDevices.enumerateDevices().then(
+        (devices) => {
+          if (generation === deviceChangeGenerationRef.current) dispatch({ type: "devices-changed", devices });
+        },
+        (err: unknown) => {
+          logError("Failed to refresh devices after devicechange:", err);
+        },
+      );
     };
     navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
     return () => {
@@ -250,11 +244,12 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
   }, []);
 
   const effectiveVideoDeviceId = React.useMemo(
-    () => resolveJoinMediaDeviceId({
-      selectedDeviceId: selectedVideoDevice,
-      activeDeviceId: state.previewVideoDeviceId ?? state.probedVideoDeviceId,
-      devices: videoDevices,
-    }),
+    () =>
+      resolveJoinMediaDeviceId({
+        selectedDeviceId: selectedVideoDevice,
+        activeDeviceId: state.previewVideoDeviceId ?? state.probedVideoDeviceId,
+        devices: videoDevices,
+      }),
     [selectedVideoDevice, state.previewVideoDeviceId, state.probedVideoDeviceId, videoDevices],
   );
   // Undefined intentionally preserves the browser/OS "default" device instead
@@ -263,53 +258,38 @@ export function usePreJoinDevices(): PreJoinDevicesResult {
     () => resolveJoinMediaDeviceId({ selectedDeviceId: selectedAudioDevice, activeDeviceId: undefined, devices: audioDevices }),
     [audioDevices, selectedAudioDevice],
   );
-  const warmupAudioDeviceId = React.useMemo(
-    () => resolveJoinMediaDeviceId({
-      selectedDeviceId: selectedAudioDevice,
-      activeDeviceId: state.probedAudioDeviceId,
-      devices: audioDevices,
-    }),
-    [selectedAudioDevice, state.probedAudioDeviceId, audioDevices],
-  );
-  const videoDeviceIdentity = React.useMemo(() => mediaDeviceIdentityKey(videoDevices), [videoDevices]);
-  const audioDeviceIdentity = React.useMemo(() => mediaDeviceIdentityKey(audioDevices), [audioDevices]);
 
   const previewTrackRef = React.useRef<LocalVideoTrack | null>(null);
-  const { applyToPreview, releasePreview, ...background } = usePreJoinBackground(previewTrackRef);
+  const { applyToPreview, releasePreview, detachPreview, isReadyForHandoff, ...background } =
+    usePreJoinBackground(previewTrackRef);
   const preview = usePreJoinPreview({
     videoEnabled,
     audioEnabled,
+    audioAvailable,
     isLoadingDevices: state.isLoadingDevices,
     selectedVideoDevice,
     selectedAudioDevice,
-    warmupAudioDeviceId,
-    videoDeviceIdentity,
-    audioDeviceIdentity,
     dispatch,
-    background: { applyToPreview, releasePreview },
+    background: { applyToPreview, releasePreview, detachPreview, isReadyForHandoff },
     previewTrackRef,
+    handoff: options.handoff,
+    canHandoff: options.canHandoff,
   });
 
-  /**
-   * Turning a kind on while it is unavailable re-probes.
-   *
-   * That was already the behaviour, but it was invisible: the status text did
-   * not change, `aria-pressed` stayed `false` because availability never
-   * flipped, and the button looked broken. Dropping back to `pending` makes
-   * the retry observable — the picker says "Loading…" and the banner clears —
-   * so a click always visibly does something.
-   */
-  const toggle = React.useCallback((kind: PreJoinMediaKind, enabled: boolean, available: boolean) => {
-    if (!enabled && typeof window !== "undefined" && !window.isSecureContext) {
-      dispatch({ type: "insecure-context", kind });
-      return;
-    }
-    dispatch({ type: "set-desired", kind, desired: !enabled });
-    if (!enabled && !available) {
-      dispatch({ type: "retrying", kind });
-      void probeDevices();
-    }
-  }, [probeDevices]);
+  const toggle = React.useCallback(
+    (kind: PreJoinMediaKind, enabled: boolean, available: boolean) => {
+      if (!enabled && typeof window !== "undefined" && !window.isSecureContext) {
+        dispatch({ type: "insecure-context", kind });
+        return;
+      }
+      dispatch({ type: "set-desired", kind, desired: !enabled });
+      if (!enabled && !available) {
+        dispatch({ type: "retrying", kind });
+        void probeDevices();
+      }
+    },
+    [probeDevices],
+  );
 
   const deviceStatuses = React.useMemo(
     () => ({ camera: cameraStatus, microphone: microphoneStatus }),

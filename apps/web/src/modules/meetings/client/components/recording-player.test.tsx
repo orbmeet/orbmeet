@@ -128,4 +128,69 @@ describe("RecordingPlayer media error recovery", () => {
       expect(container.querySelector("video")?.getAttribute("src")).toBe("https://r2.example/clip.mp4?sig=3");
     });
   });
+
+  it("does not jump back to an already-consumed seek timestamp when the signed URL refreshes", async () => {
+    getRecordingPlaybackUrl
+      .mockResolvedValueOnce({ url: "https://r2.example/clip.mp4?sig=1" })
+      .mockResolvedValueOnce({ url: "https://r2.example/clip.mp4?sig=2" });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const seek = { seconds: 30, key: 1 };
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <RecordingPlayer artifactId="art_seek" seek={seek} />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container!.querySelector("video")).not.toBeNull();
+    });
+
+    const firstVideo = container.querySelector("video")!;
+    let currentTime = 0;
+    Object.defineProperty(firstVideo, "currentTime", {
+      get: () => currentTime,
+      set: (value: number) => {
+        currentTime = value;
+      },
+      configurable: true,
+    });
+    Object.defineProperty(firstVideo, "readyState", { value: 1, configurable: true });
+    vi.spyOn(firstVideo, "play").mockResolvedValue();
+
+    // Re-render with same seek prop? First mount already applied seek=30 on loadedmetadata.
+    await act(async () => {
+      firstVideo.dispatchEvent(new Event("loadedmetadata"));
+    });
+    // Advance playback to 120s and save position before the signed URL expires.
+    currentTime = 120;
+    await act(async () => {
+      firstVideo.dispatchEvent(new Event("timeupdate"));
+      firstVideo.dispatchEvent(new Event("error"));
+    });
+
+    await vi.waitFor(() => {
+      expect(container!.querySelector("video")?.getAttribute("src")).toBe("https://r2.example/clip.mp4?sig=2");
+    });
+    const refreshedVideo = container.querySelector("video")!;
+    let restoredTime = 0;
+    Object.defineProperty(refreshedVideo, "currentTime", {
+      get: () => restoredTime,
+      set: (value: number) => {
+        restoredTime = value;
+      },
+      configurable: true,
+    });
+    await act(async () => {
+      refreshedVideo.dispatchEvent(new Event("loadedmetadata"));
+    });
+    expect(restoredTime).toBe(120);
+  });
 });

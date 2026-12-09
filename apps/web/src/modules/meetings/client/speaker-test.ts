@@ -19,47 +19,69 @@ export async function playSpeakerTestTone(deviceId?: string): Promise<void> {
     throw new Error("Audio playback is unavailable in this browser.");
   }
 
-  const context = new window.AudioContext();
-  const destination = context.createMediaStreamDestination();
-  const gain = context.createGain();
-  const oscillator = context.createOscillator();
-  const audio = new Audio();
+  let context: AudioContext | null = null;
+  let destination: MediaStreamAudioDestinationNode | null = null;
+  let gain: GainNode | null = null;
+  let oscillator: OscillatorNode | null = null;
+  let audio: HTMLAudioElement | null = null;
 
   try {
-    // A context can start suspended (WebKit does), and a suspended clock
-    // never reaches the tone's end.
-    if (context.state === "suspended") await context.resume();
+    context = new window.AudioContext();
+    // Resume synchronously before any `await` so browsers keep the click's
+    // transient user activation for the AudioContext.
+    const resumePromise = context.state === "suspended" ? context.resume() : null;
+    gain = context.createGain();
+    oscillator = context.createOscillator();
     oscillator.type = "sine";
-    oscillator.frequency.setValueAtTime(440, context.currentTime);
-    oscillator.frequency.setValueAtTime(554.37, context.currentTime + 0.22);
-    gain.gain.setValueAtTime(0.0001, context.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.12, context.currentTime + 0.025);
-    gain.gain.setValueAtTime(0.12, context.currentTime + 0.36);
-    gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.5);
-    oscillator.connect(gain).connect(destination);
 
-    audio.srcObject = destination.stream;
-    if (deviceId && "setSinkId" in audio) {
-      await audio.setSinkId(deviceId);
+    const useSinkElement = Boolean(deviceId && "setSinkId" in HTMLMediaElement.prototype);
+    if (useSinkElement) {
+      destination = context.createMediaStreamDestination();
+      oscillator.connect(gain).connect(destination);
+      audio = new Audio();
+      audio.srcObject = destination.stream;
+      await (audio as HTMLAudioElement & { setSinkId: (id: string) => Promise<void> }).setSinkId(
+        deviceId as string,
+      );
+      if (resumePromise) await resumePromise;
+      await audio.play();
+    } else {
+      // Connect directly to the AudioContext destination when no sink routing is
+      // requested (including Safari/iOS/iPadOS), avoiding MediaStreamDestination
+      // silence bugs and extra async gesture boundaries.
+      oscillator.connect(gain).connect(context.destination);
+      if (resumePromise) await resumePromise;
     }
-    await audio.play();
 
+    // Schedule the envelope AFTER async setSinkId/play/resume so Bluetooth or
+    // USB sink activation latency never eats into the 0.50s tone window.
+    const startTime = context.currentTime;
+    oscillator.frequency.setValueAtTime(440, startTime);
+    oscillator.frequency.setValueAtTime(554.37, startTime + 0.22);
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.exponentialRampToValueAtTime(0.12, startTime + 0.025);
+    gain.gain.setValueAtTime(0.12, startTime + 0.36);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.5);
+
+    const osc = oscillator;
     await new Promise<void>((resolve) => {
       // Settles even if the clock stalls, so the test button always recovers.
       const fallback = setTimeout(resolve, TONE_SETTLE_TIMEOUT_MS);
-      oscillator.addEventListener("ended", () => {
+      osc.addEventListener("ended", () => {
         clearTimeout(fallback);
         resolve();
       }, { once: true });
-      oscillator.start();
-      oscillator.stop(context.currentTime + 0.52);
+      osc.start(startTime);
+      osc.stop(startTime + 0.52);
     });
   } finally {
-    audio.pause();
-    audio.srcObject = null;
-    destination.stream.getTracks().forEach((track) => track.stop());
-    oscillator.disconnect();
-    gain.disconnect();
-    await context.close().catch(() => undefined);
+    if (audio) {
+      audio.pause();
+      audio.srcObject = null;
+    }
+    destination?.stream.getTracks().forEach((track) => track.stop());
+    oscillator?.disconnect();
+    gain?.disconnect();
+    await context?.close().catch(() => undefined);
   }
 }

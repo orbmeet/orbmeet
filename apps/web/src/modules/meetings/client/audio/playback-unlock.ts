@@ -1,15 +1,10 @@
 /**
  * Keeps meeting media playable, treating "can the browser play it" as owned
- * state rather than a banner that reacts to an SDK event.
+ * state rather than a banner that only reacts to an SDK event.
  *
- * Autoplay policy rejects un-gestured `play()`, and on iOS/iPadOS a freshly
- * created AudioContext starts suspended — so a listener who joins muted has
- * nothing granting playback and hears silence until they find a button.
- * Safari in Low Power Mode refuses remote video the same way. The
- * only reliable remedy is to retry inside a real user gesture, and the meeting
- * UI is full of gestures that are not that button: tapping a tile, opening
- * chat, hitting a control. This arms the *next* gesture of any kind, so the
- * common case resolves itself and the explicit affordance is a fallback.
+ * Explicit user gestures ("Enable audio" button or passive tap-anywhere)
+ * always issue `port.play()` synchronously inside the gesture — never dropped
+ * behind an in-flight un-gestured `"auto"` attempt.
  */
 
 export type PlaybackUnlockTrigger = "auto" | "gesture" | "explicit";
@@ -19,7 +14,7 @@ export interface PlaybackUnlockPort {
   /**
    * Must synchronously issue the underlying `play()` calls to stay inside the
    * gesture. Settling says nothing about the outcome — LiveKit swallows a
-   * refused video — so `canPlay` is asked afterwards.
+   * refused video — so `canPlay` is checked afterwards.
    */
   play: () => Promise<void>;
   /** Registers a one-shot user-gesture listener and returns a disposer. */
@@ -38,7 +33,8 @@ export class PlaybackUnlock {
   private disposed = false;
   private disarmGesture: (() => void) | null = null;
   private attempts = 0;
-  private inFlight = false;
+  private inFlightTrigger: PlaybackUnlockTrigger | null = null;
+  private attemptSeq = 0;
 
   constructor(
     private readonly port: PlaybackUnlockPort,
@@ -50,14 +46,14 @@ export class PlaybackUnlock {
   }
 
   /**
-   * Attempts playback without a gesture — which succeeds wherever the page is
-   * already unlocked — and otherwise arms the next gesture.
+   * Attempts playback without a gesture — succeeds wherever the page is already
+   * unlocked — and otherwise arms the next gesture.
    */
   start(): void {
     void this.attempt("auto");
   }
 
-  /** The explicit affordance: already inside a click, so it can retry directly. */
+  /** Explicit "Enable audio" click: always runs synchronously inside the gesture. */
   unlockFromUserGesture(): void {
     void this.attempt("explicit");
   }
@@ -68,13 +64,20 @@ export class PlaybackUnlock {
   }
 
   private async attempt(trigger: PlaybackUnlockTrigger): Promise<void> {
-    if (this.disposed || this.inFlight) return;
+    if (this.disposed) return;
+    // Never pile up duplicate auto attempts or duplicate gestured attempts,
+    // but ALWAYS allow a real user gesture ("explicit"/"gesture") to preempt
+    // an un-gestured "auto" attempt so the activation window is never wasted.
+    if (this.inFlightTrigger !== null) {
+      if (trigger === "auto" || this.inFlightTrigger !== "auto") return;
+    }
     if (this.port.canPlay()) {
       this.disarm();
       return;
     }
 
-    this.inFlight = true;
+    const seq = ++this.attemptSeq;
+    this.inFlightTrigger = trigger;
     this.attempts += 1;
     const attempts = this.attempts;
     let error: unknown;
@@ -83,14 +86,15 @@ export class PlaybackUnlock {
     } catch (caught) {
       error = caught;
     } finally {
-      this.inFlight = false;
+      if (this.attemptSeq === seq) {
+        this.inFlightTrigger = null;
+      }
     }
-    if (this.disposed) return;
+    if (this.disposed || this.attemptSeq !== seq) return;
     if (this.port.canPlay()) {
       this.disarm();
       this.options.onDiagnostic?.("unlocked", { trigger, attempts });
     } else {
-      // Expected on the auto attempt: no gesture, so the browser says no.
       this.options.onDiagnostic?.(trigger === "auto" ? "blocked" : "failed", { trigger, attempts, error });
       this.arm();
     }

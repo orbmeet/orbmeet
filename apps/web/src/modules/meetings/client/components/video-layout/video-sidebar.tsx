@@ -1,6 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { useMemo } from "react";
-import { MeetingVideoTrack } from "../meeting-video-track";
+import { MeetingVideoTrack, shouldMirrorTrackRef } from "../meeting-video-track";
 import {
   byLabel,
   chainComparators,
@@ -45,6 +45,7 @@ const styles = stylex.create({
     position: "relative",
     flexShrink: 0,
     overflow: "hidden",
+    isolation: "isolate",
     backgroundColor: neutral.n900,
     boxShadow: `0 0 0 1px ${scrim.edge}`,
     transitionProperty: "box-shadow, transform, opacity, border-color",
@@ -174,7 +175,7 @@ export function ParticipantRail({
             {track ? (
               <MeetingVideoTrack
                 trackRef={track}
-                {...stylex.props(videoTrack.fill, p.isLocal && videoTrack.mirrored)}
+                {...stylex.props(videoTrack.fill, shouldMirrorTrackRef(track) && videoTrack.mirrored)}
               />
             ) : (
               <div {...stylex.props(styles.stripAvatarBed)}>

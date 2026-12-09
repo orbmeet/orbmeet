@@ -80,4 +80,53 @@ describe("useMeetingAudioDevice (N4-2)", () => {
     expect(latest!.currentAudioDeviceId).toBe("mic-prejoin");
     expect(switchActiveDevice).not.toHaveBeenCalled();
   });
+
+  it("rolls back to the real previous microphone even if ActiveDeviceChanged fired mid-switch", async () => {
+    const room = new Room();
+    const addToast = vi.fn();
+    const enumerateDevices = vi.fn(async () => [
+      device("audioinput", "mic-1"),
+      device("audioinput", "mic-2"),
+    ]);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { enumerateDevices, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+    });
+
+    const switchedTo: string[] = [];
+    vi.spyOn(room, "switchActiveDevice").mockImplementation(async (_kind, deviceId) => {
+      switchedTo.push(deviceId);
+      if (deviceId === "mic-2") {
+        // LiveKit can emit ActiveDeviceChanged with a fallback device before throwing.
+        room.emit(RoomEvent.ActiveDeviceChanged, "audioinput", "default");
+        throw new Error("NotReadableError");
+      }
+      return true;
+    });
+
+    let latest: ReturnType<typeof useMeetingAudioDevice> | null = null;
+    function Probe() {
+      latest = useMeetingAudioDevice({
+        roomInstance: room,
+        initialAudioDeviceId: "mic-1",
+        initialAudioOutputDeviceId: undefined,
+        addToast,
+      });
+      return null;
+    }
+
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root!.render(<Probe />);
+    });
+    expect(latest!.currentAudioDeviceId).toBe("mic-1");
+
+    await act(async () => {
+      await latest!.handleSelectAudioDevice("mic-2");
+    });
+
+    // Rollback must restore "mic-1", NOT "default" from the mid-switch event.
+    expect(switchedTo).toEqual(["mic-2", "mic-1"]);
+    expect(latest!.currentAudioDeviceId).toBe("mic-1");
+  });
 });

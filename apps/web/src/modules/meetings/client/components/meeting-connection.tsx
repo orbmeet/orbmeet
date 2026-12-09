@@ -1,14 +1,23 @@
 import * as React from "react";
 import { RoomContext } from "@/modules/meetings/client/livekit-react";
 import {
+  ConnectionState,
   MediaDeviceFailure,
   Room,
   RoomEvent,
+  Track,
   type DisconnectReason,
+  type LocalAudioTrack,
+  type LocalVideoTrack,
   type RoomConnectOptions,
   type RoomOptions,
 } from "livekit-client";
+import type { BackgroundProcessorWrapper } from "@livekit/track-processors";
 import { emitMeetingEntryDiagnostic } from "@/modules/meetings/client/entry/diagnostics";
+import {
+  disposeUnconnectedRoom,
+  type MeetingAudioSession,
+} from "@/modules/meetings/client/audio/audio-session";
 import { installMeetingMicrophoneSpeechHint } from "@/modules/meetings/client/audio/speech-content-hint";
 import { useCommittedRef } from "@orbmeet/ui/react";
 import {
@@ -17,20 +26,58 @@ import {
 } from "@/modules/meetings/client/initial-meeting-media";
 import { isPageVisible } from "@/modules/meetings/client/page-visibility";
 import {
+  AUDIO_PUBLISH_OPTIONS,
+  getCameraPublishOptions,
+} from "@/modules/meetings/client/media-quality";
+import type { PreJoinMediaHandoff, StagedPreJoinMedia } from "@/modules/meetings/client/media-handoff";
+import {
   enableCameraWithBackground,
+  isBackgroundEffectActive,
+  processorMatchesEffect,
+  rawCameraTrack,
   type BackgroundMode,
   type CameraEnableParticipant,
 } from "@/modules/meetings/client/camera-background";
 
 type InitialMediaParticipant = CameraEnableParticipant &
-  Pick<Room["localParticipant"], "setMicrophoneEnabled">;
+  Pick<Room["localParticipant"], "setMicrophoneEnabled"> &
+  Partial<Pick<Room["localParticipant"], "publishTrack">>;
+
+function stopUnusedTrack(track: LocalAudioTrack | LocalVideoTrack | null | undefined): void {
+  if (!track) return;
+  const processed = track.mediaStreamTrack;
+  try {
+    track.stop();
+  } catch {
+    // Ignore stop errors during cleanup.
+  }
+  try {
+    processed?.stop();
+  } catch {
+    // Ignore already-stopped track errors.
+  }
+}
+
+function stagedVideoMatchesBackground(
+  videoTrack: LocalVideoTrack,
+  backgroundEffect?: { mode: BackgroundMode; imagePath: string | null },
+): boolean {
+  const existingProcessor = videoTrack.getProcessor?.() as BackgroundProcessorWrapper | undefined;
+  if (!isBackgroundEffectActive(backgroundEffect)) {
+    return !existingProcessor;
+  }
+  return Boolean(existingProcessor && processorMatchesEffect(existingProcessor, backgroundEffect));
+}
 
 /**
- * Starts the microphone and camera the participant joined with. Which device
- * each opens is the room's capture defaults (`buildMeetingRoomOptions`), the
- * same ones every later unmute uses. When a background effect is active, the
- * processor is built and attached before publishing any frames; if processor
- * setup fails, the camera stays off rather than broadcasting unfiltered video.
+ * Publishes the participant's initial microphone and camera.
+ *
+ * When live tracks were handed off from PreJoinScreen, they are published
+ * directly without re-calling `getUserMedia` or re-initializing MediaPipe:
+ * - A handed-off mic track is published muted if the participant chose to join
+ *   muted, keeping WebKit's active-capture permission grant alive so unmuting
+ *   later never triggers a permission prompt or "Enable audio" banner.
+ * - A handed-off camera track keeps its attached background processor.
  */
 export async function publishInitialMeetingMedia(
   participant: InitialMediaParticipant,
@@ -38,17 +85,89 @@ export async function publishInitialMeetingMedia(
     audioEnabled: boolean;
     videoEnabled: boolean;
     backgroundEffect?: { mode: BackgroundMode; imagePath: string | null };
+    stagedMedia?: StagedPreJoinMedia;
+    signal?: AbortSignal;
   },
 ): Promise<InitialMeetingMediaResult> {
   const hiddenAtStart = !isPageVisible();
-  const publishCamera = () =>
-    settings.videoEnabled
-      ? enableCameraWithBackground(participant, { backgroundEffect: settings.backgroundEffect })
-      : participant.setCameraEnabled(false);
-  const [audio, video] = await Promise.allSettled([
-    participant.setMicrophoneEnabled(settings.audioEnabled),
-    publishCamera(),
-  ]);
+  const { stagedMedia, signal } = settings;
+
+  const publishAudio = async () => {
+    const stagedAudio = stagedMedia?.audioTrack ?? null;
+    if (signal?.aborted) {
+      stopUnusedTrack(stagedAudio);
+      return;
+    }
+    if (
+      settings.audioEnabled &&
+      stagedAudio &&
+      stagedAudio.mediaStreamTrack?.readyState === "live" &&
+      typeof participant.publishTrack === "function"
+    ) {
+      try {
+        if (stagedAudio.isMuted) {
+          await stagedAudio.unmute();
+        }
+        if (signal?.aborted) {
+          stopUnusedTrack(stagedAudio);
+          return;
+        }
+        await participant.publishTrack(stagedAudio, {
+          ...AUDIO_PUBLISH_OPTIONS,
+          source: Track.Source.Microphone,
+        });
+        return;
+      } catch (error) {
+        stopUnusedTrack(stagedAudio);
+        throw error;
+      }
+    }
+    stopUnusedTrack(stagedAudio);
+    if (signal?.aborted) return;
+    if (settings.audioEnabled) {
+      await participant.setMicrophoneEnabled(true);
+    } else {
+      await participant.setMicrophoneEnabled(false);
+    }
+  };
+
+  const publishCamera = async () => {
+    const stagedVideo = stagedMedia?.videoTrack ?? null;
+    if (signal?.aborted) {
+      stopUnusedTrack(stagedVideo);
+      return;
+    }
+    if (
+      settings.videoEnabled &&
+      stagedVideo &&
+      rawCameraTrack(stagedVideo)?.readyState === "live" &&
+      stagedVideoMatchesBackground(stagedVideo, settings.backgroundEffect) &&
+      typeof participant.publishTrack === "function"
+    ) {
+      try {
+        await participant.publishTrack(stagedVideo, {
+          ...getCameraPublishOptions(),
+          source: Track.Source.Camera,
+        });
+        return;
+      } catch (error) {
+        stopUnusedTrack(stagedVideo);
+        throw error;
+      }
+    }
+    stopUnusedTrack(stagedVideo);
+    if (signal?.aborted) return;
+    if (settings.videoEnabled) {
+      await enableCameraWithBackground(participant, {
+        backgroundEffect: settings.backgroundEffect,
+        signal,
+      });
+    } else {
+      await participant.setCameraEnabled(false);
+    }
+  };
+
+  const [audio, video] = await Promise.allSettled([publishAudio(), publishCamera()]);
 
   return {
     audioError: audio.status === "rejected" ? audio.reason : null,
@@ -59,12 +178,7 @@ export async function publishInitialMeetingMedia(
 
 /**
  * Leave the room when the page is hidden for good or put in the back/forward
- * cache. Only `pagehide` is trusted to mean that: `beforeunload` fires on
- * navigations that are then cancelled, or that leave this page running while
- * the next one loads. A page that is going for good tells the session first,
- * so the disconnect that follows reads as leaving rather than as a lost
- * connection to rejoin; a cached page may come back, and rejoins on `pageshow`
- * rather than firing a wasted rejoin RPC while freezing into bfcache.
+ * cache. Only `pagehide` is trusted to mean that.
  */
 export function leaveRoomOnPageHide(
   room: Pick<Room, "disconnect">,
@@ -81,25 +195,22 @@ export function leaveRoomOnPageHide(
 }
 
 interface MeetingConnectionProps {
+  linkId?: string | number;
   serverUrl: string;
   token: string;
   connectOptions?: RoomConnectOptions;
   options: RoomOptions;
+  /** Route audio session owning the Join-tap pre-unlocked Room. */
+  audioSession?: MeetingAudioSession;
+  /** Optional live pre-join tracks staged on PreJoinScreen unmount. */
+  handoff?: PreJoinMediaHandoff;
   audioEnabled: boolean;
   videoEnabled: boolean;
   backgroundEffect?: { mode: BackgroundMode; imagePath: string | null };
   fallback: React.ReactNode;
   children: React.ReactNode;
   onConnected: () => void;
-  /**
-   * Fires once the initial microphone/camera publish — kicked off on
-   * SignalConnected — has settled (resolved or rejected), which happens *after*
-   * `onConnected` (RTC connected). The per-device result is recoverable state,
-   * not a room-connection failure. Use this for teardown that must not race the
-   * publish, e.g. stopping a pre-join warmup audio stream only once LiveKit has
-   * taken ownership of the mic. This always fires so cleanup is never skipped.
-   */
-  onInitialMediaSettled: (result: InitialMeetingMediaResult) => void;
+  onInitialMediaSettled?: (result: InitialMeetingMediaResult) => void;
   onDisconnected: (reason?: DisconnectReason) => void;
   /** The page is going away for good; the room is left right after. */
   onPageUnload: () => void;
@@ -116,14 +227,15 @@ interface MeetingConnectionProps {
  * The meeting UI is intentionally not mounted until RoomEvent.Connected. This
  * keeps tldraw, captions, panels, and their effects out of the critical path
  * between receiving credentials and opening the LiveKit signaling socket.
- * A new connectionId/compatibility mode remounts this component with a fresh
- * LiveKit connection; token refreshes inside an established Meeting do not recreate it.
  */
 export function MeetingConnection({
+  linkId,
   serverUrl,
   token,
   connectOptions,
   options,
+  audioSession,
+  handoff,
   audioEnabled,
   videoEnabled,
   backgroundEffect,
@@ -136,7 +248,11 @@ export function MeetingConnection({
   onError,
   onMediaDeviceFailure,
 }: MeetingConnectionProps) {
-  const [room] = React.useState(() => new Room(options));
+  const [room] = React.useState(() =>
+    audioSession && linkId !== undefined
+      ? audioSession.claimRoomForLink(linkId, options)
+      : new Room(options),
+  );
   const [connection] = React.useState(() => ({
     serverUrl,
     token,
@@ -151,6 +267,7 @@ export function MeetingConnection({
   const [initialMediaSettled, setInitialMediaSettled] =
     React.useState<Promise<InitialMeetingMediaResult> | null>(null);
   const disconnectPromiseRef = React.useRef<Promise<void>>(Promise.resolve());
+  const handoffRef = useCommittedRef(handoff);
 
   const callbacksRef = useCommittedRef({
     onConnected,
@@ -160,40 +277,42 @@ export function MeetingConnection({
     onError,
     onMediaDeviceFailure,
   });
-  // The initial-media publish promise kicked off on SignalConnected. Connected
-  // awaits it so warmup teardown (and any "media settled" bookkeeping) can't
-  // race the publish — LiveKit must own the mic before the warmup stream stops.
   const initialMediaPromiseRef = React.useRef<Promise<InitialMeetingMediaResult> | null>(null);
   const reconnectStartedAtRef = React.useRef<number | null>(null);
   const bfcacheSuspendedRef = React.useRef(false);
 
   React.useEffect(() => {
     const disposeSpeechHint = installMeetingMicrophoneSpeechHint(room);
+    const publishAbort = new AbortController();
 
     const handleSignalConnected = () => {
+      const stagedMedia = handoffRef.current ? handoffRef.current.take() : undefined;
       initialMediaPromiseRef.current = publishInitialMeetingMedia(
         room.localParticipant,
-        initialMedia,
+        {
+          ...initialMedia,
+          stagedMedia,
+          signal: publishAbort.signal,
+        },
       );
     };
     const handleConnected = () => {
       setConnected(true);
       callbacksRef.current.onConnected();
-      // Wait for the initial mic/camera publish to settle before signalling
-      // media-settled. If SignalConnected never fired (e.g. a fast connect),
-      // there is no publish to wait on — settle immediately.
-      const pending = initialMediaPromiseRef.current
-        ?? Promise.resolve<InitialMeetingMediaResult>({ audioError: null, videoError: null });
+      const pending =
+        initialMediaPromiseRef.current ??
+        Promise.resolve<InitialMeetingMediaResult>({ audioError: null, videoError: null });
       setInitialMediaSettled(pending);
-      void pending.then((result) => callbacksRef.current.onInitialMediaSettled(result));
+      void pending.then((result) => callbacksRef.current.onInitialMediaSettled?.(result));
     };
     const handleDisconnected = (reason?: DisconnectReason) => {
       setConnected(false);
       emitMeetingEntryDiagnostic("livekit_disconnected", {
         reason: reason === undefined ? "unknown" : String(reason),
-        reconnectDurationMs: reconnectStartedAtRef.current === null
-          ? undefined
-          : Math.round(performance.now() - reconnectStartedAtRef.current),
+        reconnectDurationMs:
+          reconnectStartedAtRef.current === null
+            ? undefined
+            : Math.round(performance.now() - reconnectStartedAtRef.current),
       });
       reconnectStartedAtRef.current = null;
       if (bfcacheSuspendedRef.current) return;
@@ -208,9 +327,8 @@ export function MeetingConnection({
       const startedAt = reconnectStartedAtRef.current;
       reconnectStartedAtRef.current = null;
       emitMeetingEntryDiagnostic("livekit_reconnected", {
-        reconnectDurationMs: startedAt === null
-          ? undefined
-          : Math.round(performance.now() - startedAt),
+        reconnectDurationMs:
+          startedAt === null ? undefined : Math.round(performance.now() - startedAt),
       });
     };
     const handleMediaDeviceError = (error: Error, kind?: MediaDeviceKind) => {
@@ -229,6 +347,7 @@ export function MeetingConnection({
       .on(RoomEvent.MediaDevicesError, handleMediaDeviceError);
 
     return () => {
+      publishAbort.abort();
       disposeSpeechHint();
       room
         .off(RoomEvent.SignalConnected, handleSignalConnected)
@@ -238,19 +357,20 @@ export function MeetingConnection({
         .off(RoomEvent.Disconnected, handleDisconnected)
         .off(RoomEvent.MediaDevicesError, handleMediaDeviceError);
     };
-  }, [callbacksRef, initialMedia, room]);
+  }, [callbacksRef, handoffRef, initialMedia, room]);
 
   React.useEffect(
-    () => leaveRoomOnPageHide(
-      room,
-      () => callbacksRef.current.onPageUnload(),
-      () => { bfcacheSuspendedRef.current = true; },
-    ),
+    () =>
+      leaveRoomOnPageHide(
+        room,
+        () => callbacksRef.current.onPageUnload(),
+        () => {
+          bfcacheSuspendedRef.current = true;
+        },
+      ),
     [callbacksRef, room],
   );
 
-  // A phone that locks or backgrounds the browser can suspend the page, and
-  // with it everything the connection would report; record that it happened.
   React.useEffect(() => {
     let hiddenAt: number | null = null;
     const handleVisibilityChange = () => {
@@ -272,9 +392,6 @@ export function MeetingConnection({
   React.useEffect(() => {
     let active = true;
 
-    // Wait only for a prior disconnect (React StrictMode remount), never block
-    // disconnect behind an in-flight connect — LiveKit aborts pending connects
-    // natively when room.disconnect() is called.
     void disconnectPromiseRef.current
       .then(() => {
         if (!active) return;
@@ -290,14 +407,15 @@ export function MeetingConnection({
 
     return () => {
       active = false;
+      const wasDisconnected = room.state === ConnectionState.Disconnected;
       disconnectPromiseRef.current = room.disconnect().catch(() => undefined);
+      if (wasDisconnected) {
+        disposeUnconnectedRoom(room);
+      }
     };
   }, [callbacksRef, connection, room]);
 
   return (
-    // The old `lk-room-container` class matched no rule in any stylesheet this
-    // app ships (LiveKit's own styles are not imported), so it is dropped
-    // rather than carried over as a dead class.
     <div>
       <RoomContext.Provider value={room}>
         <InitialMeetingMediaContext.Provider value={initialMediaSettled}>

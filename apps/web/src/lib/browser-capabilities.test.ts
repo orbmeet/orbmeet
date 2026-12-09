@@ -6,9 +6,9 @@ import {
   detectEngine,
   detectOS,
   hasUnreliableCoalescedPointerEvents,
-  hasVoiceProcessingPlaybackBug,
   isAppleTouchDevice,
   isHandset,
+  needsForegroundCameraReacquire,
   prefersLowRasterMemory,
   prefersMobileCaptureProfile,
   supportsHighResDisplayCapture,
@@ -145,9 +145,10 @@ describe("canCaptureDisplayAudio", () => {
     expect(canCaptureDisplayAudio(ENV.firefoxMac)).toBe(false);
   });
 
-  it("is true only on desktop Chromium", () => {
+  it("is true only on desktop Chromium with display media available", () => {
     expect(canCaptureDisplayAudio(ENV.chromeMac)).toBe(true);
     expect(canCaptureDisplayAudio(ENV.chromeWindows)).toBe(true);
+    expect(canCaptureDisplayAudio({ ...ENV.chromeMac, displayMedia: false })).toBe(false);
   });
 });
 
@@ -168,13 +169,15 @@ describe("capture profiles", () => {
 });
 
 describe("WebKit behavioural quirks", () => {
-  it("applies the voice-processing workaround to all WebKit, including macOS Safari", () => {
-    expect(hasVoiceProcessingPlaybackBug(ENV.safariMac)).toBe(true);
-    expect(hasVoiceProcessingPlaybackBug(ENV.safariIPhone)).toBe(true);
-    expect(hasVoiceProcessingPlaybackBug(ENV.safariIPadDesktop)).toBe(true);
-    expect(hasVoiceProcessingPlaybackBug(ENV.chromeIPad)).toBe(true);
-    expect(hasVoiceProcessingPlaybackBug(ENV.chromeMac)).toBe(false);
-    expect(hasVoiceProcessingPlaybackBug(ENV.firefoxMac)).toBe(false);
+  it("reacquires cameras after backgrounding on desktop-mode iPad only (LiveKit handles mobile UAs)", () => {
+    expect(needsForegroundCameraReacquire(ENV.safariIPadDesktop)).toBe(true);
+    expect(needsForegroundCameraReacquire(ENV.chromeIPad)).toBe(true);
+    expect(needsForegroundCameraReacquire(ENV.safariIPhone)).toBe(false);
+    expect(needsForegroundCameraReacquire(ENV.safariIPadMobile)).toBe(false);
+    expect(needsForegroundCameraReacquire(ENV.chromeAndroid)).toBe(false);
+    expect(needsForegroundCameraReacquire(ENV.safariMac)).toBe(false);
+    expect(needsForegroundCameraReacquire(ENV.chromeMac)).toBe(false);
+    expect(needsForegroundCameraReacquire(ENV.firefoxMac)).toBe(false);
   });
 
   it("skips 1080p display capture on WebKit only", () => {

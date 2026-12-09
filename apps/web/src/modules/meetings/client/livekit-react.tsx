@@ -1,5 +1,6 @@
 import * as React from "react";
 import * as stylex from "@stylexjs/stylex";
+import { useCommittedRef } from "@orbmeet/ui/react";
 import {
   ConnectionQuality,
   ConnectionState,
@@ -9,6 +10,7 @@ import {
   Track,
   type LocalParticipant,
   type Participant,
+  type RoomConnectOptions,
   type RoomOptions,
   type TrackPublication,
 } from "livekit-client";
@@ -113,6 +115,7 @@ export function useLocalParticipant(room?: Room): { localParticipant: LocalParti
     const local = target.localParticipant;
     target.on(RoomEvent.ConnectionStateChanged, bump);
     local.on(ParticipantEvent.ParticipantNameChanged, bump);
+    local.on(ParticipantEvent.ParticipantPermissionsChanged, bump);
     local.on(ParticipantEvent.LocalTrackPublished, bump);
     local.on(ParticipantEvent.LocalTrackUnpublished, bump);
     local.on(ParticipantEvent.TrackMuted, bump);
@@ -120,6 +123,7 @@ export function useLocalParticipant(room?: Room): { localParticipant: LocalParti
     return () => {
       target.off(RoomEvent.ConnectionStateChanged, bump);
       local.off(ParticipantEvent.ParticipantNameChanged, bump);
+      local.off(ParticipantEvent.ParticipantPermissionsChanged, bump);
       local.off(ParticipantEvent.LocalTrackPublished, bump);
       local.off(ParticipantEvent.LocalTrackUnpublished, bump);
       local.off(ParticipantEvent.TrackMuted, bump);
@@ -162,10 +166,14 @@ export function useSpeakingParticipants(room?: Room): Participant[] {
   return speakers;
 }
 
-export function useIsSpeaking(participant: Participant): boolean {
-  const [speaking, setSpeaking] = React.useState(() => participant.isSpeaking);
+export function useIsSpeaking(participant: Participant | undefined): boolean {
+  const [speaking, setSpeaking] = React.useState(() => participant?.isSpeaking ?? false);
 
   React.useEffect(() => {
+    if (!participant) {
+      setSpeaking(false);
+      return;
+    }
     setSpeaking(participant.isSpeaking);
     const onSpeaking = (next: boolean) => setSpeaking(next);
     participant.on(ParticipantEvent.IsSpeakingChanged, onSpeaking);
@@ -327,22 +335,31 @@ export function LiveKitRoom({
   serverUrl,
   token,
   options,
+  connectOptions,
+  onError,
   children,
   ...containerProps
 }: {
   serverUrl: string;
   token: string;
   options?: RoomOptions;
+  connectOptions?: RoomConnectOptions;
+  onError?: (error: unknown) => void;
   children?: React.ReactNode;
 } & React.HTMLAttributes<HTMLDivElement>) {
   const [room] = React.useState(() => new Room(options));
+  const onErrorRef = useCommittedRef(onError);
 
   React.useEffect(() => {
-    void room.connect(serverUrl, token).catch(() => {});
+    let active = true;
+    void room.connect(serverUrl, token, connectOptions).catch((error: unknown) => {
+      if (active) onErrorRef.current?.(error);
+    });
     return () => {
+      active = false;
       void room.disconnect();
     };
-  }, [room, serverUrl, token]);
+  }, [connectOptions, onErrorRef, room, serverUrl, token]);
 
   return (
     <RoomContext.Provider value={room}>

@@ -84,6 +84,7 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
     lastKnownRef.current = { time: 0, playing: false };
     consecutiveErrorRefreshesRef.current = 0;
     previousUrlRef.current = undefined;
+    lastAppliedSeekKeyRef.current = null;
   }, [artifactId]);
 
   // Carry the viewer's position over if a background refetch replaces the URL.
@@ -101,18 +102,22 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
   const showFailure = playbackQuery.isError || mediaStatus === "failed";
   const showVideo = !showFailure && mediaStatus === "ready" && Boolean(url);
 
+  const lastAppliedSeekKeyRef = useRef<number | null>(null);
+
   // Restore position after a URL refresh, or jump to an explicit `seek` target.
   useEffect(() => {
     const video = videoRef.current;
     if (!showVideo || !video || !url) return;
-    const target = seek
-      ? { time: seek.seconds, shouldPlay: true, consumeSaved: true }
+    const isFreshSeek = seek != null && seek.key !== lastAppliedSeekKeyRef.current;
+    const target = isFreshSeek
+      ? { time: seek.seconds, shouldPlay: true, consumeSaved: true, seekKey: seek.key }
       : savedPositionRef.current
-        ? { ...savedPositionRef.current, consumeSaved: true }
+        ? { ...savedPositionRef.current, consumeSaved: true, seekKey: null }
         : null;
     if (!target) return;
 
     const applyTarget = () => {
+      if (target.seekKey !== null) lastAppliedSeekKeyRef.current = target.seekKey;
       if (target.consumeSaved) savedPositionRef.current = null;
       video.currentTime = target.time;
       if (target.shouldPlay) void video.play().catch(() => {});

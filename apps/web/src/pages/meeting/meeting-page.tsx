@@ -10,7 +10,9 @@ import { sendLeaveKeepalive } from "@/modules/meetings/client/leave-keepalive";
 import { MeetingViewBoundary } from "@/modules/meetings/client/components/meeting-view-boundary";
 import { useLiveCallPage } from "@/modules/meetings/client/use-live-call-page";
 import { PlaybackBlockedBanner } from "@/modules/meetings/client/components/playback-blocked-banner";
-import { PreJoinScreen, stopWarmupAudio } from "@/modules/meetings/client/components/pre-join-screen";
+import { PreJoinScreen } from "@/modules/meetings/client/components/pre-join-screen";
+import { MeetingAudioSession } from "@/modules/meetings/client/audio/audio-session";
+import { PreJoinMediaHandoff } from "@/modules/meetings/client/media-handoff";
 import { MeetingStatusScreen } from "@/modules/meetings/client/components/meeting-status-screen";
 import { selectJoinErrorPresentation } from "@/modules/meetings/client/join-error-presentation";
 import { markMeetingEntryMetric } from "@/modules/meetings/client/entry-metrics";
@@ -332,6 +334,24 @@ function LiveMeetingRoute() {
     authenticatedUserName: authenticatedUser?.name,
   });
   const { phase, access, link, clock } = entry;
+  const audioSession = React.useMemo(() => new MeetingAudioSession(), []);
+  const mediaHandoff = React.useMemo(() => new PreJoinMediaHandoff(), []);
+  const canHandoffMedia = React.useCallback(
+    () => session.getSnapshot().phase === "connecting",
+    [session],
+  );
+  const handlePrepareJoin = React.useCallback(
+    (submission: Parameters<typeof session.submitPreJoin>[0]) => {
+      audioSession.prepareForJoin(buildMeetingRoomOptions(submission));
+    },
+    [audioSession],
+  );
+
+  React.useEffect(() => {
+    if (phase === "failed" || phase === "ended") {
+      audioSession.discardPreUnlockedRoom();
+    }
+  }, [audioSession, phase]);
 
   // The route head is fixed at "Join Meeting" because one head covers the join
   // screen, the room and the ended state, so the tab has to be set here.
@@ -355,9 +375,10 @@ function LiveMeetingRoute() {
     const cancelPreload = scheduleMeetingUiPreload();
     return () => {
       cancelPreload();
-      stopWarmupAudio();
+      mediaHandoff.dispose();
+      audioSession.release();
     };
-  }, [code]);
+  }, [audioSession, code, mediaHandoff]);
 
   // The join screen's facts — is the meeting open, can you start it — come
   // from the route's loader, which ran when you first arrived. Coming back to
@@ -387,12 +408,17 @@ function LiveMeetingRoute() {
   // From the first connect through every reconnect the page belongs to the call.
   useLiveCallPage(phase === "connecting" || phase === "connected" || phase === "recovering", router.history);
 
-  // The macOS microphone warmup deliberately survives the pre-join component
-  // while LiveKit takes ownership of the device. A terminal join failure has
-  // no LiveKit handoff, so release the capture while the route remains mounted.
+  // Clean up any staged pre-join handoff or pre-unlocked Room if the join
+  // failed, ended, or moved into recovery without mounting a connection.
   React.useEffect(() => {
-    if (phase === "failed" || phase === "recovering") stopWarmupAudio();
-  }, [phase]);
+    if (phase === "failed" || phase === "recovering" || phase === "ended") {
+      mediaHandoff.dispose();
+      audioSession.discardPreUnlockedRoom();
+    }
+    if (phase === "ended") {
+      audioSession.release();
+    }
+  }, [audioSession, mediaHandoff, phase]);
 
   // The meeting ended around this participant: a member goes to the Meeting's
   // record, a guest to the handoff page their admission can open.
@@ -423,7 +449,10 @@ function LiveMeetingRoute() {
           spaceName={lookup.spaceName ?? null}
           hostName={lookup.ownerName ?? null}
           onJoin={(submission) => session.submitPreJoin(submission)}
+          onPrepareJoin={handlePrepareJoin}
           onWaitingSettingsChange={(submission) => session.updateLobbyChoices(submission)}
+          handoff={mediaHandoff}
+          canHandoff={canHandoffMedia}
           waitingForHost={entry.lobby !== null}
           waitingReason={entry.lobby?.reason ?? null}
           waitingRequestId={entry.lobby?.requestId ?? null}
@@ -508,19 +537,18 @@ function LiveMeetingRoute() {
   return (
     <MeetingConnection
       key={link.id}
+      linkId={link.id}
       serverUrl={link.serverUrl}
       token={link.token}
       connectOptions={MEETING_ROOM_CONNECT_OPTIONS}
       options={buildMeetingRoomOptions(intent)}
+      audioSession={audioSession}
+      handoff={mediaHandoff}
       videoEnabled={intent.videoEnabled}
       audioEnabled={intent.audioEnabled}
       backgroundEffect={{ mode: intent.bgMode, imagePath: intent.bgImagePath }}
       fallback={<ConnectingCard message={waitingMessage} />}
       onConnected={() => session.linkConnected(link.id)}
-      // The meeting is mounted on RTC connect, but the pre-join warmup audio
-      // stream is only torn down once the initial mic/camera publish has
-      // settled, so LiveKit owns the microphone before the warmup stops.
-      onInitialMediaSettled={stopWarmupAudio}
       onDisconnected={(reason) => session.linkDisconnected(link.id, reason)}
       onPageUnload={() => {
         const snapshot = session.getSnapshot();
@@ -536,7 +564,7 @@ function LiveMeetingRoute() {
       onMediaDeviceFailure={(failure, kind) => reportMeetingMediaDeviceFailure(code, failure, kind)}
     >
       <RoomAudioRenderer />
-      <PlaybackBlockedBanner />
+      <PlaybackBlockedBanner onUnlockAttempt={() => audioSession.unlockAnchor()} />
       {/* The board keeps its pager and zoom along the bottom edge. */}
       <MeetingViewBoundary>
         <ToastProvider liftAboveBottomControls>

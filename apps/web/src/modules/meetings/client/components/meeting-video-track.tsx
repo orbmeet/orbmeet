@@ -1,23 +1,31 @@
 import * as React from "react";
-import { ParticipantEvent } from "livekit-client";
+import { useCommittedRef } from "@orbmeet/ui/react";
+import { ParticipantEvent, Track, TrackEvent, type LocalVideoTrack } from "livekit-client";
 import type { TrackReference } from "@/modules/meetings/client/livekit-react";
+import { shouldMirrorCameraTrack } from "@/modules/meetings/client/camera-background";
 import { isWebKit } from "@/modules/meetings/client/media-quality";
 
 /**
+ * Whether a rendered `TrackReference` should mirror horizontally.
+ * Only local camera feeds mirror, and rear-facing (`environment`) cameras
+ * never mirror so text/whiteboards stay legible.
+ */
+export function shouldMirrorTrackRef(trackRef: TrackReference | undefined): boolean {
+  if (!trackRef || !trackRef.participant.isLocal) return false;
+  if (trackRef.source !== Track.Source.Camera) return false;
+  const localTrack = trackRef.publication?.track as LocalVideoTrack | undefined;
+  return shouldMirrorCameraTrack(localTrack);
+}
+
+/**
  * WebKit keeps painting a <video> at its stale intrinsic size after the
- * srcObject's dimensions change (e.g. the camera track flips portrait ↔
+ * srcObject's dimensions change (e.g. the camera track flips portrait <->
  * landscape on device rotation), leaving the frame letterboxed inside the
  * element until something forces a fresh layer. This ref detects the
  * orientation flip via the element's `resize` event and re-attaches the
  * stream to force that repaint. No-op outside Safari/iOS.
- *
- * `@livekit/components-react`'s `<VideoTrack>` uses `useImperativeHandle` with
- * no dependency array, so in React 19 any ref passed to it is re-invoked on
- * every render (`ref(null)` then `ref(sameEl)`). State is held per element and
- * torn down only when the DOM node changes or the component unmounts, so a
- * render never drops orientation state or strands `srcObject = null`.
  */
-export function useRotationRepaintRef(): React.RefCallback<HTMLVideoElement> {
+export function useRotationRepaintRef(resetKey?: unknown): React.RefCallback<HTMLVideoElement> {
   const attachedRef = React.useRef<{
     el: HTMLVideoElement;
     lastPortrait: boolean | null;
@@ -39,11 +47,24 @@ export function useRotationRepaintRef(): React.RefCallback<HTMLVideoElement> {
     state.el.removeEventListener("resize", state.onResize);
   }, []);
 
+  // Reset tracked orientation whenever the bound track changes (e.g. switching
+  // active speakers in SpeakerStage) so a portrait <-> landscape speaker swap
+  // does not trigger a 1-frame `srcObject = null` black flash.
+  React.useEffect(() => {
+    if (attachedRef.current) {
+      attachedRef.current.lastPortrait = null;
+    }
+  }, [resetKey]);
+
   React.useEffect(() => detach, [detach]);
 
   return React.useCallback(
     (el: HTMLVideoElement | null) => {
-      if (!el || !isWebKit()) return;
+      if (!el) {
+        detach();
+        return;
+      }
+      if (!isWebKit()) return;
       if (attachedRef.current?.el === el) return;
       detach();
 
@@ -92,10 +113,12 @@ export interface MeetingVideoTrackProps extends React.VideoHTMLAttributes<HTMLVi
  * video" button across the middle of a tile on hover.
  */
 export function MeetingVideoTrack({ trackRef, ...videoProps }: MeetingVideoTrackProps) {
-  const repaintRef = useRotationRepaintRef();
-  const videoElRef = React.useRef<HTMLVideoElement | null>(null);
   const { participant, publication } = trackRef;
   const [, setVersion] = React.useState(0);
+  const track = publication?.track;
+  const repaintRef = useRotationRepaintRef(track);
+  const videoElRef = React.useRef<HTMLVideoElement | null>(null);
+  const renderedTrackRef = useCommittedRef(track);
 
   React.useEffect(() => {
     const refresh = () => setVersion((v) => v + 1);
@@ -103,23 +126,41 @@ export function MeetingVideoTrack({ trackRef, ...videoProps }: MeetingVideoTrack
     participant.on(ParticipantEvent.TrackUnsubscribed, refresh);
     participant.on(ParticipantEvent.LocalTrackPublished, refresh);
     participant.on(ParticipantEvent.LocalTrackUnpublished, refresh);
+    // Reconcile if the track finished subscribing between render and effect mount.
+    if (publication?.track !== renderedTrackRef.current) {
+      refresh();
+    }
     return () => {
       participant.off(ParticipantEvent.TrackSubscribed, refresh);
       participant.off(ParticipantEvent.TrackUnsubscribed, refresh);
       participant.off(ParticipantEvent.LocalTrackPublished, refresh);
       participant.off(ParticipantEvent.LocalTrackUnpublished, refresh);
     };
-  }, [participant]);
+  }, [participant, publication, renderedTrackRef]);
 
-  const track = publication?.track;
+  const trackRefLatest = useCommittedRef(trackRef);
+
   React.useEffect(() => {
     const el = videoElRef.current;
     if (!el || !track) return;
     track.attach(el);
+    const syncMirror = () => {
+      const current = trackRefLatest.current;
+      if (!current.participant.isLocal || current.source !== Track.Source.Camera) return;
+      el.style.transform = shouldMirrorTrackRef(current) ? "scaleX(-1)" : "none";
+    };
+    syncMirror();
+    if (typeof track.on === "function") {
+      track.on(TrackEvent.Restarted, syncMirror);
+    }
     return () => {
+      if (typeof track.off === "function") {
+        track.off(TrackEvent.Restarted, syncMirror);
+      }
+      el.style.transform = "";
       track.detach(el);
     };
-  }, [track]);
+  }, [track, trackRefLatest]);
 
   const setRef = React.useCallback(
     (el: HTMLVideoElement | null) => {

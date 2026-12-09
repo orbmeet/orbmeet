@@ -18,7 +18,10 @@ vi.mock("./tracks", () => ({
   useActiveVideoTracks: () =>
     room.cameras.map((identity) => ({ participant: { identity }, source: "camera", publication: undefined })),
 }));
-vi.mock("../meeting-video-track", () => ({ MeetingVideoTrack: () => null }));
+vi.mock("../meeting-video-track", () => ({
+  MeetingVideoTrack: () => null,
+  shouldMirrorTrackRef: () => false,
+}));
 vi.mock("../people-facepile", () => ({ PeopleFacepile: () => null }));
 
 const { RoomFaces } = await import("./room-faces");

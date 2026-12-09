@@ -483,4 +483,122 @@ describe("useBackgroundEffect teardown and context-loss recovery (N1-10)", () =>
     expect(created).toHaveLength(1);
     expect(created[0].destroy).toHaveBeenCalledTimes(1);
   });
+
+  it("unpublishes the dead track and republishes with a fresh processor on GPU context loss when unpublishTrack exists", async () => {
+    const firstTrack = new FakeCameraTrack();
+    const rebuiltTrack = new FakeCameraTrack();
+    const room = fakeRoom(firstTrack);
+    const events: string[] = [];
+    let activeTrack: FakeCameraTrack | undefined = firstTrack;
+
+    (room.localParticipant as unknown as {
+      getTrackPublication: (source: Track.Source) => unknown;
+      unpublishTrack: ReturnType<typeof vi.fn>;
+      setCameraEnabled: ReturnType<typeof vi.fn>;
+    }).getTrackPublication = (source: Track.Source) =>
+      source === Track.Source.Camera && activeTrack ? { source, track: activeTrack } : undefined;
+
+    (room.localParticipant as unknown as { unpublishTrack: ReturnType<typeof vi.fn> }).unpublishTrack = vi.fn(
+      async (t: FakeCameraTrack) => {
+        events.push(`unpublish:${t === firstTrack ? "first" : "rebuilt"}`);
+        if (activeTrack === t) activeTrack = undefined;
+      },
+    );
+    (
+      room.localParticipant.setCameraEnabled as unknown as ReturnType<
+        typeof vi.fn<(enabled: boolean, captureOptions?: { processor?: FakeProcessor }) => Promise<unknown>>
+      >
+    ).mockImplementation(async (enabled: boolean, captureOptions?: { processor?: FakeProcessor }) => {
+      events.push(`setCameraEnabled:${enabled}:hasProcessor=${Boolean(captureOptions?.processor)}`);
+      if (enabled && captureOptions?.processor) {
+        rebuiltTrack.processor = captureOptions.processor;
+        activeTrack = rebuiltTrack;
+        return { source: Track.Source.Camera, track: rebuiltTrack };
+      }
+      return undefined;
+    });
+
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+    await act(async () => {
+      await effect!.setBlur();
+    });
+    const [first] = created;
+    firstTrack.setProcessor.mockClear();
+
+    await act(async () => {
+      loseContext(first);
+    });
+
+    // Dead track is unpublished first (never calling setProcessor on the live
+    // published track), then a fresh processor is passed into setCameraEnabled.
+    expect(firstTrack.setProcessor).not.toHaveBeenCalled();
+    expect(events).toEqual(["unpublish:first", "setCameraEnabled:true:hasProcessor=true"]);
+    expect(first.destroy).toHaveBeenCalledTimes(1);
+    expect(created).toHaveLength(2);
+    expect(rebuiltTrack.processor).toBe(created[1]);
+  });
+
+  it("still unpublishes a context-lost track when a user changes background before recovery runs", async () => {
+    const firstTrack = new FakeCameraTrack();
+    const rebuiltTrack = new FakeCameraTrack();
+    const room = fakeRoom(firstTrack);
+    const events: string[] = [];
+    let activeTrack: FakeCameraTrack | undefined = firstTrack;
+
+    (room.localParticipant as unknown as {
+      getTrackPublication: (source: Track.Source) => unknown;
+      unpublishTrack: ReturnType<typeof vi.fn>;
+    }).getTrackPublication = (source: Track.Source) =>
+      source === Track.Source.Camera && activeTrack ? { source, track: activeTrack } : undefined;
+
+    (room.localParticipant as unknown as { unpublishTrack: ReturnType<typeof vi.fn> }).unpublishTrack = vi.fn(
+      async (t: FakeCameraTrack) => {
+        events.push(`unpublish:${t === firstTrack ? "first" : "rebuilt"}`);
+        if (activeTrack === t) activeTrack = undefined;
+      },
+    );
+    (
+      room.localParticipant.setCameraEnabled as unknown as ReturnType<
+        typeof vi.fn<(enabled: boolean, captureOptions?: { processor?: FakeProcessor }) => Promise<unknown>>
+      >
+    ).mockImplementation(async (enabled: boolean, captureOptions?: { processor?: FakeProcessor }) => {
+      events.push(`setCameraEnabled:${enabled}:mode=${captureOptions?.processor?.mode ?? "none"}`);
+      if (enabled && captureOptions?.processor) {
+        rebuiltTrack.processor = captureOptions.processor;
+        activeTrack = rebuiltTrack;
+        return { source: Track.Source.Camera, track: rebuiltTrack };
+      }
+      return undefined;
+    });
+
+    let effect: ReturnType<typeof useBackgroundEffect> | null = null;
+    function Probe() {
+      effect = useBackgroundEffect(room, { mode: "none", imagePath: null });
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    await act(async () => root!.render(<Probe />));
+    await act(async () => {
+      await effect!.setBlur();
+    });
+    const [first] = created;
+    firstTrack.setProcessor.mockClear();
+
+    // Context is lost, and immediately before recovery runs the user picks an image.
+    await act(async () => {
+      loseContext(first);
+      await effect!.setImage("/images/backgrounds/office.svg");
+    });
+
+    // Must NEVER call setProcessor on the dead live track; must unpublish and republish with the new image.
+    expect(firstTrack.setProcessor).not.toHaveBeenCalled();
+    expect(events).toEqual(["unpublish:first", "setCameraEnabled:true:mode=virtual-background"]);
+    expect(rebuiltTrack.processor?.mode).toBe("virtual-background");
+  });
 });

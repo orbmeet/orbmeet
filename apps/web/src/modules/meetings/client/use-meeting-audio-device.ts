@@ -15,93 +15,125 @@ export function useMeetingAudioDevice({
   roomInstance,
   initialAudioDeviceId,
   initialAudioOutputDeviceId,
+  operationQueue,
   addToast,
   onChoice,
   onInputAvailable,
+  onSwitchFailure,
 }: {
   roomInstance: Room | undefined;
   initialAudioDeviceId: string | undefined;
   initialAudioOutputDeviceId: string | undefined;
+  /** Shared audio queue so mic toggles and device switches never race. */
+  operationQueue?: MediaOperationQueue;
   addToast: ReturnType<typeof useToast>["add"];
   /** A microphone or speaker the participant picked and LiveKit switched to. */
   onChoice?: (
     choice: { audioDeviceId: string | undefined } | { audioOutputDeviceId: string | undefined },
   ) => void;
-  /**
-   * A refresh found a microphone to use and pointed the room at it — the
-   * moment a microphone lost with its device can come back.
-   */
+  /** A refresh found a microphone to use and pointed the room at it. */
   onInputAvailable?: () => void;
+  /** Called when a mic switch AND rollback both fail so interruption detection runs immediately. */
+  onSwitchFailure?: () => void;
 }) {
   const onChoiceRef = useCommittedRef(onChoice);
   const onInputAvailableRef = useCommittedRef(onInputAvailable);
+  const onSwitchFailureRef = useCommittedRef(onSwitchFailure);
+  const unmountedRef = React.useRef(false);
   const [audioDevices, setAudioDevices] = React.useState<MediaDeviceInfo[]>([]);
   const [currentAudioDeviceId, setCurrentAudioDeviceId] = React.useState<string | undefined>(
     initialAudioDeviceId,
   );
   const currentAudioDeviceIdRef = React.useRef(initialAudioDeviceId);
-  const [mediaOperationQueue] = React.useState(() => new MediaOperationQueue());
+  const [fallbackQueue] = React.useState(() => new MediaOperationQueue());
+  const mediaOperationQueue = operationQueue ?? fallbackQueue;
+
+  React.useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      if (!operationQueue) fallbackQueue.dispose();
+    };
+  }, [fallbackQueue, operationQueue]);
+
   const enqueueMediaOperation = React.useCallback(
-    (operation: () => Promise<void>) => mediaOperationQueue.enqueue(operation),
+    (operation: () => Promise<void>) =>
+      mediaOperationQueue.enqueue(async () => {
+        if (unmountedRef.current) return;
+        await operation();
+      }),
     [mediaOperationQueue],
   );
 
   // ── Output device (speaker) ──
-  // The output device is chosen at pre-join via RoomOptions.audioOutput, but the
-  // system default can change (headphones plugged in, Bluetooth connecting) and
-  // the user may want to repoint output mid-meeting without rejoining. Runtime
-  // switching uses room.switchActiveDevice("audiooutput"), which applies setSinkId
-  // to the remote <audio> elements — gated on the browser supporting setSinkId.
   const [audioOutputDevices, setAudioOutputDevices] = React.useState<MediaDeviceInfo[]>([]);
   const [currentAudioOutputDeviceId, setCurrentAudioOutputDeviceId] = React.useState<
     string | undefined
   >(undefined);
   const currentAudioOutputDeviceIdRef = React.useRef<string | undefined>(undefined);
 
-  const refreshAudioDevices = React.useCallback(() => enqueueMediaOperation(async () => {
-    try {
-      if (!navigator.mediaDevices?.enumerateDevices) return;
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const uniqueDevices = getConcreteMediaDevices(devices, "audioinput");
-      setAudioDevices(uniqueDevices);
-
-      // Output devices: enumerate alongside input so the same hotplug refresh
-      // covers both. Empty deviceId labels are expected until mic permission is
-      // granted; the menu still renders them by falling back to a generic label.
-      const outputDevices = canSelectAudioOutput()
-        ? getConcreteMediaDevices(devices, "audiooutput")
-        : [];
-      setAudioOutputDevices(outputDevices);
-
-      const refreshedSelection = resolveRefreshedMediaDeviceSelection({
-        selectedDeviceId: currentAudioDeviceIdRef.current,
-        activeDeviceId: roomInstance?.getActiveDevice("audioinput"),
-        devices: uniqueDevices,
-        hasUnexposedDevices: hasUnexposedMediaDevices(devices, "audioinput"),
-      });
-      if (refreshedSelection.selectedDeviceId !== currentAudioDeviceIdRef.current) {
-        currentAudioDeviceIdRef.current = refreshedSelection.selectedDeviceId;
-        setCurrentAudioDeviceId(refreshedSelection.selectedDeviceId);
-      }
-      if (roomInstance && refreshedSelection.shouldSwitchToDefault) {
+  const refreshAudioDevices = React.useCallback(
+    () =>
+      enqueueMediaOperation(async () => {
         try {
-          await roomInstance.switchActiveDevice("audioinput", "default", false);
-        } catch (err) {
-          logError("[Meeting] Failed to recover microphone after device change:", err);
-          addToast({
-            title: "Microphone disconnected",
-            description:
-              "Could not switch to the system microphone. Reconnect a microphone and try again.",
-            data: { variant: "error" },
+          if (!navigator.mediaDevices?.enumerateDevices) return;
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          if (unmountedRef.current) return;
+          const uniqueDevices = getConcreteMediaDevices(devices, "audioinput");
+          setAudioDevices(uniqueDevices);
+
+          const outputDevices = canSelectAudioOutput()
+            ? getConcreteMediaDevices(devices, "audiooutput")
+            : [];
+          setAudioOutputDevices(outputDevices);
+
+          // Reconcile unplugged speakers so UI doesn't stay pointing at a missing sink.
+          if (
+            currentAudioOutputDeviceIdRef.current &&
+            outputDevices.length > 0 &&
+            !outputDevices.some((device) => device.deviceId === currentAudioOutputDeviceIdRef.current)
+          ) {
+            currentAudioOutputDeviceIdRef.current = undefined;
+            setCurrentAudioOutputDeviceId(undefined);
+            if (roomInstance) {
+              await roomInstance.switchActiveDevice("audiooutput", "").catch(() => undefined);
+            }
+          }
+
+          const refreshedSelection = resolveRefreshedMediaDeviceSelection({
+            selectedDeviceId: currentAudioDeviceIdRef.current,
+            activeDeviceId: roomInstance?.getActiveDevice("audioinput"),
+            devices: uniqueDevices,
+            hasUnexposedDevices: hasUnexposedMediaDevices(devices, "audioinput"),
           });
-          return;
+          if (refreshedSelection.selectedDeviceId !== currentAudioDeviceIdRef.current) {
+            currentAudioDeviceIdRef.current = refreshedSelection.selectedDeviceId;
+            setCurrentAudioDeviceId(refreshedSelection.selectedDeviceId);
+          }
+          if (roomInstance && refreshedSelection.shouldSwitchToDefault) {
+            try {
+              await roomInstance.switchActiveDevice("audioinput", "default", false);
+            } catch (err) {
+              if (unmountedRef.current) return;
+              logError("[Meeting] Failed to recover microphone after device change:", err);
+              addToast({
+                title: "Microphone disconnected",
+                description:
+                  "Could not switch to the system microphone. Reconnect a microphone and try again.",
+                data: { variant: "error" },
+              });
+              return;
+            }
+          }
+          if (!unmountedRef.current && uniqueDevices.length > 0) onInputAvailableRef.current?.();
+        } catch (err) {
+          if (!unmountedRef.current) {
+            logError("[Meeting] Failed to enumerate audio devices:", err);
+          }
         }
-      }
-      if (uniqueDevices.length > 0) onInputAvailableRef.current?.();
-    } catch (err) {
-      logError("[Meeting] Failed to enumerate audio devices:", err);
-    }
-  }), [addToast, enqueueMediaOperation, onInputAvailableRef, roomInstance]);
+      }),
+    [addToast, enqueueMediaOperation, onInputAvailableRef, roomInstance],
+  );
 
   React.useEffect(() => {
     void refreshAudioDevices();
@@ -112,9 +144,9 @@ export function useMeetingAudioDevice({
     setCurrentAudioDeviceId(initialAudioDeviceId);
   }, [initialAudioDeviceId, roomInstance]);
 
-  // RoomOptions applies the pre-join speaker choice optimistically and the SDK
-  // only logs failures. Verify it once the room is available so UI state never
-  // claims a speaker that was not actually selected.
+  // Verify the pre-join speaker against BOTH enumerated outputs (because
+  // `switchActiveDevice("audiooutput")` resolves vacuously in an empty room)
+  // AND LiveKit's `switchActiveDevice`.
   React.useEffect(() => {
     currentAudioOutputDeviceIdRef.current = undefined;
     setCurrentAudioOutputDeviceId(undefined);
@@ -124,22 +156,30 @@ export function useMeetingAudioDevice({
 
     let active = true;
     void enqueueMediaOperation(async () => {
-      if (!active) return;
-      await roomInstance.switchActiveDevice("audiooutput", initialAudioOutputDeviceId, true)
-      .then(() => {
-        if (!active) return;
+      if (!active || unmountedRef.current) return;
+      try {
+        if (navigator.mediaDevices?.enumerateDevices) {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          if (!active || unmountedRef.current) return;
+          const outputs = getConcreteMediaDevices(devices, "audiooutput");
+          if (outputs.length > 0 && !outputs.some((d) => d.deviceId === initialAudioOutputDeviceId)) {
+            throw new Error("The selected speaker is no longer connected.");
+          }
+        }
+        await roomInstance.switchActiveDevice("audiooutput", initialAudioOutputDeviceId, true);
+        if (!active || unmountedRef.current) return;
         currentAudioOutputDeviceIdRef.current = initialAudioOutputDeviceId;
         setCurrentAudioOutputDeviceId(initialAudioOutputDeviceId);
-      })
-      .catch((err) => {
-        if (!active) return;
+      } catch (err) {
+        if (!active || unmountedRef.current) return;
         logError("[Meeting] Failed to apply the pre-join speaker:", err);
+        await roomInstance.switchActiveDevice("audiooutput", "").catch(() => undefined);
         addToast({
           title: "Using system speaker",
           description: "The selected speaker is no longer available.",
           data: { variant: "info" },
         });
-      });
+      }
     });
 
     return () => {
@@ -189,64 +229,76 @@ export function useMeetingAudioDevice({
   }, [roomInstance]);
 
   const handleSelectAudioDevice = React.useCallback(
-    (deviceId: string | undefined) => enqueueMediaOperation(async () => {
-      if (!roomInstance) return;
-      if (deviceId === currentAudioDeviceIdRef.current) return;
-      try {
-        const switched = await roomInstance.switchActiveDevice(
-          "audioinput",
-          deviceId ?? "default",
-          Boolean(deviceId),
-        );
-        if (deviceId && !switched) {
-          throw new Error("The browser did not activate the requested microphone.");
-        }
-        currentAudioDeviceIdRef.current = deviceId;
-        setCurrentAudioDeviceId(deviceId);
-        onChoiceRef.current?.({ audioDeviceId: deviceId });
-      } catch (err) {
-        logError("[Meeting] Failed to switch microphone:", err);
-        // LiveKit stops the working microphone before opening the new one, so
-        // a failed switch leaves the track ended and aimed at the device that
-        // failed. Point it back. Should that fail too, the microphone is on
-        // and sending nothing, which is what MicrophoneInterruption watches
-        // for and recovers from.
+    (deviceId: string | undefined) =>
+      enqueueMediaOperation(async () => {
+        if (!roomInstance || unmountedRef.current) return;
+        // Capture `previous` BEFORE `switchActiveDevice` runs: LiveKit can emit
+        // `ActiveDeviceChanged` with a fallback device before returning `false`,
+        // which would otherwise overwrite `currentAudioDeviceIdRef.current`.
         const previous = currentAudioDeviceIdRef.current;
-        const restored = await roomInstance
-          .switchActiveDevice("audioinput", previous ?? "default", Boolean(previous))
-          .then((switched) => !previous || switched, () => false);
-        addToast({
-          title: "Microphone switch failed",
-          description: restored
-            ? "Could not switch to the selected microphone, so you're still on the previous one."
-            : "Could not switch to the selected microphone. Choose another one.",
-          data: { variant: "error" },
-        });
-      }
-    }),
-    [addToast, enqueueMediaOperation, onChoiceRef, roomInstance],
+        if (deviceId === previous) return;
+        try {
+          const switched = await roomInstance.switchActiveDevice(
+            "audioinput",
+            deviceId ?? "default",
+            Boolean(deviceId),
+          );
+          if (deviceId && !switched) {
+            throw new Error("The browser did not activate the requested microphone.");
+          }
+          if (unmountedRef.current) return;
+          currentAudioDeviceIdRef.current = deviceId;
+          setCurrentAudioDeviceId(deviceId);
+          onChoiceRef.current?.({ audioDeviceId: deviceId });
+        } catch (err) {
+          if (unmountedRef.current) return;
+          logError("[Meeting] Failed to switch microphone:", err);
+          const restored = await roomInstance
+            .switchActiveDevice("audioinput", previous ?? "default", Boolean(previous))
+            .then((switched) => !previous || switched, () => false);
+          if (unmountedRef.current) return;
+          if (restored) {
+            currentAudioDeviceIdRef.current = previous;
+            setCurrentAudioDeviceId(previous);
+          } else {
+            // LiveKit stopped the previous track before trying the new one;
+            // notify MicrophoneInterruption immediately so the user sees the
+            // resume banner if rollback also left the track ended.
+            onSwitchFailureRef.current?.();
+          }
+          addToast({
+            title: "Microphone switch failed",
+            description: restored
+              ? "Could not switch to the selected microphone, so you're still on the previous one."
+              : "Could not switch to the selected microphone. Choose another one.",
+            data: { variant: "error" },
+          });
+        }
+      }),
+    [addToast, enqueueMediaOperation, onChoiceRef, onSwitchFailureRef, roomInstance],
   );
 
   const handleSelectAudioOutputDevice = React.useCallback(
-    (deviceId: string | undefined) => enqueueMediaOperation(async () => {
-      if (!roomInstance) return;
-      if (deviceId === currentAudioOutputDeviceIdRef.current) return;
-      try {
-        // The default speaker is the empty id everywhere; "default" is a
-        // Chromium device id, which Firefox rejects as no such device.
-        await roomInstance.switchActiveDevice("audiooutput", deviceId ?? "");
-        currentAudioOutputDeviceIdRef.current = deviceId;
-        setCurrentAudioOutputDeviceId(deviceId);
-        onChoiceRef.current?.({ audioOutputDeviceId: deviceId });
-      } catch (err) {
-        logError("[Meeting] Failed to switch speaker:", err);
-        addToast({
-          title: "Speaker switch failed",
-          description: "Could not switch to the selected speaker. Please try again.",
-          data: { variant: "error" },
-        });
-      }
-    }),
+    (deviceId: string | undefined) =>
+      enqueueMediaOperation(async () => {
+        if (!roomInstance || unmountedRef.current) return;
+        if (deviceId === currentAudioOutputDeviceIdRef.current) return;
+        try {
+          await roomInstance.switchActiveDevice("audiooutput", deviceId ?? "");
+          if (unmountedRef.current) return;
+          currentAudioOutputDeviceIdRef.current = deviceId;
+          setCurrentAudioOutputDeviceId(deviceId);
+          onChoiceRef.current?.({ audioOutputDeviceId: deviceId });
+        } catch (err) {
+          if (unmountedRef.current) return;
+          logError("[Meeting] Failed to switch speaker:", err);
+          addToast({
+            title: "Speaker switch failed",
+            description: "Could not switch to the selected speaker. Please try again.",
+            data: { variant: "error" },
+          });
+        }
+      }),
     [addToast, enqueueMediaOperation, onChoiceRef, roomInstance],
   );
 

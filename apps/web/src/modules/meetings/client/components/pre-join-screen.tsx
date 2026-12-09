@@ -48,12 +48,9 @@ import {
   SPEECH_LANGUAGE_OPTIONS,
   speechLanguageDisplayName,
 } from "@/modules/meetings/client/captions/languages";
-import {
-  usePreJoinDevices,
-  stopWarmupAudio as _stopWarmupAudio,
-} from "@/modules/meetings/client/use-pre-join-devices";
-
-export { _stopWarmupAudio as stopWarmupAudio };
+import { usePreJoinDevices } from "@/modules/meetings/client/use-pre-join-devices";
+import { shouldMirrorCameraTrack } from "@/modules/meetings/client/camera-background";
+import type { PreJoinMediaHandoff } from "@/modules/meetings/client/media-handoff";
 
 const styles = stylex.create({
   /**
@@ -136,6 +133,7 @@ const styles = stylex.create({
     flexShrink: 0,
     flexBasis: { default: null, [bp.sm]: "54%" },
     overflow: "hidden",
+    isolation: "isolate",
     borderRadius: radii.control,
     backgroundColor: neutral.n900,
     aspectRatio: { default: null, [bp.sm]: "16 / 11" },
@@ -482,8 +480,14 @@ export interface PreJoinScreenProps {
   /** Authenticated user — name is pre-filled and locked (non-editable). */
   user?: { name: string };
   onJoin: (submission: PreJoinSubmission) => void;
+  /** Runs synchronously inside the Join click handler to unlock audio/session. */
+  onPrepareJoin?: (submission: PreJoinSubmission) => void;
   /** Device changes made while waiting to be admitted. */
   onWaitingSettingsChange?: (submission: PreJoinSubmission) => void;
+  /** Live pre-join track handoff container owned by the meeting route. */
+  handoff?: PreJoinMediaHandoff;
+  /** True only when unmounting into `MeetingConnection`. */
+  canHandoff?: () => boolean;
 }
 
 /**
@@ -526,9 +530,12 @@ export function PreJoinScreen({
   isJoining = false,
   user,
   onJoin,
+  onPrepareJoin,
   onWaitingSettingsChange,
+  handoff,
+  canHandoff,
 }: PreJoinScreenProps) {
-  const devices = usePreJoinDevices();
+  const devices = usePreJoinDevices({ handoff, canHandoff });
   // Measure media devices before join.
   // Read out before use: a value handed to a JSX `ref` makes React Compiler
   // treat the object it came from as a ref, which would bail out this screen.
@@ -654,6 +661,7 @@ export function PreJoinScreen({
 
     submissionLockedRef.current = true;
     if (!user && currentSubmission.displayName) saveStoredMeetingDisplayName(currentSubmission.displayName);
+    onPrepareJoin?.(currentSubmission);
     onJoin(currentSubmission);
   };
 
@@ -766,7 +774,12 @@ export function PreJoinScreen({
               autoPlay
               playsInline
               muted
-              {...stylex.props(videoTrack.fill, videoTrack.mirrored, styles.previewFill)}
+              disablePictureInPicture
+              {...stylex.props(
+                videoTrack.fill,
+                shouldMirrorCameraTrack(devices.localVideoTrack) && videoTrack.mirrored,
+                styles.previewFill,
+              )}
             />
           ) : (
             <div {...stylex.props(styles.cameraOff, styles.previewFill)}>

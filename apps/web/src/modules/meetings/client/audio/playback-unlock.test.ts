@@ -130,4 +130,40 @@ describe("PlaybackUnlock", () => {
     unlock.dispose();
     expect(harness.armed).toBe(false);
   });
+
+  it("lets an explicit user click preempt an in-flight ungestured auto attempt", async () => {
+    let releaseAuto!: () => void;
+    let call = 0;
+    let canPlay = false;
+    const port: PlaybackUnlockPort = {
+      canPlay: () => canPlay,
+      play: vi.fn(async () => {
+        call += 1;
+        if (call === 1) {
+          await new Promise<void>((resolve) => {
+            releaseAuto = resolve;
+          });
+          throw new Error("NotAllowedError");
+        }
+        canPlay = true;
+      }),
+      onNextUserGesture: vi.fn(() => () => {}),
+    };
+
+    const onDiagnostic = vi.fn();
+    const unlock = new PlaybackUnlock(port, { onDiagnostic });
+
+    // Ungestured start() is still hanging when the user taps the banner.
+    unlock.start();
+    expect(port.play).toHaveBeenCalledTimes(1);
+
+    unlock.unlockFromUserGesture();
+    await vi.waitFor(() => expect(unlock.blocked).toBe(false));
+    expect(port.play).toHaveBeenCalledTimes(2);
+    expect(onDiagnostic).toHaveBeenCalledWith(
+      "unlocked",
+      expect.objectContaining({ trigger: "explicit" }),
+    );
+    releaseAuto();
+  });
 });

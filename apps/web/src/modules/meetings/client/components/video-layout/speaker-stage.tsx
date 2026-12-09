@@ -1,8 +1,8 @@
 import * as stylex from "@stylexjs/stylex";
 import { useMemo } from "react";
-import { useParticipants } from "@/modules/meetings/client/livekit-react";
+import { useIsSpeaking, useParticipants } from "@/modules/meetings/client/livekit-react";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
-import { MeetingVideoTrack } from "../meeting-video-track";
+import { MeetingVideoTrack, shouldMirrorTrackRef } from "../meeting-video-track";
 import { Mic, MicOff, Monitor } from "lucide-react";
 import { ambient } from "@orbmeet/ui/styles/animations";
 import { layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
@@ -42,6 +42,7 @@ const styles = stylex.create({
     paddingTop: `calc(${stage.top} + 0.5rem)`,
     paddingBottom: `calc(${stage.bottom} + 0.5rem)`,
     paddingLeft: `calc(${stage.left} + 0.5rem)`,
+    paddingRight: `calc(${stage.right} + 0.5rem)`,
   },
   speakerRowVertical: { flexDirection: "row" },
   speakerRowHorizontal: { flexDirection: "column" },
@@ -51,6 +52,7 @@ const styles = stylex.create({
     minWidth: 0,
     flexGrow: 1,
     overflow: "hidden",
+    isolation: "isolate",
     borderRadius: radii.card,
     backgroundColor: neutral.n900,
   },
@@ -245,6 +247,7 @@ export function SpeakerStage({
   );
   const stageParticipant =
     participants.find((p) => p.identity === stageId) ?? ordered[0] ?? null;
+  const stageIsSpeaking = useIsSpeaking(stageParticipant ?? undefined);
   const railParticipants = useMemo(
     () => participants.filter((p) => p.identity !== stageParticipant?.identity),
     [participants, stageParticipant?.identity],
@@ -271,7 +274,7 @@ export function SpeakerStage({
         {...stylex.props(
           styles.speakerStage,
           shared.haloTransition,
-          !isPhone && stageParticipant.isSpeaking && stageParticipant.isMicrophoneEnabled && styles.speakerStageSpeaking,
+          !isPhone && stageIsSpeaking && stageParticipant.isMicrophoneEnabled && styles.speakerStageSpeaking,
         )}
       >
         {stageTrack ? (
@@ -279,7 +282,7 @@ export function SpeakerStage({
             trackRef={stageTrack}
             {...stylex.props(
               videoTrack.fill,
-              stageParticipant.isLocal && videoTrack.mirrored,
+              shouldMirrorTrackRef(stageTrack) && videoTrack.mirrored,
             )}
           />
         ) : (

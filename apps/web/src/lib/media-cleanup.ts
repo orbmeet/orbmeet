@@ -28,25 +28,51 @@ function disableLocalMedia(room: Room): Promise<unknown> {
   ]);
 }
 
-function stopTrack(track: LocalTrack) {
+const PROCESSOR_CLEANUP_TIMEOUT_MS = 500;
+
+async function stopTrack(track: LocalTrack): Promise<void> {
+  // Capture both the active (possibly processed) track and underlying raw
+  // hardware tracks, and stop capture immediately so camera/mic hardware LEDs
+  // turn off even if LiveKit's `trackChangeLock` is wedged in a restart.
+  const activeMediaTrack = track.mediaStreamTrack;
+  const rawTracks = (track as { mediaStream?: MediaStream }).mediaStream?.getTracks?.() ?? [];
+  for (const raw of rawTracks) {
+    try {
+      raw.stop();
+    } catch {
+      // Ignore already-stopped track errors.
+    }
+  }
+  try {
+    activeMediaTrack?.stop();
+  } catch {
+    // Ignore already-stopped track errors.
+  }
+
+  const hasProcessor = Boolean(track.getProcessor?.());
+  if (hasProcessor && typeof track.stopProcessor === "function") {
+    // Bound processor teardown so a stalled `trackChangeLock` (e.g. hung
+    // `restartTrack` waiting on `getUserMedia`) never hangs leaving the call.
+    await Promise.race([
+      track.stopProcessor().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, PROCESSOR_CLEANUP_TIMEOUT_MS)),
+    ]);
+  }
   track.stop();
-  track.mediaStreamTrack?.stop();
+  activeMediaTrack?.stop();
 }
 
 /** Stop every published local track. */
-function stopPublishedTracks(room: Room) {
+async function stopPublishedTracks(room: Room): Promise<void> {
+  const stops: Promise<void>[] = [];
   room.localParticipant.trackPublications.forEach((publication) => {
     if (!publication.track) return;
-    try {
-      stopTrack(publication.track);
-    } catch {
-      // Track may already be stopped.
-    }
+    stops.push(stopTrack(publication.track).catch(() => undefined));
   });
+  await Promise.all(stops);
 }
 
 export async function stopAllLocalTracks(room: Room): Promise<void> {
   await disableLocalMedia(room);
-  stopPublishedTracks(room);
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await stopPublishedTracks(room);
 }

@@ -370,6 +370,9 @@ export class ScreenShareCapture {
     this.acknowledgeDecline();
     if (this.canModerate) return;
     if (this.ask?.state === "requested") this.withdrawnRevision = this.ask.revision;
+    // `stopSharing()` may already have triggered `giveBack()` via
+    // `LocalTrackUnpublished`; skip sending a duplicate withdraw RPC.
+    if (this.givingBack) return;
     this.port.withdraw().catch((error: unknown) => {
       this.port.logError("[ScreenShare] Cancelling failed:", error);
     });

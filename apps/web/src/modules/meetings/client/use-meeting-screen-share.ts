@@ -80,8 +80,9 @@ const NOTICES: Record<ScreenShareNotice, Parameters<AddToast>[0]> = {
 };
 
 function hasScreenSharePublishPermission(
-  participant: { permissions?: { canPublishSources?: number[] } } | null | undefined,
+  participant: { permissions?: { canPublish?: boolean; canPublishSources?: number[] } } | null | undefined,
 ) {
+  if (participant?.permissions?.canPublish === false) return false;
   return (
     participant?.permissions?.canPublishSources?.includes(
       Track.sourceToProto(Track.Source.ScreenShare),
@@ -99,9 +100,6 @@ function hasScreenSharePublishPermission(
  * track onto the speech preset. Publishing tracks individually lets each kind
  * get its intended options. This is the single source of truth used by both the
  * prepared (host-approved) and direct (immediate) screen-share start paths.
- *
- * The video then follows what it shows — sharp for a document, smooth for a
- * video — without the presenter choosing (`adaptScreenShareToContent`).
  *
  * On failure any tracks that were published are unpublished and all are stopped
  * so no orphaned `getDisplayMedia` track lingers.
@@ -164,6 +162,9 @@ export function settleEndedScreenSharePart(
     // Its own unpublish comes back here, with nothing left: the share is over then.
     void participant.unpublishTrack(sound).catch((error: unknown) => {
       logError("[Meeting] Failed to stop screen share sound:", error);
+      if (!participant.getTrackPublication(Track.Source.ScreenShare)) {
+        onShareOver();
+      }
     });
     return;
   }

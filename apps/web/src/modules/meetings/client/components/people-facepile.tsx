@@ -7,7 +7,7 @@ import { Avatar } from "@orbmeet/ui/react";
 import { accent, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
-import { MeetingVideoTrack } from "./meeting-video-track";
+import { MeetingVideoTrack, shouldMirrorTrackRef } from "./meeting-video-track";
 import { videoTrack } from "@/modules/meetings/client/meeting-styles";
 import {
   byLabel,
@@ -31,6 +31,7 @@ const styles = stylex.create({
     height: FACE_PX,
     flexShrink: 0,
     overflow: "hidden",
+    isolation: "isolate",
     borderRadius: radii.pill,
     // The bar's own white, so overlapping faces read as separate people.
     boxShadow: `0 0 0 2px ${surface.raised}`,
@@ -113,7 +114,7 @@ function Face({
       {track ? (
         <MeetingVideoTrack
           trackRef={track}
-          {...stylex.props(videoTrack.fill, participant.isLocal && videoTrack.mirrored)}
+          {...stylex.props(videoTrack.fill, shouldMirrorTrackRef(track) && videoTrack.mirrored)}
         />
       ) : (
         <Avatar name={participant.name || participant.identity} sizePx={FACE_PX} />

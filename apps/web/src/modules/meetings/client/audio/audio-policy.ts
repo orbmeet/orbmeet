@@ -1,20 +1,17 @@
 import {
   detectEngine,
   detectOS,
-  hasVoiceProcessingPlaybackBug,
   isAppleTouchDevice,
   type PlatformEnvironment,
 } from "@/lib/browser-capabilities";
 
 /**
- * Every platform-conditional audio decision, in one table.
+ * Platform-conditional audio policy resolved in one place.
  *
- * These choices interact — echo cancellation selects the capture route, the
- * capture route decides how loud remote audio plays on iOS, and stopping the
- * track on mute flips that route mid-call — so deciding them at separate call
- * sites made the resulting behaviour impossible to reason about or to test
- * without the device in hand. Resolving them together, with the reason
- * attached, makes iPadOS legible from a diagnostic payload.
+ * Keeping microphone capture live across mute (`stopMicTrackOnMute: false`)
+ * avoids WebKit's 1-minute / 10-minute inactive-capture permission wipes,
+ * preserves `document.isCapturing()` so new remote tracks autoplay without
+ * "Enable audio" banners, and prevents Bluetooth A2DP <-> HFP dropouts on mute.
  */
 
 /** Values WebKit accepts for `navigator.audioSession.type`. */
@@ -27,60 +24,36 @@ export type AudioSessionType =
   | "play-and-record";
 
 export interface AudioPolicy {
-  /**
-   * Stop the capture track while muted. Clears the OS recording indicator, and
-   * on WebKit returns playback to the media route for the duration of the mute.
-   */
+  /** Keep capture live across mute (`track.enabled = false`) for instant mute without reprompts. */
   stopMicTrackOnMute: boolean;
-  /**
-   * Browser echo cancellation. On WebKit this is the switch that engages the
-   * voice-processing audio unit — the unit whose playback attenuation is the
-   * bug `hasVoiceProcessingPlaybackBug` names.
-   */
+  /** Browser echo cancellation. */
   echoCancellation: boolean;
-  /** Declared to WebKit, or null to leave the engine's own choice alone. */
+  /** Declared to WebKit on join (and restored to `"auto"` on leave), or null. */
   audioSessionType: AudioSessionType | null;
-  /** Warm the microphone before LiveKit opens its own capture. */
-  warmCaptureBeforeJoin: boolean;
+  /**
+   * Maintain a silent `<audio>` playback anchor on iOS/iPadOS (including
+   * desktop-mode iPad, which livekit-client misclassifies as macOS).
+   */
+  needsSilentPlaybackAnchor: boolean;
   /** Why each non-default choice was made, for diagnostics and triage. */
   reasons: string[];
 }
 
 export function resolveAudioPolicy(env: PlatformEnvironment): AudioPolicy {
   const reasons: string[] = [];
-  const webkitPlaybackBug = hasVoiceProcessingPlaybackBug(env);
+  const appleTouch = isAppleTouchDevice(env);
 
-  let stopMicTrackOnMute = false;
-  if (webkitPlaybackBug) {
-    stopMicTrackOnMute = true;
-    reasons.push(
-      "webkit: stop capture on mute so playback returns to the media route while muted",
-    );
-  }
-
-  const echoCancellation = true;
-
-  // Declaring the session type is only meaningful where the engine implements
-  // it, and `play-and-record` is what a conference actually does: it keeps
-  // WebKit from re-deciding the route each time capture starts and stops.
-  let audioSessionType: AudioSessionType | null = null;
-  if (isAppleTouchDevice(env)) {
-    audioSessionType = "play-and-record";
-    reasons.push("ios/ipados: declare a stable play-and-record session");
-  }
-
-  // The macOS warmup exists to keep LiveKit's first capture from being a cold
-  // start, which can wake Continuity Camera on a nearby iPhone.
-  const warmCaptureBeforeJoin = detectOS(env) === "macos";
-  if (warmCaptureBeforeJoin) {
-    reasons.push("macos: warm capture to avoid a Continuity Camera handoff");
+  const audioSessionType: AudioSessionType | null = appleTouch ? "play-and-record" : null;
+  if (appleTouch) {
+    reasons.push("ios/ipados: declare a stable play-and-record audio session");
+    reasons.push("ios/ipados: maintain silent playback anchor for desktop-mode iPadOS");
   }
 
   return {
-    stopMicTrackOnMute,
-    echoCancellation,
+    stopMicTrackOnMute: false,
+    echoCancellation: true,
     audioSessionType,
-    warmCaptureBeforeJoin,
+    needsSilentPlaybackAnchor: appleTouch,
     reasons,
   };
 }
@@ -91,9 +64,7 @@ interface AudioSessionCapableNavigator extends Navigator {
 
 /**
  * Declares the page's audio session type where WebKit supports it. Returns what
- * happened so the caller can record it — on iPadOS this is the difference
- * between "we asked and it stuck" and "the engine ignored us", which is
- * otherwise invisible from outside the device.
+ * happened so diagnostics can distinguish "applied" from "unsupported"/"failed".
  */
 export function applyAudioSessionType(
   type: AudioSessionType | null,
@@ -123,6 +94,7 @@ export function describeAudioPolicy(
     stopMicTrackOnMute: policy.stopMicTrackOnMute,
     echoCancellation: policy.echoCancellation,
     audioSessionType: policy.audioSessionType ?? "none",
+    needsSilentPlaybackAnchor: policy.needsSilentPlaybackAnchor,
     reasons: policy.reasons,
   };
 }

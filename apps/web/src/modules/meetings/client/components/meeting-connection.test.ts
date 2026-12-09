@@ -110,6 +110,93 @@ describe("publishInitialMeetingMedia", () => {
     expect(setCameraEnabled).not.toHaveBeenCalled();
     expect(setMicrophoneEnabled).toHaveBeenCalledWith(true);
   });
+
+  it("publishes handed-off live pre-join tracks directly when enabled without re-running getUserMedia", async () => {
+    const audioTrack = {
+      mediaStreamTrack: { readyState: "live" },
+      isMuted: false,
+      mute: vi.fn(async () => {
+        audioTrack.isMuted = true;
+      }),
+      unmute: vi.fn(async () => {
+        audioTrack.isMuted = false;
+      }),
+      stop: vi.fn(),
+    };
+    const videoTrack = {
+      mediaStreamTrack: { readyState: "live" },
+      isMuted: false,
+      getProcessor: vi.fn(() => undefined),
+      stopProcessor: vi.fn(async () => undefined),
+      stop: vi.fn(),
+    };
+    const setMicrophoneEnabled = vi.fn(async () => undefined);
+    const setCameraEnabled = vi.fn(async () => undefined);
+    const publishTrack = vi.fn(async (_track: unknown) => ({}) as never);
+
+    const result = await publishInitialMeetingMedia(
+      { setMicrophoneEnabled, setCameraEnabled, publishTrack },
+      {
+        audioEnabled: true,
+        videoEnabled: true,
+        stagedMedia: {
+          audioTrack: audioTrack as never,
+          videoTrack: videoTrack as never,
+        },
+      },
+    );
+
+    expect(result).toEqual({ audioError: null, videoError: null, wasHidden: false });
+    expect(setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(setCameraEnabled).not.toHaveBeenCalled();
+    expect(publishTrack).toHaveBeenCalledTimes(2);
+    const publishedTracks = publishTrack.mock.calls.map((call) => call[0]);
+    expect(publishedTracks).toContain(audioTrack);
+    expect(publishedTracks).toContain(videoTrack);
+  });
+
+  it("stops any staged audio track instead of publishing it when the participant joins muted", async () => {
+    const audioTrack = {
+      mediaStreamTrack: { readyState: "live", stop: vi.fn() },
+      isMuted: false,
+      mute: vi.fn(async () => undefined),
+      unmute: vi.fn(async () => undefined),
+      stop: vi.fn(),
+    };
+    const setMicrophoneEnabled = vi.fn(async () => undefined);
+    const setCameraEnabled = vi.fn(async () => undefined);
+    const publishTrack = vi.fn(async (_track: unknown) => ({}) as never);
+
+    const result = await publishInitialMeetingMedia(
+      { setMicrophoneEnabled, setCameraEnabled, publishTrack },
+      {
+        audioEnabled: false,
+        videoEnabled: false,
+        stagedMedia: { audioTrack: audioTrack as never, videoTrack: null },
+      },
+    );
+
+    expect(result).toEqual({ audioError: null, videoError: null, wasHidden: false });
+    expect(audioTrack.stop).toHaveBeenCalledTimes(1);
+    expect(publishTrack).not.toHaveBeenCalled();
+    expect(setMicrophoneEnabled).toHaveBeenCalledWith(false);
+  });
+
+  it("skips initial capture when signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const setMicrophoneEnabled = vi.fn(async () => undefined);
+    const setCameraEnabled = vi.fn(async () => undefined);
+
+    const result = await publishInitialMeetingMedia(
+      { setMicrophoneEnabled, setCameraEnabled },
+      { audioEnabled: true, videoEnabled: true, signal: controller.signal },
+    );
+
+    expect(result).toEqual({ audioError: null, videoError: null, wasHidden: false });
+    expect(setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(setCameraEnabled).not.toHaveBeenCalled();
+  });
 });
 
 describe("leaveRoomOnPageHide", () => {

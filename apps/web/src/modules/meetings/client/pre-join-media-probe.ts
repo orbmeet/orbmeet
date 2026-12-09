@@ -117,7 +117,19 @@ export async function acquirePreJoinMedia(
     kind: PreJoinMediaProbeKind,
   ) => Promise<MediaStream | null>,
   queryPermission?: MediaPermissionQuery,
+  signal?: AbortSignal,
 ): Promise<PreJoinMediaAcquisition> {
+  const abortedResult = (): PreJoinMediaAcquisition => ({
+    streams: [],
+    audioStream: null,
+    videoStream: null,
+    audioError: null,
+    videoError: null,
+    usedSeparateProbes: false,
+  });
+
+  if (signal?.aborted) return abortedResult();
+
   let retry = { video: true, audio: true };
   let refusal: unknown = null;
   try {
@@ -126,6 +138,10 @@ export async function acquirePreJoinMedia(
       "audio_video",
     );
     if (combined) {
+      if (signal?.aborted) {
+        combined.getTracks().forEach((track) => track.stop());
+        return abortedResult();
+      }
       return {
         streams: [combined],
         audioStream: combined,
@@ -135,24 +151,20 @@ export async function acquirePreJoinMedia(
         usedSeparateProbes: false,
       };
     }
+    if (signal?.aborted) return abortedResult();
     // No answer in time. With both kinds already granted no prompt is open,
     // so a device hung (a wedged camera holds the microphone asked for with
     // it): ask for each alone. Otherwise the person may still be answering
     // the prompt, and a second request would only queue behind it; their
     // answer arrives late and is handled there.
-    if (!(await bothKindsGranted(queryPermission))) {
-      return {
-        streams: [],
-        audioStream: null,
-        videoStream: null,
-        audioError: null,
-        videoError: null,
-        usedSeparateProbes: false,
-      };
+    if (!(await bothKindsGranted(queryPermission)) || signal?.aborted) {
+      return abortedResult();
     }
   } catch (error) {
+    if (signal?.aborted) return abortedResult();
     if (!shouldRetryMediaKindsSeparately(error)) {
       retry = await kindsWorthRetrying(error, queryPermission);
+      if (signal?.aborted) return abortedResult();
       refusal = error;
       if (!retry.video && !retry.audio) {
         return {
@@ -167,12 +179,20 @@ export async function acquirePreJoinMedia(
     }
   }
 
+  if (signal?.aborted) return abortedResult();
+
   const [video, audio] = await Promise.allSettled([
     retry.video ? request({ video: true }, "video") : Promise.reject(refusal),
     retry.audio ? request({ audio: true }, "audio") : Promise.reject(refusal),
   ]);
   const videoStream = video.status === "fulfilled" ? video.value : null;
   const audioStream = audio.status === "fulfilled" ? audio.value : null;
+
+  if (signal?.aborted) {
+    videoStream?.getTracks().forEach((track) => track.stop());
+    audioStream?.getTracks().forEach((track) => track.stop());
+    return abortedResult();
+  }
 
   return {
     streams: [...new Set([videoStream, audioStream].filter((stream) => stream !== null))],

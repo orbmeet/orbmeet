@@ -18,17 +18,18 @@ import {
   applyProcessorToTrack,
   describeProcessorError,
   destroyBackgroundProcessor,
+  enableCameraWithBackground,
   isBackgroundEffectActive,
   isCameraCapturing,
   loadBackgroundPreference,
   processorMatchesEffect,
-  rawCameraTrack,
   readProcessorEffect,
   saveBackgroundPreference,
   watchProcessorContextLoss,
   type BackgroundEffectSelection,
   type BackgroundMode,
 } from "./camera-background";
+import { getCameraCaptureOptions, getCameraPublishOptions } from "./media-quality";
 
 export {
   PRESET_BACKGROUNDS,
@@ -61,6 +62,8 @@ export function useBackgroundEffect(
   initialPreference?: BackgroundEffectSelection,
   /** The background or camera choice whenever it changes (including privacy pause on context loss). */
   onChoice?: (choice: { bgMode?: BackgroundMode; bgImagePath?: string | null; videoEnabled?: boolean }) => void,
+  /** Shared camera queue so camera toggles/switches and background effects never race. */
+  operationQueue?: MediaOperationQueue,
 ) {
   const onChoiceRef = useCommittedRef(onChoice);
   const recordPreference = useCallback(
@@ -87,9 +90,12 @@ export function useBackgroundEffect(
 
   const processorRef = useRef<BackgroundProcessorWrapper | null>(null);
   const stopWatchingContextRef = useRef<(() => void) | null>(null);
+  const contextLostTracksRef = useRef<WeakSet<LocalVideoTrack>>(new WeakSet());
+  const needsContextLossRepublishRef = useRef(false);
   const unmountedRef = useRef(false);
   const applyIdRef = useRef(0);
-  const trackQueueRef = useRef(new MediaOperationQueue());
+  const [fallbackQueue] = useState(() => new MediaOperationQueue());
+  const trackQueue = operationQueue ?? fallbackQueue;
   const roomRef = useCommittedRef(room);
 
   const setMode = useCallback((next: BackgroundMode) => {
@@ -143,32 +149,42 @@ export function useBackgroundEffect(
   );
 
   const applyToTrack = useCallback(
-    async (cameraTrack: LocalVideoTrack, newMode: BackgroundMode, newImagePath: string | null): Promise<void> => {
+    async (
+      cameraTrack: LocalVideoTrack,
+      newMode: BackgroundMode,
+      newImagePath: string | null,
+    ): Promise<void> => {
       const previous = processorRef.current;
       logInfo(
         `[BackgroundEffect] ${
           newMode === "none" ? "Removing processor" : previous ? `Switching to: ${newMode}` : `Creating processor: ${newMode}`
         }`,
       );
+      const shouldStrip = () =>
+        getCameraTrack() !== cameraTrack ||
+        (unmountedRef.current && (!roomRef.current || roomRef.current.state === ConnectionState.Disconnected)) ||
+        (newMode !== "none" && modeRef.current === "none");
       const next = await applyProcessorToTrack({
         track: cameraTrack,
         mode: newMode,
         imagePath: newImagePath,
         currentProcessor: previous,
-        // Match unmount cleanup: keep the processor attached while the room stays
-        // connected (e.g. MeetingViewBoundary recovery) so raw video never leaks.
-        isAborted: () =>
-          unmountedRef.current && (!roomRef.current || roomRef.current.state === ConnectionState.Disconnected),
+        isAborted: shouldStrip,
         onUnsupported: markUnsupported,
       });
+      if (getCameraTrack() !== cameraTrack) return;
       if (newMode === "none") {
         dropProcessor();
         return;
       }
       if (!next || next === previous) return;
-      attachContextWatcher(cameraTrack, next);
+      // Record the attached processor even if another non-"none" change is queued
+      // behind us, so the queued work transitions in place via `switchTo()`.
+      if (!unmountedRef.current) {
+        attachContextWatcher(cameraTrack, next);
+      }
     },
-    [attachContextWatcher, dropProcessor, markUnsupported, roomRef],
+    [attachContextWatcher, dropProcessor, getCameraTrack, markUnsupported, roomRef],
   );
 
   const pauseCameraForPrivacy = useCallback(
@@ -184,13 +200,14 @@ export function useBackgroundEffect(
     async (cameraTrack: LocalVideoTrack, deadProcessor: BackgroundProcessorWrapper): Promise<void> => {
       if (processorRef.current !== deadProcessor) return;
       logInfo("[BackgroundEffect] GPU context lost, detaching dead processor");
+      contextLostTracksRef.current.add(cameraTrack);
       dropProcessor();
       const callId = ++applyIdRef.current;
       const superseded = () => callId !== applyIdRef.current || unmountedRef.current;
       const desiredMode = modeRef.current;
       const desiredImagePath = imagePathRef.current;
 
-      const work = trackQueueRef.current.enqueue(async () => {
+      const work = trackQueue.enqueue(async () => {
         const detachDeadProcessor = async () => {
           if (cameraTrack.getProcessor() === deadProcessor) {
             await cameraTrack.stopProcessor().catch(() => undefined);
@@ -200,11 +217,26 @@ export function useBackgroundEffect(
         };
 
         if (modeRef.current === "none" || desiredMode === "none") {
+          needsContextLossRepublishRef.current = false;
           await detachDeadProcessor();
           return;
         }
+        const activeRoom = roomRef.current;
         if (callId !== applyIdRef.current && !unmountedRef.current) {
-          if (cameraTrack.getProcessor() !== deadProcessor) {
+          // A newer non-"none" background choice superseded this recovery.
+          // We MUST still unpublish the dead track so the queued applyEffect
+          // never calls `setProcessor()` on it (which would temporarily swap
+          // the RTP sender back to raw video inside LiveKit).
+          if (
+            activeRoom?.localParticipant &&
+            typeof activeRoom.localParticipant.unpublishTrack === "function" &&
+            getCameraTrack() === cameraTrack &&
+            isCameraCapturing(cameraTrack)
+          ) {
+            await activeRoom.localParticipant.unpublishTrack(cameraTrack, true).catch(() => undefined);
+            await destroyBackgroundProcessor(deadProcessor);
+            needsContextLossRepublishRef.current = true;
+          } else if (cameraTrack.getProcessor() !== deadProcessor) {
             await destroyBackgroundProcessor(deadProcessor);
           }
           return;
@@ -222,19 +254,39 @@ export function useBackgroundEffect(
           return;
         }
 
-        // LiveKit's `setProcessor` stops the old processor before attaching the
-        // new one, temporarily pointing the sender at `_mediaStreamTrack`.
-        // Disable the raw source track across the swap so only black frames can
-        // be sent until the replacement processor is live.
-        const rawTrack = cameraTrack.mediaStream?.getVideoTracks?.()[0] ?? rawCameraTrack(cameraTrack);
-        const wasEnabled = rawTrack?.enabled;
-        if (rawTrack && typeof rawTrack.enabled === "boolean") {
-          rawTrack.enabled = false;
-        }
+        // Privacy-safe rebuild: LiveKit's `setProcessor()` stops the old
+        // processor first and temporarily swaps the RTP sender to the raw
+        // `_mediaStreamTrack` (re-enabling it). Unpublishing the dead track and
+        // republishing through `enableCameraWithBackground` guarantees the new
+        // processor is initialized before a single frame reaches the SFU.
         try {
-          await applyToTrack(cameraTrack, desiredMode, desiredImagePath);
-          if (rawTrack && typeof wasEnabled === "boolean") {
-            rawTrack.enabled = wasEnabled;
+          if (activeRoom?.localParticipant && typeof activeRoom.localParticipant.unpublishTrack === "function") {
+            const activeDeviceId = activeRoom.getActiveDevice?.("videoinput");
+            const deviceId = activeDeviceId && activeDeviceId !== "default" ? activeDeviceId : undefined;
+            await activeRoom.localParticipant.unpublishTrack(cameraTrack, true);
+            await destroyBackgroundProcessor(deadProcessor);
+            const pub = await enableCameraWithBackground(activeRoom.localParticipant, {
+              captureOptions: getCameraCaptureOptions(deviceId),
+              publishOptions: getCameraPublishOptions(),
+              backgroundEffect: { mode: desiredMode, imagePath: desiredImagePath },
+              onUnsupported: markUnsupported,
+            });
+            const rebuiltTrack = pub?.track as LocalVideoTrack | undefined;
+            const rebuiltProcessor = rebuiltTrack?.getProcessor?.() as BackgroundProcessorWrapper | undefined;
+            if (rebuiltTrack && rebuiltProcessor && !superseded()) {
+              attachContextWatcher(rebuiltTrack, rebuiltProcessor);
+            }
+          } else {
+            const rawTracks = cameraTrack.mediaStream?.getVideoTracks?.() ?? [];
+            const previouslyEnabled = rawTracks.filter((raw) => raw.enabled);
+            for (const raw of previouslyEnabled) raw.enabled = false;
+            try {
+              await applyToTrack(cameraTrack, desiredMode, desiredImagePath);
+            } finally {
+              for (const raw of previouslyEnabled) {
+                if (raw.readyState === "live") raw.enabled = true;
+              }
+            }
           }
         } catch (rebuildError) {
           await pauseCameraForPrivacy(cameraTrack);
@@ -257,7 +309,16 @@ export function useBackgroundEffect(
         if (!superseded()) setIsProcessing(false);
       }
     },
-    [applyToTrack, dropProcessor, pauseCameraForPrivacy],
+    [
+      applyToTrack,
+      attachContextWatcher,
+      dropProcessor,
+      getCameraTrack,
+      markUnsupported,
+      pauseCameraForPrivacy,
+      roomRef,
+      trackQueue,
+    ],
   );
 
   useLayoutEffect(() => {
@@ -267,7 +328,7 @@ export function useBackgroundEffect(
   const applyEffect = useCallback(
     async (newMode: BackgroundMode, newImagePath: string | null): Promise<void> => {
       const cameraTrack = getCameraTrack();
-      if (!room || !cameraTrack || (!processorRef.current && !cameraTrack.getProcessor() && !isCameraCapturing(cameraTrack))) {
+      if (!room || !cameraTrack || !isCameraCapturing(cameraTrack)) {
         logInfo(`[BackgroundEffect] ${room ? "No live camera" : "No room"}, saving preference for later`);
         setMode(newMode);
         setImagePath(newImagePath);
@@ -290,11 +351,79 @@ export function useBackgroundEffect(
       setLastError(null);
       setIsProcessing(true);
 
-      const work = trackQueueRef.current.enqueue(async () => {
+      const work = trackQueue.enqueue(async () => {
         if (superseded()) return;
-        const currentTrack = getCameraTrack() ?? cameraTrack;
-        await applyToTrack(currentTrack, newMode, newImagePath);
-        appliedRef.current = { mode: newMode, imagePath: newImagePath };
+        const activeRoom = roomRef.current;
+        const currentTrack = getCameraTrack();
+        const needsRepublish =
+          needsContextLossRepublishRef.current ||
+          (currentTrack !== undefined && contextLostTracksRef.current.has(currentTrack));
+
+        if (needsRepublish && newMode !== "none") {
+          needsContextLossRepublishRef.current = false;
+          if (activeRoom?.localParticipant && typeof activeRoom.localParticipant.unpublishTrack === "function") {
+            if (currentTrack && isCameraCapturing(currentTrack)) {
+              await activeRoom.localParticipant.unpublishTrack(currentTrack, true).catch(() => undefined);
+            }
+            const activeDeviceId = activeRoom.getActiveDevice?.("videoinput");
+            const deviceId = activeDeviceId && activeDeviceId !== "default" ? activeDeviceId : undefined;
+            const pub = await enableCameraWithBackground(activeRoom.localParticipant, {
+              captureOptions: getCameraCaptureOptions(deviceId),
+              publishOptions: getCameraPublishOptions(),
+              backgroundEffect: { mode: newMode, imagePath: newImagePath },
+              onUnsupported: markUnsupported,
+            });
+            const rebuiltTrack = pub?.track as LocalVideoTrack | undefined;
+            const rebuiltProcessor = rebuiltTrack?.getProcessor?.() as BackgroundProcessorWrapper | undefined;
+            if (rebuiltTrack && rebuiltProcessor && !superseded()) {
+              attachContextWatcher(rebuiltTrack, rebuiltProcessor);
+              appliedRef.current = { mode: newMode, imagePath: newImagePath };
+            }
+            return;
+          }
+        }
+
+        if (!currentTrack || !isCameraCapturing(currentTrack)) {
+          appliedRef.current = { mode: newMode, imagePath: newImagePath };
+          return;
+        }
+        try {
+          if (contextLostTracksRef.current.has(currentTrack)) {
+            const rawTracks = currentTrack.mediaStream?.getVideoTracks?.() ?? [];
+            const previouslyEnabled = rawTracks.filter((raw) => raw.enabled);
+            for (const raw of previouslyEnabled) raw.enabled = false;
+            try {
+              await applyToTrack(currentTrack, newMode, newImagePath);
+            } finally {
+              for (const raw of previouslyEnabled) {
+                if (raw.readyState === "live") raw.enabled = true;
+              }
+            }
+            contextLostTracksRef.current.delete(currentTrack);
+          } else {
+            await applyToTrack(currentTrack, newMode, newImagePath);
+          }
+          if (!superseded()) {
+            appliedRef.current = { mode: newMode, imagePath: newImagePath };
+          }
+        } catch (err) {
+          // If an in-place `switchTo` failed (e.g. broken image URL),
+          // BackgroundTransformer mutates `options` before image load rejects;
+          // revert the live processor back to `appliedRef.current` so raw
+          // frames cannot leak on the next unmute/restart.
+          const liveProcessor = processorRef.current;
+          const prev = appliedRef.current;
+          if (liveProcessor && isBackgroundEffectActive(prev) && typeof liveProcessor.switchTo === "function") {
+            await liveProcessor
+              .switchTo(
+                prev.mode === "blur"
+                  ? { mode: "background-blur", blurRadius: 12 }
+                  : { mode: "virtual-background", imagePath: prev.imagePath },
+              )
+              .catch(() => undefined);
+          }
+          throw err;
+        }
       });
 
       try {
@@ -303,6 +432,8 @@ export function useBackgroundEffect(
         logInfo(`[BackgroundEffect] Applied: ${newMode}`);
       } catch (err) {
         if (superseded()) return;
+        // Ignore stale failures when the camera turned off or changed tracks mid-flight.
+        if (getCameraTrack() !== cameraTrack) return;
         logError("[BackgroundEffect] Failed to apply effect:", err);
         setLastError(describeProcessorError(err));
         setMode(appliedRef.current.mode);
@@ -312,7 +443,18 @@ export function useBackgroundEffect(
         if (!superseded()) setIsProcessing(false);
       }
     },
-    [applyToTrack, getCameraTrack, recordPreference, room, setImagePath, setMode],
+    [
+      applyToTrack,
+      attachContextWatcher,
+      getCameraTrack,
+      markUnsupported,
+      recordPreference,
+      room,
+      roomRef,
+      setImagePath,
+      setMode,
+      trackQueue,
+    ],
   );
 
   // Adopt processors attached before publish (`enableCameraWithBackground`,
@@ -339,7 +481,7 @@ export function useBackgroundEffect(
     };
 
     const reapplyPending = () => {
-      void trackQueueRef.current.enqueue(async () => {
+      void trackQueue.enqueue(async () => {
         const previous = processorRef.current;
         if (!previous) return;
         if (getCameraTrack()?.getProcessor() === previous) return;
@@ -384,7 +526,7 @@ export function useBackgroundEffect(
       room.off(RoomEvent.LocalTrackPublished, handleTrackPublished);
       room.off(RoomEvent.TrackUnmuted, handleTrackUnmuted);
     };
-  }, [applyEffect, attachContextWatcher, dropProcessor, getCameraTrack, getSelection, room]);
+  }, [applyEffect, attachContextWatcher, dropProcessor, getCameraTrack, getSelection, room, trackQueue]);
 
   const invalidateApplyWork = useCallback(() => {
     applyIdRef.current++;
@@ -441,12 +583,16 @@ export async function applyBackgroundToTrack(
   mode: BackgroundMode,
   imagePath: string | null,
   processorRef: React.MutableRefObject<BackgroundProcessorWrapper | null>,
+  isAborted?: () => boolean,
 ) {
   processorRef.current = await applyProcessorToTrack({
     track,
     mode,
     imagePath,
     currentProcessor: processorRef.current,
+    isAborted,
   });
-  saveBackgroundPreference(mode, imagePath);
+  if (!isAborted?.()) {
+    saveBackgroundPreference(mode, imagePath);
+  }
 }

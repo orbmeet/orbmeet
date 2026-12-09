@@ -8,6 +8,7 @@ import {
   INTERACTIVE_ROOM_MEDIA_OPTIONS,
   MOBILE_CAMERA_PUBLISH_OPTIONS,
   SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS,
+  SCREEN_SHARE_PUBLISH_OPTIONS,
   getAudioCaptureOptions,
   getCameraCaptureOptionsForEnvironment,
   getInteractiveRoomMediaOptionsForEnvironment,
@@ -23,6 +24,8 @@ const UA = {
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
   safariMac:
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+  safariMac18:
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
   safariIOS:
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1",
   safariIPad:
@@ -80,15 +83,16 @@ describe("audio publish defaults", () => {
     );
   });
 
-  it("stops the mic track on mute only for Safari/iOS", () => {
-    // A muted-but-live capture session keeps iPadOS in the degraded
-    // voice-processing playback route; stopping the track restores the
-    // media route while muted.
-    for (const userAgent of [UA.safariMac, UA.safariIOS, UA.safariIPad, UA.chromeIOS]) {
-      const options = getInteractiveRoomMediaOptionsForEnvironment({ userAgent });
-      expect(options.publishDefaults?.stopMicTrackOnMute).toBe(true);
-    }
-    for (const userAgent of [UA.chromeWindows, UA.chromeAndroid, UA.firefoxMac]) {
+  it("keeps the mic track alive on mute across all platforms", () => {
+    for (const userAgent of [
+      UA.safariMac,
+      UA.safariIOS,
+      UA.safariIPad,
+      UA.chromeIOS,
+      UA.chromeWindows,
+      UA.chromeAndroid,
+      UA.firefoxMac,
+    ]) {
       const options = getInteractiveRoomMediaOptionsForEnvironment({ userAgent });
       expect(options.publishDefaults?.stopMicTrackOnMute).toBe(false);
     }
@@ -117,11 +121,12 @@ describe("camera adaptation", () => {
   });
 });
 
-describe("screen-share audio publish options", () => {
-  it("uses the music preset with RED on and DTX off", () => {
+describe("screen-share publish options", () => {
+  it("uses the music preset with RED on and DTX off for audio, and maintain-resolution for video", () => {
     expect(SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS.audioPreset).toBe(AudioPresets.music);
     expect(SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS.red).toBe(true);
     expect(SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS.dtx).toBe(false);
+    expect(SCREEN_SHARE_PUBLISH_OPTIONS.degradationPreference).toBe("maintain-resolution");
   });
 });
 
@@ -133,6 +138,7 @@ describe("getScreenShareCaptureOptionsForEnvironment", () => {
 
     expect(options.audio).toEqual({ restrictOwnAudio: true });
     expect(options.systemAudio).toBe("include");
+    expect(options.selfBrowserSurface).toBe("exclude");
     expect(options.video).toBe(true);
     expect(options.contentHint).toBe("detail");
     expect(options.resolution).toMatchObject({ width: 1920, height: 1080 });
@@ -145,18 +151,23 @@ describe("getScreenShareCaptureOptionsForEnvironment", () => {
     expect(options).not.toHaveProperty("systemAudio");
   });
 
-  it("does not request browser audio on Safari", () => {
-    const options = getScreenShareCaptureOptionsForEnvironment({
+  it("does not request browser audio on Safari, leaves Safari 17 unconstrained, and caps Safari 18+ to 720p", () => {
+    const safari17 = getScreenShareCaptureOptionsForEnvironment({
       userAgent: UA.safariMac,
     });
+    expect(safari17.audio).toBe(false);
+    expect(safari17.video).toBe(true);
+    expect(safari17.contentHint).toBe("detail");
+    expect(safari17).not.toHaveProperty("resolution");
 
-    expect(options.audio).toBe(false);
-    expect(options.video).toBe(true);
-    expect(options.contentHint).toBe("detail");
-    expect(options).not.toHaveProperty("resolution");
+    const safari18 = getScreenShareCaptureOptionsForEnvironment({
+      userAgent: UA.safariMac18,
+    });
+    expect(safari18.audio).toBe(false);
+    expect(safari18.resolution).toMatchObject({ width: 1280, height: 720 });
   });
 
-  it("does not request browser audio on iOS Chromium", () => {
+  it("does not request browser audio on iOS Chromium and caps resolution to 720p", () => {
     const options = getScreenShareCaptureOptionsForEnvironment({
       userAgent: UA.chromeIOS,
     });
@@ -164,7 +175,7 @@ describe("getScreenShareCaptureOptionsForEnvironment", () => {
     expect(options.audio).toBe(false);
     expect(options.video).toBe(true);
     expect(options.contentHint).toBe("detail");
-    expect(options).not.toHaveProperty("resolution");
+    expect(options.resolution).toMatchObject({ width: 1280, height: 720 });
   });
 
   it("does not request browser audio on Android Chrome", () => {
@@ -202,10 +213,17 @@ describe("desktop-mode iPad", () => {
     );
   });
 
-  it("declines screen-share audio and 1080p, exactly as it does on iPhone", () => {
-    const options = getScreenShareCaptureOptionsForEnvironment(IPAD_DESKTOP);
-    expect(options.audio).toBe(false);
-    expect(options).not.toHaveProperty("resolution");
+  it("declines screen-share audio and respects WebKit resolution caps on desktop-mode iPad", () => {
+    const safari17Options = getScreenShareCaptureOptionsForEnvironment(IPAD_DESKTOP);
+    expect(safari17Options.audio).toBe(false);
+    expect(safari17Options).not.toHaveProperty("resolution");
+
+    const safari18Options = getScreenShareCaptureOptionsForEnvironment({
+      userAgent: UA.safariMac18,
+      maxTouchPoints: 5,
+    });
+    expect(safari18Options.audio).toBe(false);
+    expect(safari18Options.resolution).toMatchObject({ width: 1280, height: 720 });
   });
 
   it("does not drag a real Mac along with it", () => {

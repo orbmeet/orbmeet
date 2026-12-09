@@ -346,9 +346,12 @@ export function VideoGrid({
   }, [hasGridTiles, isPhone]);
 
   // Two people on an upright phone: the other person fills the stage, and you
-  // are a picture in its corner.
+  // are a picture in its corner. Never shrink a screen share into the 3:4 PiP.
   const selfInCorner =
-    isPhone && !isLandscape && !embedded && !excludeLocalParticipant && gridTileCount === 2 &&
+    isPhone && !isLandscape && !embedded && !excludeLocalParticipant &&
+    gridTileCount === 2 &&
+    allParticipants.length === 2 &&
+    !gridTracks.some(isScreenShareTrack) &&
     allParticipants.some((participant) => participant.isLocal);
   const stageTracks = selfInCorner ? gridTracks.filter((track) => !track.participant.isLocal) : gridTracks;
   const stageAvatars = selfInCorner ? gridAvatars.filter((participant) => !participant.isLocal) : gridAvatars;

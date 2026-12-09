@@ -77,13 +77,15 @@ export function useTrackSubscriptionFailures({
   React.useEffect(() => {
     if (!roomInstance) return;
 
+    const retriedTrackSids = new Set<string>();
+
     const handleSubscriptionFailed = (
       trackSid: string,
       participant: RemoteParticipant,
-      error: unknown,
+      error?: unknown,
     ) => {
       const kind = describeSubscriptionFailureKind(participant, trackSid);
-      const errorMessage = error instanceof Error ? error.message : String(error);
+      const errorMessage = error instanceof Error ? error.message : error === undefined ? "" : String(error);
 
       emitMeetingEntryDiagnostic("remote_track_subscription_failed", {
         code,
@@ -93,15 +95,17 @@ export function useTrackSubscriptionFailures({
         errorMessage,
       });
 
-      // Best-effort single re-subscribe. If the publication exists and isn't
-      // subscribed, ask for it again; if it lands, great, otherwise the toast
-      // tells the user what to expect. Never a retry loop.
-      const publication = participant.getTrackPublicationBySid(trackSid);
-      if (publication && !publication.isSubscribed) {
-        try {
-          publication.setSubscribed(true);
-        } catch (err) {
-          logWarn("[Meeting] Re-subscribe attempt failed:", err);
+      // Best-effort single re-subscribe per trackSid. Never loop on a
+      // persistently unhealthy publisher track.
+      if (!retriedTrackSids.has(trackSid)) {
+        retriedTrackSids.add(trackSid);
+        const publication = participant.getTrackPublicationBySid(trackSid);
+        if (publication && !publication.isSubscribed) {
+          try {
+            publication.setSubscribed(true);
+          } catch (err) {
+            logWarn("[Meeting] Re-subscribe attempt failed:", err);
+          }
         }
       }
 
@@ -115,7 +119,7 @@ export function useTrackSubscriptionFailures({
       if (!decision.toast) return;
 
       const displayName = participant.name?.trim() || "A participant";
-      const what = kind === "video" ? "video" : "audio";
+      const what = kind === "video" ? "video" : kind === "audio" ? "audio" : "media";
       addToast({
         title: `${displayName}'s ${what} is unavailable`,
         description: `Couldn't receive their ${what}. They may need to turn it back on, or try rejoining.`,
@@ -123,9 +127,20 @@ export function useTrackSubscriptionFailures({
       });
     };
 
+    const clearRetriedOnSubscribed = (_track: unknown, publication: { trackSid: string }) => {
+      retriedTrackSids.delete(publication.trackSid);
+    };
+    const clearRetriedOnUnpublished = (publication: { trackSid: string }) => {
+      retriedTrackSids.delete(publication.trackSid);
+    };
+
     roomInstance.on(RoomEvent.TrackSubscriptionFailed, handleSubscriptionFailed);
+    roomInstance.on(RoomEvent.TrackSubscribed, clearRetriedOnSubscribed);
+    roomInstance.on(RoomEvent.TrackUnpublished, clearRetriedOnUnpublished);
     return () => {
       roomInstance.off(RoomEvent.TrackSubscriptionFailed, handleSubscriptionFailed);
+      roomInstance.off(RoomEvent.TrackSubscribed, clearRetriedOnSubscribed);
+      roomInstance.off(RoomEvent.TrackUnpublished, clearRetriedOnUnpublished);
     };
   }, [addToast, code, roomInstance]);
 }

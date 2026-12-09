@@ -177,4 +177,90 @@ describe("MicrophoneInterruption", () => {
       attempts: 1,
     });
   });
+
+  it("treats trackEnded as a device interruption even when muted is false", () => {
+    const state = {
+      intentOn: true,
+      busy: false,
+      trackMuted: false as boolean | null,
+      trackEnded: true,
+      upstreamPaused: false,
+      audioSession: "active" as AudioSessionState | null,
+      pageVisible: true,
+    };
+    const restart = vi.fn(async () => true);
+    const interruption = new MicrophoneInterruption({
+      intentOn: () => state.intentOn,
+      busy: () => state.busy,
+      observe: () => ({
+        trackMuted: state.trackMuted,
+        trackEnded: state.trackEnded,
+        upstreamPaused: state.upstreamPaused,
+        audioSession: state.audioSession,
+      }),
+      pageVisible: () => state.pageVisible,
+      restart,
+    });
+
+    interruption.check();
+    expect(interruption.interrupted).toBe(true);
+    expect(interruption.interruptionCause).toBe("device");
+  });
+
+  it("preserves the auto-restart edge while busy (e.g. returning from CallKit mid-reconnect)", async () => {
+    const { state, interruption, restart } = createHarness();
+
+    state.audioSession = "interrupted";
+    state.trackMuted = true;
+    interruption.check();
+    expect(interruption.interruptionCause).toBe("session");
+
+    // Session becomes active while LiveKit is still busy reconnecting.
+    state.audioSession = "active";
+    state.busy = true;
+    interruption.check();
+    expect(restart).not.toHaveBeenCalled();
+
+    // Once reconnect finishes, the next check must still auto-restart once.
+    state.busy = false;
+    interruption.check();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(restart).toHaveBeenCalledTimes(1);
+    expect(interruption.interrupted).toBe(false);
+  });
+
+  it("lets an explicit Resume preempt an in-flight auto restart", async () => {
+    let releaseFirst!: () => void;
+    let call = 0;
+    const { state, interruption, restart } = createHarness({
+      restart: async () => {
+        call += 1;
+        if (call === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          return false;
+        }
+        state.trackMuted = false;
+        return true;
+      },
+    });
+
+    state.audioSession = "interrupted";
+    state.trackMuted = true;
+    interruption.check();
+
+    state.audioSession = "active";
+    interruption.check();
+    expect(restart).toHaveBeenCalledTimes(1);
+
+    // Explicit click while the auto restart is still hung preempts immediately.
+    interruption.resumeFromUserGesture();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(restart).toHaveBeenCalledTimes(2);
+    expect(interruption.interrupted).toBe(false);
+    releaseFirst();
+  });
 });

@@ -143,20 +143,26 @@ function useLocalMicrophoneTrack(active: boolean): MediaStreamTrack | null {
         boundTrack = localTrack;
         boundTrack?.on(TrackEvent.Restarted, update);
       }
-      setTrack(publication?.track?.mediaStreamTrack ?? null);
+      const mediaTrack = publication?.track?.mediaStreamTrack ?? null;
+      setTrack(mediaTrack && mediaTrack.readyState === "live" ? mediaTrack : null);
+    };
+    const handleMuteEvent = (publication: { source?: Track.Source }, participant: unknown) => {
+      if (participant === room.localParticipant && publication.source === Track.Source.Microphone) {
+        update();
+      }
     };
 
     update();
     room.on(RoomEvent.LocalTrackPublished, update);
     room.on(RoomEvent.LocalTrackUnpublished, update);
-    room.on(RoomEvent.TrackMuted, update);
-    room.on(RoomEvent.TrackUnmuted, update);
+    room.on(RoomEvent.TrackMuted, handleMuteEvent);
+    room.on(RoomEvent.TrackUnmuted, handleMuteEvent);
     room.on(RoomEvent.ActiveDeviceChanged, update);
     return () => {
       room.off(RoomEvent.LocalTrackPublished, update);
       room.off(RoomEvent.LocalTrackUnpublished, update);
-      room.off(RoomEvent.TrackMuted, update);
-      room.off(RoomEvent.TrackUnmuted, update);
+      room.off(RoomEvent.TrackMuted, handleMuteEvent);
+      room.off(RoomEvent.TrackUnmuted, handleMuteEvent);
       room.off(RoomEvent.ActiveDeviceChanged, update);
       boundTrack?.off(TrackEvent.Restarted, update);
     };

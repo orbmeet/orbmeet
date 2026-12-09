@@ -101,6 +101,19 @@ export function isCameraCapturing(track: LocalVideoTrack): boolean {
   return !track.isMuted && rawCameraTrack(track).readyState === "live";
 }
 
+/**
+ * Whether a local camera track should be horizontally mirrored in self-view.
+ * Front-facing and desktop webcams mirror like a real mirror; rear cameras
+ * (`facingMode === "environment"`) must NOT be mirrored so text/whiteboards
+ * remain readable. Reads `rawCameraTrack` because a background processor's
+ * processed output track does not report `facingMode`.
+ */
+export function shouldMirrorCameraTrack(track: LocalVideoTrack | null | undefined): boolean {
+  if (!track) return true;
+  const settings = rawCameraTrack(track).getSettings?.();
+  return settings?.facingMode !== "environment";
+}
+
 export async function destroyBackgroundProcessor(processor: BackgroundProcessorWrapper | null | undefined): Promise<void> {
   if (!processor || typeof (processor as { destroy?: unknown }).destroy !== "function") return;
   try {
@@ -215,19 +228,28 @@ async function createBackgroundProcessor(
   const processorOptions = toSwitchOptions(
     mode === "blur" ? { mode: "blur", imagePath: null } : { mode: "image", imagePath: imagePath as string },
   );
-  // Without Insertable Streams / Breakout Box (Safari, Firefox), LiveKit's
-  // ProcessorWrapper falls back to a main-thread 2D canvas timer polling at
-  // 2× maxFps. Capping to 15 fps there cuts main-thread contention in half.
-  const hasTrackProcessor =
-    typeof (globalThis as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor === "function";
+  // Without Insertable Streams / Breakout Box (both Processor AND Generator),
+  // LiveKit's ProcessorWrapper falls back to a main-thread 2D canvas timer
+  // polling at 2× maxFps. Capping to 15 fps there cuts main-thread contention.
+  const hasModernApi =
+    typeof (globalThis as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor === "function" &&
+    typeof (globalThis as { MediaStreamTrackGenerator?: unknown }).MediaStreamTrackGenerator === "function";
   const processor = mod.BackgroundProcessor({
     ...processorOptions,
-    ...(hasTrackProcessor ? {} : { maxFps: 15 }),
+    ...(hasModernApi ? {} : { maxFps: 15 }),
     assetPaths: {
       tasksVisionFileSet: MEDIAPIPE_FILESET_PATH,
       modelAssetPath: SELFIE_SEGMENTER_MODEL_PATH,
     },
   });
+  // @livekit/track-processors@0.9.0 starts with `isFirstFrame = true`, which
+  // enqueues frame 1 raw/unblurred (the initial WebRTC keyframe) and awaits
+  // `requestVideoFrameCallback` with no timeout (freezing hidden-tab init).
+  // Clearing `isFirstFrame` segments frame 1 before broadcast and avoids hangs.
+  const transformer = (processor as { transformer?: { isFirstFrame?: boolean } }).transformer;
+  if (transformer && typeof transformer.isFirstFrame === "boolean") {
+    transformer.isFirstFrame = false;
+  }
   if (mode === "image") {
     try {
       await preloadBackgroundImage(processor, imagePath as string);
@@ -377,9 +399,11 @@ export async function enableCameraWithBackground(
     publishOptions?: TrackPublishOptions;
     backgroundEffect?: BackgroundEffectSelection | null;
     onUnsupported?: () => void;
+    signal?: AbortSignal;
   } = {},
 ): Promise<LocalTrackPublication | undefined> {
-  const { captureOptions, publishOptions, backgroundEffect, onUnsupported } = options;
+  const { captureOptions, publishOptions, backgroundEffect, onUnsupported, signal } = options;
+  if (signal?.aborted) return undefined;
   const existingPub = participant.getTrackPublication?.(Track.Source.Camera);
   const existingTrack = existingPub?.track as LocalVideoTrack | undefined;
   const existingProcessor = existingTrack?.getProcessor?.() as BackgroundProcessorWrapper | undefined;
@@ -389,6 +413,7 @@ export async function enableCameraWithBackground(
     // off while muted, so unmuting does not pay to restart an unwanted pipeline.
     if (existingTrack && existingProcessor && existingTrack.isMuted && participant.unpublishTrack) {
       await participant.unpublishTrack(existingTrack, true);
+      if (signal?.aborted) return undefined;
     }
     return callSetCameraEnabled(participant, captureOptions, publishOptions);
   }
@@ -403,6 +428,7 @@ export async function enableCameraWithBackground(
       } catch (error) {
         throw new BackgroundProcessorError(describeProcessorError(error), error);
       }
+      if (signal?.aborted) return undefined;
     }
     return callSetCameraEnabled(participant, captureOptions, publishOptions);
   }
@@ -417,12 +443,21 @@ export async function enableCameraWithBackground(
     throw new BackgroundProcessorError(describeProcessorError(error), error);
   }
 
+  if (signal?.aborted) {
+    await destroyBackgroundProcessor(processor);
+    return undefined;
+  }
+
   if (existingTrack && participant.unpublishTrack) {
     try {
       await participant.unpublishTrack(existingTrack, true);
     } catch (error) {
       await destroyBackgroundProcessor(processor);
       throw error;
+    }
+    if (signal?.aborted) {
+      await destroyBackgroundProcessor(processor);
+      return undefined;
     }
   }
 

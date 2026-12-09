@@ -48,6 +48,7 @@ export function CameraSwitchButton({
     const selected = currentDeviceId === deviceId;
     return (
       <button
+        type="button"
         key={key}
         onClick={onSelect}
         {...stylex.props(
@@ -75,6 +76,7 @@ export function CameraSwitchButton({
       <PopoverTrigger
         render={
           <button
+            type="button"
             title="Switch camera"
             aria-label="Switch camera"
             {...stylex.props(pressable.base, motion.tint, focus.ringOnDark, cameraMenu.trigger)}
@@ -94,6 +96,7 @@ export function CameraSwitchButton({
           <p {...stylex.props(cameraMenu.heading)}>Switch camera</p>
           {onRefreshDevices && (
             <button
+              type="button"
               onClick={onRefreshDevices}
               title="Refresh devices"
               {...stylex.props(pressable.base, motion.tint, focus.ringOnDark, cameraMenu.refresh)}

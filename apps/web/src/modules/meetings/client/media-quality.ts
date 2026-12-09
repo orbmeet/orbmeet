@@ -11,8 +11,8 @@ import {
 } from "livekit-client";
 import {
   canCaptureDisplayAudio,
+  detectEngine,
   getPlatformEnvironment,
-  hasVoiceProcessingPlaybackBug,
   prefersMobileCaptureProfile,
   supportsHighResDisplayCapture,
   type PlatformEnvironment,
@@ -27,11 +27,11 @@ import { loadShareScreenSound } from "./screen-share-sound";
 export type BrowserMediaEnvironment = PlatformEnvironment;
 
 export function isWebKitEnvironment(env: BrowserMediaEnvironment): boolean {
-  return hasVoiceProcessingPlaybackBug(env);
+  return detectEngine(env) === "webkit";
 }
 
 export function isWebKit(): boolean {
-  return hasVoiceProcessingPlaybackBug(getPlatformEnvironment());
+  return detectEngine(getPlatformEnvironment()) === "webkit";
 }
 
 const CAMERA_CAPTURE_DEFAULTS: VideoCaptureOptions = {
@@ -114,6 +114,10 @@ export const SCREEN_SHARE_PUBLISH_OPTIONS: TrackPublishOptions = {
   simulcast: true,
   screenShareEncoding: VideoPresets.h1080.encoding,
   screenShareSimulcastLayers: [VideoPresets.h360, VideoPresets.h720],
+  // Must be set explicitly because RoomOptions.publishDefaults spreads the
+  // camera's `degradationPreference: "maintain-framerate"`; without this,
+  // LiveKit merges publishDefaults into screen shares and blurs shared text.
+  degradationPreference: "maintain-resolution",
 };
 
 // Screen-share audio is media (a video's soundtrack, slide audio), not voice:
@@ -207,14 +211,24 @@ export function getScreenShareCaptureOptionsForEnvironment(
   withSound = true,
 ): ScreenShareCaptureOptions {
   const audio = withSound && canCaptureDisplayAudio(env);
+  const ua = env.userAgent ?? "";
+  // Safari 17 has WebKit bug 263015 where passing `max` resolution constraints
+  // produces degraded screen-share quality (client-sdk-js#890), so LiveKit
+  // intentionally leaves Safari 17 unconstrained. On Safari 18+ / other WebKit,
+  // LiveKit defaults omitted resolution to 1080p, so cap explicitly to 720p.
+  const isSafari17 = !supportsHighResDisplayCapture(env) && /Version\/17\./.test(ua);
+  const resolution = supportsHighResDisplayCapture(env)
+    ? VideoPresets.h1080.resolution
+    : isSafari17
+      ? undefined
+      : VideoPresets.h720.resolution;
   return {
     audio: audio ? { restrictOwnAudio: true } : false,
     ...(audio ? { systemAudio: "include" as const } : {}),
+    selfBrowserSurface: "exclude",
     video: true,
     contentHint: "detail",
-    ...(supportsHighResDisplayCapture(env)
-      ? { resolution: VideoPresets.h1080.resolution }
-      : {}),
+    ...(resolution ? { resolution } : {}),
   };
 }
 

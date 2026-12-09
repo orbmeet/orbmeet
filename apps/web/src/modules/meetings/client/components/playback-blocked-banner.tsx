@@ -19,8 +19,8 @@ const COPY = {
  * banner even when their browser starts out refusing playback. It shows only
  * when playback is still blocked and nothing has been touched yet.
  */
-export function PlaybackBlockedBanner() {
-  const { blocked, unlock } = usePlaybackUnlock();
+export function PlaybackBlockedBanner({ onUnlockAttempt }: { onUnlockAttempt?: () => void } = {}) {
+  const { blocked, unlock } = usePlaybackUnlock(onUnlockAttempt);
 
   if (!blocked) return null;
   const copy = COPY[blocked];

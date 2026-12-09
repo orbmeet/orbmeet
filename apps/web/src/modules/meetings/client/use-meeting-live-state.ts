@@ -38,15 +38,27 @@ export function useMeetingRoomState(
       setState(null);
       return;
     }
-    setState(parseMeetingRoomState(room.metadata));
     const update = (metadata: string | undefined) => {
       const next = parseMeetingRoomState(metadata);
       if (!next) return;
       setState((current) => (current && current.version >= next.version ? current : next));
     };
+    // LiveKit's `applyJoinResponse` populates `room.metadata` on initial join
+    // WITHOUT emitting `RoomMetadataChanged` (because `oldRoom` is undefined).
+    // Re-read on connect/signal-connect/reconnect so components mounted before
+    // `room.connect()` resolves (e.g. RecorderPage) never miss initial metadata.
+    const syncFromRoom = () => update(room.metadata);
+
+    setState(parseMeetingRoomState(room.metadata));
     room.on(RoomEvent.RoomMetadataChanged, update);
+    room.on(RoomEvent.SignalConnected, syncFromRoom);
+    room.on(RoomEvent.Connected, syncFromRoom);
+    room.on(RoomEvent.Reconnected, syncFromRoom);
     return () => {
       room.off(RoomEvent.RoomMetadataChanged, update);
+      room.off(RoomEvent.SignalConnected, syncFromRoom);
+      room.off(RoomEvent.Connected, syncFromRoom);
+      room.off(RoomEvent.Reconnected, syncFromRoom);
     };
   }, [room, subscribe]);
 

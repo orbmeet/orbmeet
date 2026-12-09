@@ -48,6 +48,7 @@ import { useMeetingRoomState, useRoomParticipants } from "@/modules/meetings/cli
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { useMeetingRecording, useMeetingStreaming } from "@/modules/meetings/client/use-egress-control";
 import { useMeetingCaptions } from "@/modules/meetings/client/captions/use-meeting-captions";
+import { MediaOperationQueue } from "@/modules/meetings/client/media-operation-queue";
 import { useMeetingCamera } from "@/modules/meetings/client/use-meeting-camera";
 import { useMeetingAudioDevice } from "@/modules/meetings/client/use-meeting-audio-device";
 import { useTrackSubscriptionFailures } from "@/modules/meetings/client/use-track-subscription-failures";
@@ -427,11 +428,23 @@ export function useLiveMeeting(
     liveKitConnectionState === ConnectionState.SignalReconnecting;
   const connectionOverlayLabel = isLiveKitReconnecting ? "Reconnecting meeting..." : "Joining meeting...";
 
+  // Shared per-kind queues so mic toggles + mic device switches never race,
+  // and camera toggles/switches + background effects never race.
+  const [audioOperationQueue] = React.useState(() => new MediaOperationQueue());
+  const [cameraOperationQueue] = React.useState(() => new MediaOperationQueue());
+  React.useEffect(() => {
+    return () => {
+      audioOperationQueue.dispose();
+      cameraOperationQueue.dispose();
+    };
+  }, [audioOperationQueue, cameraOperationQueue]);
+
   const isCameraOn = localParticipant.isCameraEnabled;
   const isScreenSharing = localParticipant.isScreenShareEnabled;
   const microphone = useMeetingMicrophone({
     roomInstance,
     code,
+    operationQueue: audioOperationQueue,
     addToast,
     onChoice: recordChoice,
   });
@@ -513,7 +526,12 @@ export function useLiveMeeting(
     () => ({ mode: initialIntent.bgMode, imagePath: initialIntent.bgImagePath }),
     [initialIntent],
   );
-  const bgEffect = useBackgroundEffect(roomInstance, initialBgPreference, recordChoice);
+  const bgEffect = useBackgroundEffect(
+    roomInstance,
+    initialBgPreference,
+    recordChoice,
+    cameraOperationQueue,
+  );
 
   React.useEffect(() => {
     if (!bgEffect.lastError) return;
@@ -529,6 +547,7 @@ export function useLiveMeeting(
     roomInstance,
     isCameraOn,
     initialVideoDeviceId: initialIntent.videoDeviceId,
+    operationQueue: cameraOperationQueue,
     background: bgEffect,
     addToast,
     onChoice: recordChoice,
@@ -537,9 +556,11 @@ export function useLiveMeeting(
     roomInstance,
     initialAudioDeviceId: initialIntent.audioDeviceId,
     initialAudioOutputDeviceId: initialIntent.audioOutputDeviceId,
+    operationQueue: audioOperationQueue,
     addToast,
     onChoice: recordChoice,
     onInputAvailable: microphone.restoreMicAfterDeviceLoss,
+    onSwitchFailure: microphone.checkInterruption,
   });
 
   // ── Remote track subscription failures ──

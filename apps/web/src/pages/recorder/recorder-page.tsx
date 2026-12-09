@@ -17,7 +17,7 @@ import {
   useRoomContext,
   useTracks,
 } from "@/modules/meetings/client/livekit-react";
-import { ConnectionState, RoomEvent, Track } from "livekit-client";
+import { ConnectionState, RoomEvent, Track, type RemoteParticipant, type RoomConnectOptions } from "livekit-client";
 import {
   isRecorderStartupBlockedByWhiteboard,
   isRecorderStartupBlockedByWhiteboardContent,
@@ -113,6 +113,12 @@ export class RecorderWhiteboardErrorBoundary extends React.Component<
   }
 }
 
+const RECORDER_CONNECT_OPTIONS: RoomConnectOptions = {
+  maxRetries: 4,
+  websocketTimeout: 20_000,
+  peerConnectionTimeout: 20_000,
+};
+
 export function RecorderPage() {
   return (
     <ClientOnly
@@ -125,6 +131,11 @@ export function RecorderPage() {
       <RecorderPageInner />
     </ClientOnly>
   );
+}
+
+function handleRecorderConnectError(error: unknown) {
+  console.error("[Recorder] Failed to connect to LiveKit room:", error);
+  console.log("END_RECORDING");
 }
 
 function RecorderPageInner() {
@@ -175,6 +186,8 @@ function RecorderPageInner() {
       serverUrl={livekitUrl}
       token={livekitToken}
       options={RECORDER_ROOM_MEDIA_OPTIONS}
+      connectOptions={RECORDER_CONNECT_OPTIONS}
+      onError={handleRecorderConnectError}
       {...stylex.props(styles.recorderRoom)}
     >
       <ToastProvider>
@@ -292,6 +305,7 @@ function RecorderMeetingContent({
 
   React.useEffect(() => {
     if (!shouldWaitForWhiteboard) {
+      setWbStatus("loading");
       setWbHasContent(false);
       setWbContentTimedOut(false);
       setWbTimedOut(false);
@@ -304,8 +318,44 @@ function RecorderMeetingContent({
 
   React.useEffect(() => {
     const endRecording = () => console.log("END_RECORDING");
+    const retriedTracks = new Set<string>();
+    const handleSubscriptionFailed = (
+      trackSid: string,
+      participant: RemoteParticipant,
+      error?: unknown,
+    ) => {
+      console.warn("[Recorder] Remote track subscription failed", {
+        trackSid,
+        participantIdentity: participant.identity,
+        error: error instanceof Error ? error.message : String(error ?? ""),
+      });
+      if (retriedTracks.has(trackSid)) return;
+      retriedTracks.add(trackSid);
+      const publication = participant.getTrackPublicationBySid(trackSid);
+      if (publication && !publication.isSubscribed) {
+        try {
+          publication.setSubscribed(true);
+        } catch (retryError) {
+          console.warn("[Recorder] Re-subscribe attempt failed:", retryError);
+        }
+      }
+    };
+    const clearRetriedOnSubscribed = (_track: unknown, publication: { trackSid: string }) => {
+      retriedTracks.delete(publication.trackSid);
+    };
+    const clearRetriedOnUnpublished = (publication: { trackSid: string }) => {
+      retriedTracks.delete(publication.trackSid);
+    };
     room.on(RoomEvent.Disconnected, endRecording);
-    return () => { room.off(RoomEvent.Disconnected, endRecording); };
+    room.on(RoomEvent.TrackSubscriptionFailed, handleSubscriptionFailed);
+    room.on(RoomEvent.TrackSubscribed, clearRetriedOnSubscribed);
+    room.on(RoomEvent.TrackUnpublished, clearRetriedOnUnpublished);
+    return () => {
+      room.off(RoomEvent.Disconnected, endRecording);
+      room.off(RoomEvent.TrackSubscriptionFailed, handleSubscriptionFailed);
+      room.off(RoomEvent.TrackSubscribed, clearRetriedOnSubscribed);
+      room.off(RoomEvent.TrackUnpublished, clearRetriedOnUnpublished);
+    };
   }, [room]);
 
   React.useEffect(() => {
@@ -418,6 +468,7 @@ function RecorderMeetingContent({
           connectionState === ConnectionState.Reconnecting ||
           connectionState === ConnectionState.SignalReconnecting
         }
+        connectionOverlayLabel="Reconnecting..."
         showScreenShareStage={screenShareTracks.length > 0}
         surface={stageSurface}
         surfaceLabel="Whiteboard"
