@@ -52,7 +52,7 @@ export class RoomManager {
   private readonly rooms = new Map<WhiteboardRoomId, Room>();
   private readonly prepareInFlight = new Map<WhiteboardRoomId, Promise<Room | "conflict">>();
   private readonly commandQueues = new Map<WhiteboardRoomId, Promise<unknown>>();
-  private readonly flushing = new Set<WhiteboardRoomId>();
+  private readonly flushQueues = new Map<WhiteboardRoomId, Promise<void>>();
 
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private authorityTimer: ReturnType<typeof setInterval> | null = null;
@@ -143,9 +143,10 @@ export class RoomManager {
       if (generation === undefined || (existing.generation === generation && !existing.isDrained)) {
         return existing;
       }
-      // Generation advanced: flush & close old resident copy before loading newer R2 state
+      // Generation advanced: flush cleanly before closing old copy — abort if flush fails!
+      await this.flushRoom(existing, { forceCheckpoint: true });
       if (existing.dirtyForR2) {
-        await existing.store.flushToR2(this.objects, { forceCheckpoint: true }).catch(() => undefined);
+        await this.flushRoom(existing, { forceCheckpoint: true });
       }
       existing.close(WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED);
       this.rooms.delete(roomId);
@@ -192,6 +193,37 @@ export class RoomManager {
     return room;
   }
 
+  /**
+   * Serialize every R2 flush for a room so periodic flushes, idle closes,
+   * drains, restores, seeds, and shutdown never overlap or overwrite newer checkpoints.
+   */
+  private flushRoom(room: Room, options: { forceCheckpoint?: boolean } = {}): Promise<void> {
+    const prev = this.flushQueues.get(room.roomId) ?? Promise.resolve();
+    const run = prev.then(
+      () => this.runFlushNow(room, options),
+      () => this.runFlushNow(room, options),
+    );
+    const tracked = run.finally(() => {
+      if (this.flushQueues.get(room.roomId) === tracked) {
+        this.flushQueues.delete(room.roomId);
+      }
+    });
+    this.flushQueues.set(room.roomId, tracked);
+    return run;
+  }
+
+  private async runFlushNow(room: Room, options: { forceCheckpoint?: boolean } = {}): Promise<void> {
+    if (room.isClosed || room.store.isClosed) return;
+    if (!room.dirtyForR2 && !options.forceCheckpoint) return;
+    const snapshotSeq = room.seq;
+    const snapshotDoc = room.document;
+    const { flushedSeq } = await room.store.flushToR2(this.objects, {
+      forceCheckpoint: options.forceCheckpoint,
+      liveState: { seq: snapshotSeq, document: snapshotDoc },
+    });
+    room.markFlushed(flushedSeq);
+  }
+
   private evictIfFull(): void {
     if (this.rooms.size < MAX_ROOMS) return;
     for (const [id, room] of this.rooms) {
@@ -205,15 +237,15 @@ export class RoomManager {
   private async closeIdleRoom(roomId: WhiteboardRoomId): Promise<void> {
     const room = this.rooms.get(roomId);
     if (!room || !room.isIdle() || room.isClosed) return;
-    if (room.dirtyForR2) {
-      try {
-        await room.store.flushToR2(this.objects, { forceCheckpoint: true });
-        room.markFlushed();
-      } catch (error) {
-        logWarn(`[room-manager] failed flushing idle room ${roomId}`, error);
+    try {
+      while (room.dirtyForR2 && room.isIdle() && !room.isClosed) {
+        await this.flushRoom(room, { forceCheckpoint: true });
       }
+    } catch (error) {
+      logWarn(`[room-manager] failed flushing idle room ${roomId}`, error);
+      return; // Keep room resident rather than risking unsaved tail edits
     }
-    if (room.isIdle() && !room.isClosed) {
+    if (room.isIdle() && !room.isClosed && !room.dirtyForR2) {
       room.close();
       this.rooms.delete(roomId);
     }
@@ -317,8 +349,7 @@ export class RoomManager {
         return syncCommandFailure("conflict", "Room generation is newer than drain target");
       }
       room.drain();
-      await room.store.flushToR2(this.objects, { forceCheckpoint: true });
-      room.markFlushed();
+      await this.flushRoom(room, { forceCheckpoint: true });
       const seq = room.seq;
       room.close(WHITEBOARD_CLOSE_REASONS.DRAINING);
       this.rooms.delete(req.whiteboardRoomId);
@@ -427,8 +458,7 @@ export class RoomManager {
         { overwrite: true },
       );
       room.replaceDocument(validated.document);
-      await room.store.flushToR2(this.objects, { forceCheckpoint: true });
-      room.markFlushed();
+      await this.flushRoom(room, { forceCheckpoint: true });
 
       const result: SyncCommandResult<"restore"> = { ok: true, restorePoint };
       room.store.saveCommandResult(req.commandId, result);
@@ -461,8 +491,7 @@ export class RoomManager {
       }
 
       room.replaceDocument(sourceDoc);
-      await room.store.flushToR2(this.objects, { forceCheckpoint: true });
-      room.markFlushed();
+      await this.flushRoom(room, { forceCheckpoint: true });
 
       const result: SyncCommandResult<"seed"> = { ok: true, assetKeys: extractBoardAssetKeys(sourceDoc) };
       room.store.saveCommandResult(req.commandId, result);
@@ -633,21 +662,25 @@ export class RoomManager {
 
   private async cmdApplyOps(req: SyncCommandRequest<"applyOps">): Promise<SyncCommandResult<"applyOps">> {
     return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
-      const changed = new Set<string>();
-      let seq = room.seq;
-      for (const op of req.ops) {
-        const applied = room.applyServerOp(op, {
-          userId: req.actorId,
-          userName: req.actorName,
-          trustAuthorship: false,
-        });
-        if (!applied.ok) {
-          return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "invalid", applied.message);
-        }
-        seq = applied.seq;
-        for (const p of applied.changedPageIds) changed.add(p);
+      if (req.ops.length === 0) {
+        return { ok: true, seq: room.seq, changedPageIds: [] };
       }
-      return { ok: true, seq, changedPageIds: [...changed] };
+      // Flatten into one transactional batch so Orb / server writes are all-or-nothing
+      const atomicOps: AtomicBoardOp[] = [];
+      for (const op of req.ops) {
+        if (op.op === "batch") atomicOps.push(...op.ops);
+        else atomicOps.push(op);
+      }
+      const combined = atomicOps.length === 1 ? atomicOps[0] : ({ op: "batch", ops: atomicOps } as const);
+      const applied = room.applyServerOp(combined, {
+        userId: req.actorId,
+        userName: req.actorName,
+        trustAuthorship: false,
+      });
+      if (!applied.ok) {
+        return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "invalid", applied.message);
+      }
+      return { ok: true, seq: applied.seq, changedPageIds: applied.changedPageIds };
     });
   }
 
@@ -681,7 +714,7 @@ export class RoomManager {
   async flushDirtyRooms(options: { forceCheckpoint?: boolean } = {}): Promise<void> {
     const dirty: Room[] = [];
     for (const room of this.rooms.values()) {
-      if (!room.isClosed && (room.dirtyForR2 || options.forceCheckpoint) && !this.flushing.has(room.roomId)) {
+      if (!room.isClosed && (room.dirtyForR2 || options.forceCheckpoint)) {
         dirty.push(room);
       }
     }
@@ -691,14 +724,10 @@ export class RoomManager {
     const worker = async () => {
       while (idx < dirty.length) {
         const room = dirty[idx++];
-        this.flushing.add(room.roomId);
         try {
-          await room.store.flushToR2(this.objects, options);
-          room.markFlushed();
+          await this.flushRoom(room, options);
         } catch (error) {
           logError(`[room-manager] failed R2 flush for ${room.roomId}`, error);
-        } finally {
-          this.flushing.delete(room.roomId);
         }
       }
     };
@@ -729,6 +758,8 @@ export class RoomManager {
     for (const room of this.rooms.values()) {
       room.drain();
     }
+    // Wait for any in-flight periodic flushes, then force-checkpoint every room cleanly
+    await Promise.allSettled(this.flushQueues.values());
     await this.flushDirtyRooms({ forceCheckpoint: true });
     for (const room of this.rooms.values()) {
       room.close(WHITEBOARD_CLOSE_REASONS.DRAINING);

@@ -4,6 +4,9 @@ import type { BoardDocument, PageId } from "@orbmeet/whiteboard-core/document";
 import {
   applyBoardOp,
   estimateJsonBytes,
+  opContainsNavSet,
+  opIsNavOnly,
+  type AtomicBoardOp,
   type BoardOp,
   type OpActor,
 } from "@orbmeet/whiteboard-core/ops";
@@ -62,6 +65,99 @@ const MAX_CONNECTIONS_PER_USER = 3;
 const MAX_SOCKET_BUFFERED_BYTES = 16 * 1024 * 1024;
 const IDLE_CLOSE_DELAY_MS = 15 * 60_000;
 const AUTHORITY_STALE_ALLOW_MS = 30_000;
+const MAX_SEEN_CLIENT_OPS = 2_000;
+
+function computeNextBytesIncremental(
+  prevDoc: BoardDocument,
+  nextDoc: BoardDocument,
+  prevBytes: number,
+  op: BoardOp,
+  elementBytes: Map<string, number>,
+): number {
+  const atomicOps: readonly AtomicBoardOp[] = op.op === "batch" ? op.ops : [op];
+  let delta = 0;
+  let needsFullRecalc = false;
+
+  for (const sub of atomicOps) {
+    switch (sub.op) {
+      case "element.upsert": {
+        const id = sub.element.id;
+        const oldSize = elementBytes.get(id) ?? 0;
+        const newEl = Object.hasOwn(nextDoc.elements, id) ? nextDoc.elements[id] : undefined;
+        const newSize = newEl ? estimateJsonBytes(newEl) + id.length + 4 : 0;
+        if (newSize > 0) elementBytes.set(id, newSize);
+        else elementBytes.delete(id);
+        delta += newSize - oldSize;
+        break;
+      }
+      case "element.patch": {
+        const id = sub.elementId;
+        const oldSize = elementBytes.get(id) ?? 0;
+        const newEl = Object.hasOwn(nextDoc.elements, id) ? nextDoc.elements[id] : undefined;
+        const newSize = newEl ? estimateJsonBytes(newEl) + id.length + 4 : 0;
+        if (newSize > 0) elementBytes.set(id, newSize);
+        else elementBytes.delete(id);
+        delta += newSize - oldSize;
+        break;
+      }
+      case "element.delete": {
+        for (const id of sub.elementIds) {
+          const oldSize = elementBytes.get(id);
+          if (oldSize !== undefined) {
+            elementBytes.delete(id);
+            delta -= oldSize;
+          }
+        }
+        break;
+      }
+      case "page.clear":
+      case "page.delete": {
+        for (const [id, el] of Object.entries(prevDoc.elements)) {
+          if (el.pageId === sub.pageId && !Object.hasOwn(nextDoc.elements, id)) {
+            const oldSize = elementBytes.get(id);
+            if (oldSize !== undefined) {
+              elementBytes.delete(id);
+              delta -= oldSize;
+            }
+          }
+        }
+        if (sub.op === "page.delete") needsFullRecalc = true;
+        break;
+      }
+      case "asset.upsert": {
+        const prevAsset = Object.hasOwn(prevDoc.assets, sub.asset.id) ? prevDoc.assets[sub.asset.id] : undefined;
+        const nextAsset = Object.hasOwn(nextDoc.assets, sub.asset.id) ? nextDoc.assets[sub.asset.id] : undefined;
+        const oldSize = prevAsset ? estimateJsonBytes(prevAsset) + sub.asset.id.length + 4 : 0;
+        const newSize = nextAsset ? estimateJsonBytes(nextAsset) + sub.asset.id.length + 4 : 0;
+        delta += newSize - oldSize;
+        break;
+      }
+      case "page.insert": {
+        delta += estimateJsonBytes(sub.page) + 2;
+        break;
+      }
+      case "page.update": {
+        const prevPage = prevDoc.pages.find((p) => p.id === sub.pageId);
+        const nextPage = nextDoc.pages.find((p) => p.id === sub.pageId);
+        const oldSize = prevPage ? estimateJsonBytes(prevPage) : 0;
+        const newSize = nextPage ? estimateJsonBytes(nextPage) : 0;
+        delta += newSize - oldSize;
+        break;
+      }
+      case "nav.set": {
+        delta += estimateJsonBytes(nextDoc.nav) - estimateJsonBytes(prevDoc.nav);
+        break;
+      }
+      case "page.reorder":
+        break;
+    }
+  }
+
+  if (needsFullRecalc) {
+    return estimateJsonBytes(nextDoc);
+  }
+  return Math.max(64, prevBytes + delta);
+}
 
 export function authorityClaimForToken(claims: WhiteboardJWTClaims): AuthorityClaim {
   return {
@@ -109,6 +205,8 @@ export class Room {
   private _closed = false;
 
   private readonly sessions = new Map<string, RoomSession>();
+  private readonly elementBytes = new Map<string, number>();
+  private readonly seenClientOps = new Map<string, { seq: number; op: BoardOp }>();
   private readonly opLimiter = new RateLimiter(
     WHITEBOARD_CONFIG.CLIENT_INGRESS_OPS_PER_SECOND,
     1_000,
@@ -146,6 +244,26 @@ export class Room {
     this._navControllerUserId = meta.navControllerUserId;
     this._dirtyForR2 = state.seq > meta.lastFlushedSeq;
     this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
+    this.rebuildElementByteIndex(this._document);
+    for (const entry of store.readRecentClientOps()) {
+      this.recordSeenClientOp(entry.actorId, entry.clientOpId, entry.seq, entry.op);
+    }
+  }
+
+  private recordSeenClientOp(actorId: string, clientOpId: string, seq: number, op: BoardOp): void {
+    const key = `${actorId}\0${clientOpId}`;
+    this.seenClientOps.set(key, { seq, op });
+    if (this.seenClientOps.size > MAX_SEEN_CLIENT_OPS) {
+      const oldest = this.seenClientOps.keys().next().value;
+      if (oldest !== undefined) this.seenClientOps.delete(oldest);
+    }
+  }
+
+  private rebuildElementByteIndex(doc: BoardDocument): void {
+    this.elementBytes.clear();
+    for (const [id, el] of Object.entries(doc.elements)) {
+      this.elementBytes.set(id, estimateJsonBytes(el) + id.length + 4);
+    }
   }
 
   get document(): BoardDocument { return this._document; }
@@ -163,8 +281,11 @@ export class Room {
     return this.sessions.size === 0 && this.activeOperations === 0;
   }
 
-  markFlushed(): void {
-    this._dirtyForR2 = false;
+  /** Clear dirty flag only when R2 has caught up to the latest committed `seq`. */
+  markFlushed(flushedSeq: number): void {
+    if (flushedSeq >= this._seq) {
+      this._dirtyForR2 = false;
+    }
   }
 
   beginOperation(): void {
@@ -205,6 +326,7 @@ export class Room {
     this._seq += 1;
     this._bytes = this.store.replaceDocument(this._seq, nextDoc);
     this._document = nextDoc;
+    this.rebuildElementByteIndex(nextDoc);
     this._dirtyForR2 = true;
     this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
     for (const session of this.sessions.values()) {
@@ -231,12 +353,20 @@ export class Room {
     if (!result.ok) {
       return { ok: false, reason: result.reason, message: result.message };
     }
-    const nextBytes = estimateJsonBytes(result.doc);
+    const nextBytes = computeNextBytesIncremental(
+      this._document,
+      result.doc,
+      this._bytes,
+      op,
+      this.elementBytes,
+    );
     if (nextBytes > WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES) {
+      this.rebuildElementByteIndex(this._document);
       return { ok: false, reason: "too_large", message: "Board exceeds maximum size limit" };
     }
     this._seq += 1;
-    this._bytes = this.store.commitOp(this._seq, actor.userId, op, result.doc);
+    const { checkpointedBytes } = this.store.commitOp(this._seq, actor.userId, result.normalizedOp, result.doc);
+    this._bytes = checkpointedBytes ?? nextBytes;
     this._document = result.doc;
     this._dirtyForR2 = true;
 
@@ -244,7 +374,7 @@ export class Room {
       type: "op",
       seq: this._seq,
       actorId: actor.userId,
-      op,
+      op: result.normalizedOp,
     };
     const encoded = JSON.stringify(msg);
     for (const session of this.sessions.values()) {
@@ -265,17 +395,21 @@ export class Room {
       return null;
     }
 
-    // Evict dead sockets & supersede duplicate (userId, connectionId)
+    // Evict dead sockets & supersede duplicate (userId, connectionId) via single cleanup path
     let userConnections = 0;
     for (const existing of Array.from(this.sessions.values())) {
       if (existing.socket.readyState !== WS_OPEN) {
-        this.sessions.delete(existing.sessionId);
+        this.evictSession(existing.sessionId, { terminate: false, broadcast: true, scheduleIdle: false });
         continue;
       }
       if (existing.userId === claims.sub) {
         if (existing.connectionId === claims.connectionId) {
-          this.sessions.delete(existing.sessionId);
-          existing.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.SUPERSEDED);
+          this.evictSession(existing.sessionId, {
+            closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
+            closeReason: WHITEBOARD_CLOSE_REASONS.SUPERSEDED,
+            broadcast: true,
+            scheduleIdle: false,
+          });
         } else {
           userConnections += 1;
         }
@@ -307,22 +441,70 @@ export class Room {
     return session;
   }
 
-  disconnect(sessionId: string): void {
+  /**
+   * Single unified, idempotent session teardown path so every eviction
+   * (disconnect, supersede, authority rejection, slow-reader shedding, drain)
+   * clears peer ephemeral state, releases nav control, and schedules idle close.
+   */
+  private evictSession(
+    sessionId: string,
+    options: {
+      closeCode?: number;
+      closeReason?: string;
+      terminate?: boolean;
+      broadcast?: boolean;
+      scheduleIdle?: boolean;
+    } = {},
+  ): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
 
-    // If the navigation controller left with no remaining sockets, release control
+    if (options.terminate) {
+      try {
+        session.socket.terminate();
+      } catch {
+        // ignore close race
+      }
+    } else if (options.closeCode !== undefined) {
+      try {
+        session.socket.close(options.closeCode, options.closeReason);
+      } catch {
+        // ignore close race
+      }
+    }
+
+    // Release navigation control if the departed user has no remaining sockets
     if (this._navControllerUserId === session.userId) {
       const stillPresent = [...this.sessions.values()].some((s) => s.userId === session.userId);
       if (!stillPresent) {
         this._navControllerUserId = null;
-        this.store.setNavController(null);
+        if (!this._closed && !this.store.isClosed) {
+          this.store.setNavController(null);
+        }
       }
     }
 
-    this.broadcastRoomState();
-    this.scheduleIdleIfEmpty();
+    if (options.broadcast !== false && !this._closed) {
+      const leftMsg = JSON.stringify({
+        type: "peer.left",
+        sessionId: session.sessionId,
+      } satisfies ServerWireMessage);
+      for (const peer of Array.from(this.sessions.values())) {
+        if (peer.welcomed) {
+          this.sendRaw(peer, leftMsg);
+        }
+      }
+      this.broadcastRoomState();
+    }
+
+    if (options.scheduleIdle !== false) {
+      this.scheduleIdleIfEmpty();
+    }
+  }
+
+  disconnect(sessionId: string): void {
+    this.evictSession(sessionId, { broadcast: true, scheduleIdle: true });
   }
 
   /** Route an incoming text frame from a connected client. */
@@ -333,6 +515,14 @@ export class Room {
     const parsed = parseClientWireMessage(raw);
     if (!parsed.ok) {
       logWarn(`[room ${this.roomId}] invalid frame from ${session.userId}: ${parsed.message}`);
+      if (parsed.clientOpId) {
+        this.sendMessage(session, {
+          type: "nack",
+          clientOpId: parsed.clientOpId,
+          reason: "invalid",
+          message: parsed.message,
+        });
+      }
       return;
     }
     const msg = parsed.message;
@@ -395,9 +585,33 @@ export class Room {
   }
 
   private handleEphemeral(session: RoomSession, event: EphemeralEvent): void {
-    // Only writers may broadcast live stroke previews or laser pointers
-    const isStroke = event.kind === "stroke.start" || event.kind === "stroke.points" || event.kind === "stroke.end";
-    if (isStroke && (!session.capabilities.canEditWhiteboard || session.writesSuspended || this._drained)) {
+    // Edit-access requests are routed exclusively to room managers with the sender's principalKey
+    if (event.kind === "edit.request") {
+      if (session.capabilities.canEditWhiteboard) return;
+      const out: ServerWireMessage = {
+        type: "ephemeral",
+        sessionId: session.sessionId,
+        userId: session.userId,
+        userName: session.userName,
+        principalKey: session.principalKey,
+        event,
+      };
+      const encoded = JSON.stringify(out);
+      for (const peer of this.sessions.values()) {
+        if (peer.sessionId !== session.sessionId && peer.welcomed && peer.capabilities.canManageWhiteboard) {
+          this.sendRaw(peer, encoded);
+        }
+      }
+      return;
+    }
+
+    // Only writers may broadcast live stroke previews or transform previews
+    const requiresEdit =
+      event.kind === "stroke.start"
+      || event.kind === "stroke.points"
+      || event.kind === "stroke.end"
+      || event.kind === "transform.preview";
+    if (requiresEdit && (!session.capabilities.canEditWhiteboard || session.writesSuspended || this._drained)) {
       return;
     }
     const out: ServerWireMessage = {
@@ -425,7 +639,46 @@ export class Room {
       });
       return;
     }
-    if (!session.capabilities.canEditWhiteboard || session.writesSuspended) {
+
+    // Idempotent deduplication for retried pending ops after reconnect
+    const dedupeKey = `${session.userId}\0${clientOpId}`;
+    const alreadyCommitted = this.seenClientOps.get(dedupeKey);
+    if (alreadyCommitted) {
+      this.sendMessage(session, {
+        type: "op",
+        seq: alreadyCommitted.seq,
+        actorId: session.userId,
+        clientOpId,
+        op: alreadyCommitted.op,
+      });
+      return;
+    }
+
+    const hasNav = opContainsNavSet(op);
+    const navOnly = opIsNavOnly(op);
+    const canNav =
+      session.capabilities.canManageWhiteboard
+      || (this._navControllerUserId !== null && this._navControllerUserId === session.userId)
+      || (this._navControllerUserId === null && session.capabilities.canEditWhiteboard);
+    if (session.writesSuspended) {
+      this.sendMessage(session, {
+        type: "nack",
+        clientOpId,
+        reason: "forbidden",
+        message: "Writes are temporarily suspended",
+      });
+      return;
+    }
+    if (hasNav && !canNav) {
+      this.sendMessage(session, {
+        type: "nack",
+        clientOpId,
+        reason: "forbidden",
+        message: "You do not control presentation navigation",
+      });
+      return;
+    }
+    if (!navOnly && !session.capabilities.canEditWhiteboard) {
       this.sendMessage(session, {
         type: "nack",
         clientOpId,
@@ -438,7 +691,6 @@ export class Room {
     const result = applyBoardOp(this._document, op, {
       userId: session.userId,
       userName: session.userName,
-      canManagePages: session.capabilities.canManageWhiteboard,
     });
     if (!result.ok) {
       this.sendMessage(session, {
@@ -450,9 +702,16 @@ export class Room {
       return;
     }
 
-    const nextBytes = estimateJsonBytes(result.doc);
+    const nextBytes = computeNextBytesIncremental(
+      this._document,
+      result.doc,
+      this._bytes,
+      result.normalizedOp,
+      this.elementBytes,
+    );
     // Allow shrinking edits even when already over ceiling so users can recover
     if (nextBytes > WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES && nextBytes >= this._bytes) {
+      this.rebuildElementByteIndex(this._document);
       this.sendMessage(session, {
         type: "nack",
         clientOpId,
@@ -463,16 +722,24 @@ export class Room {
     }
 
     this._seq += 1;
-    this._bytes = this.store.commitOp(this._seq, session.userId, op, result.doc);
+    const { checkpointedBytes } = this.store.commitOp(
+      this._seq,
+      session.userId,
+      result.normalizedOp,
+      result.doc,
+      clientOpId,
+    );
+    this._bytes = checkpointedBytes ?? nextBytes;
     this._document = result.doc;
     this._dirtyForR2 = true;
+    this.recordSeenClientOp(session.userId, clientOpId, this._seq, result.normalizedOp);
 
-    // Sender receives `clientOpId` to resolve its pending optimistic op; peers do not need it
+    // Sender receives `clientOpId` to resolve its pending optimistic op; peers receive the same normalizedOp
     const peerEncoded = JSON.stringify({
       type: "op",
       seq: this._seq,
       actorId: session.userId,
-      op,
+      op: result.normalizedOp,
     } satisfies ServerWireMessage);
 
     this.sendMessage(session, {
@@ -480,9 +747,9 @@ export class Room {
       seq: this._seq,
       actorId: session.userId,
       clientOpId,
-      op,
+      op: result.normalizedOp,
     });
-    for (const peer of this.sessions.values()) {
+    for (const peer of Array.from(this.sessions.values())) {
       if (peer.sessionId !== session.sessionId && peer.welcomed) {
         this.sendRaw(peer, peerEncoded);
       }
@@ -555,13 +822,17 @@ export class Room {
       } else if (verdict === "refresh") {
         for (const s of sessions) {
           this.sendMessage(s, { type: "reconnect", reason: "authority" });
-          s.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED);
-          this.sessions.delete(s.sessionId);
+          this.evictSession(s.sessionId, {
+            closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
+            closeReason: WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED,
+          });
         }
       } else {
         for (const s of sessions) {
-          s.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.FORBIDDEN);
-          this.sessions.delete(s.sessionId);
+          this.evictSession(s.sessionId, {
+            closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
+            closeReason: WHITEBOARD_CLOSE_REASONS.FORBIDDEN,
+          });
         }
       }
     }
@@ -572,8 +843,12 @@ export class Room {
     this._drained = true;
     for (const session of Array.from(this.sessions.values())) {
       this.sendMessage(session, { type: "reconnect", reason: "drain" });
-      session.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.DRAINING);
-      this.sessions.delete(session.sessionId);
+      this.evictSession(session.sessionId, {
+        closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
+        closeReason: WHITEBOARD_CLOSE_REASONS.DRAINING,
+        broadcast: false,
+        scheduleIdle: false,
+      });
     }
   }
 
@@ -582,8 +857,17 @@ export class Room {
     this._closed = true;
     this.clearIdleTimer();
     for (const session of Array.from(this.sessions.values())) {
-      session.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, closeReason);
-      this.sessions.delete(session.sessionId);
+      this.evictSession(session.sessionId, {
+        closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
+        closeReason,
+        broadcast: false,
+        scheduleIdle: false,
+      });
+    }
+    try {
+      this.store.checkpointState(this._seq, this._document);
+    } catch {
+      // Best-effort local checkpoint before closing SQLite
     }
     this.store.close();
   }
@@ -604,8 +888,7 @@ export class Room {
       }
     }
     if (!worst || worst.socket.bufferedAmount === 0) return false;
-    this.sessions.delete(worst.sessionId);
-    worst.socket.terminate();
+    this.evictSession(worst.sessionId, { terminate: true });
     return true;
   }
 
@@ -656,15 +939,13 @@ export class Room {
     if (session.socket.readyState !== WS_OPEN) return;
     if (session.socket.bufferedAmount > MAX_SOCKET_BUFFERED_BYTES) {
       logWarn(`[room ${this.roomId}] terminating slow reader ${session.userId}`);
-      this.sessions.delete(session.sessionId);
-      session.socket.terminate();
+      this.evictSession(session.sessionId, { terminate: true });
       return;
     }
     try {
       session.socket.send(encoded);
     } catch {
-      this.sessions.delete(session.sessionId);
-      session.socket.terminate();
+      this.evictSession(session.sessionId, { terminate: true });
     }
   }
 

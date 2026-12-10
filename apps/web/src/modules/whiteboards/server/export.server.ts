@@ -7,14 +7,17 @@
 import type { Database } from "@orbmeet/db";
 import { meetingWhiteboardPages, meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
-import { filterBoardDocumentPages } from "@orbmeet/whiteboard-core/snapshot";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
+import { runSerially } from "@/app/serial/serial";
 import { boundedStatements } from "@/platform/database/db-batching";
+import { stagingWhiteboardPdfKey } from "@/platform/storage/r2-keys";
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
+import { nodeForNewBoard } from "@/modules/whiteboards/server/board-placement.server";
+import { exportBoardPdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
 import { readStoredSnapshot } from "@/modules/whiteboards/server/sync-commands.server";
 import { duplicateWhiteboard } from "@/modules/whiteboards/server/document-revisions";
-import { filterCapturedHandoutPageIds } from "@/modules/whiteboards/server/handout-pages";
+import { selectCapturedHandoutDocument } from "@/modules/whiteboards/server/handout-pages";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import type { SaveMeetingCopyInput } from "./export.functions";
 import type { HistoryRequestInput } from "./export.functions";
@@ -145,16 +148,16 @@ export async function getWhiteboardSnapshotImpl({
   ]);
   if (!snapshot) return { snapshot: null, whiteboard: null, pageIds: [] };
   const recordedPageIds = handoutPages.get(captured.meetingWhiteboardId) ?? [];
-  const pageIds = filterCapturedHandoutPageIds(snapshot, recordedPageIds);
-  const filteredSnapshot = pageIds.length > 0 ? filterBoardDocumentPages(snapshot, pageIds) : snapshot;
+  const selected = selectCapturedHandoutDocument(snapshot, recordedPageIds);
+  if (!selected.document) return { snapshot: null, whiteboard: null, pageIds: [] };
   return {
-    snapshot: filteredSnapshot,
+    snapshot: selected.document,
     whiteboard: {
       ...captured,
       capturedAt: captured.capturedAt?.toISOString() ?? null,
       attachedAt: captured.attachedAt.toISOString(),
     },
-    pageIds,
+    pageIds: selected.pageIds,
   };
 }
 
@@ -195,5 +198,68 @@ export async function getMeetingWhiteboardHistoryImpl({
     // Whiteboard they came from, so this is not an access flag despite its
     // former name — it says only whether this Meeting captured anything.
     hasCapturedWhiteboards: true,
+  };
+}
+
+/**
+ * Generate and publish a meeting whiteboard handout PDF server-side via the
+ * isolated `whiteboard-pdf` sidecar, merging all captured handout pages.
+ */
+export async function exportMeetingWhiteboardPdfImpl({
+  data,
+  context: { user, db, env },
+}: {
+  data: HistoryRequestInput;
+  context: AuthFnContext;
+}) {
+  await assertExportAccess(db, data.meetingId, user.id);
+  const captured = await findCapturedWhiteboardRevisions(db, data.meetingId, data.whiteboardId);
+  if (captured.length === 0) throw Errors.NOT_FOUND("Captured whiteboard");
+
+  const handoutMap = await findHandoutPages(
+    db,
+    captured.map((c) => c.meetingWhiteboardId),
+  );
+  const docs = await Promise.all(
+    captured.map(async (item) => {
+      const snap = await readStoredSnapshot<BoardDocument>(env, item.r2Key);
+      if (!snap) return null;
+      const recorded = handoutMap.get(item.meetingWhiteboardId) ?? [];
+      return selectCapturedHandoutDocument(snap, recorded).document;
+    }),
+  );
+  const validDocs = docs.filter((d): d is BoardDocument => d !== null);
+  if (validDocs.length === 0) throw Errors.NOT_FOUND("Whiteboard snapshot");
+
+  const uploadId = crypto.randomUUID();
+  const stagedKey = stagingWhiteboardPdfKey(data.meetingId, uploadId);
+  const node = await nodeForNewBoard(db, env, {}, uploadId);
+  const exported = await exportBoardPdfOnNode(node, {
+    documents: validDocs,
+    destinationKey: stagedKey,
+  });
+
+  const published = await runSerially(
+    env,
+    {
+      kind: "publishMeetingWhiteboardPdf",
+      meetingId: data.meetingId,
+      uploadId,
+      fileSize: exported.size,
+      userId: user.id,
+    },
+    { callerWaits: true },
+  );
+  if (published.kind === "quota_exceeded") {
+    throw Errors.PLAN_LIMIT_REACHED("Storage quota exceeded");
+  }
+  if (published.kind !== "published") {
+    throw Errors.VALIDATION("Exported PDF failed validation");
+  }
+
+  return {
+    r2Key: published.r2Key,
+    pages: exported.pages,
+    size: exported.size,
   };
 }

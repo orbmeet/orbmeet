@@ -215,6 +215,18 @@ export function ViewportControls({
           </div>
         )}
 
+        {presents && !controller.canEdit && (
+          <div {...stylex.props(styles.capsule)}>
+            <button
+              type="button"
+              {...stylex.props(styles.pillBtn, ui.editRequestPending && styles.mutedBtn)}
+              onClick={() => controller.requestEditAccess(!ui.editRequestPending)}
+            >
+              <span>{ui.editRequestPending ? "Edit requested" : "Ask to edit"}</span>
+            </button>
+          </div>
+        )}
+
         <div {...stylex.props(styles.capsule)}>
           <button type="button" aria-label="Zoom out" {...stylex.props(styles.btn)} onClick={onZoomOut}>
             <Minus size={14} />

@@ -10,7 +10,15 @@ import {
   type Ref,
 } from "react";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
-import type { BoardDocument, BoardElement, ElementId, PageId, PageRecord, Rect } from "@orbmeet/whiteboard-core/document";
+import {
+  pageElements,
+  type BoardDocument,
+  type BoardElement,
+  type ElementId,
+  type PageId,
+  type PageRecord,
+  type Rect,
+} from "@orbmeet/whiteboard-core/document";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
 import { buildWhiteboardConnectUrl } from "@orbmeet/whiteboard-core/protocol";
 import { buildWhiteboardAssetViewerUrl } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
@@ -28,7 +36,12 @@ import {
   type ViewportBox,
 } from "../camera/camera.ts";
 import { WHITEBOARD_PAGE_RAIL_BAND_PX } from "../camera/viewport-insets.ts";
-import { BoardController, type BoardPlugin } from "../engine/controller.ts";
+import { compositePageToCanvas } from "../engine/capture.ts";
+import {
+  BoardController,
+  type BoardPlugin,
+  type PendingEditRequest,
+} from "../engine/controller.ts";
 import { selectionBounds } from "../engine/hit-test.ts";
 import { BoardStore } from "../engine/store.ts";
 import {
@@ -41,7 +54,7 @@ import {
   type WhiteboardChromeConfig,
 } from "./chrome.ts";
 import { WhiteboardPageRail } from "./page-rail.tsx";
-import { PageView } from "./page-view.tsx";
+import { PageView, type PageSurfaceNodes } from "./page-view.tsx";
 import { SelectionBar } from "./selection-bar.tsx";
 import { WhiteboardToolbar } from "./toolbar.tsx";
 import { ViewportControls } from "./viewport-controls.tsx";
@@ -52,6 +65,7 @@ const styles = stylex.create({
     width: "100%",
     height: "100%",
     overflow: "hidden",
+    touchAction: "none",
   },
   canvasLayer: {
     position: "absolute",
@@ -129,6 +143,7 @@ export interface SyncedWhiteboardHandle {
   capturePagePng: (pageId: PageId) => Promise<string | null>;
   getDocument: () => BoardDocument;
   reconnect: (markTokenStale?: boolean) => void;
+  clearPendingEditRequest: (principalKey: string) => void;
 }
 
 export interface SyncedWhiteboardProps {
@@ -151,8 +166,21 @@ export interface SyncedWhiteboardProps {
   onLocalPageEdited?: (pageIds: readonly PageId[]) => void;
   onPagePresented?: (pageId: PageId) => void;
   onFollowStateChange?: (state: WhiteboardFollowState | null) => void;
+  onPendingEditRequestsChange?: (requests: PendingEditRequest[]) => void;
   onToast?: (message: string, tone?: "info" | "success" | "error") => void;
   surfaceOverlay?: ReactNode;
+}
+
+interface TouchPoint {
+  x: number;
+  y: number;
+}
+
+interface PinchState {
+  initialDist: number;
+  initialMidX: number;
+  initialMidY: number;
+  initialCamera: CameraState;
 }
 
 export function SyncedWhiteboard({
@@ -175,18 +203,31 @@ export function SyncedWhiteboard({
   onLocalPageEdited,
   onPagePresented,
   onFollowStateChange,
+  onPendingEditRequestsChange,
   onToast,
   surfaceOverlay,
 }: SyncedWhiteboardProps) {
   const chrome = chromeProp ?? resolveWhiteboardChrome({ isPhone: false, isPhonePortrait: false });
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const canvasMapRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const surfaceMapRef = useRef<Map<string, PageSurfaceNodes>>(new Map());
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   const [viewport, setViewport] = useState<ViewportBox>({ width: 1280, height: 800 });
+  const viewportRef = useRef<ViewportBox>(viewport);
+  useEffect(() => {
+    viewportRef.current = viewport;
+  }, [viewport]);
+
   const [camera, setCamera] = useState<CameraState>({ panX: 40, panY: 56, zoom: 1 });
+  const cameraRef = useRef<CameraState>(camera);
+  useEffect(() => {
+    cameraRef.current = camera;
+  }, [camera]);
+
   const [hydrated, setHydrated] = useState(false);
+  const [spacePanActive, setSpacePanActive] = useState(false);
   const [, setRenderTick] = useState(0);
   const bumpRender = useCallback(() => setRenderTick((n) => n + 1), []);
 
@@ -203,10 +244,12 @@ export function SyncedWhiteboard({
   const whiteboardUrlRef = useRef(whiteboardUrl);
   const getUriPropRef = useRef(getWebSocketUri);
   const onLocalPageEditedRef = useRef(onLocalPageEdited);
+  const onStatusChangeRef = useRef(onStatusChange);
+  const onConnectionStatusChangeRef = useRef(onConnectionStatusChange);
   const syncClientRef = useRef<WhiteboardSyncClient | null>(null);
   const insetsRef = useRef(computeBoardCameraInsets(chrome, false));
 
-  // Create store + controller once per board mount (pure initializer, zero ref access)
+  // Create store + controller once per board mount
   const [engine] = useState(() => {
     const nextStore = new BoardStore();
     const nextController = new BoardController(nextStore);
@@ -220,6 +263,8 @@ export function SyncedWhiteboard({
     whiteboardUrlRef.current = whiteboardUrl;
     getUriPropRef.current = getWebSocketUri;
     onLocalPageEditedRef.current = onLocalPageEdited;
+    onStatusChangeRef.current = onStatusChange;
+    onConnectionStatusChangeRef.current = onConnectionStatusChange;
     store.setLocalOpSink((clientOpId, op) => {
       syncClientRef.current?.sendOp(clientOpId, op);
     });
@@ -227,8 +272,21 @@ export function SyncedWhiteboard({
     controller.setHostCallbacks({
       onAddPageRpc: onAddPage,
       onToast,
+      sendEphemeral: (event) => syncClientRef.current?.sendEphemeral(event),
     });
-  }, [store, controller, token, whiteboardUrl, getWebSocketUri, onLocalPageEdited, onAddPage, onToast, identity]);
+  }, [
+    store,
+    controller,
+    token,
+    whiteboardUrl,
+    getWebSocketUri,
+    onLocalPageEdited,
+    onStatusChange,
+    onConnectionStatusChange,
+    onAddPage,
+    onToast,
+    identity,
+  ]);
 
   // Register host plugins cleanly
   useEffect(() => {
@@ -255,7 +313,13 @@ export function SyncedWhiteboard({
     };
   }, [store, controller, bumpRender, onContentStateChange]);
 
-  // Connect WebSocket sync client
+  // Forward pending edit-access requests to meeting host
+  const pendingEditRequests = controller.ui.pendingEditRequests;
+  useEffect(() => {
+    onPendingEditRequestsChange?.(pendingEditRequests);
+  }, [pendingEditRequests, onPendingEditRequestsChange]);
+
+  // Connect WebSocket sync client (NEVER depends on `viewport` or callback identity!)
   useEffect(() => {
     const client = new WhiteboardSyncClient(
       async (attempt) => {
@@ -266,22 +330,28 @@ export function SyncedWhiteboard({
         onStatusChange: (status, fatalReason) => {
           controller.setSyncStatus(status, fatalReason);
           if (status === "online") {
-            onConnectionStatusChange?.("online");
-            onStatusChange?.("ready");
+            onConnectionStatusChangeRef.current?.("online");
+            onStatusChangeRef.current?.("ready");
           } else if (status === "fatal") {
-            onConnectionStatusChange?.("offline");
-            onStatusChange?.("fatal");
+            onConnectionStatusChangeRef.current?.("offline");
+            onStatusChangeRef.current?.("fatal");
           } else if (status === "offline") {
-            onConnectionStatusChange?.("offline");
+            onConnectionStatusChangeRef.current?.("offline");
           } else {
-            onStatusChange?.("loading");
+            onStatusChangeRef.current?.("loading");
           }
         },
         onWelcome: (welcome) => {
+          let toResend: ReadonlyArray<{ clientOpId: string; op: import("@orbmeet/whiteboard-core/ops").BoardOp }> = [];
           if (welcome.document) {
-            store.hydrate(welcome.seq, welcome.document);
+            toResend = store.hydrate(welcome.seq, welcome.document, {
+              preservePending: store.seq > 0,
+            });
           } else if (welcome.ops) {
-            store.applyWelcomeDelta(welcome.seq, welcome.ops);
+            for (const entry of welcome.ops) {
+              controller.reconcileCommittedOp(entry.op);
+            }
+            toResend = store.applyWelcomeDelta(welcome.seq, welcome.ops);
           }
           controller.setCapabilities(
             readOnlySurface
@@ -291,17 +361,31 @@ export function SyncedWhiteboard({
           controller.setRoomState(welcome.roomState);
           controller.patchUi({ activePageId: store.document.nav.pageId });
           setHydrated(true);
+          // Resend any still-unacknowledged local pending ops idempotently on the fresh socket
+          for (const pending of toResend) {
+            client.sendOp(pending.clientOpId, pending.op);
+          }
         },
         onOp: (seq, actorId, op, clientOpId) => {
+          controller.reconcileCommittedOp(op);
           store.applyRemoteOp(seq, actorId, op, clientOpId);
         },
         onNack: (clientOpId, _reason, message) => {
           store.handleNack(clientOpId);
           controller.showToast(message, "error");
         },
+        onPeerLeft: (sessionId) => {
+          controller.clearPeerEphemeral(sessionId);
+        },
         onEphemeral: (msg) => {
-          controller.applyRemoteEphemeral(msg.sessionId, msg.userId, msg.userName, msg.event);
-          // Smooth presenter follow on ephemeral cursor/viewport updates
+          controller.applyRemoteEphemeral(
+            msg.sessionId,
+            msg.userId,
+            msg.userName,
+            msg.event,
+            msg.principalKey,
+          );
+          // Smooth presenter follow on ephemeral cursor / viewportCenter updates
           if (
             presents
             && controller.ui.following
@@ -309,11 +393,19 @@ export function SyncedWhiteboard({
             && msg.event.kind === "presence"
             && msg.userId === store.document.nav.presenterId
           ) {
-            const pIdx = store.document.pages.findIndex((p) => p.id === msg.event.pageId);
+            const presenceEvent = msg.event;
+            const pIdx = store.document.pages.findIndex((p) => p.id === presenceEvent.pageId);
             if (pIdx >= 0) {
-              const focus = msg.event.cursor ?? msg.event.viewportCenter ?? null;
+              const focus = presenceEvent.cursor ?? presenceEvent.viewportCenter ?? null;
               setCamera((curr) =>
-                followCameraTarget(curr, pIdx, focus, viewport, insetsRef.current, store.document.pages),
+                followCameraTarget(
+                  curr,
+                  pIdx,
+                  focus,
+                  viewportRef.current,
+                  insetsRef.current,
+                  store.document.pages,
+                ),
               );
             }
           }
@@ -337,7 +429,7 @@ export function SyncedWhiteboard({
       client.dispose();
       syncClientRef.current = null;
     };
-  }, [store, controller, readOnlySurface, presents, onStatusChange, onConnectionStatusChange, viewport]);
+  }, [store, controller, readOnlySurface, presents]);
 
   // Measure viewport via ResizeObserver
   useEffect(() => {
@@ -368,6 +460,11 @@ export function SyncedWhiteboard({
   }, [insets]);
 
   const stack = useMemo(() => computePageStack(doc.pages), [doc.pages]);
+  const stackRef = useRef(stack);
+  useEffect(() => {
+    stackRef.current = stack;
+  }, [stack]);
+
   const activePageIdx = Math.max(
     0,
     doc.pages.findIndex((p) => p.id === ui.activePageId),
@@ -378,6 +475,10 @@ export function SyncedWhiteboard({
   const isPresenter = presents && !readOnlySurface && (
     navControllerId !== null ? navControllerId === identity.userId : identity.isHost
   );
+  const isPresenterRef = useRef(isPresenter);
+  useEffect(() => {
+    isPresenterRef.current = isPresenter;
+  }, [isPresenter]);
 
   // Initial camera placement on hydration
   const didInitialPlaceRef = useRef(false);
@@ -402,6 +503,28 @@ export function SyncedWhiteboard({
     }
   }, [presents, isPresenter, ui.following, doc.nav.roam, doc.nav.pageId, doc.pages, viewport, insets, controller]);
 
+  // Emit presenter `viewportCenter` smoothly (throttled) when presenter pans/zooms
+  const lastPresenterBroadcastRef = useRef(0);
+  useEffect(() => {
+    if (!presents || !isPresenter || !hydrated) return;
+    const now = performance.now();
+    if (now - lastPresenterBroadcastRef.current < 120) return;
+    lastPresenterBroadcastRef.current = now;
+    const entry = stack[activePageIdx];
+    if (!entry) return;
+    const centerScreenX = insets.left + (viewport.width - insets.left - insets.right) / 2;
+    const centerScreenY = insets.top + (viewport.height - insets.top - insets.bottom) / 2;
+    const vx = (centerScreenX - camera.panX) / camera.zoom - entry.x;
+    const vy = (centerScreenY - camera.panY) / camera.zoom - entry.y;
+    syncClientRef.current?.sendEphemeral({
+      kind: "presence",
+      pageId: entry.id,
+      cursor: null,
+      viewportCenter: { x: vx, y: vy },
+      active: true,
+    });
+  }, [presents, isPresenter, hydrated, camera, activePageIdx, stack, insets, viewport]);
+
   // Emit follow state to meeting host
   useEffect(() => {
     if (!presents) {
@@ -419,12 +542,14 @@ export function SyncedWhiteboard({
 
   const navigateToPageIndex = useCallback(
     (index: number) => {
-      const clamped = Math.max(0, Math.min(index, doc.pages.length - 1));
-      const target = doc.pages[clamped];
+      // Read live `store.document.pages` so synchronous post-dispatch navigation (addPage/duplicatePage) always sees new pages
+      const pages = store.document.pages;
+      const clamped = Math.max(0, Math.min(index, pages.length - 1));
+      const target = pages[clamped];
       if (!target) return;
       controller.patchUi({ activePageId: target.id });
-      setCamera((curr) => cameraForPage(clamped, viewport, insets, doc.pages, curr.zoom));
-      if (presents && isPresenter) {
+      setCamera((curr) => cameraForPage(clamped, viewportRef.current, insetsRef.current, pages, curr.zoom));
+      if (presents && isPresenterRef.current) {
         controller.dispatchOp(
           { op: "nav.set", pageId: target.id, presenterId: identity.userId },
           { recordHistory: false },
@@ -434,38 +559,7 @@ export function SyncedWhiteboard({
         controller.patchUi({ following: false });
       }
     },
-    [doc.pages, viewport, insets, controller, presents, isPresenter, identity.userId, onPagePresented],
-  );
-
-  // Wire BoardController canvas hooks
-  useEffect(() => {
-    controller.setCanvasHooks({
-      navigateToPage: (pageId) => {
-        const idx = doc.pages.findIndex((p) => p.id === pageId);
-        if (idx >= 0) navigateToPageIndex(idx);
-      },
-      focusElements: (pageId, ids) => {
-        const idx = doc.pages.findIndex((p) => p.id === pageId);
-        if (idx >= 0) navigateToPageIndex(idx);
-        controller.select(ids);
-      },
-      capturePagePng: async (pageId) => {
-        const canvas = canvasMapRef.current.get(pageId);
-        return canvas ? canvas.toDataURL("image/jpeg", 0.85) : null;
-      },
-    });
-  }, [controller, doc.pages, navigateToPageIndex]);
-
-  useImperativeHandle(
-    ref,
-    () => ({
-      controller,
-      focusElements: (pageId, ids) => controller.focusElements(pageId, ids),
-      capturePagePng: (pageId) => controller.capturePagePng(pageId),
-      getDocument: () => store.document,
-      reconnect: (markTokenStale) => syncClientRef.current?.reconnectNow(markTokenStale),
-    }),
-    [controller, store],
+    [store, controller, presents, identity.userId, onPagePresented],
   );
 
   // Image cache + automatic retry for /api/wb-assets/
@@ -496,47 +590,125 @@ export function SyncedWhiteboard({
     [whiteboardId, bumpRender],
   );
 
-  // Pan & zoom interactions on the stage
-  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  // Wire BoardController canvas hooks (composite capture includes KaTeX text & tables!)
+  useEffect(() => {
+    controller.setCanvasHooks({
+      navigateToPage: (pageId) => {
+        const idx = store.document.pages.findIndex((p) => p.id === pageId);
+        if (idx >= 0) navigateToPageIndex(idx);
+      },
+      focusElements: (pageId, ids) => {
+        const idx = store.document.pages.findIndex((p) => p.id === pageId);
+        if (idx >= 0) navigateToPageIndex(idx);
+        controller.select(ids);
+      },
+      capturePagePng: async (pageId) => {
+        const page = store.document.pages.find((p) => p.id === pageId);
+        if (!page) return null;
+        const nodes = surfaceMapRef.current.get(pageId);
+        const canvas = await compositePageToCanvas({
+          doc: store.document,
+          page,
+          resolveImage,
+          staticCanvas: nodes?.canvas ?? null,
+          domOverlay: nodes?.domOverlay ?? null,
+          scale: 1.25,
+        });
+        return canvas.toDataURL("image/jpeg", 0.86);
+      },
+    });
+  }, [controller, store, doc.pages, navigateToPageIndex, resolveImage]);
 
-  const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const rect = rootRef.current?.getBoundingClientRect();
-    const anchorX = rect ? e.clientX - rect.left : viewport.width / 2;
-    const anchorY = rect ? e.clientY - rect.top : viewport.height / 2;
-    if (presents && !isPresenter && ui.following) {
-      controller.patchUi({ following: false });
-    }
-    if (e.ctrlKey || e.metaKey) {
-      const factor = Math.exp(-e.deltaY * 0.004);
-      setCamera((curr) =>
-        zoomCameraAtPoint(curr, curr.zoom * factor, anchorX, anchorY, viewport, insets, doc.pages),
-      );
-    } else {
-      setCamera((curr) => {
-        const next = clampCamera(
-          { panX: curr.panX - e.deltaX, panY: curr.panY - e.deltaY, zoom: curr.zoom },
-          viewport,
-          insets,
-          doc.pages,
+  useImperativeHandle(
+    ref,
+    () => ({
+      controller,
+      focusElements: (pageId, ids) => controller.focusElements(pageId, ids),
+      capturePagePng: (pageId) => controller.capturePagePng(pageId),
+      getDocument: () => store.document,
+      reconnect: (markTokenStale) => syncClientRef.current?.reconnectNow(markTokenStale),
+      clearPendingEditRequest: (principalKey) => controller.clearPendingEditRequest(principalKey),
+    }),
+    [controller, store],
+  );
+
+  // Non-passive native wheel listener (eliminates passive-listener preventDefault warnings)
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = rootRef.current?.getBoundingClientRect();
+      const vp = viewportRef.current;
+      const curInsets = insetsRef.current;
+      const pages = store.document.pages;
+      const anchorX = rect ? e.clientX - rect.left : vp.width / 2;
+      const anchorY = rect ? e.clientY - rect.top : vp.height / 2;
+      if (presents && !isPresenterRef.current && controller.ui.following) {
+        controller.patchUi({ following: false });
+      }
+      if (e.ctrlKey || e.metaKey) {
+        const factor = Math.exp(-e.deltaY * 0.0045);
+        setCamera((curr) =>
+          zoomCameraAtPoint(curr, curr.zoom * factor, anchorX, anchorY, vp, curInsets, pages),
         );
-        const pIdx = activePageIndexForCamera(next, viewport, insets, stack);
-        if (pIdx >= 0 && doc.pages[pIdx] && doc.pages[pIdx].id !== ui.activePageId) {
-          controller.patchUi({ activePageId: doc.pages[pIdx].id });
+      } else {
+        setCamera((curr) => {
+          const next = clampCamera(
+            { panX: curr.panX - e.deltaX, panY: curr.panY - e.deltaY, zoom: curr.zoom },
+            vp,
+            curInsets,
+            pages,
+          );
+          const pIdx = activePageIndexForCamera(next, vp, curInsets, stackRef.current);
+          if (pIdx >= 0 && pages[pIdx] && pages[pIdx].id !== controller.ui.activePageId) {
+            controller.patchUi({ activePageId: pages[pIdx].id });
+          }
+          return next;
+        });
+      }
+    };
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
+  }, [store, controller, presents]);
+
+  // Multi-touch pinch-to-zoom & pan + Hand/Middle-click/Space pan on the stage
+  const panDragRef = useRef<{ pointerId: number; startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const touchPointersRef = useRef<Map<number, TouchPoint>>(new Map());
+  const pinchRef = useRef<PinchState | null>(null);
+  const isMultiTouchActive = useCallback(() => touchPointersRef.current.size >= 2, []);
+
+  const handleStagePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") {
+      const rect = rootRef.current?.getBoundingClientRect();
+      const x = rect ? e.clientX - rect.left : e.clientX;
+      const y = rect ? e.clientY - rect.top : e.clientY;
+      touchPointersRef.current.set(e.pointerId, { x, y });
+      if (touchPointersRef.current.size === 2) {
+        const [a, b] = [...touchPointersRef.current.values()];
+        pinchRef.current = {
+          initialDist: Math.max(10, Math.hypot(b.x - a.x, b.y - a.y)),
+          initialMidX: (a.x + b.x) / 2,
+          initialMidY: (a.y + b.y) / 2,
+          initialCamera: { ...cameraRef.current },
+        };
+        if (presents && !isPresenter && ui.following) {
+          controller.patchUi({ following: false });
         }
-        return next;
-      });
+      }
     }
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button === 1 || ui.tool === "hand" || readOnlySurface) {
+    if (touchPointersRef.current.size >= 2) return;
+    if (e.button === 1 || ui.tool === "hand" || spacePanActive || readOnlySurface) {
       e.currentTarget.setPointerCapture(e.pointerId);
       panDragRef.current = {
+        pointerId: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
-        origPanX: camera.panX,
-        origPanY: camera.panY,
+        origPanX: cameraRef.current.panX,
+        origPanY: cameraRef.current.panY,
       };
       if (presents && !isPresenter && ui.following) {
         controller.patchUi({ following: false });
@@ -545,13 +717,44 @@ export function SyncedWhiteboard({
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch" && touchPointersRef.current.has(e.pointerId)) {
+      const rect = rootRef.current?.getBoundingClientRect();
+      const x = rect ? e.clientX - rect.left : e.clientX;
+      const y = rect ? e.clientY - rect.top : e.clientY;
+      touchPointersRef.current.set(e.pointerId, { x, y });
+
+      if (touchPointersRef.current.size >= 2 && pinchRef.current) {
+        const [a, b] = [...touchPointersRef.current.values()];
+        const dist = Math.max(10, Math.hypot(b.x - a.x, b.y - a.y));
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        const p = pinchRef.current;
+        const ratio = dist / p.initialDist;
+        const nextZoom = Math.max(
+          WHITEBOARD_CONFIG.MIN_ZOOM,
+          Math.min(WHITEBOARD_CONFIG.MAX_ZOOM, p.initialCamera.zoom * ratio),
+        );
+        const stackX = (p.initialMidX - p.initialCamera.panX) / p.initialCamera.zoom;
+        const stackY = (p.initialMidY - p.initialCamera.panY) / p.initialCamera.zoom;
+        const panX = midX - stackX * nextZoom;
+        const panY = midY - stackY * nextZoom;
+        const next = clampCamera({ panX, panY, zoom: nextZoom }, viewport, insets, doc.pages);
+        setCamera(next);
+        const pIdx = activePageIndexForCamera(next, viewport, insets, stack);
+        if (pIdx >= 0 && doc.pages[pIdx] && doc.pages[pIdx].id !== ui.activePageId) {
+          controller.patchUi({ activePageId: doc.pages[pIdx].id });
+        }
+        return;
+      }
+    }
+
     const drag = panDragRef.current;
-    if (!drag) return;
+    if (!drag || e.pointerId !== drag.pointerId) return;
     const next = clampCamera(
       {
         panX: drag.origPanX + (e.clientX - drag.startX),
         panY: drag.origPanY + (e.clientY - drag.startY),
-        zoom: camera.zoom,
+        zoom: cameraRef.current.zoom,
       },
       viewport,
       insets,
@@ -565,46 +768,19 @@ export function SyncedWhiteboard({
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!panDragRef.current) return;
-    panDragRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    if (e.pointerType === "touch") {
+      touchPointersRef.current.delete(e.pointerId);
+      if (touchPointersRef.current.size < 2) {
+        pinchRef.current = null;
+      }
+    }
+    if (panDragRef.current && panDragRef.current.pointerId === e.pointerId) {
+      panDragRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
     }
   };
-
-  // Keyboard shortcuts
-  useEffect(() => {
-    if (readOnlySurface) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (ui.editingElementId) return;
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) store.redo();
-        else store.undo();
-        return;
-      }
-      if ((e.key === "Delete" || e.key === "Backspace") && ui.selectedIds.size > 0) {
-        e.preventDefault();
-        controller.deleteSelected();
-        return;
-      }
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && controller.canMutate) {
-        const k = e.key.toLowerCase();
-        if (k === "v") controller.patchUi({ tool: "select" });
-        else if (k === "h") controller.patchUi({ tool: "hand" });
-        else if (k === "p") controller.patchUi({ tool: "pen" });
-        else if (k === "e") controller.patchUi({ tool: "eraser" });
-        else if (k === "l") controller.patchUi({ tool: "laser" });
-        else if (k === "t") controller.patchUi({ tool: "text" });
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [readOnlySurface, ui.editingElementId, ui.selectedIds.size, store, controller]);
 
   // Image file insertion helper
   const insertUploadedImage = useCallback(
@@ -614,8 +790,8 @@ export function SyncedWhiteboard({
       controller.setProgressTask({ id: taskId, label: "Uploading image…" }, taskId);
       try {
         const uploaded = await uploadImage(file, fileName);
-        const pageId = targetPageId ?? ui.activePageId;
-        const page = doc.pages.find((p) => p.id === pageId) ?? doc.pages[0];
+        const pageId = targetPageId ?? controller.ui.activePageId;
+        const page = store.document.pages.find((p) => p.id === pageId) ?? store.document.pages[0];
         const natW = uploaded.width ?? 600;
         const natH = uploaded.height ?? 450;
         const scale = Math.min(1, (page.width * 0.7) / natW, (page.height * 0.7) / natH);
@@ -662,28 +838,144 @@ export function SyncedWhiteboard({
         controller.setProgressTask(null, taskId);
       }
     },
-    [uploadImage, controller, ui.activePageId, doc.pages],
+    [uploadImage, controller, store],
   );
 
-  // Snip tool handler
+  // Keyboard shortcuts + Space-to-pan + Clipboard paste
+  useEffect(() => {
+    if (readOnlySurface) return;
+    const isInputTarget = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      return Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable));
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (controller.ui.editingElementId || isInputTarget(e.target)) return;
+
+      if (e.code === "Space" && !e.repeat) {
+        e.preventDefault();
+        setSpacePanActive(true);
+        return;
+      }
+
+      if (e.key === "Escape") {
+        controller.clearSelection();
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      const k = e.key.toLowerCase();
+
+      if (mod && k === "z") {
+        e.preventDefault();
+        if (e.shiftKey) store.redo();
+        else store.undo();
+        return;
+      }
+      if (mod && k === "y") {
+        e.preventDefault();
+        store.redo();
+        return;
+      }
+      if (mod && k === "c" && controller.ui.selectedIds.size > 0) {
+        if (controller.copySelected() > 0) {
+          e.preventDefault();
+        }
+        return;
+      }
+      if (mod && k === "d" && controller.ui.selectedIds.size > 0) {
+        e.preventDefault();
+        controller.duplicateSelected();
+        return;
+      }
+      if (mod && k === "a" && controller.canMutate) {
+        e.preventDefault();
+        const unlocked = pageElements(store.document, controller.ui.activePageId)
+          .filter((el) => !el.locked)
+          .map((el) => el.id);
+        controller.select(unlocked);
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && controller.ui.selectedIds.size > 0) {
+        e.preventDefault();
+        controller.deleteSelected();
+        return;
+      }
+
+      // Arrow key nudging
+      if (controller.ui.selectedIds.size > 0 && controller.canMutate) {
+        const step = e.shiftKey ? 10 : 2;
+        if (e.key === "ArrowLeft") { e.preventDefault(); controller.nudgeSelected(-step, 0); return; }
+        if (e.key === "ArrowRight") { e.preventDefault(); controller.nudgeSelected(step, 0); return; }
+        if (e.key === "ArrowUp") { e.preventDefault(); controller.nudgeSelected(0, -step); return; }
+        if (e.key === "ArrowDown") { e.preventDefault(); controller.nudgeSelected(0, step); return; }
+      }
+
+      if (!mod && !e.altKey && controller.canMutate) {
+        if (k === "v") controller.patchUi({ tool: "select" });
+        else if (k === "h") controller.patchUi({ tool: "hand" });
+        else if (k === "p") controller.patchUi({ tool: "pen" });
+        else if (k === "e") controller.patchUi({ tool: "eraser" });
+        else if (k === "l") controller.patchUi({ tool: "laser" });
+        else if (k === "t") controller.patchUi({ tool: "text" });
+        else if (k === "s") controller.patchUi({ tool: "shape" });
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpacePanActive(false);
+    };
+
+    const onPaste = (e: ClipboardEvent) => {
+      if (controller.ui.editingElementId || isInputTarget(e.target) || !controller.canMutate) return;
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (const item of items) {
+          if (item.type.startsWith("image/")) {
+            const blob = item.getAsFile();
+            if (blob) {
+              e.preventDefault();
+              void insertUploadedImage(blob, "pasted-image.png");
+              return;
+            }
+          }
+        }
+      }
+      if (controller.pasteClipboard()) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("paste", onPaste);
+    };
+  }, [readOnlySurface, store, controller, insertUploadedImage]);
+
+  // Composite Snip tool handler (includes Canvas2D ink/shapes AND KaTeX text/tables!)
   const handleSnipCapture = useCallback(
-    (page: PageRecord, rect: Rect, sourceCanvas: HTMLCanvasElement) => {
+    (page: PageRecord, rect: Rect, nodes: PageSurfaceNodes) => {
       if (!uploadImage) return;
-      const sx = (rect.x / page.width) * sourceCanvas.width;
-      const sy = (rect.y / page.height) * sourceCanvas.height;
-      const sw = (rect.w / page.width) * sourceCanvas.width;
-      const sh = (rect.h / page.height) * sourceCanvas.height;
-      const out = document.createElement("canvas");
-      out.width = Math.max(1, Math.round(sw));
-      out.height = Math.max(1, Math.round(sh));
-      const ctx = out.getContext("2d");
-      if (!ctx) return;
-      ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, out.width, out.height);
-      out.toBlob((blob) => {
-        if (blob) void insertUploadedImage(blob, "snip.png", page.id);
-      }, "image/png");
+      void (async () => {
+        const out = await compositePageToCanvas({
+          doc: store.document,
+          page,
+          resolveImage,
+          staticCanvas: nodes.canvas,
+          domOverlay: nodes.domOverlay,
+          cropRect: rect,
+          scale: 2,
+        });
+        out.toBlob((blob) => {
+          if (blob) void insertUploadedImage(blob, "snip.png", page.id);
+        }, "image/png");
+      })();
     },
-    [uploadImage, insertUploadedImage],
+    [uploadImage, store, resolveImage, insertUploadedImage],
   );
 
   // Visible virtualized page range (±1 page buffer)
@@ -709,9 +1001,9 @@ export function SyncedWhiteboard({
     };
   }, [selectedElements, ui.editingElementId, stack, camera]);
 
-  const registerCanvas = useCallback((pageId: string, canvas: HTMLCanvasElement | null) => {
-    if (canvas) canvasMapRef.current.set(pageId, canvas);
-    else canvasMapRef.current.delete(pageId);
+  const registerSurface = useCallback((pageId: string, nodes: PageSurfaceNodes | null) => {
+    if (nodes) surfaceMapRef.current.set(pageId, nodes);
+    else surfaceMapRef.current.delete(pageId);
   }, []);
 
   const stepZoom = (dir: 1 | -1) => {
@@ -736,8 +1028,9 @@ export function SyncedWhiteboard({
   return (
     <div ref={rootRef} className="om-wb-root" data-orbmeet-whiteboard-canvas>
       <div
+        ref={stageRef}
         {...stylex.props(styles.stage)}
-        onWheel={handleStageWheel}
+        onPointerDownCapture={handleStagePointerDownCapture}
         onPointerDown={handleStagePointerDown}
         onPointerMove={handleStagePointerMove}
         onPointerUp={handleStagePointerUp}
@@ -764,7 +1057,9 @@ export function SyncedWhiteboard({
                   resolveImage={resolveImage}
                   onEphemeral={(ev) => syncClientRef.current?.sendEphemeral(ev)}
                   onSnipCapture={handleSnipCapture}
-                  registerCanvas={registerCanvas}
+                  registerSurface={registerSurface}
+                  isMultiTouchActive={isMultiTouchActive}
+                  spacePanActive={spacePanActive}
                   readOnly={readOnlySurface}
                 />
               );
@@ -774,9 +1069,11 @@ export function SyncedWhiteboard({
 
         {showPageRail && (
           <WhiteboardPageRail
+            doc={doc}
             pages={doc.pages}
             activePageId={ui.activePageId}
             controller={controller}
+            resolveImage={resolveImage}
             canEdit={controller.canMutate}
           />
         )}

@@ -1,7 +1,9 @@
 import {
+  elementPlainText,
   pageElements,
   type BoardDocument,
   type BoardElement,
+  type ElementId,
   type PageRecord,
   type Rect,
   type ShapeElement,
@@ -9,7 +11,12 @@ import {
   type StrokePoint,
 } from "@orbmeet/whiteboard-core/document";
 import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
-import { selectionBounds } from "./hit-test.ts";
+import {
+  lineVisualMidpoint,
+  resolveLinePagePoints,
+  rotateHandlePosition,
+  selectionBounds,
+} from "./hit-test.ts";
 import { buildStrokeOutline } from "./ink.ts";
 
 export interface LiveStroke {
@@ -39,7 +46,45 @@ export interface RemoteCursor {
   color: string;
 }
 
-export interface RenderPageOptions {
+export interface EraserCursor {
+  pageId: string;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface RenderStaticPageOptions {
+  doc: BoardDocument;
+  page: PageRecord;
+  resolveImage: (src: string) => HTMLImageElement | null;
+  /** Elements currently being dragged/resized/rotated on the active layer. */
+  hiddenIds?: ReadonlySet<ElementId>;
+  /** Preview overrides so bound arrows update smoothly when target boxes move. */
+  previewOverrides?: ReadonlyMap<ElementId, BoardElement>;
+  /** Element currently being label-edited in DOM overlay so canvas doesn't double-paint its label. */
+  editingElementId?: ElementId | null;
+}
+
+export interface RenderActivePageOptions {
+  doc: BoardDocument;
+  page: PageRecord;
+  resolveImage: (src: string) => HTMLImageElement | null;
+  previewElements: readonly BoardElement[];
+  previewOverrides?: ReadonlyMap<ElementId, BoardElement>;
+  liveStrokes: readonly LiveStroke[];
+  liveLasers: readonly LiveLaser[];
+  remoteCursors: readonly RemoteCursor[];
+  eraserCursor?: EraserCursor | null;
+  bindingHighlight?: BoardElement | null;
+  selectedIds: ReadonlySet<string>;
+  editingElementId?: ElementId | null;
+  marqueeRect?: Rect | null;
+  snipRect?: Rect | null;
+  zoom: number;
+  isReadonly: boolean;
+}
+
+interface RenderPageOptions {
   doc: BoardDocument;
   page: PageRecord;
   resolveImage: (src: string) => HTMLImageElement | null;
@@ -73,13 +118,14 @@ function drawPageBackground(
 
   const step = 32;
   if (background.endsWith("dots")) {
+    ctx.beginPath();
     for (let y = step; y < height; y += step) {
       for (let x = step; x < width; x += step) {
-        ctx.beginPath();
+        ctx.moveTo(x + 1.35, y);
         ctx.arc(x, y, 1.35, 0, Math.PI * 2);
-        ctx.fill();
       }
     }
+    ctx.fill();
     return;
   }
 
@@ -108,9 +154,19 @@ function drawStrokePoints(
   color: string,
   size: number,
   opacity: number,
+  rotation = 0,
+  w = 0,
+  h = 0,
 ): void {
   if (points.length === 0) return;
   ctx.save();
+  if (rotation) {
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    ctx.translate(cx, cy);
+    ctx.rotate(rotation);
+    ctx.translate(-cx, -cy);
+  }
   ctx.translate(x, y);
 
   if (tool === "highlighter") {
@@ -150,7 +206,67 @@ function drawStrokePoints(
   ctx.restore();
 }
 
-function drawShape(ctx: CanvasRenderingContext2D, el: ShapeElement): void {
+function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  const paragraphs = text.split("\n");
+  const lines: string[] = [];
+  for (const para of paragraphs) {
+    if (!para) {
+      lines.push("");
+      continue;
+    }
+    const words = para.split(/\s+/);
+    let current = "";
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth || !current) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = word;
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines;
+}
+
+function drawShapeLabel(ctx: CanvasRenderingContext2D, el: ShapeElement, text: string): void {
+  const fontSize = el.fontSize ?? (el.kind === "sticky" ? 16 : 15);
+  const padX = el.kind === "sticky" ? 14 : 10;
+  const padY = el.kind === "sticky" ? 12 : 8;
+  const maxW = Math.max(24, el.w - padX * 2);
+  const lineH = fontSize * 1.35;
+
+  ctx.save();
+  ctx.font = `500 ${fontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.fillStyle = el.kind === "sticky" ? "#1f2937" : el.strokeColor;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = el.kind === "sticky" ? "left" : "center";
+
+  const lines = wrapTextLines(ctx, text, maxW);
+  const totalH = lines.length * lineH;
+  const startY = el.kind === "sticky"
+    ? el.y + padY + lineH / 2
+    : el.y + el.h / 2 - totalH / 2 + lineH / 2;
+  const drawX = el.kind === "sticky" ? el.x + padX : el.x + el.w / 2;
+
+  ctx.beginPath();
+  ctx.rect(el.x + 2, el.y + 2, Math.max(0, el.w - 4), Math.max(0, el.h - 4));
+  ctx.clip();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    ctx.fillText(lines[i], drawX, startY + i * lineH);
+  }
+  ctx.restore();
+}
+
+function drawShape(
+  ctx: CanvasRenderingContext2D,
+  doc: BoardDocument,
+  el: ShapeElement,
+  previewOverrides?: ReadonlyMap<ElementId, BoardElement>,
+  hideLabel = false,
+): void {
   ctx.save();
   ctx.globalAlpha = el.opacity;
   ctx.strokeStyle = el.strokeColor;
@@ -165,6 +281,46 @@ function drawShape(ctx: CanvasRenderingContext2D, el: ShapeElement): void {
   if (hasFill) ctx.fillStyle = el.fillColor;
 
   const { x, y, w, h } = el;
+  if (el.kind === "line" || el.kind === "arrow") {
+    const { points, bendControl } = resolveLinePagePoints(doc, el, previewOverrides);
+    if (points.length >= 2) {
+      ctx.beginPath();
+      ctx.moveTo(points[0][0], points[0][1]);
+      if (bendControl && points.length === 2) {
+        ctx.quadraticCurveTo(bendControl[0], bendControl[1], points[1][0], points[1][1]);
+      } else {
+        for (let i = 1; i < points.length; i += 1) {
+          ctx.lineTo(points[i][0], points[i][1]);
+        }
+      }
+      ctx.stroke();
+
+      if (el.kind === "arrow") {
+        const tip = points[points.length - 1];
+        const prev = bendControl && points.length === 2 ? bendControl : points[points.length - 2];
+        const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
+        const headLen = Math.max(12, el.strokeWidth * 4.2);
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(tip[0], tip[1]);
+        ctx.lineTo(tip[0] - headLen * Math.cos(angle - Math.PI / 6), tip[1] - headLen * Math.sin(angle - Math.PI / 6));
+        ctx.moveTo(tip[0], tip[1]);
+        ctx.lineTo(tip[0] - headLen * Math.cos(angle + Math.PI / 6), tip[1] - headLen * Math.sin(angle + Math.PI / 6));
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (el.rotation) {
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    ctx.translate(cx, cy);
+    ctx.rotate(el.rotation);
+    ctx.translate(-cx, -cy);
+  }
+
   if (el.kind === "rect" || el.kind === "sticky") {
     const r = el.kind === "sticky" ? 6 : 8;
     if (el.kind === "sticky") {
@@ -199,32 +355,50 @@ function drawShape(ctx: CanvasRenderingContext2D, el: ShapeElement): void {
     ctx.closePath();
     if (hasFill) ctx.fill();
     if (el.strokeWidth > 0) ctx.stroke();
-  } else if (el.kind === "line" || el.kind === "arrow") {
-    const pts = el.points ?? [[0, 0], [w, h]];
-    ctx.beginPath();
-    ctx.moveTo(x + pts[0][0], y + pts[0][1]);
-    for (let i = 1; i < pts.length; i += 1) {
-      ctx.lineTo(x + pts[i][0], y + pts[i][1]);
-    }
-    ctx.stroke();
-    if (el.kind === "arrow" && pts.length >= 2) {
-      const prev = pts[pts.length - 2];
-      const tip = pts[pts.length - 1];
-      const tx = x + tip[0];
-      const ty = y + tip[1];
-      const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
-      const headLen = Math.max(12, el.strokeWidth * 4.5);
+  }
+
+  if (!hideLabel && el.label) {
+    const labelText = elementPlainText(el);
+    if (labelText.trim()) {
       ctx.setLineDash([]);
-      ctx.beginPath();
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(tx - headLen * Math.cos(angle - Math.PI / 6), ty - headLen * Math.sin(angle - Math.PI / 6));
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(tx - headLen * Math.cos(angle + Math.PI / 6), ty - headLen * Math.sin(angle + Math.PI / 6));
-      ctx.stroke();
+      drawShapeLabel(ctx, el, labelText);
     }
   }
 
   ctx.restore();
+}
+
+function drawCanvasElement(
+  ctx: CanvasRenderingContext2D,
+  doc: BoardDocument,
+  el: BoardElement,
+  resolveImage: (src: string) => HTMLImageElement | null,
+  previewOverrides?: ReadonlyMap<ElementId, BoardElement>,
+  editingElementId?: ElementId | null,
+): void {
+  if (el.type === "image") {
+    const asset = doc.assets[el.assetId];
+    if (!asset) return;
+    const img = resolveImage(asset.src);
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.save();
+      ctx.globalAlpha = el.opacity;
+      if (el.rotation) {
+        const cx = el.x + el.w / 2;
+        const cy = el.y + el.h / 2;
+        ctx.translate(cx, cy);
+        ctx.rotate(el.rotation);
+        ctx.translate(-cx, -cy);
+      }
+      ctx.drawImage(img, el.x, el.y, el.w, el.h);
+      ctx.restore();
+    }
+  } else if (el.type === "stroke") {
+    const s: StrokeElement = el;
+    drawStrokePoints(ctx, s.x, s.y, s.points, s.tool, s.color, s.size, s.opacity, s.rotation, s.w, s.h);
+  } else if (el.type === "shape") {
+    drawShape(ctx, doc, el, previewOverrides, editingElementId === el.id);
+  }
 }
 
 function drawGlowLaser(ctx: CanvasRenderingContext2D, laser: LiveLaser): void {
@@ -254,19 +428,67 @@ function drawGlowLaser(ctx: CanvasRenderingContext2D, laser: LiveLaser): void {
 
 function drawSelectionOverlay(
   ctx: CanvasRenderingContext2D,
+  doc: BoardDocument,
   selected: readonly BoardElement[],
+  previewOverrides: ReadonlyMap<ElementId, BoardElement> | undefined,
   zoom: number,
   isReadonly: boolean,
 ): void {
-  const bounds = selectionBounds(selected);
-  if (!bounds) return;
   const inv = 1 / Math.max(0.25, zoom);
+
+  // Special endpoint + bend handles for single selected line / arrow
+  if (selected.length === 1 && selected[0].type === "shape" && (selected[0].kind === "line" || selected[0].kind === "arrow")) {
+    const lineEl = selected[0];
+    const { points, bendControl } = resolveLinePagePoints(doc, lineEl, previewOverrides);
+    if (points.length >= 2 && !isReadonly) {
+      ctx.save();
+      const r = 5 * inv;
+      const start = points[0];
+      const end = points[points.length - 1];
+      ctx.strokeStyle = "#2563eb";
+      ctx.fillStyle = "#ffffff";
+      ctx.lineWidth = 1.75 * inv;
+
+      for (const pt of [start, end]) {
+        ctx.beginPath();
+        ctx.arc(pt[0], pt[1], r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      if (points.length === 2) {
+        const mid = lineVisualMidpoint(points, bendControl);
+        ctx.fillStyle = "#eff6ff";
+        ctx.beginPath();
+        ctx.arc(mid[0], mid[1], 4 * inv, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    return;
+  }
+
+  const isSingle = selected.length === 1;
+  const single = isSingle ? selected[0] : null;
+  const bounds = isSingle && single
+    ? { x: single.x, y: single.y, w: Math.max(1, single.w), h: Math.max(1, single.h) }
+    : selectionBounds(selected);
+  if (!bounds) return;
+
   ctx.save();
+  if (single && single.rotation) {
+    const cx = bounds.x + bounds.w / 2;
+    const cy = bounds.y + bounds.h / 2;
+    ctx.translate(cx, cy);
+    ctx.rotate(single.rotation);
+    ctx.translate(-cx, -cy);
+  }
+
   ctx.strokeStyle = "#2563eb";
   ctx.lineWidth = 1.5 * inv;
   ctx.strokeRect(bounds.x, bounds.y, bounds.w, bounds.h);
 
-  if (!isReadonly && selected.length === 1 && selected[0].type !== "stroke") {
+  if (!isReadonly && single && single.type !== "stroke") {
     const hs = 7 * inv;
     const pts = [
       [bounds.x, bounds.y],
@@ -282,6 +504,20 @@ function drawSelectionOverlay(
     for (const [hx, hy] of pts) {
       ctx.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
       ctx.strokeRect(hx - hs / 2, hy - hs / 2, hs, hs);
+    }
+
+    // Rotation stem + knob above top-center (for shapes & images)
+    if (single.type === "shape" || single.type === "image") {
+      const rotPos = rotateHandlePosition(bounds, zoom, 0);
+      ctx.beginPath();
+      ctx.moveTo(bounds.x + bounds.w / 2, bounds.y);
+      ctx.lineTo(rotPos.x, rotPos.y);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(rotPos.x, rotPos.y, 4.5 * inv, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
   }
   ctx.restore();
@@ -315,35 +551,53 @@ function drawRemoteCursor(ctx: CanvasRenderingContext2D, cursor: RemoteCursor, z
   ctx.restore();
 }
 
-/** Paint one complete whiteboard page onto its high-DPI Canvas2D surface. */
-export function renderPageCanvas(ctx: CanvasRenderingContext2D, options: RenderPageOptions): void {
-  const { doc, page, resolveImage, liveStrokes, liveLasers, remoteCursors, selectedIds, zoom, isReadonly } = options;
+/** Paint static page layer: paper background + committed images/strokes/shapes (cached between frames). */
+export function renderStaticPageCanvas(
+  ctx: CanvasRenderingContext2D,
+  options: RenderStaticPageOptions,
+): void {
+  const { doc, page, resolveImage, hiddenIds, previewOverrides, editingElementId } = options;
   ctx.save();
   drawPageBackground(ctx, page.width, page.height, page.background);
 
   const elements = pageElements(doc, page.id);
-  const selectedElements: BoardElement[] = [];
-
   for (const el of elements) {
-    if (selectedIds.has(el.id)) selectedElements.push(el);
+    if (hiddenIds?.has(el.id)) continue;
+    drawCanvasElement(ctx, doc, el, resolveImage, previewOverrides, editingElementId);
+  }
+  ctx.restore();
+}
 
-    if (el.type === "image") {
-      const asset = doc.assets[el.assetId];
-      if (!asset) continue;
-      const img = resolveImage(asset.src);
-      if (img && img.complete && img.naturalWidth > 0) {
-        ctx.save();
-        ctx.globalAlpha = el.opacity;
-        ctx.drawImage(img, el.x, el.y, el.w, el.h);
-        ctx.restore();
-      }
-    } else if (el.type === "stroke") {
-      const s: StrokeElement = el;
-      drawStrokePoints(ctx, s.x, s.y, s.points, s.tool, s.color, s.size, s.opacity);
-    } else if (el.type === "shape") {
-      drawShape(ctx, el);
-    }
-    // `text` and `table` render crisply in the aligned DOM overlay layer
+/** Paint interactive 60/120fps overlay layer: live strokes, previews, lasers, selection, cursors. */
+export function renderActivePageCanvas(
+  ctx: CanvasRenderingContext2D,
+  options: RenderActivePageOptions,
+): void {
+  const {
+    doc,
+    page,
+    resolveImage,
+    previewElements,
+    previewOverrides,
+    liveStrokes,
+    liveLasers,
+    remoteCursors,
+    eraserCursor,
+    bindingHighlight,
+    selectedIds,
+    editingElementId,
+    marqueeRect,
+    snipRect,
+    zoom,
+    isReadonly,
+  } = options;
+
+  ctx.save();
+  ctx.clearRect(0, 0, page.width, page.height);
+
+  for (const el of previewElements) {
+    if (el.pageId !== page.id) continue;
+    drawCanvasElement(ctx, doc, el, resolveImage, previewOverrides, editingElementId);
   }
 
   for (const live of liveStrokes) {
@@ -358,33 +612,63 @@ export function renderPageCanvas(ctx: CanvasRenderingContext2D, options: RenderP
     }
   }
 
-  if (selectedElements.length > 0) {
-    drawSelectionOverlay(ctx, selectedElements, zoom, isReadonly);
+  if (bindingHighlight && bindingHighlight.pageId === page.id) {
+    const inv = 1 / Math.max(0.25, zoom);
+    ctx.save();
+    ctx.strokeStyle = "#3b82f6";
+    ctx.fillStyle = "rgba(59, 130, 246, 0.08)";
+    ctx.lineWidth = 2 * inv;
+    ctx.setLineDash([5 * inv, 4 * inv]);
+    ctx.fillRect(bindingHighlight.x - 3, bindingHighlight.y - 3, bindingHighlight.w + 6, bindingHighlight.h + 6);
+    ctx.strokeRect(bindingHighlight.x - 3, bindingHighlight.y - 3, bindingHighlight.w + 6, bindingHighlight.h + 6);
+    ctx.restore();
   }
 
-  if (options.marqueeRect) {
-    const m = options.marqueeRect;
+  if (selectedIds.size > 0) {
+    const selectedElements: BoardElement[] = [];
+    for (const id of selectedIds) {
+      const el = previewOverrides?.get(id) ?? doc.elements[id];
+      if (el && el.pageId === page.id) selectedElements.push(el);
+    }
+    if (selectedElements.length > 0) {
+      drawSelectionOverlay(ctx, doc, selectedElements, previewOverrides, zoom, isReadonly);
+    }
+  }
+
+  if (marqueeRect) {
     ctx.save();
     ctx.fillStyle = "rgba(37, 99, 235, 0.08)";
     ctx.strokeStyle = "#2563eb";
     ctx.lineWidth = 1 / Math.max(0.25, zoom);
-    ctx.fillRect(m.x, m.y, m.w, m.h);
-    ctx.strokeRect(m.x, m.y, m.w, m.h);
+    ctx.fillRect(marqueeRect.x, marqueeRect.y, marqueeRect.w, marqueeRect.h);
+    ctx.strokeRect(marqueeRect.x, marqueeRect.y, marqueeRect.w, marqueeRect.h);
     ctx.restore();
   }
 
-  if (options.snipRect) {
-    const s = options.snipRect;
+  if (snipRect) {
     ctx.save();
     ctx.fillStyle = "rgba(15, 23, 42, 0.28)";
-    ctx.fillRect(0, 0, page.width, s.y);
-    ctx.fillRect(0, s.y, s.x, s.h);
-    ctx.fillRect(s.x + s.w, s.y, page.width - (s.x + s.w), s.h);
-    ctx.fillRect(0, s.y + s.h, page.width, page.height - (s.y + s.h));
+    ctx.fillRect(0, 0, page.width, snipRect.y);
+    ctx.fillRect(0, snipRect.y, snipRect.x, snipRect.h);
+    ctx.fillRect(snipRect.x + snipRect.w, snipRect.y, page.width - (snipRect.x + snipRect.w), snipRect.h);
+    ctx.fillRect(0, snipRect.y + snipRect.h, page.width, page.height - (snipRect.y + snipRect.h));
     ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 2 / Math.max(0.25, zoom);
     ctx.setLineDash([6, 4]);
-    ctx.strokeRect(s.x, s.y, s.w, s.h);
+    ctx.strokeRect(snipRect.x, snipRect.y, snipRect.w, snipRect.h);
+    ctx.restore();
+  }
+
+  if (eraserCursor && eraserCursor.pageId === page.id) {
+    const inv = 1 / Math.max(0.25, zoom);
+    ctx.save();
+    ctx.strokeStyle = "rgba(220, 38, 38, 0.7)";
+    ctx.fillStyle = "rgba(220, 38, 38, 0.1)";
+    ctx.lineWidth = 1.5 * inv;
+    ctx.beginPath();
+    ctx.arc(eraserCursor.x, eraserCursor.y, eraserCursor.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -395,4 +679,94 @@ export function renderPageCanvas(ctx: CanvasRenderingContext2D, options: RenderP
   }
 
   ctx.restore();
+}
+
+/** Paint one complete whiteboard page onto a single Canvas2D surface (used by thumbnails & exports). */
+export function renderPageCanvas(ctx: CanvasRenderingContext2D, options: RenderPageOptions): void {
+  renderStaticPageCanvas(ctx, {
+    doc: options.doc,
+    page: options.page,
+    resolveImage: options.resolveImage,
+  });
+  renderActivePageCanvas(ctx, {
+    doc: options.doc,
+    page: options.page,
+    resolveImage: options.resolveImage,
+    previewElements: [],
+    liveStrokes: options.liveStrokes,
+    liveLasers: options.liveLasers,
+    remoteCursors: options.remoteCursors,
+    selectedIds: options.selectedIds,
+    marqueeRect: options.marqueeRect,
+    snipRect: options.snipRect,
+    zoom: options.zoom,
+    isReadonly: options.isReadonly,
+  });
+}
+
+/**
+ * Paint DOM-overlay elements (`text` and `table`) onto a Canvas2D context for
+ * composite page capture (Orb AI vision screenshots & Snip tool) so math, text,
+ * and tables are never missing from captures.
+ */
+export function renderDomElementsFallbackToCanvas(
+  ctx: CanvasRenderingContext2D,
+  doc: BoardDocument,
+  page: PageRecord,
+): void {
+  const elements = pageElements(doc, page.id);
+  for (const el of elements) {
+    if (el.type === "text") {
+      const text = elementPlainText(el);
+      if (!text.trim()) continue;
+      ctx.save();
+      ctx.font = `400 ${el.fontSize}px system-ui, -apple-system, sans-serif`;
+      ctx.fillStyle = el.color;
+      ctx.textBaseline = "top";
+      ctx.textAlign = el.align;
+      const lines = wrapTextLines(ctx, text, Math.max(24, el.w - 12));
+      const drawX = el.align === "center"
+        ? el.x + el.w / 2
+        : el.align === "right"
+          ? el.x + el.w - 6
+          : el.x + 6;
+      const lineH = el.fontSize * 1.4;
+      for (let i = 0; i < lines.length; i += 1) {
+        ctx.fillText(lines[i], drawX, el.y + 4 + i * lineH);
+      }
+      ctx.restore();
+    } else if (el.type === "table") {
+      const rows = el.cells.length;
+      const cols = el.cells[0]?.length ?? 1;
+      const cellW = el.w / cols;
+      const cellH = el.h / rows;
+      ctx.save();
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 1;
+      ctx.fillRect(el.x, el.y, el.w, el.h);
+      ctx.strokeRect(el.x, el.y, el.w, el.h);
+
+      ctx.font = "500 14px system-ui, -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (let r = 0; r < rows; r += 1) {
+        if (el.headerRow && r === 0) {
+          ctx.fillStyle = "#f1f5f9";
+          ctx.fillRect(el.x, el.y, el.w, cellH);
+        }
+        for (let c = 0; c < cols; c += 1) {
+          const cx = el.x + c * cellW;
+          const cy = el.y + r * cellH;
+          ctx.strokeRect(cx, cy, cellW, cellH);
+          const val = el.cells[r][c] ?? "";
+          if (val) {
+            ctx.fillStyle = el.color;
+            ctx.fillText(val, cx + cellW / 2, cy + cellH / 2, Math.max(12, cellW - 8));
+          }
+        }
+      }
+      ctx.restore();
+    }
+  }
 }

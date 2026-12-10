@@ -3,7 +3,12 @@ import { serverInput } from "@/lib/validation";
 import * as v from "valibot";
 import { idSchema } from "@orbmeet/public-api-contract/fields";
 import { authMiddleware } from "@/app/bootstrap/middleware";
-import { saveMeetingWhiteboardCopyImpl, getWhiteboardSnapshotImpl, getMeetingWhiteboardHistoryImpl } from "./export.server";
+import {
+  exportMeetingWhiteboardPdfImpl,
+  getMeetingWhiteboardHistoryImpl,
+  getWhiteboardSnapshotImpl,
+  saveMeetingWhiteboardCopyImpl,
+} from "./export.server";
 
 const historyRequestSchema = v.object({
   meetingId: idSchema,
@@ -34,6 +39,13 @@ export const getMeetingWhiteboardHistory = createServerFn({ method: "POST" })
   .validator(serverInput(historyRequestSchema))
   .handler(async ({ data, context }) => {
     return getMeetingWhiteboardHistoryImpl({ data, context });
+  });
+
+export const exportMeetingWhiteboardPdf = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(serverInput(historyRequestSchema))
+  .handler(async ({ data, context }) => {
+    return exportMeetingWhiteboardPdfImpl({ data, context });
   });
 
 export type HistoryRequestInput = v.InferOutput<typeof historyRequestSchema>;

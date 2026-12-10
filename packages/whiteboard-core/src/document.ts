@@ -9,7 +9,12 @@ import { whiteboardAssetKeyOfSrc } from "./whiteboard-asset-key.ts";
 // --- Identifiers & safety guards --------------------------------------------
 
 const ID_PATTERN = /^[A-Za-z0-9_:-]{1,128}$/;
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const UNSAFE_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
+  "prototype",
+  ...Object.getOwnPropertyNames(Object.prototype),
+]);
 
 export type JsonValue =
   | string
@@ -24,7 +29,7 @@ export type ElementId = string;
 export type AssetId = string;
 
 export function isValidId(value: unknown): value is string {
-  return typeof value === "string" && ID_PATTERN.test(value);
+  return typeof value === "string" && ID_PATTERN.test(value) && !UNSAFE_KEYS.has(value);
 }
 
 /** Reject prototype-pollution keys anywhere in an untrusted JSON value. */
@@ -50,7 +55,7 @@ export function hasUnsafeObjectKeyDeep(value: unknown, maxDepth = 32): boolean {
   return false;
 }
 
-const idSchema = v.pipe(v.string(), v.regex(ID_PATTERN, "Invalid identifier"));
+const idSchema = v.custom<string>(isValidId, "Invalid identifier");
 const finiteNumber = v.pipe(v.number(), v.finite());
 const positiveDim = v.pipe(
   v.number(),

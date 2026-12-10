@@ -12,7 +12,7 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Run as root'; exit 1; }
 cd "$(dirname "$0")"
 source .runtime/host.env
-[[ "$NODE" =~ ^[a-z][a-z0-9-]*$ && "$SERVICES" =~ ^[a-z]+( [a-z]+)*$ ]]
+[[ "$NODE" =~ ^[a-z][a-z0-9-]*$ && "$SERVICES" =~ ^[a-z][a-z-]*( [a-z][a-z-]*)*$ ]]
 project=orbmeet-$NODE
 base=(docker compose -p "$project" --env-file .runtime/compose.env -f compose.yaml)
 # Every Compose service has a profile of its own name.

@@ -4,11 +4,19 @@ import {
   createPageRecord,
   elementPlainText,
   hasUnsafeObjectKeyDeep,
+  isValidId,
   type BoardElement,
+  type ShapeElement,
 } from "./document.ts";
 import { generateKeyBetween } from "./fractional-index.ts";
-import { plainTextToRichText } from "./math/rich-text.ts";
-import { applyBoardOp, invertBoardOpFull } from "./ops.ts";
+import { markdownToRichText, plainTextToRichText, richTextToMarkdown } from "./math/rich-text.ts";
+import {
+  applyBoardOp,
+  invertBoardOpFull,
+  opContainsNavSet,
+  opIsNavOnly,
+  splitBoardOpForWire,
+} from "./ops.ts";
 import {
   computeBoardContentHash,
   extractBoardAssetKeys,
@@ -221,5 +229,227 @@ describe("BoardDocument, Ops, and Snapshot invariants", () => {
 
     expect(parseClientWireMessage(JSON.stringify({ type: "hello", lastSeq: 5 })).ok).toBe(true);
     expect(parseClientWireMessage("not json").ok).toBe(false);
+    expect(
+      parseClientWireMessage(
+        JSON.stringify({
+          type: "ephemeral",
+          event: {
+            kind: "transform.preview",
+            pageId: "page_1",
+            transforms: [{ id: "shp_1", x: 10, y: 20, w: 100, h: 80, rotation: 0.5 }],
+            active: true,
+          },
+        }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      parseClientWireMessage(
+        JSON.stringify({
+          type: "ephemeral",
+          event: { kind: "edit.request", active: true },
+        }),
+      ).ok,
+    ).toBe(true);
+  });
+
+  it("clears optional fields on null element.patch, inverts page.reorder, and round-trips Markdown+math", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    const withPage2 = applyBoardOp(doc, {
+      op: "batch",
+      ops: [
+        { op: "page.insert", page: createPageRecord({ id: "page_2", name: "Page 2" }) },
+        {
+          op: "element.upsert",
+          element: {
+            id: "shp_1",
+            type: "shape",
+            kind: "sticky",
+            pageId: "page_1",
+            zIndex: "a0",
+            x: 10,
+            y: 10,
+            w: 180,
+            h: 160,
+            rotation: 0,
+            locked: false,
+            strokeColor: "#ca8a04",
+            fillColor: "#fef08a",
+            strokeWidth: 1.5,
+            dash: "solid",
+            opacity: 1,
+            label: plainTextToRichText("Hello"),
+          },
+        },
+      ],
+    });
+    expect(withPage2.ok).toBe(true);
+    if (!withPage2.ok) return;
+
+    const cleared = applyBoardOp(withPage2.doc, {
+      op: "element.patch",
+      elementId: "shp_1",
+      patch: { label: null },
+    });
+    expect(cleared.ok).toBe(true);
+    if (!cleared.ok) return;
+    expect(cleared.doc.elements.shp_1?.type === "shape" && cleared.doc.elements.shp_1.label).toBeUndefined();
+
+    const reorderOp = { op: "page.reorder" as const, pageIds: ["page_2", "page_1"] };
+    const inv = invertBoardOpFull(withPage2.doc, reorderOp);
+    expect(inv).toEqual({ op: "page.reorder", pageIds: ["page_1", "page_2"] });
+
+    const md = "# Heading\n**Bold** *italic* `code` and $x^2 + 1$\n- item 1\n- item 2\n> quote\n$$int_0^1 x dx$$";
+    const rt = markdownToRichText(md);
+    const roundTripped = richTextToMarkdown(rt);
+    expect(roundTripped).toContain("# Heading");
+    expect(roundTripped).toContain("**Bold**");
+    expect(roundTripped).toContain("*italic*");
+    expect(roundTripped).toContain("`code`");
+    expect(roundTripped).toContain("$x^2 + 1$");
+    expect(roundTripped).toContain("- item 1");
+    expect(roundTripped).toContain("> quote");
+    expect(roundTripped).toContain("$$int_0^1 x dx$$");
+  });
+
+  it("rejects prototype-polluting IDs, enforces per-page limits on page moves, and detects nav.set in batches", () => {
+    for (const badId of ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]) {
+      expect(isValidId(badId)).toBe(false);
+      const parsed = parseClientWireMessage(
+        JSON.stringify({
+          type: "op",
+          clientOpId: "c1",
+          op: { op: "element.delete", elementIds: [badId] },
+        }),
+      );
+      expect(parsed).toMatchObject({ ok: false, clientOpId: "c1" });
+    }
+
+    expect(opContainsNavSet({ op: "batch", ops: [{ op: "nav.set", pageId: "page_1" }] })).toBe(true);
+    expect(opIsNavOnly({ op: "batch", ops: [{ op: "nav.set", pageId: "page_1" }] })).toBe(true);
+    expect(
+      opIsNavOnly({
+        op: "batch",
+        ops: [
+          { op: "nav.set", pageId: "page_1" },
+          { op: "element.delete", elementIds: ["el_1"] },
+        ],
+      }),
+    ).toBe(false);
+
+    // element.patch moving an element onto a full page is rejected
+    const doc = createEmptyBoardDocument("page_1");
+    const withP2 = applyBoardOp(doc, { op: "page.insert", page: createPageRecord({ id: "page_2" }) });
+    expect(withP2.ok).toBe(true);
+    if (!withP2.ok) return;
+    const baseShape: ShapeElement = {
+      id: "mover",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 0,
+      y: 0,
+      w: 20,
+      h: 20,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "",
+      strokeWidth: 1,
+      dash: "solid",
+      opacity: 1,
+    };
+    const fullDoc = {
+      ...withP2.doc,
+      elements: { mover: baseShape } as Record<string, BoardElement>,
+    };
+    for (let i = 0; i < 5000; i += 1) {
+      fullDoc.elements[`p2_${i}`] = { ...baseShape, id: `p2_${i}`, pageId: "page_2" };
+    }
+    const moveRes = applyBoardOp(fullDoc, {
+      op: "element.patch",
+      elementId: "mover",
+      patch: { pageId: "page_2" },
+    });
+    expect(moveRes).toMatchObject({ ok: false, reason: "limit_exceeded" });
+  });
+
+  it("inverts multi-delete batches, computes field-level patch inverses, and chunks oversized wire ops", () => {
+    const doc0 = createEmptyBoardDocument("page_1");
+    const s1: ShapeElement = {
+      id: "s1",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 10,
+      y: 20,
+      w: 100,
+      h: 80,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000000",
+      fillColor: "#ffffff",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const s2: ShapeElement = { ...s1, id: "s2", zIndex: "a1", x: 150 };
+    const seeded = applyBoardOp(doc0, {
+      op: "batch",
+      ops: [
+        { op: "element.upsert", element: s1 },
+        { op: "element.upsert", element: s2 },
+      ],
+    });
+    expect(seeded.ok).toBe(true);
+    if (!seeded.ok) return;
+
+    // 1. Field-level patch inverse preserves concurrent peer edits to unrelated fields
+    const moveOp = { op: "element.patch" as const, elementId: "s1", patch: { x: 80 } };
+    const moveInv = invertBoardOpFull(seeded.doc, moveOp);
+    expect(moveInv).toEqual({ op: "element.patch", elementId: "s1", patch: { x: 10 } });
+    const afterMove = applyBoardOp(seeded.doc, moveOp);
+    expect(afterMove.ok).toBe(true);
+    if (!afterMove.ok) return;
+    const afterPeerColor = applyBoardOp(afterMove.doc, {
+      op: "element.patch",
+      elementId: "s1",
+      patch: { strokeColor: "#ef4444" },
+    });
+    expect(afterPeerColor.ok).toBe(true);
+    if (!afterPeerColor.ok) return;
+    const afterUndo = applyBoardOp(afterPeerColor.doc, moveInv!);
+    expect(afterUndo.ok).toBe(true);
+    if (!afterUndo.ok) return;
+    const undone = afterUndo.doc.elements.s1;
+    expect(undone?.type === "shape" && undone.x).toBe(10);
+    expect(undone?.type === "shape" && undone.strokeColor).toBe("#ef4444");
+
+    // 2. Multi-ID element.delete inside a batch (MathInk replacement) restores every deleted element
+    const replaceOp = {
+      op: "batch" as const,
+      ops: [
+        { op: "element.delete" as const, elementIds: ["s1", "s2"] },
+        { op: "element.upsert" as const, element: { ...s1, id: "math_1" } },
+      ],
+    };
+    const replaceInv = invertBoardOpFull(seeded.doc, replaceOp);
+    expect(replaceInv).not.toBeNull();
+    const afterReplace = applyBoardOp(seeded.doc, replaceOp);
+    expect(afterReplace.ok).toBe(true);
+    if (!afterReplace.ok) return;
+    const restored = applyBoardOp(afterReplace.doc, replaceInv!);
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+    expect(Object.keys(restored.doc.elements).sort()).toEqual(["s1", "s2"]);
+
+    // 3. Oversized delete and batch ops split into wire-valid chunks
+    const manyIds = Array.from({ length: 1200 }, (_, i) => `el_${i}`);
+    const deleteChunks = splitBoardOpForWire({ op: "element.delete", elementIds: manyIds });
+    expect(deleteChunks.length).toBe(3);
+    for (const chunk of deleteChunks) {
+      expect(parseClientWireMessage(JSON.stringify({ type: "op", clientOpId: "c", op: chunk })).ok).toBe(true);
+    }
   });
 });

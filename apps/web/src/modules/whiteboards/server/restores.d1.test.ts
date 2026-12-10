@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { users, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
 import { createEmptyBoardDocument, type BoardDocument } from "@orbmeet/whiteboard-core/document";
+import { generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import { createTestDb } from "@/test/db";
 import { seedPersonalSpace } from "@/test/fixtures";
 import {
@@ -106,6 +107,7 @@ async function preRestoreRevisions(db: Awaited<ReturnType<typeof seedBoard>>["db
 function docWithAssetKeys(assetKeys: string[]): BoardDocument {
   const doc = createEmptyBoardDocument();
   const pageId = doc.pages[0].id;
+  const zIndices = generateNKeysBetween(null, null, assetKeys.length);
   for (let i = 0; i < assetKeys.length; i++) {
     const assetId = `asset_${i}`;
     doc.assets[assetId] = {
@@ -119,7 +121,7 @@ function docWithAssetKeys(assetKeys: string[]): BoardDocument {
       id: `img_${i}`,
       type: "image",
       pageId,
-      zIndex: `a${i}`,
+      zIndex: zIndices[i],
       x: 0,
       y: 0,
       w: 100,

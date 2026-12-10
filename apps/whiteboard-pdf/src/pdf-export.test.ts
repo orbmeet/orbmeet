@@ -1,8 +1,14 @@
-import { createEmptyBoardDocument } from "@orbmeet/whiteboard-core/document";
+import { createEmptyBoardDocument, createPageRecord } from "@orbmeet/whiteboard-core/document";
 import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
 import { applyBoardOp } from "@orbmeet/whiteboard-core/ops";
+import { PDFDocument } from "pdf-lib";
 import { describe, expect, it } from "vitest";
-import { exportBoardDocumentToPdf, renderPagePreviewSvg } from "./pdf-export.ts";
+import {
+  exportBoardDocumentToPdf,
+  exportBoardDocumentsToPdf,
+  renderPagePreviewSvg,
+  richTextToReadablePdfText,
+} from "./pdf-export.ts";
 
 describe("whiteboard-pdf export & preview", () => {
   it("exports a BoardDocument with strokes, shapes, text, and table into a valid PDF and SVG preview", async () => {
@@ -43,12 +49,80 @@ describe("whiteboard-pdf export & preview", () => {
             h: 50,
             rotation: 0,
             locked: false,
-            content: plainTextToRichText("Theorem: $a^2 + b^2 = c^2$"),
+            content: plainTextToRichText("Theorem: $\\frac{a^2 + b^2}{2} = c^2$"),
             color: "#111827",
             fontSize: 20,
             align: "left",
             autoHeight: true,
           },
+        },
+        {
+          op: "element.upsert",
+          element: {
+            id: "sh_diamond",
+            type: "shape",
+            kind: "diamond",
+            pageId: "page_1",
+            zIndex: "a2",
+            x: 420,
+            y: 80,
+            w: 140,
+            h: 100,
+            rotation: 0,
+            locked: false,
+            strokeColor: "#0f766e",
+            fillColor: "transparent",
+            strokeWidth: 2,
+            dash: "solid",
+            opacity: 1,
+            label: plainTextToRichText("Branch"),
+          },
+        },
+        {
+          op: "element.upsert",
+          element: {
+            id: "sh_arrow",
+            type: "shape",
+            kind: "arrow",
+            pageId: "page_1",
+            zIndex: "a3",
+            x: 200,
+            y: 220,
+            w: 220,
+            h: 60,
+            rotation: 0,
+            locked: false,
+            strokeColor: "#dc2626",
+            fillColor: "transparent",
+            strokeWidth: 2.5,
+            dash: "solid",
+            opacity: 1,
+            points: [[0, 0], [220, 60]],
+            bend: 35,
+          },
+        },
+        {
+          op: "element.upsert",
+          element: {
+            id: "tbl_1",
+            type: "table",
+            pageId: "page_1",
+            zIndex: "a4",
+            x: 100,
+            y: 340,
+            w: 320,
+            h: 120,
+            rotation: 0,
+            locked: false,
+            cells: [["$x$", "$x^2$"], ["2", "4"], ["3", "9"]],
+            headerRow: true,
+            color: "#111827",
+          },
+        },
+        {
+          op: "page.update",
+          pageId: "page_1",
+          patch: { background: "white-grid" },
         },
       ],
     });
@@ -63,5 +137,130 @@ describe("whiteboard-pdf export & preview", () => {
     expect(svg).toContain("<svg");
     expect(svg).toContain("Theorem:");
     expect(svg).toContain("#1d4ed8");
+  });
+
+  it("preserves literal dollar amounts, resolves bound arrows, renders filled/rotated shapes, and exports >100 pages across multiple boards", async () => {
+    // 1. Literal $25 is preserved alongside inline math formatting
+    const priceAndMath = plainTextToRichText("Price: $25 and area $\\frac{a^2}{2}$");
+    const readable = richTextToReadablePdfText(priceAndMath);
+    expect(readable).toContain("$25");
+    expect(readable).toContain("(a^2)/(2)");
+
+    // 2. Rotated filled diamond/triangle/ellipse + bound arrow following moved box
+    const base = createEmptyBoardDocument("page_1");
+    const built = applyBoardOp(base, {
+      op: "batch",
+      ops: [
+        {
+          op: "element.upsert",
+          element: {
+            id: "box_target",
+            type: "shape",
+            kind: "rect",
+            pageId: "page_1",
+            zIndex: "a0",
+            x: 400,
+            y: 300,
+            w: 160,
+            h: 100,
+            rotation: Math.PI / 4,
+            locked: false,
+            strokeColor: "#111827",
+            fillColor: "#dbeafe",
+            strokeWidth: 2,
+            dash: "solid",
+            opacity: 1,
+          },
+        },
+        {
+          op: "element.upsert",
+          element: {
+            id: "bound_arrow",
+            type: "shape",
+            kind: "arrow",
+            pageId: "page_1",
+            zIndex: "a1",
+            x: 50,
+            y: 50,
+            w: 100,
+            h: 20,
+            rotation: 0,
+            locked: false,
+            strokeColor: "#2563eb",
+            fillColor: "transparent",
+            strokeWidth: 2,
+            dash: "solid",
+            opacity: 1,
+            points: [[0, 0], [100, 20]],
+            endBinding: { elementId: "box_target", anchorX: 0, anchorY: 0.5 },
+          },
+        },
+        {
+          op: "element.upsert",
+          element: {
+            id: "filled_diamond",
+            type: "shape",
+            kind: "diamond",
+            pageId: "page_1",
+            zIndex: "a2",
+            x: 80,
+            y: 260,
+            w: 120,
+            h: 100,
+            rotation: 0.3,
+            locked: false,
+            strokeColor: "#0f766e",
+            fillColor: "#ccfbf1",
+            strokeWidth: 2,
+            dash: "solid",
+            opacity: 1,
+          },
+        },
+        {
+          op: "element.upsert",
+          element: {
+            id: "rotated_ellipse",
+            type: "shape",
+            kind: "ellipse",
+            pageId: "page_1",
+            zIndex: "a3",
+            x: 240,
+            y: 120,
+            w: 140,
+            h: 80,
+            rotation: 0.5,
+            locked: false,
+            strokeColor: "#7c3aed",
+            fillColor: "#ede9fe",
+            strokeWidth: 2,
+            dash: "solid",
+            opacity: 1,
+          },
+        },
+      ],
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    const svg = renderPagePreviewSvg(built.doc);
+    // Bound arrow endpoint moved to rotated box_target instead of stale (150, 70)
+    expect(svg).not.toContain("L150.0,70.0");
+    expect(svg).toContain('fill="#ccfbf1"');
+
+    // 3. Multi-document export supports >100 total pages across two valid 55-page boards
+    const makeBoardWithPages = (prefix: string, count: number) => {
+      const doc = createEmptyBoardDocument(`${prefix}_0`);
+      const pages = [doc.pages[0]];
+      for (let i = 1; i < count; i += 1) {
+        pages.push(createPageRecord({ id: `${prefix}_${i}`, name: `Page ${i + 1}` }));
+      }
+      return { ...doc, pages };
+    };
+    const multiBytes = await exportBoardDocumentsToPdf(
+      [built.doc, makeBoardWithPages("b1", 55), makeBoardWithPages("b2", 55)],
+      async () => null,
+    );
+    const loaded = await PDFDocument.load(multiBytes);
+    expect(loaded.getPageCount()).toBe(111);
   });
 });

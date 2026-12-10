@@ -2,9 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SIGNATURE_HEADER, signRequest } from "@orbmeet/primitives";
+import { createPageRecord, type ShapeElement } from "@orbmeet/whiteboard-core/document";
+import { whiteboardRoomCheckpointKey } from "@orbmeet/whiteboard-core/document-keys";
 import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
 import { WHITEBOARD_WS_SUBPROTOCOL } from "@orbmeet/whiteboard-core/protocol";
-import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import { createWhiteboardJWT, type WhiteboardJWTClaims } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import type { ServerWireMessage } from "@orbmeet/whiteboard-core/wire";
 import { afterEach, describe, expect, it } from "vitest";
@@ -17,7 +19,10 @@ import {
   TEST_COMMAND_KEYRING,
   TEST_JWT_KEYRING,
 } from "./http/test-keyrings.ts";
-import { createMemoryObjectStore } from "./persistence/r2.ts";
+import { createMemoryObjectStore, type ObjectStore } from "./persistence/r2.ts";
+import { hydrateRoomFromR2, RoomStore } from "./persistence/room-store.ts";
+import { RoomManager } from "./rooms/room-manager.ts";
+import { Room } from "./rooms/room.ts";
 
 function makeConfig(dataDir: string): WhiteboardServerConfig {
   return {
@@ -285,5 +290,302 @@ describe("WhiteboardSyncApp end-to-end", () => {
     host.ws.close();
     viewer.ws.close();
     host2.ws.close();
+  });
+
+  it("recovers uncheckpointed WAL ops on RoomStore restart and routes edit.request only to managers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wb-wal-"));
+    tempDirs.push(dir);
+    const roomId = toWhiteboardRoomId("board_wal_1");
+
+    // 1. Commit ops without triggering a full room_state checkpoint (interval = 100)
+    const store1 = new RoomStore(dir, roomId, () => {});
+    const initial = store1.loadState();
+    expect(initial.seq).toBe(0);
+    const op = {
+      op: "element.upsert" as const,
+      element: {
+        id: "t_wal",
+        type: "text" as const,
+        pageId: "page_1",
+        zIndex: "a0",
+        x: 30,
+        y: 40,
+        w: 200,
+        h: 48,
+        rotation: 0,
+        locked: false,
+        content: plainTextToRichText("Crash safe"),
+        color: "#111827",
+        fontSize: 18,
+        align: "left" as const,
+        autoHeight: true,
+      },
+    };
+    const committed = store1.commitOp(1, "u1", op, {
+      ...initial.document,
+      elements: { t_wal: op.element },
+    });
+    expect(committed.checkpointedBytes).toBeNull();
+    store1.close(); // Abrupt close without calling checkpointState!
+
+    // 2. Cold reopen replays WAL tail op cleanly
+    const store2 = new RoomStore(dir, roomId, () => {});
+    const recovered = store2.loadState();
+    expect(recovered.seq).toBe(1);
+    expect(recovered.document.elements.t_wal?.type).toBe("text");
+    store2.close();
+
+    // 3. Verify manager-only edit.request forwarding with principalKey
+    const appDir = mkdtempSync(join(tmpdir(), "wb-editreq-"));
+    tempDirs.push(appDir);
+    const app = new WhiteboardSyncApp(makeConfig(appDir), {
+      objects: createMemoryObjectStore(),
+      authority: { async verdicts(_r, claims) { return claims.map(() => "active" as const); } },
+      exitProcess: () => {},
+    });
+    apps.push(app);
+    await app.start();
+    const port = await app.listen(0, "127.0.0.1");
+
+    const reqRoom = toWhiteboardRoomId("board_req_1");
+    const hostToken = await createWhiteboardJWT(TEST_JWT_KEYRING, {
+      sub: "host_1",
+      name: "Host",
+      role: "participant",
+      capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+      sid: reqRoom,
+      connectionId: "conn_h",
+      grantPrincipal: { type: "user", id: "host_1" },
+      documentId: "wb_req",
+      generation: 1,
+    });
+    const viewerToken = await createWhiteboardJWT(TEST_JWT_KEYRING, {
+      sub: "viewer_1",
+      name: "Bob",
+      role: "guest",
+      capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+      sid: reqRoom,
+      connectionId: "conn_v",
+      grantPrincipal: { type: "guest_admission", id: "adm_bob" },
+      documentId: "wb_req",
+      generation: 1,
+    });
+
+    const host = await connectWs(port, hostToken);
+    const viewer = await connectWs(port, viewerToken);
+    host.ws.send(JSON.stringify({ type: "hello" }));
+    viewer.ws.send(JSON.stringify({ type: "hello" }));
+    await host.nextMsg();
+    await viewer.nextMsg();
+
+    viewer.ws.send(JSON.stringify({ type: "ephemeral", event: { kind: "edit.request", active: true } }));
+    let gotReq: ServerWireMessage | null = null;
+    for (let i = 0; i < 6; i += 1) {
+      const m = await host.nextMsg();
+      if (m.type === "ephemeral" && m.event.kind === "edit.request") {
+        gotReq = m;
+        break;
+      }
+    }
+    expect(gotReq).toMatchObject({
+      type: "ephemeral",
+      userId: "viewer_1",
+      userName: "Bob",
+      principalKey: "guest_admission:adm_bob",
+      event: { kind: "edit.request", active: true },
+    });
+
+    host.ws.close();
+    viewer.ws.close();
+  });
+
+  it("enforces nack on invalid frames, batch nav auth, server authorship, clientOpId idempotency, flush races, eviction cleanup, and strict R2 hydration", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wb-invariants-"));
+    tempDirs.push(dir);
+    const roomId = toWhiteboardRoomId("invariants_room");
+
+    const baseShape: ShapeElement = {
+      id: "s1",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 0,
+      y: 0,
+      w: 40,
+      h: 40,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+
+    const store = new RoomStore(dir, roomId, () => {});
+    const room = new Room(
+      roomId,
+      store,
+      { verdicts: async () => [] },
+      () => {},
+    );
+
+    const makeMockClient = (sub: string, name: string, connId: string, canControlSurface: boolean) => {
+      const msgs: ServerWireMessage[] = [];
+      const session = room.connect(
+        {
+          readyState: 1,
+          bufferedAmount: 0,
+          send: (data: string) => msgs.push(JSON.parse(data) as ServerWireMessage),
+          close() {},
+          terminate() {},
+        },
+        {
+          sub,
+          name,
+          role: "participant",
+          connectionId: connId,
+          sid: roomId,
+          generation: 1,
+          grantPrincipal: { type: "user", id: sub },
+          capabilities: {
+            canEditWhiteboard: true,
+            canControlSurface,
+            canManageWhiteboard: canControlSurface,
+          },
+        } as WhiteboardJWTClaims,
+      )!;
+      room.handleMessage(session.sessionId, JSON.stringify({ type: "hello" }));
+      return { session, msgs };
+    };
+
+    const host = makeMockClient("host_1", "Host", "c_host", true);
+    const editor = makeMockClient("alice", "Alice", "c_alice", false);
+
+    // 1. Invalid op frame sends nack carrying extracted clientOpId
+    editor.msgs.length = 0;
+    room.handleMessage(
+      editor.session.sessionId,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_bad_id",
+        op: { op: "element.delete", elementIds: ["__proto__"] },
+      }),
+    );
+    expect(editor.msgs.some((m) => m.type === "nack" && m.clientOpId === "op_bad_id" && m.reason === "invalid")).toBe(true);
+
+    // 2. nav.set wrapped inside batch is rejected when another user controls navigation
+    room.applyServerOp({ op: "page.insert", page: createPageRecord({ id: "page_2" }) }, { userId: "host_1", userName: "Host" });
+    room.setNavController("host_1");
+    editor.msgs.length = 0;
+    room.handleMessage(
+      editor.session.sessionId,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_sneaky_nav",
+        op: { op: "batch", ops: [{ op: "nav.set", pageId: "page_2", presenterId: "alice" }] },
+      }),
+    );
+    expect(room.document.nav.pageId).toBe("page_1");
+    expect(editor.msgs.some((m) => m.type === "nack" && m.clientOpId === "op_sneaky_nav" && m.reason === "forbidden")).toBe(true);
+
+    // 3. Server-stamped createdBy overrides forged authorship in memory, broadcast, AND persisted room_ops
+    editor.msgs.length = 0;
+    host.msgs.length = 0;
+    room.handleMessage(
+      editor.session.sessionId,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_authored",
+        op: {
+          op: "element.upsert",
+          element: { ...baseShape, createdBy: { id: "spoofed", name: "Fake" } },
+        },
+      }),
+    );
+    expect(room.document.elements.s1?.createdBy).toEqual({ id: "alice", name: "Alice" });
+    const hostOpMsg = host.msgs.find((m) => m.type === "op");
+    expect(hostOpMsg?.type === "op" && hostOpMsg.op.op === "element.upsert" && hostOpMsg.op.element.createdBy?.name).toBe("Alice");
+    expect(store.loadState().document.elements.s1?.createdBy).toEqual({ id: "alice", name: "Alice" });
+
+    // 4. Resending same clientOpId is idempotent (does not increment seq)
+    const seqBefore = room.seq;
+    room.handleMessage(
+      editor.session.sessionId,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_authored",
+        op: { op: "element.upsert", element: baseShape },
+      }),
+    );
+    expect(room.seq).toBe(seqBefore);
+
+    // 5. hello with lastSeq ahead of server returns full document (not empty delta)
+    expect(store.readOpsAfter(room.seq + 50, room.seq)).toBeNull();
+    // Delta readOpsAfter includes clientOpId
+    const deltaOps = store.readOpsAfter(0, room.seq);
+    expect(deltaOps?.some((o) => o.clientOpId === "op_authored")).toBe(true);
+
+    // 6. Evicting host broadcasts peer.left, releases nav control, and transitions room to idle
+    host.msgs.length = 0;
+    editor.msgs.length = 0;
+    room.disconnect(host.session.sessionId);
+    expect(room.navControllerUserId).toBeNull();
+    expect(editor.msgs.some((m) => m.type === "peer.left" && m.sessionId === host.session.sessionId)).toBe(true);
+    room.disconnect(editor.session.sessionId);
+    expect(room.isIdle()).toBe(true);
+    room.close();
+
+    // 7. Edit committed during R2 upload keeps room dirty and is flushed on next pass
+    const flushDir = mkdtempSync(join(tmpdir(), "wb-flush-race-"));
+    tempDirs.push(flushDir);
+    const backing = createMemoryObjectStore();
+    let releasePut!: () => void;
+    let enteredPut!: () => void;
+    const putGate = new Promise<void>((r) => { releasePut = r; });
+    const putStarted = new Promise<void>((r) => { enteredPut = r; });
+    let holdFirstPut = true;
+    const slowObjects: ObjectStore = {
+      ...backing,
+      async put(...args) {
+        if (holdFirstPut) {
+          holdFirstPut = false;
+          enteredPut();
+          await putGate;
+        }
+        return backing.put(...args);
+      },
+    };
+    const manager = new RoomManager({
+      dataDir: flushDir,
+      objects: slowObjects,
+      authority: { verdicts: async () => [] },
+      assertOwned() {},
+    });
+    const rId2 = toWhiteboardRoomId("flush_race_room");
+    const r2Room = await manager.prepare(rId2, 1);
+    if (r2Room === "conflict") throw new Error("unexpected conflict");
+    r2Room.applyServerOp({ op: "element.upsert", element: baseShape }, { userId: "alice", userName: "Alice" });
+    const firstFlush = manager.flushDirtyRooms();
+    await putStarted;
+    r2Room.applyServerOp({ op: "element.patch", elementId: "s1", patch: { x: 77 } }, { userId: "alice", userName: "Alice" });
+    releasePut();
+    await firstFlush;
+    expect(r2Room.dirtyForR2).toBe(true);
+    await manager.flushDirtyRooms();
+    const hydrated = await hydrateRoomFromR2(backing, rId2, 1);
+    expect(hydrated?.document.elements.s1?.x).toBe(77);
+    await manager.shutdown();
+
+    // 8. hydrateRoomFromR2 fails loudly if checkpoint is corrupt (never silently resets to empty board)
+    const corruptBacking = createMemoryObjectStore();
+    const corruptRoomId = toWhiteboardRoomId("corrupt_room");
+    await corruptBacking.put(
+      whiteboardRoomCheckpointKey(corruptRoomId, 1),
+      new TextEncoder().encode("{not valid gzip or json"),
+      {},
+    );
+    await expect(hydrateRoomFromR2(corruptBacking, corruptRoomId, 1)).rejects.toThrow();
   });
 });

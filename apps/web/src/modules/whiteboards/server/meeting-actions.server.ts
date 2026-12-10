@@ -299,6 +299,19 @@ export async function revokeWhiteboardEditAccessImpl({
     meetingId: meeting.id,
     command: { kind: "revokeBoardEdit", subject, principal },
   });
+  // Push in-place downgrade over the revoked participant's live WebSocket (zero reconnect!)
+  const activeBoard = await findMeetingWhiteboardDocument(db, meeting.id);
+  if (activeBoard && activeBoard.status === "active") {
+    await runSyncCommand(env, "updatePermissions", {
+      whiteboardRoomId: toWhiteboardRoomId(activeBoard.syncRoomId),
+      principalKey: data.targetPrincipalKey,
+      capabilities: {
+        canEditWhiteboard: false,
+        canControlSurface: false,
+        canManageWhiteboard: false,
+      },
+    }).catch(() => undefined);
+  }
   return { success: true };
 }
 

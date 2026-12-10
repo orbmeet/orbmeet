@@ -1,7 +1,19 @@
-import type { BoardElement } from "@orbmeet/whiteboard-core/document";
+import { Popover } from "@base-ui/react/popover";
+import type { BoardElement, DashStyle, TextAlign } from "@orbmeet/whiteboard-core/document";
 import * as stylex from "@stylexjs/stylex";
-import { Copy, Sparkles, Trash2 } from "lucide-react";
-import type { BoardController } from "../engine/controller.ts";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  ArrowDownToLine,
+  ArrowUpToLine,
+  Copy,
+  Palette,
+  Sparkles,
+  Trash2,
+  Type,
+} from "lucide-react";
+import { BOARD_COLORS, FILL_COLORS, type BoardController } from "../engine/controller.ts";
 
 const styles = stylex.create({
   bar: (left: number, top: number) => ({
@@ -39,7 +51,77 @@ const styles = stylex.create({
   dangerBtn: {
     color: "#dc2626",
   },
+  divider: {
+    width: 1,
+    height: 18,
+    backgroundColor: "rgba(15, 23, 42, 0.1)",
+    marginInline: 2,
+  },
+  popover: {
+    paddingBlock: 10,
+    paddingInline: 10,
+    borderRadius: 12,
+    backgroundColor: "#ffffff",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.12)",
+    boxShadow: "0 10px 30px rgba(15, 23, 42, 0.16)",
+    zIndex: 55,
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+    minWidth: 196,
+  },
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: "#64748b",
+  },
+  swatchGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(4, 1fr)",
+    gap: 6,
+  },
+  swatch: (backgroundColor: string) => ({
+    width: 24,
+    height: 24,
+    borderRadius: 999,
+    borderWidth: 1.5,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.18)",
+    backgroundColor,
+    cursor: "pointer",
+  }),
+  row: {
+    display: "flex",
+    gap: 4,
+  },
+  chip: {
+    flex: "1",
+    height: 26,
+    paddingInline: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "#e2e8f0",
+    backgroundColor: "#f8fafc",
+    color: "#0f172a",
+    fontSize: 11,
+    fontWeight: 500,
+    cursor: "pointer",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+  },
 });
+
+const DASH_OPTIONS: readonly { value: DashStyle; label: string }[] = [
+  { value: "solid", label: "Solid" },
+  { value: "dashed", label: "Dashed" },
+  { value: "dotted", label: "Dotted" },
+];
+
+const FONT_SIZES = [14, 18, 22, 28, 36] as const;
 
 interface SelectionBarProps {
   selected: readonly BoardElement[];
@@ -51,8 +133,8 @@ interface SelectionBarProps {
 }
 
 /**
- * Single unified floating selection toolbar — eliminates v1's colliding
- * `SelectionAsk` + `WhiteboardSelectionActions` bars and vanished Delete button.
+ * Unified floating selection toolbar with style inspector, z-order controls,
+ * Ask Orb, plugin actions, duplicate, and delete.
  */
 export function SelectionBar({
   selected,
@@ -68,21 +150,20 @@ export function SelectionBar({
     .flatMap((p) => p.selectionActions ?? [])
     .filter((action) => action.isVisible(selected, controller));
 
-  const duplicateSelection = () => {
-    const clones = selected.map((el) => ({
-      ...el,
-      id: `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`,
-      zIndex: controller.topZIndex(el.pageId),
-      x: el.x + 24,
-      y: el.y + 24,
-    }));
-    controller.insertElements(clones);
-    controller.select(clones.map((c) => c.id));
-  };
+  const hasShape = selected.some((e) => e.type === "shape");
+  const hasText = selected.some((e) => e.type === "text");
+  const hasColorable = selected.some((e) => e.type !== "image");
+  const singleEditableShape =
+    selected.length === 1
+    && selected[0].type === "shape"
+    && selected[0].kind !== "line"
+    && selected[0].kind !== "arrow"
+      ? selected[0]
+      : null;
 
   return (
     <div
-      {...stylex.props(styles.bar(Math.max(96, screenX), Math.max(56, screenY - 12)))}
+      {...stylex.props(styles.bar(Math.max(120, screenX), Math.max(56, screenY - 14)))}
       onPointerDown={(e) => e.stopPropagation()}
     >
       {onAskOrb && (
@@ -110,15 +191,153 @@ export function SelectionBar({
 
       {canEdit && (
         <>
+          {singleEditableShape && (
+            <button
+              type="button"
+              title="Edit label"
+              aria-label="Edit shape label"
+              {...stylex.props(styles.btn)}
+              onClick={() => controller.patchUi({ editingElementId: singleEditableShape.id })}
+            >
+              <Type size={14} />
+            </button>
+          )}
+
+          {hasColorable && (
+            <Popover.Root>
+              <Popover.Trigger
+                title="Style"
+                aria-label="Style selected elements"
+                {...stylex.props(styles.btn)}
+              >
+                <Palette size={14} />
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Positioner side="top" sideOffset={8}>
+                  <Popover.Popup
+                    {...stylex.props(styles.popover)}
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    <span {...stylex.props(styles.sectionLabel)}>Color</span>
+                    <div {...stylex.props(styles.swatchGrid)}>
+                      {BOARD_COLORS.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          aria-label={`Set color ${hex}`}
+                          {...stylex.props(styles.swatch(hex))}
+                          onClick={() => controller.updateSelectedStyle({ color: hex })}
+                        />
+                      ))}
+                    </div>
+
+                    {hasShape && (
+                      <>
+                        <span {...stylex.props(styles.sectionLabel)}>Fill</span>
+                        <div {...stylex.props(styles.swatchGrid)}>
+                          {FILL_COLORS.map((hex) => (
+                            <button
+                              key={hex}
+                              type="button"
+                              aria-label={`Set fill ${hex}`}
+                              {...stylex.props(styles.swatch(hex === "transparent" ? "#f8fafc" : hex))}
+                              onClick={() => controller.updateSelectedStyle({ fillColor: hex })}
+                            />
+                          ))}
+                        </div>
+
+                        <span {...stylex.props(styles.sectionLabel)}>Line style</span>
+                        <div {...stylex.props(styles.row)}>
+                          {DASH_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              {...stylex.props(styles.chip)}
+                              onClick={() => controller.updateSelectedStyle({ dash: opt.value })}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+
+                    {hasText && (
+                      <>
+                        <span {...stylex.props(styles.sectionLabel)}>Font size</span>
+                        <div {...stylex.props(styles.row)}>
+                          {FONT_SIZES.map((sz) => (
+                            <button
+                              key={sz}
+                              type="button"
+                              {...stylex.props(styles.chip)}
+                              onClick={() => controller.updateSelectedStyle({ fontSize: sz })}
+                            >
+                              {sz}
+                            </button>
+                          ))}
+                        </div>
+
+                        <span {...stylex.props(styles.sectionLabel)}>Alignment</span>
+                        <div {...stylex.props(styles.row)}>
+                          {(
+                            [
+                              { align: "left", icon: AlignLeft },
+                              { align: "center", icon: AlignCenter },
+                              { align: "right", icon: AlignRight },
+                            ] as Array<{ align: TextAlign; icon: typeof AlignLeft }>
+                          ).map(({ align, icon: Icon }) => (
+                            <button
+                              key={align}
+                              type="button"
+                              aria-label={`Align ${align}`}
+                              {...stylex.props(styles.chip)}
+                              onClick={() => controller.updateSelectedStyle({ align })}
+                            >
+                              <Icon size={13} />
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
+          )}
+
+          <div {...stylex.props(styles.divider)} />
+
           <button
             type="button"
-            title="Duplicate"
+            title="Bring to front"
+            aria-label="Bring to front"
+            {...stylex.props(styles.btn)}
+            onClick={() => controller.bringSelectedToFront()}
+          >
+            <ArrowUpToLine size={14} />
+          </button>
+
+          <button
+            type="button"
+            title="Send to back"
+            aria-label="Send to back"
+            {...stylex.props(styles.btn)}
+            onClick={() => controller.sendSelectedToBack()}
+          >
+            <ArrowDownToLine size={14} />
+          </button>
+
+          <button
+            type="button"
+            title="Duplicate (⌘D)"
             aria-label="Duplicate selection"
             {...stylex.props(styles.btn)}
-            onClick={duplicateSelection}
+            onClick={() => controller.duplicateSelected()}
           >
             <Copy size={14} />
           </button>
+
           <button
             type="button"
             title="Delete (Backspace)"

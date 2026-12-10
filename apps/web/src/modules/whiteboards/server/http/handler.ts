@@ -59,6 +59,10 @@ const ROUTES: readonly Route[] = [
     handle: async (request, env, pathname) => (await import("@/modules/whiteboards/server/http/meeting-preview")).handleMeetingPreview(request, env, pathname),
   },
   {
+    method: "POST", path: "/api/whiteboard/pdf-import", auth: "bearer",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/whiteboard-pdf-import")).handlePdfImport(request, env),
+  },
+  {
     method: "POST", path: "/api/whiteboard/pdf-import-grant", auth: "signed",
     handle: async (request, env) => (await import("@/modules/whiteboards/server/http/whiteboard-pdf-import-grant")).handlePdfImportGrant(request, env),
   },

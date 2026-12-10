@@ -15,7 +15,13 @@ const KEY_PATTERN = /^[A-Za-z][0-9A-Za-z]{1,255}$/;
 export type FractionalIndex = string;
 
 export function isFractionalIndex(value: unknown): value is FractionalIndex {
-  return typeof value === "string" && KEY_PATTERN.test(value);
+  if (typeof value !== "string" || !KEY_PATTERN.test(value)) return false;
+  if (value === SMALLEST_INTEGER) return false;
+  const intLen = getIntegerLength(value[0]);
+  if (intLen > value.length) return false;
+  const fracPart = value.slice(intLen);
+  if (fracPart.endsWith(ZERO)) return false;
+  return true;
 }
 
 export function compareFractionalIndex(a: string, b: string): number {
@@ -109,11 +115,20 @@ function midpoint(a: string, b: string | null): string {
   if (b !== null && a >= b) {
     throw new RangeError(`Fractional index bounds out of order: ${a} >= ${b}`);
   }
-  if (a.length > 0 && b !== null && a[0] === b[0]) {
-    return a[0] + midpoint(a.slice(1), b.slice(1));
+  if (a.endsWith(ZERO) || (b !== null && b.endsWith(ZERO))) {
+    throw new RangeError("Invalid trailing zero in fractional index");
+  }
+  if (b !== null) {
+    let n = 0;
+    while ((a[n] ?? ZERO) === b[n]) {
+      n += 1;
+    }
+    if (n > 0) {
+      return b.slice(0, n) + midpoint(a.slice(n), b.slice(n));
+    }
   }
   const digitA = a.length > 0 ? DIGITS.indexOf(a[0]) : 0;
-  const digitB = b !== null && b.length > 0 ? DIGITS.indexOf(b[0]) : DIGITS.length;
+  const digitB = b !== null ? DIGITS.indexOf(b[0]) : DIGITS.length;
   if (digitB - digitA > 1) {
     return DIGITS[Math.round(0.5 * (digitA + digitB))];
   }

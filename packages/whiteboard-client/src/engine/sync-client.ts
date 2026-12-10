@@ -25,6 +25,7 @@ interface RemoteEphemeralMessage {
   sessionId: string;
   userId: string;
   userName: string;
+  principalKey?: string;
   event: EphemeralEvent;
 }
 
@@ -40,6 +41,7 @@ export interface SyncClientHandlers {
   onOp: (seq: number, actorId: string, op: BoardOp, clientOpId?: string) => void;
   onNack: (clientOpId: string, reason: OpRejectReason, message: string) => void;
   onEphemeral: (msg: RemoteEphemeralMessage) => void;
+  onPeerLeft?: (sessionId: string) => void;
   onPermissions: (capabilities: WhiteboardCapabilities) => void;
   onRoomState: (state: WhiteboardRoomState) => void;
   getLastSeq: () => number;
@@ -87,7 +89,6 @@ export class WhiteboardSyncClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private welcomed = false;
-  private readonly outboundQueue: ClientWireMessage[] = [];
 
   constructor(
     getUri: (attempt: WhiteboardConnectAttempt) => Promise<string>,
@@ -128,13 +129,14 @@ export class WhiteboardSyncClient {
     }
   }
 
+  /**
+   * Send a durable op if the socket is open & welcomed. When disconnected,
+   * `BoardStore.pending` remains the single source of truth and resends on welcome.
+   */
   sendOp(clientOpId: string, op: BoardOp): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.welcomed) return;
     const msg: ClientWireMessage = { type: "op", clientOpId, op };
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.welcomed) {
-      this.ws.send(JSON.stringify(msg));
-    } else {
-      this.outboundQueue.push(msg);
-    }
+    this.ws.send(JSON.stringify(msg));
   }
 
   sendEphemeral(event: EphemeralEvent): void {
@@ -156,10 +158,11 @@ export class WhiteboardSyncClient {
 
   private readonly handleWake = (): void => {
     if (this.disposed) return;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.clearTimers();
-      void this.openConnection();
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
     }
+    this.clearTimers();
+    void this.openConnection();
   };
 
   private readonly handleVisibilityWake = (): void => {
@@ -265,9 +268,6 @@ export class WhiteboardSyncClient {
           roomState: msg.roomState,
         });
         this.handlers.onStatusChange("online");
-        while (this.outboundQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(this.outboundQueue.shift()!));
-        }
         return;
       }
 
@@ -283,8 +283,12 @@ export class WhiteboardSyncClient {
             sessionId: msg.sessionId,
             userId: msg.userId,
             userName: msg.userName,
+            ...(msg.principalKey ? { principalKey: msg.principalKey } : {}),
             event: msg.event,
           });
+          return;
+        case "peer.left":
+          this.handlers.onPeerLeft?.(msg.sessionId);
           return;
         case "permissions":
           this.handlers.onPermissions(msg.capabilities);

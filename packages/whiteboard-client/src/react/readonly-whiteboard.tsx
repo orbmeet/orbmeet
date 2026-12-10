@@ -83,8 +83,13 @@ export function ReadOnlyWhiteboard({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [viewport, setViewport] = useState<ViewportBox>({ width: 960, height: 640 });
+  const viewportRef = useRef(viewport);
+  useEffect(() => {
+    viewportRef.current = viewport;
+  }, [viewport]);
   const [pageIndex, setPageIndex] = useState(initialPageIndex);
   const [camera, setCamera] = useState<CameraState>({ panX: 16, panY: 16, zoom: 0.75 });
+  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
   const [, setTick] = useState(0);
 
   const controller = useMemo(
@@ -110,6 +115,39 @@ export function ReadOnlyWhiteboard({
     setCamera(cameraForPage(pageIndex, viewport, READONLY_INSETS, document.pages));
   }, [pageIndex, viewport, document.pages]);
 
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const vp = viewportRef.current;
+      if (e.ctrlKey || e.metaKey) {
+        setCamera((curr) =>
+          zoomCameraAtPoint(
+            curr,
+            curr.zoom * Math.exp(-e.deltaY * 0.004),
+            vp.width / 2,
+            vp.height / 2,
+            vp,
+            READONLY_INSETS,
+            document.pages,
+          ),
+        );
+      } else {
+        setCamera((curr) =>
+          clampCamera(
+            { panX: curr.panX - e.deltaX, panY: curr.panY - e.deltaY, zoom: curr.zoom },
+            vp,
+            READONLY_INSETS,
+            document.pages,
+          ),
+        );
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [document.pages]);
+
   const resolveImage = useCallback(
     (src: string): HTMLImageElement | null => {
       const url = resolveAssetUrl ? resolveAssetUrl(src) : buildWhiteboardAssetViewerUrl(src, whiteboardId);
@@ -131,29 +169,35 @@ export function ReadOnlyWhiteboard({
     <div
       ref={rootRef}
       className="om-wb-root"
-      onWheel={(e) => {
-        e.preventDefault();
-        if (e.ctrlKey || e.metaKey) {
-          setCamera((curr) =>
-            zoomCameraAtPoint(
-              curr,
-              curr.zoom * Math.exp(-e.deltaY * 0.004),
-              viewport.width / 2,
-              viewport.height / 2,
-              viewport,
-              READONLY_INSETS,
-              document.pages,
-            ),
-          );
-        } else {
-          setCamera((curr) =>
-            clampCamera(
-              { panX: curr.panX - e.deltaX, panY: curr.panY - e.deltaY, zoom: curr.zoom },
-              viewport,
-              READONLY_INSETS,
-              document.pages,
-            ),
-          );
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        panDragRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          origPanX: camera.panX,
+          origPanY: camera.panY,
+        };
+      }}
+      onPointerMove={(e) => {
+        const drag = panDragRef.current;
+        if (!drag) return;
+        setCamera((curr) =>
+          clampCamera(
+            {
+              panX: drag.origPanX + (e.clientX - drag.startX),
+              panY: drag.origPanY + (e.clientY - drag.startY),
+              zoom: curr.zoom,
+            },
+            viewport,
+            READONLY_INSETS,
+            document.pages,
+          ),
+        );
+      }}
+      onPointerUp={(e) => {
+        panDragRef.current = null;
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
         }
       }}
     >

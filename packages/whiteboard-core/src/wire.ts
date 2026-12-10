@@ -47,6 +47,35 @@ export const ephemeralEventSchema = v.variant("kind", [
     strokeId: idSchema,
     pageId: idSchema,
   }),
+  v.strictObject({
+    kind: v.literal("transform.preview"),
+    pageId: idSchema,
+    transforms: v.pipe(
+      v.array(
+        v.strictObject({
+          id: idSchema,
+          x: finiteNumber,
+          y: finiteNumber,
+          w: v.optional(finiteNumber),
+          h: v.optional(finiteNumber),
+          rotation: v.optional(finiteNumber),
+          points: v.optional(
+            v.pipe(
+              v.array(v.strictTuple([finiteNumber, finiteNumber])),
+              v.minLength(2),
+              v.maxLength(WHITEBOARD_CONFIG.MAX_SHAPE_POINTS),
+            ),
+          ),
+        }),
+      ),
+      v.maxLength(100),
+    ),
+    active: v.boolean(),
+  }),
+  v.strictObject({
+    kind: v.literal("edit.request"),
+    active: v.boolean(),
+  }),
 ]);
 
 export type EphemeralEvent = v.InferOutput<typeof ephemeralEventSchema>;
@@ -130,7 +159,12 @@ export type ServerWireMessage =
     sessionId: string;
     userId: string;
     userName: string;
+    principalKey?: string;
     event: EphemeralEvent;
+  }
+  | {
+    type: "peer.left";
+    sessionId: string;
   }
   | {
     type: "permissions";
@@ -175,7 +209,14 @@ export const TERMINAL_CLOSE_REASONS: ReadonlySet<string> = new Set([
   WHITEBOARD_CLOSE_REASONS.MESSAGE_TOO_LARGE,
 ]);
 
-export function parseClientWireMessage(raw: string): { ok: true; message: ClientWireMessage } | { ok: false; message: string } {
+export function parseClientWireMessage(raw: string): {
+  ok: true;
+  message: ClientWireMessage;
+} | {
+  ok: false;
+  message: string;
+  clientOpId?: string;
+} {
   if (raw.length > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES) {
     return { ok: false, message: "Frame exceeds maximum size" };
   }
@@ -187,7 +228,19 @@ export function parseClientWireMessage(raw: string): { ok: true; message: Client
   }
   const result = v.safeParse(clientWireMessageSchema, parsedJson);
   if (!result.success) {
-    return { ok: false, message: result.issues[0]?.message ?? "Invalid message" };
+    // Extract clientOpId loosely when an `op` frame fails validation so server can always `nack` it
+    const rawObj = parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)
+      ? (parsedJson as Record<string, unknown>)
+      : null;
+    const maybeOpId =
+      rawObj?.type === "op" && typeof rawObj.clientOpId === "string" && rawObj.clientOpId.length > 0 && rawObj.clientOpId.length <= 128
+        ? rawObj.clientOpId
+        : undefined;
+    return {
+      ok: false,
+      message: result.issues[0]?.message ?? "Invalid message",
+      ...(maybeOpId ? { clientOpId: maybeOpId } : {}),
+    };
   }
   return { ok: true, message: result.output };
 }

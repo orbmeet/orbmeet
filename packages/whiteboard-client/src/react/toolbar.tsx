@@ -3,7 +3,7 @@ import {
   PAGE_BACKGROUNDS,
   type PageBackground,
 } from "@orbmeet/whiteboard-core/page-background";
-import type { ShapeKind } from "@orbmeet/whiteboard-core/document";
+import type { DashStyle, ShapeKind } from "@orbmeet/whiteboard-core/document";
 import * as stylex from "@stylexjs/stylex";
 import {
   ArrowRight,
@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import {
   BOARD_COLORS,
+  FILL_COLORS,
   HIGHLIGHTER_COLORS,
   type BoardController,
   type BoardTool,
@@ -405,18 +406,56 @@ export function WhiteboardToolbar({
                       />
                     ))}
                   </div>
-                  <div {...stylex.props(styles.sizeRow)}>
-                    {STROKE_SIZES.map((s) => (
-                      <button
-                        key={s.label}
-                        type="button"
-                        {...stylex.props(styles.sizeBtn, ui.strokeSize === s.value && styles.btnActive)}
-                        onClick={() => controller.patchUi({ strokeSize: s.value })}
-                      >
-                        {s.label}
-                      </button>
-                    ))}
-                  </div>
+                    <div {...stylex.props(styles.sizeRow)}>
+                      {STROKE_SIZES.map((s) => (
+                        <button
+                          key={s.label}
+                          type="button"
+                          {...stylex.props(styles.sizeBtn, ui.strokeSize === s.value && styles.btnActive)}
+                          onClick={() => controller.patchUi({ strokeSize: s.value })}
+                        >
+                          {s.label}
+                        </button>
+                      ))}
+                    </div>
+                    {ui.tool === "shape" && (
+                      <>
+                        <div {...stylex.props(styles.swatchGrid)}>
+                          {FILL_COLORS.map((hex) => (
+                            <button
+                              key={hex}
+                              type="button"
+                              aria-label={`Fill ${hex}`}
+                              {...stylex.props(
+                                styles.swatchBtn,
+                                styles.swatchFill(hex === "transparent" ? "#f8fafc" : hex),
+                                ui.fillColor === hex && styles.swatchSelected,
+                              )}
+                              onClick={() => controller.patchUi({ fillColor: hex })}
+                            />
+                          ))}
+                        </div>
+                        <div {...stylex.props(styles.sizeRow)}>
+                          {(["solid", "dashed", "dotted"] as DashStyle[]).map((dash) => (
+                            <button
+                              key={dash}
+                              type="button"
+                              {...stylex.props(styles.sizeBtn, ui.dash === dash && styles.btnActive)}
+                              onClick={() => controller.patchUi({ dash })}
+                            >
+                              {dash[0].toUpperCase() + dash.slice(1)}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      {...stylex.props(styles.sizeBtn, ui.penOnlyTouch && styles.btnActive)}
+                      onClick={() => controller.patchUi({ penOnlyTouch: !ui.penOnlyTouch })}
+                    >
+                      {ui.penOnlyTouch ? "Stylus only: On" : "Stylus only: Off"}
+                    </button>
                 </Popover.Popup>
               </Popover.Positioner>
             </Popover.Portal>

@@ -5,17 +5,19 @@ import {
   type BoardAsset,
   type BoardDocument,
   type BoardElement,
+  type DashStyle,
   type ElementId,
   type PageId,
   type PageRecord,
   type ShapeKind,
+  type TextAlign,
 } from "@orbmeet/whiteboard-core/document";
-import { generateKeyBetween } from "@orbmeet/whiteboard-core/fractional-index";
+import { generateKeyBetween, generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import type { AtomicBoardOp, BoardOp } from "@orbmeet/whiteboard-core/ops";
 import type { PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import type { WhiteboardCapabilities } from "@orbmeet/whiteboard-core/whiteboard-jwt";
-import type { WhiteboardRoomState } from "@orbmeet/whiteboard-core/wire";
-import type { LiveLaser, LiveStroke, RemoteCursor } from "./renderer.ts";
+import type { EphemeralEvent, WhiteboardRoomState } from "@orbmeet/whiteboard-core/wire";
+import type { EraserCursor, LiveLaser, LiveStroke, RemoteCursor } from "./renderer.ts";
 import type { BoardStore } from "./store.ts";
 
 export type BoardTool =
@@ -43,12 +45,27 @@ export interface BoardProgressTask {
   onCancel?: () => void;
 }
 
+export interface PendingEditRequest {
+  principalKey: string;
+  userId: string;
+  userName: string;
+}
+
+export interface TransformPatch {
+  id: ElementId;
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  rotation?: number;
+  points?: Array<[number, number]>;
+}
+
 /**
- * Clean Extension / Plugin API!
+ * Clean Extension / Plugin API.
  *
  * App-level features (Mathatic, MathInk, PDF Library, Orb quick-actions)
- * register declaratively here — never importing or monkey-patching canvas
- * internals.
+ * register declaratively here without monkey-patching canvas internals.
  */
 export interface BoardInsertAction {
   id: string;
@@ -87,7 +104,9 @@ export interface BoardUiState {
   strokeColor: string;
   fillColor: string;
   strokeSize: number;
+  dash: DashStyle;
   highlighterColor: string;
+  penOnlyTouch: boolean;
   selectedIds: Set<ElementId>;
   editingElementId: ElementId | null;
   activePageId: PageId;
@@ -97,6 +116,8 @@ export interface BoardUiState {
   roomState: WhiteboardRoomState | null;
   following: boolean;
   pageRailOpen: boolean;
+  editRequestPending: boolean;
+  pendingEditRequests: PendingEditRequest[];
   toasts: BoardToast[];
   progressTasks: BoardProgressTask[];
 }
@@ -110,6 +131,17 @@ export const BOARD_COLORS = [
   "#7c3aed",
   "#db2777",
   "#ffffff",
+] as const;
+
+export const FILL_COLORS = [
+  "transparent",
+  "#ffffff",
+  "#fef08a",
+  "#dbeafe",
+  "#dcfce7",
+  "#fce7f3",
+  "#ffedd5",
+  "#f1f5f9",
 ] as const;
 
 export const HIGHLIGHTER_COLORS = [
@@ -130,24 +162,61 @@ function colorForUser(userId: string): string {
   return REMOTE_CURSOR_COLORS[Math.abs(hash) % REMOTE_CURSOR_COLORS.length];
 }
 
+function applyTransformToElement(el: BoardElement, patch: TransformPatch): BoardElement {
+  const next: Record<string, unknown> = {
+    ...el,
+    x: patch.x,
+    y: patch.y,
+    ...(patch.w !== undefined ? { w: patch.w } : {}),
+    ...(patch.h !== undefined ? { h: patch.h } : {}),
+    ...(patch.rotation !== undefined ? { rotation: patch.rotation } : {}),
+  };
+  if (patch.points !== undefined && el.type === "shape") {
+    next.points = patch.points;
+  }
+  return next as BoardElement;
+}
+
 /**
- * Single per-board reactive controller replacing v1's 24-field toolbar context,
- * imperative `overlayActionsRef`, module-level `WeakMap`s, and `window` events.
+ * Single per-board reactive controller owning UI state, ephemeral streams
+ * (live ink, lasers, cursors, transient drag/resize/rotate previews),
+ * clipboard, plugins, and high-level editing commands.
  */
+interface TrackedRemoteStroke {
+  sessionId: string;
+  updatedAt: number;
+  stroke: LiveStroke;
+}
+
+interface TrackedRemoteLaser {
+  updatedAt: number;
+  laser: LiveLaser;
+}
+
+const EPHEMERAL_STALE_TTL_MS = 12_000;
+
 export class BoardController {
   readonly store: BoardStore;
   private state: BoardUiState;
   private readonly listeners = new Set<() => void>();
   private readonly ephemeralListeners = new Set<() => void>();
   private readonly plugins = new Map<string, BoardPlugin>();
-  private readonly remoteStrokes = new Map<string, LiveStroke>();
-  private readonly remoteLasers = new Map<string, LiveLaser>();
+  private readonly remoteStrokes = new Map<string, TrackedRemoteStroke>();
+  private readonly remoteLasers = new Map<string, TrackedRemoteLaser>();
   private readonly remoteCursors = new Map<string, RemoteCursor>();
   private readonly localLiveStrokes = new Map<string, LiveStroke>();
+  private readonly localPreviewElements = new Map<ElementId, BoardElement>();
+  private readonly localErasingIds = new Set<ElementId>();
+  private readonly remoteTransformPreviews = new Map<string, { pageId: PageId; transforms: Map<ElementId, TransformPatch> }>();
   private localLaser: LiveLaser | null = null;
+  private eraserCursor: EraserCursor | null = null;
+  private bindingHighlight: BoardElement | null = null;
+  private clipboard: BoardElement[] = [];
+
   private pageCaptureHandler: ((pageId: PageId) => Promise<string | null>) | null = null;
   private navigateToPageHandler: ((pageId: PageId) => void) | null = null;
   private focusElementsHandler: ((pageId: PageId, ids: readonly ElementId[]) => void) | null = null;
+  private sendEphemeralHandler: ((event: EphemeralEvent) => void) | null = null;
   private onAddPageRpc?: (afterPageNumber?: number) => Promise<{ pageId: PageId } | null>;
   private onToastExternal?: (message: string, tone?: "info" | "success" | "error") => void;
 
@@ -174,7 +243,9 @@ export class BoardController {
       strokeColor: BOARD_COLORS[0],
       fillColor: "transparent",
       strokeSize: 3,
+      dash: "solid",
       highlighterColor: HIGHLIGHTER_COLORS[0],
+      penOnlyTouch: false,
       selectedIds: new Set(),
       editingElementId: null,
       activePageId: store.document.pages[0]?.id ?? "page_1",
@@ -184,6 +255,8 @@ export class BoardController {
       roomState: null,
       following: true,
       pageRailOpen: options.initialPageRailOpen ?? false,
+      editRequestPending: false,
+      pendingEditRequests: [],
       toasts: [],
       progressTasks: [],
     };
@@ -192,9 +265,11 @@ export class BoardController {
   setHostCallbacks(callbacks: {
     onAddPageRpc?: (afterPageNumber?: number) => Promise<{ pageId: PageId } | null>;
     onToast?: (message: string, tone?: "info" | "success" | "error") => void;
+    sendEphemeral?: (event: EphemeralEvent) => void;
   }): void {
     this.onAddPageRpc = callbacks.onAddPageRpc;
     this.onToastExternal = callbacks.onToast;
+    this.sendEphemeralHandler = callbacks.sendEphemeral ?? null;
   }
 
   get ui(): BoardUiState { return this.state; }
@@ -262,6 +337,7 @@ export class BoardController {
     this.patchUi({
       capabilities,
       tool: nextTool,
+      editRequestPending: capabilities.canEditWhiteboard ? false : this.state.editRequestPending,
       ...(!capabilities.canEditWhiteboard ? { selectedIds: new Set(), editingElementId: null } : {}),
     });
   }
@@ -271,10 +347,30 @@ export class BoardController {
   }
 
   setRoomState(roomState: WhiteboardRoomState): void {
-    this.patchUi({ roomState });
+    // Automatically prune pending edit requests for users who now have edit access
+    const editablePrincipals = new Set(
+      (roomState.connectedUsers ?? []).filter((u) => u.canEdit).map((u) => u.principalKey),
+    );
+    const nextPending = this.state.pendingEditRequests.filter(
+      (req) => !editablePrincipals.has(req.principalKey),
+    );
+    this.patchUi({ roomState, pendingEditRequests: nextPending });
   }
 
-  // --- Ephemeral State (live strokes, laser, cursors) -----------------------
+  requestEditAccess(active: boolean): void {
+    if (this.canEdit) return;
+    this.patchUi({ editRequestPending: active });
+    this.sendEphemeralHandler?.({ kind: "edit.request", active });
+  }
+
+  clearPendingEditRequest(principalKey: string): void {
+    const next = this.state.pendingEditRequests.filter((r) => r.principalKey !== principalKey);
+    if (next.length !== this.state.pendingEditRequests.length) {
+      this.patchUi({ pendingEditRequests: next });
+    }
+  }
+
+  // --- Ephemeral & Transient Gesture Preview State --------------------------
 
   setLocalLiveStroke(stroke: LiveStroke | null, key = "local"): void {
     if (stroke) this.localLiveStrokes.set(key, stroke);
@@ -287,12 +383,123 @@ export class BoardController {
     this.emitEphemeral();
   }
 
+  setEraserCursor(cursor: EraserCursor | null): void {
+    this.eraserCursor = cursor;
+    this.emitEphemeral();
+  }
+
+  getEraserCursor(): EraserCursor | null {
+    return this.eraserCursor;
+  }
+
+  setBindingHighlight(target: BoardElement | null): void {
+    if (this.bindingHighlight?.id === target?.id) return;
+    this.bindingHighlight = target;
+    this.emitEphemeral();
+  }
+
+  getBindingHighlight(): BoardElement | null {
+    return this.bindingHighlight;
+  }
+
+  /** Set transient local preview elements (drag/resize/rotate/shape-draw) without committing ops. */
+  setLocalPreviews(elements: readonly BoardElement[]): void {
+    this.localPreviewElements.clear();
+    for (const el of elements) {
+      this.localPreviewElements.set(el.id, el);
+    }
+    this.emitEphemeral();
+  }
+
+  clearLocalPreviews(): void {
+    if (this.localPreviewElements.size === 0) return;
+    this.localPreviewElements.clear();
+    this.emitEphemeral();
+  }
+
+  setLocalErasingIds(ids: readonly ElementId[]): void {
+    this.localErasingIds.clear();
+    for (const id of ids) this.localErasingIds.add(id);
+    this.emitEphemeral();
+  }
+
+  clearLocalErasingIds(): void {
+    if (this.localErasingIds.size === 0) return;
+    this.localErasingIds.clear();
+    this.emitEphemeral();
+  }
+
+  /** Effective preview override map for a page (local gesture previews win over remote previews). */
+  getPreviewOverridesForPage(pageId: PageId): Map<ElementId, BoardElement> {
+    const map = new Map<ElementId, BoardElement>();
+    const doc = this.store.document;
+    for (const entry of this.remoteTransformPreviews.values()) {
+      if (entry.pageId !== pageId) continue;
+      for (const [id, patch] of entry.transforms) {
+        const base = doc.elements[id];
+        if (base && base.pageId === pageId) {
+          map.set(id, applyTransformToElement(base, patch));
+        }
+      }
+    }
+    for (const [id, el] of this.localPreviewElements) {
+      if (el.pageId === pageId) {
+        map.set(id, el);
+      }
+    }
+    return map;
+  }
+
+  getHiddenStaticIdsForPage(pageId: PageId): Set<ElementId> {
+    const hidden = new Set<ElementId>();
+    for (const [id, el] of this.localPreviewElements) {
+      if (el.pageId === pageId) hidden.add(id);
+    }
+    for (const id of this.localErasingIds) {
+      if (this.store.document.elements[id]?.pageId === pageId) hidden.add(id);
+    }
+    for (const entry of this.remoteTransformPreviews.values()) {
+      if (entry.pageId !== pageId) continue;
+      for (const id of entry.transforms.keys()) hidden.add(id);
+    }
+    return hidden;
+  }
+
+  /** Clear all ephemeral overlays (cursor, laser, live strokes, transforms) for a departed peer. */
+  clearPeerEphemeral(sessionId: string): void {
+    let changed = false;
+    if (this.remoteCursors.delete(sessionId)) changed = true;
+    if (this.remoteLasers.delete(sessionId)) changed = true;
+    if (this.remoteTransformPreviews.delete(sessionId)) changed = true;
+    for (const [strokeId, tracked] of this.remoteStrokes) {
+      if (tracked.sessionId === sessionId) {
+        this.remoteStrokes.delete(strokeId);
+        changed = true;
+      }
+    }
+    if (changed) this.emitEphemeral();
+  }
+
+  /** Drop any remote live stroke preview whose final committed element just arrived via durable op. */
+  reconcileCommittedOp(op: BoardOp): void {
+    const subs = op.op === "batch" ? op.ops : [op];
+    let changed = false;
+    for (const sub of subs) {
+      if (sub.op === "element.upsert" && this.remoteStrokes.delete(sub.element.id)) {
+        changed = true;
+      }
+    }
+    if (changed) this.emitEphemeral();
+  }
+
   applyRemoteEphemeral(
     sessionId: string,
     userId: string,
     userName: string,
-    event: import("@orbmeet/whiteboard-core/wire").EphemeralEvent,
+    event: EphemeralEvent,
+    principalKey?: string,
   ): void {
+    const now = Date.now();
     switch (event.kind) {
       case "presence":
         if (event.active && event.cursor) {
@@ -308,54 +515,107 @@ export class BoardController {
         } else {
           this.remoteCursors.delete(sessionId);
         }
+        this.emitEphemeral();
         break;
       case "laser":
         if (event.active && event.points.length > 0) {
           this.remoteLasers.set(sessionId, {
-            sessionId,
-            pageId: event.pageId,
-            color: event.color ?? "#ef4444",
-            points: event.points,
+            updatedAt: now,
+            laser: {
+              sessionId,
+              pageId: event.pageId,
+              color: event.color ?? "#ef4444",
+              points: event.points,
+            },
           });
         } else {
           this.remoteLasers.delete(sessionId);
         }
+        this.emitEphemeral();
         break;
       case "stroke.start":
         this.remoteStrokes.set(event.strokeId, {
-          strokeId: event.strokeId,
-          pageId: event.pageId,
-          tool: event.tool,
-          color: event.color,
-          size: event.size,
-          opacity: event.opacity,
-          points: [event.point],
+          sessionId,
+          updatedAt: now,
+          stroke: {
+            strokeId: event.strokeId,
+            pageId: event.pageId,
+            tool: event.tool,
+            color: event.color,
+            size: event.size,
+            opacity: event.opacity,
+            points: [event.point],
+          },
         });
+        this.emitEphemeral();
         break;
       case "stroke.points": {
         const existing = this.remoteStrokes.get(event.strokeId);
         if (existing) {
-          existing.points.push(...event.points);
+          existing.stroke.points.push(...event.points);
+          existing.updatedAt = now;
+          this.emitEphemeral();
         }
         break;
       }
       case "stroke.end":
         this.remoteStrokes.delete(event.strokeId);
+        this.emitEphemeral();
         break;
+      case "transform.preview":
+        if (event.active && event.transforms.length > 0) {
+          const map = new Map<ElementId, TransformPatch>();
+          for (const t of event.transforms) map.set(t.id, t);
+          this.remoteTransformPreviews.set(sessionId, { pageId: event.pageId, transforms: map });
+        } else {
+          this.remoteTransformPreviews.delete(sessionId);
+        }
+        this.emitEphemeral();
+        break;
+      case "edit.request": {
+        const key = principalKey ?? `user:${userId}`;
+        if (event.active) {
+          const exists = this.state.pendingEditRequests.some((r) => r.principalKey === key);
+          if (!exists) {
+            this.patchUi({
+              pendingEditRequests: [
+                ...this.state.pendingEditRequests,
+                { principalKey: key, userId, userName: userName || "Participant" },
+              ],
+            });
+          }
+        } else {
+          this.clearPendingEditRequest(key);
+        }
+        break;
+      }
     }
-    this.emitEphemeral();
   }
 
   getLiveStrokesForPage(pageId: PageId): LiveStroke[] {
+    const now = Date.now();
     const out: LiveStroke[] = [];
-    for (const s of this.remoteStrokes.values()) if (s.pageId === pageId) out.push(s);
+    for (const [id, entry] of this.remoteStrokes) {
+      if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+        this.remoteStrokes.delete(id);
+        continue;
+      }
+      if (entry.stroke.pageId === pageId) out.push(entry.stroke);
+    }
     for (const s of this.localLiveStrokes.values()) if (s.pageId === pageId) out.push(s);
     return out;
   }
 
   getLiveLasersForPage(pageId: PageId): LiveLaser[] {
+    const now = Date.now();
     const out: LiveLaser[] = [];
-    for (const l of this.remoteLasers.values()) if (l.pageId === pageId) out.push(l);
+    for (const [sid, entry] of this.remoteLasers) {
+      if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+        this.remoteLasers.delete(sid);
+        continue;
+      }
+      if (entry.laser.pageId === pageId) out.push(entry.laser);
+    }
     if (this.localLaser && this.localLaser.pageId === pageId) out.push(this.localLaser);
     return out;
   }
@@ -366,7 +626,7 @@ export class BoardController {
     return out;
   }
 
-  // --- Selection, Notifications & High-Level Board Commands -----------------
+  // --- Selection, Clipboard, Z-Order & High-Level Commands ------------------
 
   select(ids: readonly ElementId[]): void {
     this.patchUi({ selectedIds: new Set(ids), editingElementId: null });
@@ -390,6 +650,17 @@ export class BoardController {
     const els = pageElements(this.store.document, pageId);
     const last = els[els.length - 1];
     return generateKeyBetween(last?.zIndex ?? null, null);
+  }
+
+  /** Generate `count` strictly ascending z-indices above everything on `pageId`. */
+  nextZIndices(pageId: PageId, count: number): string[] {
+    const out: string[] = [];
+    let cursor: string | null = pageElements(this.store.document, pageId).at(-1)?.zIndex ?? null;
+    for (let i = 0; i < count; i += 1) {
+      cursor = generateKeyBetween(cursor, null);
+      out.push(cursor);
+    }
+    return out;
   }
 
   dispatchOp(op: BoardOp, options?: { recordHistory?: boolean }): boolean {
@@ -417,11 +688,185 @@ export class BoardController {
   }
 
   deleteSelected(): boolean {
-    const ids = [...this.state.selectedIds];
+    const ids = this.getSelectedElements()
+      .filter((el) => !el.locked)
+      .map((el) => el.id);
     if (ids.length === 0) return false;
     const ok = this.dispatchOp({ op: "element.delete", elementIds: ids });
     if (ok) this.clearSelection();
     return ok;
+  }
+
+  duplicateSelected(offset = 24): boolean {
+    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    if (selected.length === 0) return false;
+    const byPage = new Map<PageId, BoardElement[]>();
+    for (const el of selected) {
+      const list = byPage.get(el.pageId) ?? [];
+      list.push(el);
+      byPage.set(el.pageId, list);
+    }
+    const clones: BoardElement[] = [];
+    for (const [pageId, group] of byPage) {
+      const zs = this.nextZIndices(pageId, group.length);
+      for (let i = 0; i < group.length; i += 1) {
+        const el = group[i];
+        const cloned = structuredClone(el);
+        cloned.id = `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`;
+        cloned.zIndex = zs[i];
+        cloned.x = el.x + offset;
+        cloned.y = el.y + offset;
+        if (cloned.type === "shape") {
+          delete cloned.startBinding;
+          delete cloned.endBinding;
+        }
+        clones.push(cloned);
+      }
+    }
+    const ok = this.insertElements(clones);
+    if (ok) this.select(clones.map((c) => c.id));
+    return ok;
+  }
+
+  copySelected(): number {
+    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    if (selected.length === 0) return 0;
+    this.clipboard = selected.map((el) => structuredClone(el));
+    return this.clipboard.length;
+  }
+
+  pasteClipboard(targetPageId?: PageId): boolean {
+    if (!this.canMutate || this.clipboard.length === 0) return false;
+    const pageId = targetPageId ?? this.state.activePageId;
+    const page = this.store.document.pages.find((p) => p.id === pageId) ?? this.store.document.pages[0];
+    if (!page) return false;
+    const zs = this.nextZIndices(page.id, this.clipboard.length);
+    const pasted: BoardElement[] = this.clipboard.map((el, i) => {
+      const clone = structuredClone(el);
+      clone.id = `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`;
+      clone.pageId = page.id;
+      clone.zIndex = zs[i];
+      clone.x = Math.min(page.width - 24, el.x + 28);
+      clone.y = Math.min(page.height - 24, el.y + 28);
+      if (clone.type === "shape") {
+        delete clone.startBinding;
+        delete clone.endBinding;
+      }
+      return clone;
+    });
+    const ok = this.insertElements(pasted);
+    if (ok) {
+      this.select(pasted.map((e) => e.id));
+      // Offset clipboard slightly so repeated Cmd+V cascades cleanly
+      this.clipboard = pasted.map((e) => structuredClone(e));
+    }
+    return ok;
+  }
+
+  nudgeSelected(dx: number, dy: number): boolean {
+    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    if (selected.length === 0) return false;
+    const ops: AtomicBoardOp[] = selected.map((el) => ({
+      op: "element.patch",
+      elementId: el.id,
+      patch: { x: el.x + dx, y: el.y + dy },
+    }));
+    return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
+  }
+
+  updateSelectedStyle(style: {
+    color?: string;
+    fillColor?: string;
+    strokeWidth?: number;
+    dash?: DashStyle;
+    opacity?: number;
+    fontSize?: number;
+    align?: TextAlign;
+  }): boolean {
+    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    if (selected.length === 0) return false;
+    const ops: AtomicBoardOp[] = [];
+    for (const el of selected) {
+      const patch: Record<string, unknown> = {};
+      if (el.type === "stroke") {
+        if (style.color !== undefined) patch.color = style.color;
+        if (style.strokeWidth !== undefined) patch.size = Math.max(1, style.strokeWidth);
+        if (style.opacity !== undefined) patch.opacity = style.opacity;
+      } else if (el.type === "shape") {
+        if (style.color !== undefined) patch.strokeColor = style.color;
+        if (style.fillColor !== undefined) patch.fillColor = style.fillColor;
+        if (style.strokeWidth !== undefined) patch.strokeWidth = style.strokeWidth;
+        if (style.dash !== undefined) patch.dash = style.dash;
+        if (style.opacity !== undefined) patch.opacity = style.opacity;
+        if (style.fontSize !== undefined) patch.fontSize = style.fontSize;
+      } else if (el.type === "text") {
+        if (style.color !== undefined) patch.color = style.color;
+        if (style.fontSize !== undefined) patch.fontSize = style.fontSize;
+        if (style.align !== undefined) patch.align = style.align;
+      } else if (el.type === "table") {
+        if (style.color !== undefined) patch.color = style.color;
+      } else if (el.type === "image") {
+        if (style.opacity !== undefined) patch.opacity = style.opacity;
+      }
+      if (Object.keys(patch).length > 0) {
+        ops.push({ op: "element.patch", elementId: el.id, patch });
+      }
+    }
+    if (ops.length === 0) return false;
+    return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
+  }
+
+  bringSelectedToFront(): boolean {
+    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    if (selected.length === 0) return false;
+    const byPage = new Map<PageId, BoardElement[]>();
+    for (const el of selected) {
+      const list = byPage.get(el.pageId) ?? [];
+      list.push(el);
+      byPage.set(el.pageId, list);
+    }
+    const ops: AtomicBoardOp[] = [];
+    for (const [pageId, group] of byPage) {
+      // Preserve existing relative stacking order
+      group.sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : a.id < b.id ? -1 : 1));
+      const zs = this.nextZIndices(pageId, group.length);
+      for (let i = 0; i < group.length; i += 1) {
+        ops.push({ op: "element.patch", elementId: group[i].id, patch: { zIndex: zs[i] } });
+      }
+    }
+    return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
+  }
+
+  sendSelectedToBack(): boolean {
+    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    if (selected.length === 0) return false;
+    const byPage = new Map<PageId, BoardElement[]>();
+    for (const el of selected) {
+      const list = byPage.get(el.pageId) ?? [];
+      list.push(el);
+      byPage.set(el.pageId, list);
+    }
+    const ops: AtomicBoardOp[] = [];
+    for (const [pageId, group] of byPage) {
+      group.sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : a.id < b.id ? -1 : 1));
+      const selectedSet = new Set(group.map((e) => e.id));
+      const ordered = pageElements(this.store.document, pageId);
+      // Keep PDF page background images at the very bottom
+      const lastBg = [...ordered].reverse().find((el) => el.type === "image" && el.isPageBackground);
+      const firstRemaining = ordered.find(
+        (el) => !selectedSet.has(el.id) && !(el.type === "image" && el.isPageBackground),
+      );
+      const lowerBound = lastBg?.zIndex ?? null;
+      let upperBound = firstRemaining?.zIndex ?? null;
+      if (lowerBound && upperBound && lowerBound >= upperBound) {
+        upperBound = null;
+      }
+      const zs = generateNKeysBetween(lowerBound, upperBound, group.length);
+      for (let i = 0; i < group.length; i += 1) {
+        ops.push({ op: "element.patch", elementId: group[i].id, patch: { zIndex: zs[i] } });
+      }
+    }
+    return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
   }
 
   async addPage(afterPageNumber?: number): Promise<PageId | null> {
@@ -446,6 +891,52 @@ export class BoardController {
       return pageId;
     }
     return null;
+  }
+
+  duplicatePage(pageId: PageId): PageId | null {
+    if (!this.canMutate) return null;
+    const pages = this.store.document.pages;
+    const idx = pages.findIndex((p) => p.id === pageId);
+    if (idx < 0) return null;
+    const source = pages[idx];
+    const newPageId = `page_${crypto.randomUUID().slice(0, 12)}`;
+    const newPage = createPageRecord({
+      id: newPageId,
+      name: `${source.name} (copy)`,
+      width: source.width,
+      height: source.height,
+      background: source.background,
+    });
+    const sourceEls = pageElements(this.store.document, pageId);
+    const idMap = new Map<ElementId, ElementId>();
+    for (const el of sourceEls) {
+      idMap.set(el.id, `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`);
+    }
+    const ops: AtomicBoardOp[] = [{ op: "page.insert", page: newPage, index: idx + 1 }];
+    for (const el of sourceEls) {
+      const clone = structuredClone(el);
+      clone.id = idMap.get(el.id)!;
+      clone.pageId = newPageId;
+      if (clone.type === "shape") {
+        if (clone.startBinding && idMap.has(clone.startBinding.elementId)) {
+          clone.startBinding = { ...clone.startBinding, elementId: idMap.get(clone.startBinding.elementId)! };
+        }
+        if (clone.endBinding && idMap.has(clone.endBinding.elementId)) {
+          clone.endBinding = { ...clone.endBinding, elementId: idMap.get(clone.endBinding.elementId)! };
+        }
+      }
+      ops.push({ op: "element.upsert", element: clone });
+    }
+    const ok = this.dispatchOp({ op: "batch", ops }, { recordHistory: false });
+    if (ok) {
+      this.navigateToPage(newPageId);
+      return newPageId;
+    }
+    return null;
+  }
+
+  reorderPages(pageIds: PageId[]): boolean {
+    return this.dispatchOp({ op: "page.reorder", pageIds });
   }
 
   setPageBackground(pageId: PageId, background: PageBackground): boolean {

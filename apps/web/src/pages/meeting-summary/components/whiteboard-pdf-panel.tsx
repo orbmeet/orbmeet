@@ -11,6 +11,7 @@ import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import { getWhiteboardPdfDownloadUrl } from "@/modules/meetings/server/history/output-downloads.functions";
 import {
+  exportMeetingWhiteboardPdf,
   getMeetingWhiteboardHistory,
   getWhiteboardSnapshot,
   saveMeetingWhiteboardCopy,
@@ -147,6 +148,18 @@ export function MeetingWhiteboardPanel({
     },
   });
 
+  const exportPdfMutation = useMutation({
+    mutationFn: async () => {
+      await exportMeetingWhiteboardPdf({ data: { meetingId } });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.whiteboards.meetingHistory(meetingId) }),
+        queryClient.invalidateQueries({ queryKey: endedMeetingQueryOptions(meetingId).queryKey }),
+      ]);
+      const { downloadUrl } = await getWhiteboardPdfDownloadUrl({ data: { meetingId } });
+      openExternalUrl(downloadUrl);
+    },
+  });
+
   const saveCopyMutation = useMutation({
     mutationFn: (whiteboardId: string) =>
       saveMeetingWhiteboardCopy({ data: { meetingId, whiteboardId } }),
@@ -194,7 +207,7 @@ export function MeetingWhiteboardPanel({
         </div>
 
         <div {...stylex.props(styles.actions)}>
-          {(meeting.hasWhiteboardPdf || selected?.hasPdf) && (
+          {(meeting.hasWhiteboardPdf || selected?.hasPdf) ? (
             <Button
               size="sm"
               variant="secondary"
@@ -203,6 +216,16 @@ export function MeetingWhiteboardPanel({
             >
               <Download size={14} />
               Download PDF
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={exportPdfMutation.isPending}
+              onClick={() => exportPdfMutation.mutate()}
+            >
+              <Download size={14} />
+              Export PDF
             </Button>
           )}
 

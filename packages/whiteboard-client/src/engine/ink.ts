@@ -1,16 +1,36 @@
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import type { StrokeElement, StrokePoint } from "@orbmeet/whiteboard-core/document";
 
 /**
  * High-craft variable-width ink geometry & stroke-only eraser math.
  *
- * Produces smooth tapered polygon outlines from `[x, y, pressure]` points with
- * zero external dependencies, simulates natural velocity-based pressure for
- * mice / non-pressure touchscreens, and supports swept-segment hit testing.
+ * Produces smooth tapered polygon outlines with rounded end-caps from
+ * `[x, y, pressure]` points, simulates natural velocity-based pressure for
+ * mice / non-pressure touchscreens, applies Ramer-Douglas-Peucker + radial
+ * simplification, and supports swept-segment hit testing.
  */
 
 export interface Point2D {
   x: number;
   y: number;
+}
+
+/**
+ * Simulate natural calligraphic pressure from pointer velocity for mice and
+ * touchscreens that don't report hardware stylus pressure.
+ */
+export function simulateVelocityPressure(
+  dx: number,
+  dy: number,
+  dtMs: number,
+  prevPressure: number,
+): number {
+  const dist = Math.hypot(dx, dy);
+  const dt = Math.max(4, Math.min(80, dtMs));
+  const velocity = dist / dt; // px per ms
+  // Slower motion -> heavier ink (up to ~0.78), fast flicks -> lighter ink (~0.24)
+  const target = Math.max(0.22, Math.min(0.8, 0.72 - velocity * 0.28));
+  return prevPressure + (target - prevPressure) * 0.32;
 }
 
 /** Compute tight bounding box and normalize points into element-local `(0..w, 0..h)` coordinates. */
@@ -20,18 +40,30 @@ export function normalizeStrokePoints(
   if (pagePoints.length === 0) {
     return { x: 0, y: 0, w: 1, h: 1, points: [[0, 0, 0.5]] };
   }
-  let minX = pagePoints[0][0];
-  let minY = pagePoints[0][1];
+  // Guarantee points stay within wire/schema limit even for ultra-long continuous strokes
+  const maxPts = WHITEBOARD_CONFIG.MAX_STROKE_POINTS;
+  let bounded: readonly StrokePoint[] = pagePoints;
+  if (pagePoints.length > maxPts) {
+    const sampled: StrokePoint[] = [];
+    const step = (pagePoints.length - 1) / (maxPts - 1);
+    for (let i = 0; i < maxPts - 1; i += 1) {
+      sampled.push(pagePoints[Math.round(i * step)]);
+    }
+    sampled.push(pagePoints[pagePoints.length - 1]);
+    bounded = sampled;
+  }
+  let minX = bounded[0][0];
+  let minY = bounded[0][1];
   let maxX = minX;
   let maxY = minY;
-  for (let i = 1; i < pagePoints.length; i += 1) {
-    const [px, py] = pagePoints[i];
+  for (let i = 1; i < bounded.length; i += 1) {
+    const [px, py] = bounded[i];
     if (px < minX) minX = px;
     if (py < minY) minY = py;
     if (px > maxX) maxX = px;
     if (py > maxY) maxY = py;
   }
-  const points: StrokePoint[] = pagePoints.map(([px, py, p]) => [
+  const points: StrokePoint[] = bounded.map(([px, py, p]) => [
     Math.round((px - minX) * 100) / 100,
     Math.round((py - minY) * 100) / 100,
     Math.round(Math.max(0.05, Math.min(1, p)) * 1000) / 1000,
@@ -45,25 +77,60 @@ export function normalizeStrokePoints(
   };
 }
 
-/** Decimate very dense pointer streams using radial minimum distance while keeping start/end. */
+/**
+ * Simplify dense pointer streams using radial minimum-distance pre-filter plus
+ * Ramer-Douglas-Peucker perpendicular tolerance while preserving endpoints.
+ */
 export function simplifyStrokePoints(
   points: readonly StrokePoint[],
   minDist = 1.25,
+  rdpEpsilon = 0.45,
 ): StrokePoint[] {
   if (points.length <= 2) return [...points];
   const minDistSq = minDist * minDist;
-  const out: StrokePoint[] = [points[0]];
+  const radial: StrokePoint[] = [points[0]];
   let last = points[0];
   for (let i = 1; i < points.length - 1; i += 1) {
     const pt = points[i];
     const dx = pt[0] - last[0];
     const dy = pt[1] - last[1];
     if (dx * dx + dy * dy >= minDistSq) {
-      out.push(pt);
+      radial.push(pt);
       last = pt;
     }
   }
-  out.push(points[points.length - 1]);
+  radial.push(points[points.length - 1]);
+  if (radial.length <= 3 || rdpEpsilon <= 0) return radial;
+
+  const epsSq = rdpEpsilon * rdpEpsilon;
+  const keep = new Uint8Array(radial.length);
+  keep[0] = 1;
+  keep[radial.length - 1] = 1;
+  const stack: Array<[number, number]> = [[0, radial.length - 1]];
+
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    let maxDistSq = 0;
+    let index = -1;
+    const a = radial[start];
+    const b = radial[end];
+    for (let i = start + 1; i < end; i += 1) {
+      const dSq = pointToSegmentDistSq(radial[i][0], radial[i][1], a[0], a[1], b[0], b[1]);
+      if (dSq > maxDistSq) {
+        maxDistSq = dSq;
+        index = i;
+      }
+    }
+    if (maxDistSq > epsSq && index !== -1) {
+      keep[index] = 1;
+      stack.push([start, index], [index, end]);
+    }
+  }
+
+  const out: StrokePoint[] = [];
+  for (let i = 0; i < radial.length; i += 1) {
+    if (keep[i]) out.push(radial[i]);
+  }
   return out;
 }
 
@@ -112,6 +179,10 @@ export function buildStrokeOutline(
   const left: Point2D[] = [];
   const right: Point2D[] = [];
   const lastIdx = smooth.length - 1;
+  let startRadius = radius;
+  let startAngle = 0;
+  let endRadius = radius;
+  let endAngle = 0;
 
   for (let i = 0; i <= lastIdx; i += 1) {
     const curr = smooth[i];
@@ -128,17 +199,43 @@ export function buildStrokeOutline(
     const ny = tx;
 
     // Subtle start/end taper + pressure modulation
-    const taperStart = i < 3 ? 0.55 + (i / 3) * 0.45 : 1;
-    const taperEnd = i > lastIdx - 3 ? 0.55 + ((lastIdx - i) / 3) * 0.45 : 1;
+    const taperStart = i < 3 ? 0.62 + (i / 3) * 0.38 : 1;
+    const taperEnd = i > lastIdx - 3 ? 0.62 + ((lastIdx - i) / 3) * 0.38 : 1;
     const pressureFactor = 1 - thinning + thinning * (0.4 + curr.p * 1.1);
-    const r = Math.max(0.4, radius * pressureFactor * Math.min(taperStart, taperEnd));
+    const r = Math.max(0.45, radius * pressureFactor * Math.min(taperStart, taperEnd));
+
+    if (i === 0) {
+      startRadius = r;
+      startAngle = Math.atan2(ny, nx);
+    }
+    if (i === lastIdx) {
+      endRadius = r;
+      endAngle = Math.atan2(ny, nx);
+    }
 
     left.push({ x: curr.x + nx * r, y: curr.y + ny * r });
     right.push({ x: curr.x - nx * r, y: curr.y - ny * r });
   }
 
+  // Semicircular end cap around the last point
+  const endPt = smooth[lastIdx];
+  const endCap: Point2D[] = [];
+  const capSteps = 5;
+  for (let s = 1; s < capSteps; s += 1) {
+    const a = endAngle - (s / capSteps) * Math.PI;
+    endCap.push({ x: endPt.x + Math.cos(a) * endRadius, y: endPt.y + Math.sin(a) * endRadius });
+  }
+
+  // Semicircular start cap around the first point
+  const startPt = smooth[0];
+  const startCap: Point2D[] = [];
+  for (let s = 1; s < capSteps; s += 1) {
+    const a = startAngle + Math.PI - (s / capSteps) * Math.PI;
+    startCap.push({ x: startPt.x + Math.cos(a) * startRadius, y: startPt.y + Math.sin(a) * startRadius });
+  }
+
   right.reverse();
-  return [...left, ...right];
+  return [...left, ...endCap, ...right, ...startCap];
 }
 
 /** Squared distance from point `P` to segment `AB`. */
@@ -190,7 +287,7 @@ function segmentsWithinRadius(
   return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
 }
 
-/** Fast swept-segment hit test for the stroke-only eraser tool. */
+/** Fast swept-segment hit test for the stroke-only eraser tool (honoring stroke rotation). */
 export function hitTestStrokeSegment(
   stroke: StrokeElement,
   ax: number,
@@ -199,11 +296,30 @@ export function hitTestStrokeSegment(
   by: number,
   eraserRadius: number,
 ): boolean {
+  let lax = ax;
+  let lay = ay;
+  let lbx = bx;
+  let lby = by;
+  if (stroke.rotation) {
+    const cx = stroke.x + stroke.w / 2;
+    const cy = stroke.y + stroke.h / 2;
+    const cos = Math.cos(-stroke.rotation);
+    const sin = Math.sin(-stroke.rotation);
+    const dax = ax - cx;
+    const day = ay - cy;
+    const dbx = bx - cx;
+    const dby = by - cy;
+    lax = cx + dax * cos - day * sin;
+    lay = cy + dax * sin + day * cos;
+    lbx = cx + dbx * cos - dby * sin;
+    lby = cy + dbx * sin + dby * cos;
+  }
+
   const pad = eraserRadius + stroke.size * 0.6;
-  const segMinX = Math.min(ax, bx) - pad;
-  const segMaxX = Math.max(ax, bx) + pad;
-  const segMinY = Math.min(ay, by) - pad;
-  const segMaxY = Math.max(ay, by) + pad;
+  const segMinX = Math.min(lax, lbx) - pad;
+  const segMaxX = Math.max(lax, lbx) + pad;
+  const segMinY = Math.min(lay, lby) - pad;
+  const segMaxY = Math.max(lay, lby) + pad;
 
   if (
     stroke.x + stroke.w < segMinX
@@ -219,7 +335,7 @@ export function hitTestStrokeSegment(
   if (pts.length === 1) {
     const px = stroke.x + pts[0][0];
     const py = stroke.y + pts[0][1];
-    return pointToSegmentDistSq(px, py, ax, ay, bx, by) <= pad * pad;
+    return pointToSegmentDistSq(px, py, lax, lay, lbx, lby) <= pad * pad;
   }
 
   for (let i = 1; i < pts.length; i += 1) {
@@ -231,10 +347,10 @@ export function hitTestStrokeSegment(
         stroke.y + p0[1],
         stroke.x + p1[0],
         stroke.y + p1[1],
-        ax,
-        ay,
-        bx,
-        by,
+        lax,
+        lay,
+        lbx,
+        lby,
         pad,
       )
     ) {

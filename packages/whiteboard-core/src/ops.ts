@@ -158,13 +158,16 @@ export type OpRejectReason =
 export interface OpActor {
   userId: string;
   userName: string;
-  canManagePages?: boolean;
-  /** When true, server preserves existing/explicit `createdBy` (e.g., Orb AI or restore). */
+  /** When true, server preserves existing/explicit `createdBy` (e.g., Orb AI or replay). */
   trustAuthorship?: boolean;
 }
 
 export type ApplyOpResult =
-  | { ok: true; doc: BoardDocument; changedPageIds: PageId[] }
+  | { ok: true; doc: BoardDocument; changedPageIds: PageId[]; normalizedOp: BoardOp }
+  | { ok: false; reason: OpRejectReason; message: string };
+
+type ApplyAtomicResult =
+  | { ok: true; doc: BoardDocument; normalizedOp: AtomicBoardOp }
   | { ok: false; reason: OpRejectReason; message: string };
 
 const UTF8_ENCODER = new TextEncoder();
@@ -173,8 +176,15 @@ export function estimateJsonBytes(value: unknown): number {
   return UTF8_ENCODER.encode(JSON.stringify(value)).byteLength;
 }
 
-function fail(reason: OpRejectReason, message: string): ApplyOpResult {
+function fail(reason: OpRejectReason, message: string): { ok: false; reason: OpRejectReason; message: string } {
   return { ok: false, reason, message };
+}
+
+function getOwnElement(
+  elements: Record<ElementId, BoardElement>,
+  id: ElementId,
+): BoardElement | undefined {
+  return Object.hasOwn(elements, id) ? elements[id] : undefined;
 }
 
 function countElementsOnPage(elements: Record<ElementId, BoardElement>, pageId: PageId): number {
@@ -190,7 +200,7 @@ function applyAtomicOp(
   op: AtomicBoardOp,
   actor: OpActor | null,
   changedPages: Set<PageId>,
-): ApplyOpResult {
+): ApplyAtomicResult {
   switch (op.op) {
     case "page.insert": {
       if (doc.pages.length >= WHITEBOARD_CONFIG.MAX_PAGES) {
@@ -205,7 +215,7 @@ function applyAtomicOp(
       const pages = doc.pages.slice();
       pages.splice(insertAt, 0, op.page);
       changedPages.add(op.page.id);
-      return { ok: true, doc: { ...doc, pages }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, pages }, normalizedOp: op };
     }
 
     case "page.update": {
@@ -227,7 +237,7 @@ function applyAtomicOp(
       const pages = doc.pages.slice();
       pages[idx] = next;
       changedPages.add(op.pageId);
-      return { ok: true, doc: { ...doc, pages }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, pages }, normalizedOp: op };
     }
 
     case "page.delete": {
@@ -245,7 +255,7 @@ function applyAtomicOp(
         ? { ...doc.nav, pageId: pages[Math.min(idx, pages.length - 1)].id }
         : doc.nav;
       changedPages.add(op.pageId);
-      return { ok: true, doc: { ...doc, pages, elements, nav }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, pages, elements, nav }, normalizedOp: op };
     }
 
     case "page.reorder": {
@@ -263,7 +273,7 @@ function applyAtomicOp(
         seen.add(pid);
         pages.push(page);
       }
-      return { ok: true, doc: { ...doc, pages }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, pages }, normalizedOp: op };
     }
 
     case "page.clear": {
@@ -277,15 +287,18 @@ function applyAtomicOp(
         if (!drop) elements[id] = el;
       }
       changedPages.add(op.pageId);
-      return { ok: true, doc: { ...doc, elements }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
     }
 
     case "element.upsert": {
       const incoming = op.element;
+      if (!isValidId(incoming.id)) {
+        return fail("invalid", "Invalid element identifier");
+      }
       if (!doc.pages.some((p) => p.id === incoming.pageId)) {
         return fail("not_found", `Target page ${incoming.pageId} not found`);
       }
-      const existing = doc.elements[incoming.id];
+      const existing = getOwnElement(doc.elements, incoming.id);
       if (!existing) {
         if (Object.keys(doc.elements).length >= WHITEBOARD_CONFIG.MAX_ELEMENTS_TOTAL) {
           return fail("limit_exceeded", `Board reached maximum of ${WHITEBOARD_CONFIG.MAX_ELEMENTS_TOTAL} elements`);
@@ -314,13 +327,22 @@ function applyAtomicOp(
       if (existing && existing.pageId !== nextElement.pageId) {
         changedPages.add(existing.pageId);
       }
-      return { ok: true, doc: { ...doc, elements }, changedPageIds: [...changedPages] };
+      const normalizedOp: AtomicBoardOp = nextElement === incoming
+        ? op
+        : { op: "element.upsert", element: nextElement };
+      return { ok: true, doc: { ...doc, elements }, normalizedOp };
     }
 
     case "element.patch": {
-      const existing = doc.elements[op.elementId];
+      const existing = getOwnElement(doc.elements, op.elementId);
       if (!existing) return fail("not_found", `Element ${op.elementId} not found`);
-      const merged = { ...existing, ...op.patch, id: existing.id, type: existing.type };
+      const merged: Record<string, unknown> = { ...existing, ...op.patch, id: existing.id, type: existing.type };
+      // Allow patches to clear optional non-nullable fields by passing `null`
+      for (const [k, val] of Object.entries(op.patch)) {
+        if (val === null && k !== "startBinding" && k !== "endBinding") {
+          delete merged[k];
+        }
+      }
       if (existing.createdBy) {
         merged.createdBy = existing.createdBy;
       } else {
@@ -334,17 +356,23 @@ function applyAtomicOp(
       if (!doc.pages.some((p) => p.id === next.pageId)) {
         return fail("not_found", `Target page ${next.pageId} not found`);
       }
+      if (
+        existing.pageId !== next.pageId
+        && countElementsOnPage(doc.elements, next.pageId) >= WHITEBOARD_CONFIG.MAX_ELEMENTS_PER_PAGE
+      ) {
+        return fail("limit_exceeded", `Page reached maximum of ${WHITEBOARD_CONFIG.MAX_ELEMENTS_PER_PAGE} elements`);
+      }
       const elements = { ...doc.elements, [next.id]: next };
       changedPages.add(next.pageId);
       if (existing.pageId !== next.pageId) changedPages.add(existing.pageId);
-      return { ok: true, doc: { ...doc, elements }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
     }
 
     case "element.delete": {
       const elements = { ...doc.elements };
       let removedAny = false;
       for (const id of op.elementIds) {
-        const existing = elements[id];
+        const existing = getOwnElement(elements, id);
         if (existing) {
           changedPages.add(existing.pageId);
           delete elements[id];
@@ -352,15 +380,18 @@ function applyAtomicOp(
         }
       }
       if (!removedAny) {
-        return { ok: true, doc, changedPageIds: [] };
+        return { ok: true, doc, normalizedOp: op };
       }
-      return { ok: true, doc: { ...doc, elements }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
     }
 
     case "asset.upsert": {
+      if (!isValidId(op.asset.id)) {
+        return fail("invalid", "Invalid asset identifier");
+      }
       const asset: BoardAsset = op.asset;
       const assets = { ...doc.assets, [asset.id]: asset };
-      return { ok: true, doc: { ...doc, assets }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, assets }, normalizedOp: op };
     }
 
     case "nav.set": {
@@ -373,7 +404,7 @@ function applyAtomicOp(
         presenterId: op.presenterId !== undefined ? op.presenterId : doc.nav.presenterId,
         roam: op.roam !== undefined ? op.roam : doc.nav.roam,
       };
-      return { ok: true, doc: { ...doc, nav }, changedPageIds: [...changedPages] };
+      return { ok: true, doc: { ...doc, nav }, normalizedOp: op };
     }
   }
 }
@@ -381,7 +412,8 @@ function applyAtomicOp(
 /**
  * Apply any `BoardOp` (atomic or transactional `batch`) cleanly against `doc`.
  * Batches are all-or-nothing: if any sub-op fails, the original `doc` is
- * untouched and the failure reason is returned.
+ * untouched and the failure reason is returned. Returns `normalizedOp` with
+ * server-authoritative `createdBy` stamped so persistence & broadcasts match.
  */
 export function applyBoardOp(
   doc: BoardDocument,
@@ -390,113 +422,190 @@ export function applyBoardOp(
 ): ApplyOpResult {
   const changedPages = new Set<PageId>();
   if (op.op !== "batch") {
-    return applyAtomicOp(doc, op, actor, changedPages);
+    const res = applyAtomicOp(doc, op, actor, changedPages);
+    if (!res.ok) return res;
+    return { ok: true, doc: res.doc, changedPageIds: [...changedPages], normalizedOp: res.normalizedOp };
   }
   let current = doc;
+  const normalizedOps: AtomicBoardOp[] = [];
   for (const subOp of op.ops) {
     const res = applyAtomicOp(current, subOp, actor, changedPages);
     if (!res.ok) return res;
     current = res.doc;
+    normalizedOps.push(res.normalizedOp);
   }
-  return { ok: true, doc: current, changedPageIds: [...changedPages] };
+  return {
+    ok: true,
+    doc: current,
+    changedPageIds: [...changedPages],
+    normalizedOp: { op: "batch", ops: normalizedOps },
+  };
+}
+
+/** Whether `op` (top-level or inside a `batch`) includes any `nav.set` mutation. */
+export function opContainsNavSet(op: BoardOp): boolean {
+  if (op.op === "nav.set") return true;
+  if (op.op === "batch") return op.ops.some((sub) => sub.op === "nav.set");
+  return false;
+}
+
+/** Whether `op` consists strictly of `nav.set` operations (no document edits). */
+export function opIsNavOnly(op: BoardOp): boolean {
+  if (op.op === "nav.set") return true;
+  if (op.op === "batch") return op.ops.length > 0 && op.ops.every((sub) => sub.op === "nav.set");
+  return false;
+}
+
+const DEFAULT_MAX_WIRE_CHUNK_BYTES = 512 * 1024;
+
+/**
+ * Split any oversized op (`element.delete` > MAX_BATCH_OPS or `batch` > MAX_BATCH_OPS
+ * or > 512 KiB serialized JSON) into wire-valid chunks so large user operations,
+ * page duplications, and undos never fail schema or WebSocket frame limits.
+ */
+export function splitBoardOpForWire(
+  op: BoardOp,
+  maxBatchOps = WHITEBOARD_CONFIG.MAX_BATCH_OPS,
+  maxChunkBytes = DEFAULT_MAX_WIRE_CHUNK_BYTES,
+): BoardOp[] {
+  if (op.op === "element.delete") {
+    if (op.elementIds.length <= maxBatchOps) return [op];
+    const chunks: BoardOp[] = [];
+    for (let i = 0; i < op.elementIds.length; i += maxBatchOps) {
+      chunks.push({ op: "element.delete", elementIds: op.elementIds.slice(i, i + maxBatchOps) });
+    }
+    return chunks;
+  }
+  if (op.op !== "batch") return [op];
+
+  // Expand any oversized element.delete sub-ops first
+  const flat: AtomicBoardOp[] = [];
+  for (const sub of op.ops) {
+    if (sub.op === "element.delete" && sub.elementIds.length > maxBatchOps) {
+      for (let i = 0; i < sub.elementIds.length; i += maxBatchOps) {
+        flat.push({ op: "element.delete", elementIds: sub.elementIds.slice(i, i + maxBatchOps) });
+      }
+    } else {
+      flat.push(sub);
+    }
+  }
+
+  if (flat.length === 0) return [op];
+
+  const chunks: BoardOp[] = [];
+  let current: AtomicBoardOp[] = [];
+  let currentBytes = 64;
+  for (const sub of flat) {
+    const subBytes = JSON.stringify(sub).length + 2;
+    if (
+      current.length > 0
+      && (current.length >= maxBatchOps || currentBytes + subBytes > maxChunkBytes)
+    ) {
+      chunks.push(current.length === 1 ? current[0] : { op: "batch", ops: current });
+      current = [];
+      currentBytes = 64;
+    }
+    current.push(sub);
+    currentBytes += subBytes;
+  }
+  if (current.length > 0) {
+    chunks.push(current.length === 1 ? current[0] : { op: "batch", ops: current });
+  }
+  return chunks;
+}
+
+function invertAtomicOps(before: BoardDocument, op: AtomicBoardOp): AtomicBoardOp[] {
+  switch (op.op) {
+    case "element.upsert": {
+      const existing = getOwnElement(before.elements, op.element.id);
+      return [
+        existing
+          ? { op: "element.upsert", element: existing }
+          : { op: "element.delete", elementIds: [op.element.id] },
+      ];
+    }
+    case "element.patch": {
+      const existing = getOwnElement(before.elements, op.elementId);
+      if (!existing) return [];
+      // Field-level inverse patch so undoing one user's move doesn't clobber a peer's color edit!
+      const prevRecord = existing as Record<string, unknown>;
+      const inversePatch: Record<string, unknown> = {};
+      for (const key of Object.keys(op.patch)) {
+        if (key === "id" || key === "type" || key === "createdBy") continue;
+        inversePatch[key] = Object.hasOwn(prevRecord, key) && prevRecord[key] !== undefined
+          ? prevRecord[key]
+          : null;
+      }
+      if (Object.keys(inversePatch).length === 0) return [];
+      return [{ op: "element.patch", elementId: existing.id, patch: inversePatch }];
+    }
+    case "element.delete": {
+      const restored: AtomicBoardOp[] = [];
+      for (const id of op.elementIds) {
+        const existing = getOwnElement(before.elements, id);
+        if (existing) restored.push({ op: "element.upsert", element: existing });
+      }
+      return restored;
+    }
+    case "page.clear": {
+      const keepBackground = op.keepBackground ?? true;
+      const restored: AtomicBoardOp[] = [];
+      for (const el of Object.values(before.elements)) {
+        const dropped = el.pageId === op.pageId && !(keepBackground && el.type === "image" && el.isPageBackground);
+        if (dropped) restored.push({ op: "element.upsert", element: el });
+      }
+      return restored;
+    }
+    case "page.update": {
+      const existing = before.pages.find((p) => p.id === op.pageId);
+      if (!existing) return [];
+      const patch: {
+        name?: string;
+        background?: PageRecord["background"];
+        width?: number;
+        height?: number;
+        meta?: Record<string, JsonValue> | null;
+      } = {};
+      if (op.patch.name !== undefined) patch.name = existing.name;
+      if (op.patch.background !== undefined) patch.background = existing.background;
+      if (op.patch.width !== undefined) patch.width = existing.width;
+      if (op.patch.height !== undefined) patch.height = existing.height;
+      if (op.patch.meta !== undefined) patch.meta = existing.meta ?? null;
+      return [{ op: "page.update", pageId: existing.id, patch }];
+    }
+    case "page.reorder":
+      return [{ op: "page.reorder", pageIds: before.pages.map((p) => p.id) }];
+    case "page.insert":
+    case "page.delete":
+    case "asset.upsert":
+    case "nav.set":
+      return [];
+  }
 }
 
 /**
- * Compute an inverse `BoardOp` for local undo/redo given the document state
- * immediately *before* `op` was applied. Returns null for non-undoable ops
- * (like `nav.set`, `asset.upsert`, or `page.delete`).
+ * Compute an exact inverse `BoardOp` for local undo/redo given the document
+ * state immediately *before* `op` was applied, cleanly handling batches,
+ * multi-element deletes, `page.clear`, and field-level `element.patch` undo.
  */
-export function invertBoardOp(before: BoardDocument, op: BoardOp): BoardOp | null {
+export function invertBoardOpFull(before: BoardDocument, op: BoardOp): BoardOp | null {
   if (op.op === "batch") {
-    const inverseOps: AtomicBoardOp[] = [];
-    let cursor = before;
     const snapshots: Array<{ prev: BoardDocument; sub: AtomicBoardOp }> = [];
+    let cursor = before;
     for (const sub of op.ops) {
       snapshots.push({ prev: cursor, sub });
       const applied = applyAtomicOp(cursor, sub, null, new Set());
       if (!applied.ok) return null;
       cursor = applied.doc;
     }
+    const inverseOps: AtomicBoardOp[] = [];
     for (let i = snapshots.length - 1; i >= 0; i -= 1) {
-      const inv = invertAtomicOp(snapshots[i].prev, snapshots[i].sub);
-      if (inv) inverseOps.push(inv);
+      inverseOps.push(...invertAtomicOps(snapshots[i].prev, snapshots[i].sub));
     }
     if (inverseOps.length === 0) return null;
     return inverseOps.length === 1 ? inverseOps[0] : { op: "batch", ops: inverseOps };
   }
-  return invertAtomicOp(before, op);
-}
-
-function invertAtomicOp(before: BoardDocument, op: AtomicBoardOp): AtomicBoardOp | null {
-  switch (op.op) {
-    case "element.upsert": {
-      const existing = before.elements[op.element.id];
-      return existing
-        ? { op: "element.upsert", element: existing }
-        : { op: "element.delete", elementIds: [op.element.id] };
-    }
-    case "element.patch": {
-      const existing = before.elements[op.elementId];
-      return existing ? { op: "element.upsert", element: existing } : null;
-    }
-    case "element.delete": {
-      const restored: AtomicBoardOp[] = [];
-      for (const id of op.elementIds) {
-        const existing = before.elements[id];
-        if (existing) restored.push({ op: "element.upsert", element: existing });
-      }
-      if (restored.length === 0) return null;
-      if (restored.length === 1) return restored[0];
-      return null; // Handled via batch caller if multiple elements deleted
-    }
-    case "page.update": {
-      const existing = before.pages.find((p) => p.id === op.pageId);
-      if (!existing) return null;
-      return {
-        op: "page.update",
-        pageId: existing.id,
-        patch: {
-          name: existing.name,
-          background: existing.background,
-          width: existing.width,
-          height: existing.height,
-          meta: existing.meta ?? null,
-        },
-      };
-    }
-    case "page.clear":
-    case "page.insert":
-    case "page.delete":
-    case "page.reorder":
-    case "asset.upsert":
-    case "nav.set":
-      return null;
-  }
-}
-
-/**
- * Full inverse including multi-element deletes and `page.clear` (which invert
- * into a `batch` of `element.upsert` ops).
- */
-export function invertBoardOpFull(before: BoardDocument, op: BoardOp): BoardOp | null {
-  if (op.op === "element.delete") {
-    const ops: AtomicBoardOp[] = [];
-    for (const id of op.elementIds) {
-      const existing = before.elements[id];
-      if (existing) ops.push({ op: "element.upsert", element: existing });
-    }
-    if (ops.length === 0) return null;
-    return ops.length === 1 ? ops[0] : { op: "batch", ops };
-  }
-  if (op.op === "page.clear") {
-    const keepBackground = op.keepBackground ?? true;
-    const ops: AtomicBoardOp[] = [];
-    for (const el of Object.values(before.elements)) {
-      const dropped = el.pageId === op.pageId && !(keepBackground && el.type === "image" && el.isPageBackground);
-      if (dropped) ops.push({ op: "element.upsert", element: el });
-    }
-    if (ops.length === 0) return null;
-    return ops.length === 1 ? ops[0] : { op: "batch", ops };
-  }
-  return invertBoardOp(before, op);
+  const inverseOps = invertAtomicOps(before, op);
+  if (inverseOps.length === 0) return null;
+  return inverseOps.length === 1 ? inverseOps[0] : { op: "batch", ops: inverseOps };
 }

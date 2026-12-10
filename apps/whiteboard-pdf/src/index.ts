@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { parseKeyring, SIGNATURE_HEADER, verifySignedRequest, type Keyring } from "@orbmeet/primitives";
+import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { validateBoardDocument } from "@orbmeet/whiteboard-core/snapshot";
 import { buildWhiteboardPdfImportAssetKey } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { AwsClient } from "aws4fetch";
 import * as v from "valibot";
 import { rasterizePdfPages } from "./mutool.ts";
-import { exportBoardDocumentToPdf, renderPagePreviewSvg } from "./pdf-export.ts";
+import { exportBoardDocumentsToPdf, renderPagePreviewSvg } from "./pdf-export.ts";
 
 function readSecret(envVar: string): string {
   const fileVar = process.env[`${envVar}_FILE`];
@@ -22,10 +23,18 @@ const rasterizeRequestSchema = v.strictObject({
   endPage: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1))),
 });
 
-const exportPdfRequestSchema = v.strictObject({
-  document: v.unknown(),
-  destinationKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
-});
+const MAX_TOTAL_EXPORT_PAGES = 500;
+
+const exportPdfRequestSchema = v.union([
+  v.strictObject({
+    document: v.unknown(),
+    destinationKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+  }),
+  v.strictObject({
+    documents: v.pipe(v.array(v.unknown()), v.minLength(1), v.maxLength(50)),
+    destinationKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+  }),
+]);
 
 const previewRequestSchema = v.strictObject({
   document: v.unknown(),
@@ -90,19 +99,38 @@ function startServer(): void {
         return;
       }
 
-      const sig = await verifySignedRequest({
-        header: typeof req.headers[SIGNATURE_HEADER] === "string" ? req.headers[SIGNATURE_HEADER] : null,
+      const sigHeader = typeof req.headers[SIGNATURE_HEADER] === "string" ? req.headers[SIGNATURE_HEADER] : null;
+      const bodyView = new Uint8Array(bodyBytes);
+      const rawTarget = `${url.pathname}${url.search}`;
+      let sig = await verifySignedRequest({
+        header: sigHeader,
         method: "POST",
-        target: `${url.pathname}${url.search}`,
-        body: new Uint8Array(bodyBytes),
+        target: rawTarget,
+        body: bodyView,
         keyring: commandKeyring,
       });
+      if (!sig.ok && !url.pathname.startsWith("/pdf/")) {
+        // Production Caddy proxies `handle_path /pdf/*` by stripping `/pdf` before forwarding
+        sig = await verifySignedRequest({
+          header: sigHeader,
+          method: "POST",
+          target: `/pdf${rawTarget}`,
+          body: bodyView,
+          keyring: commandKeyring,
+        });
+      }
       if (!sig.ok) {
         sendJson(res, 401, { error: "Unauthorized" });
         return;
       }
 
-      const payload = JSON.parse(bodyBytes.toString("utf8")) as unknown;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(bodyBytes.toString("utf8")) as unknown;
+      } catch {
+        sendJson(res, 400, { error: "Malformed JSON body" });
+        return;
+      }
 
       if (url.pathname === "/rasterize") {
         const parsed = v.safeParse(rasterizeRequestSchema, payload);
@@ -154,12 +182,23 @@ function startServer(): void {
           sendJson(res, 400, { error: "Invalid export request" });
           return;
         }
-        const docResult = validateBoardDocument(parsed.output.document);
-        if (!docResult.ok) {
-          sendJson(res, 400, { error: docResult.message });
-          return;
+        const rawDocs = "documents" in parsed.output ? parsed.output.documents : [parsed.output.document];
+        const validatedDocs: BoardDocument[] = [];
+        let totalPages = 0;
+        for (const rawDoc of rawDocs) {
+          const docResult = validateBoardDocument(rawDoc);
+          if (!docResult.ok) {
+            sendJson(res, 400, { error: docResult.message });
+            return;
+          }
+          totalPages += docResult.document.pages.length;
+          if (totalPages > MAX_TOTAL_EXPORT_PAGES) {
+            sendJson(res, 400, { error: `Total exported pages exceed limit (${MAX_TOTAL_EXPORT_PAGES})` });
+            return;
+          }
+          validatedDocs.push(docResult.document);
         }
-        const pdfBytes = await exportBoardDocumentToPdf(docResult.document, async (src) => {
+        const pdfBytes = await exportBoardDocumentsToPdf(validatedDocs, async (src) => {
           const key = src.replace(/^\/api\/wb-assets\//, "");
           const r = await r2.fetch(r2Url(key), { method: "GET" });
           if (!r.ok) return null;
@@ -177,7 +216,7 @@ function startServer(): void {
           sendJson(res, 502, { error: "Failed uploading exported PDF" });
           return;
         }
-        sendJson(res, 200, { ok: true, size: pdfBytes.byteLength, pages: docResult.document.pages.length });
+        sendJson(res, 200, { ok: true, size: pdfBytes.byteLength, pages: totalPages });
         return;
       }
 

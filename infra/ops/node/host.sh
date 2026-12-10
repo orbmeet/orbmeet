@@ -6,7 +6,7 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Run as root'; exit 1; }
 cd "$(dirname "$0")"
 source /etc/orbmeet/host.env
-[[ "$SERVICES" =~ ^[a-z]+( [a-z]+)*$ ]]
+[[ "$SERVICES" =~ ^[a-z][a-z-]*( [a-z][a-z-]*)*$ ]]
 
 install -m 755 firewall.sh /usr/local/sbin/orbmeet-firewall
 install -m 755 health.sh /usr/local/sbin/orbmeet-health

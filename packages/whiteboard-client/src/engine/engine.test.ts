@@ -1,4 +1,9 @@
-import { createEmptyBoardDocument, createPageRecord, type StrokeElement } from "@orbmeet/whiteboard-core/document";
+import {
+  createEmptyBoardDocument,
+  createPageRecord,
+  type ShapeElement,
+  type StrokeElement,
+} from "@orbmeet/whiteboard-core/document";
 import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
 import { describe, expect, it } from "vitest";
@@ -10,8 +15,22 @@ import {
   visiblePageRange,
 } from "../camera/camera.ts";
 import { BoardController } from "./controller.ts";
-import { hitTestPageMarquee, hitTestPagePoint } from "./hit-test.ts";
-import { buildStrokeOutline, hitTestStrokeSegment, normalizeStrokePoints } from "./ink.ts";
+import {
+  findBindingTarget,
+  hitTestLineHandle,
+  hitTestPageMarquee,
+  hitTestPagePoint,
+  hitTestRotateHandle,
+  resolveLinePagePoints,
+  rotateHandlePosition,
+} from "./hit-test.ts";
+import {
+  buildStrokeOutline,
+  hitTestStrokeSegment,
+  normalizeStrokePoints,
+  simplifyStrokePoints,
+  simulateVelocityPressure,
+} from "./ink.ts";
 import { BoardStore } from "./store.ts";
 
 describe("BoardStore optimistic sync & undo/redo", () => {
@@ -143,5 +162,291 @@ describe("asymmetric camera & presenter follow", () => {
     expect(ctrl.getPlugins()).toHaveLength(1);
     unsub();
     expect(ctrl.getPlugins()).toHaveLength(0);
+  });
+});
+
+describe("advanced ink, rotated hit-testing, arrow bindings, and controller commands", () => {
+  it("simulates velocity pressure, simplifies collinear points with RDP, and builds rounded caps", () => {
+    const slow = simulateVelocityPressure(2, 0, 20, 0.5);
+    const fast = simulateVelocityPressure(40, 0, 10, 0.5);
+    expect(slow).toBeGreaterThan(fast);
+
+    const collinear: Array<[number, number, number]> = [
+      [0, 0, 0.5],
+      [10, 0, 0.5],
+      [20, 0, 0.5],
+      [30, 0, 0.5],
+      [40, 0, 0.5],
+    ];
+    const simplified = simplifyStrokePoints(collinear);
+    expect(simplified.length).toBe(2);
+
+    const outline = buildStrokeOutline([[0, 0, 0.5], [20, 0, 0.5], [40, 0, 0.5]], 6);
+    expect(outline.length).toBeGreaterThanOrEqual(12); // left + right + start/end caps
+  });
+
+  it("hit-tests rotated shapes, rotation knob, arrow handles, and snaps arrow bindings", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    const box: ShapeElement = {
+      id: "box_1",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 100,
+      y: 100,
+      w: 120,
+      h: 80,
+      rotation: Math.PI / 2,
+      locked: false,
+      strokeColor: "#111827",
+      fillColor: "#ffffff",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const arrow: ShapeElement = {
+      id: "arr_1",
+      type: "shape",
+      kind: "arrow",
+      pageId: "page_1",
+      zIndex: "a1",
+      x: 200,
+      y: 140,
+      w: 200,
+      h: 40,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#2563eb",
+      fillColor: "transparent",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+      points: [[0, 0], [200, 40]],
+      startBinding: { elementId: "box_1", anchorX: 1, anchorY: 0.5 },
+      bend: 30,
+    };
+    doc.elements.box_1 = box;
+    doc.elements.arr_1 = arrow;
+
+    // Center of rotated box hits
+    expect(hitTestPagePoint(doc, "page_1", 160, 140)?.id).toBe("box_1");
+    // Rotation handle hits cleanly
+    const rotKnob = rotateHandlePosition({ x: box.x, y: box.y, w: box.w, h: box.h }, 1, box.rotation);
+    expect(hitTestRotateHandle({ x: box.x, y: box.y, w: box.w, h: box.h }, rotKnob.x, rotKnob.y, 1, box.rotation)).toBe(true);
+
+    // Arrow binding follows rotated box edge & bend control is computed
+    const resolved = resolveLinePagePoints(doc, arrow);
+    expect(resolved.bendControl).not.toBeNull();
+    expect(hitTestLineHandle(doc, arrow, resolved.points[1][0], resolved.points[1][1], 1)).toBe("end");
+
+    const snap = findBindingTarget(doc, "page_1", "arr_2", 160, 140);
+    expect(snap?.binding.elementId).toBe("box_1");
+  });
+
+  it("duplicates with unique ascending z-indices, copies/pastes, styles, reorders, and tracks edit requests", () => {
+    const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+
+    const a: ShapeElement = {
+      id: "shp_a",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 20,
+      y: 20,
+      w: 100,
+      h: 60,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#111827",
+      fillColor: "transparent",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const b: ShapeElement = { ...a, id: "shp_b", zIndex: "a1", x: 150 };
+    expect(ctrl.insertElements([a, b])).toBe(true);
+    ctrl.select(["shp_a", "shp_b"]);
+
+    expect(ctrl.duplicateSelected()).toBe(true);
+    const allEls = Object.values(ctrl.document.elements);
+    expect(allEls).toHaveLength(4);
+    const zSet = new Set(allEls.map((e) => e.zIndex));
+    expect(zSet.size).toBe(4); // Strictly unique z-indices!
+
+    expect(ctrl.updateSelectedStyle({ fillColor: "#dbeafe", dash: "dashed" })).toBe(true);
+    for (const id of ctrl.ui.selectedIds) {
+      const el = ctrl.document.elements[id];
+      expect(el?.type === "shape" && el.fillColor).toBe("#dbeafe");
+      expect(el?.type === "shape" && el.dash).toBe("dashed");
+    }
+
+    expect(ctrl.copySelected()).toBe(2);
+    expect(ctrl.pasteClipboard()).toBe(true);
+    expect(Object.keys(ctrl.document.elements)).toHaveLength(6);
+
+    // Duplicate page clones elements onto new page
+    const dupPageId = ctrl.duplicatePage("page_1");
+    expect(dupPageId).toBeTruthy();
+    expect(ctrl.document.pages).toHaveLength(2);
+    expect(ctrl.reorderPages([dupPageId!, "page_1"])).toBe(true);
+    expect(ctrl.document.pages[0].id).toBe(dupPageId);
+
+    // Ephemeral edit request tracking + cleanup
+    ctrl.applyRemoteEphemeral("sess_1", "u_guest", "Alice", { kind: "edit.request", active: true }, "guest_admission:adm_9");
+    expect(ctrl.ui.pendingEditRequests).toEqual([
+      { principalKey: "guest_admission:adm_9", userId: "u_guest", userName: "Alice" },
+    ]);
+    ctrl.clearPendingEditRequest("guest_admission:adm_9");
+    expect(ctrl.ui.pendingEditRequests).toHaveLength(0);
+  });
+
+  it("preserves/resends pending ops across reconnects, protects locked elements, preserves z-order, rotates eraser hits, and clears peer ephemerals", () => {
+    // 1. Reconnect pending-op reconciliation (both with clientOpId and legacy delta without clientOpId)
+    const sent: Array<{ id: string; op: unknown }> = [];
+    const base = createEmptyBoardDocument("page_1");
+    const box: ShapeElement = {
+      id: "s1",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 0,
+      y: 0,
+      w: 50,
+      h: 50,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    base.elements.s1 = box;
+
+    const store = new BoardStore({
+      initialDocument: base,
+      onLocalOp: (id, op) => sent.push({ id, op }),
+    });
+    store.dispatch({ op: "element.patch", elementId: "s1", patch: { x: 10 } });
+    store.dispatch({ op: "element.patch", elementId: "s1", patch: { y: 40 } });
+
+    // First op was committed in delta (with clientOpId), second was lost in flight
+    const remaining = store.applyWelcomeDelta(2, [
+      { seq: 1, actorId: "me", clientOpId: sent[0].id, op: { op: "element.patch", elementId: "s1", patch: { x: 10 } } },
+      { seq: 2, actorId: "peer", clientOpId: "peer_1", op: { op: "element.patch", elementId: "s1", patch: { x: 25 } } },
+    ]);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].clientOpId).toBe(sent[1].id);
+    expect(store.document.elements.s1?.x).toBe(25);
+    expect(store.document.elements.s1?.y).toBe(40);
+
+    // Full hydrate with preservePending keeps the unacknowledged op rebased
+    const hydratedPending = store.hydrate(3, {
+      ...base,
+      elements: { s1: { ...box, x: 99 } },
+    }, { preservePending: true });
+    expect(hydratedPending).toHaveLength(1);
+    expect(store.document.elements.s1?.x).toBe(99);
+    expect(store.document.elements.s1?.y).toBe(40);
+
+    // 2. deleteSelected skips locked elements & bringToFront/sendToBack preserve relative z-order
+    const store2 = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    const ctrl = new BoardController(store2, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    ctrl.insertElements([
+      { ...box, id: "bg_locked", zIndex: "a0", locked: true },
+      { ...box, id: "el_low", zIndex: "a1" },
+      { ...box, id: "el_mid", zIndex: "a2" },
+      { ...box, id: "el_high", zIndex: "a3" },
+    ]);
+    // Select in reverse order [el_mid, el_low] and bring to front -> el_low must stay below el_mid
+    ctrl.select(["el_mid", "el_low"]);
+    expect(ctrl.bringSelectedToFront()).toBe(true);
+    expect(ctrl.document.elements.el_low.zIndex < ctrl.document.elements.el_mid.zIndex).toBe(true);
+    expect(ctrl.document.elements.el_high.zIndex < ctrl.document.elements.el_low.zIndex).toBe(true);
+
+    // Selecting locked + unlocked and deleting leaves locked intact
+    ctrl.select(["bg_locked", "el_low"]);
+    expect(ctrl.deleteSelected()).toBe(true);
+    expect(ctrl.document.elements.bg_locked).toBeDefined();
+    expect(ctrl.document.elements.el_low).toBeUndefined();
+
+    // 3. Peer disconnect and committed op clear ephemeral strokes & lasers
+    ctrl.applyRemoteEphemeral("sess_peer", "u2", "Bob", {
+      kind: "stroke.start",
+      strokeId: "live_stroke_1",
+      pageId: "page_1",
+      tool: "pen",
+      color: "#000",
+      size: 3,
+      opacity: 1,
+      point: [10, 10, 0.5],
+    });
+    ctrl.applyRemoteEphemeral("sess_peer", "u2", "Bob", {
+      kind: "laser",
+      pageId: "page_1",
+      points: [[50, 50]],
+      active: true,
+    });
+    expect(ctrl.getLiveStrokesForPage("page_1")).toHaveLength(1);
+    expect(ctrl.getLiveLasersForPage("page_1")).toHaveLength(1);
+
+    ctrl.reconcileCommittedOp({
+      op: "element.upsert",
+      element: {
+        id: "live_stroke_1",
+        type: "stroke",
+        pageId: "page_1",
+        zIndex: "a4",
+        x: 10,
+        y: 10,
+        w: 10,
+        h: 10,
+        rotation: 0,
+        locked: false,
+        tool: "pen",
+        color: "#000",
+        size: 3,
+        opacity: 1,
+        points: [[0, 0, 0.5]],
+      },
+    });
+    expect(ctrl.getLiveStrokesForPage("page_1")).toHaveLength(0);
+
+    ctrl.clearPeerEphemeral("sess_peer");
+    expect(ctrl.getLiveLasersForPage("page_1")).toHaveLength(0);
+
+    // 4. Rotated stroke eraser hit-testing & MAX_STROKE_POINTS clamping
+    const rotatedStroke: StrokeElement = {
+      id: "rot_stroke",
+      type: "stroke",
+      pageId: "page_1",
+      zIndex: "a5",
+      x: 100,
+      y: 100,
+      w: 100,
+      h: 4,
+      rotation: Math.PI / 2,
+      locked: false,
+      tool: "pen",
+      color: "#000",
+      size: 4,
+      opacity: 1,
+      points: [[0, 2, 0.5], [100, 2, 0.5]],
+    };
+    // Center is (150, 102); rotated 90deg runs vertically from (150, 52) to (150, 152)
+    expect(hitTestStrokeSegment(rotatedStroke, 140, 60, 160, 60, 6)).toBe(true);
+    expect(hitTestStrokeSegment(rotatedStroke, 105, 95, 105, 110, 4)).toBe(false);
+
+    const hugePts: Array<[number, number, number]> = Array.from({ length: 12_000 }, (_, i) => [i, i % 10, 0.5]);
+    const clamped = normalizeStrokePoints(hugePts);
+    expect(clamped.points.length).toBeLessThanOrEqual(10_000);
   });
 });

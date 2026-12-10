@@ -1,0 +1,98 @@
+import "@tanstack/react-start/server-only";
+import { postSignedJson } from "@orbmeet/primitives";
+import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
+import * as v from "valibot";
+import { AppError } from "@/lib/app-errors";
+import { logWarn } from "@/lib/logger";
+import type { WhiteboardNode } from "./config.server";
+
+const PDF_SIDECAR_TIMEOUT_MS = 120_000;
+
+const rasterizeResponseSchema = v.object({
+  ok: v.literal(true),
+  totalPages: v.number(),
+  pages: v.array(
+    v.object({
+      pageNumber: v.number(),
+      assetKey: v.string(),
+      width: v.number(),
+      height: v.number(),
+      bytes: v.number(),
+    }),
+  ),
+});
+
+const exportPdfResponseSchema = v.object({
+  ok: v.literal(true),
+  size: v.number(),
+  pages: v.number(),
+});
+
+export type RasterizedPdfResponse = v.InferOutput<typeof rasterizeResponseSchema>;
+export type ExportPdfResponse = v.InferOutput<typeof exportPdfResponseSchema>;
+
+function sidecarUrl(node: WhiteboardNode, path: string): string {
+  const base = node.whiteboardUrl.replace(/\/+$/, "");
+  return `${base}/pdf${path}`;
+}
+
+async function postPdfSidecar<T>(
+  node: WhiteboardNode,
+  path: string,
+  body: Record<string, unknown>,
+  schema: v.GenericSchema<unknown, T>,
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await postSignedJson(sidecarUrl(node, path), body, node.commandKeyring, {
+      timeoutMs: PDF_SIDECAR_TIMEOUT_MS,
+    });
+  } catch (error) {
+    logWarn("[whiteboard-pdf] sidecar request failed", { node: node.id, path }, error);
+    throw new AppError("WHITEBOARD_UNAVAILABLE", "PDF service unavailable", 503);
+  }
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => ({}))) as { error?: string };
+    logWarn("[whiteboard-pdf] sidecar returned error", {
+      node: node.id,
+      path,
+      status: response.status,
+      error: detail.error,
+    });
+    throw new AppError(
+      "WHITEBOARD_UNAVAILABLE",
+      detail.error ?? `PDF service failed (${response.status})`,
+      response.status >= 400 && response.status < 500 ? response.status : 502,
+    );
+  }
+  const parsed = v.safeParse(schema, await response.json());
+  if (!parsed.success) {
+    throw new AppError("WHITEBOARD_UNAVAILABLE", "Invalid PDF service response", 502);
+  }
+  return parsed.output;
+}
+
+/** Rasterize a PDF stored in R2 into PNG page assets via the node's isolated `whiteboard-pdf` sidecar. */
+export async function rasterizePdfOnNode(
+  node: WhiteboardNode,
+  input: {
+    whiteboardId: string;
+    importId: string;
+    sourceKey: string;
+    startPage?: number;
+    endPage?: number;
+  },
+): Promise<RasterizedPdfResponse> {
+  return postPdfSidecar(node, "/rasterize", input, rasterizeResponseSchema);
+}
+
+/** Render one or more `BoardDocument` snapshots into a single PDF directly inside R2 via `whiteboard-pdf`. */
+export async function exportBoardPdfOnNode(
+  node: WhiteboardNode,
+  input: {
+    documents: BoardDocument[];
+    destinationKey: string;
+  },
+): Promise<ExportPdfResponse> {
+  return postPdfSidecar(node, "/export-pdf", input, exportPdfResponseSchema);
+}

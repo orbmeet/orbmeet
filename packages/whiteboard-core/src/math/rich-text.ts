@@ -283,3 +283,184 @@ export function richTextHasMath(doc: RichTextDoc): boolean {
   }
   return false;
 }
+
+function parseInlineMarkdownMarks(text: string): RichTextInlineNode[] {
+  const nodes: RichTextInlineNode[] = [];
+  const pattern = /(\*\*([^*]+)\*\*|~~([^~]+)~~|`([^`]+)`|\*([^*]+)\*)/g;
+  let lastIndex = 0;
+  for (const match of text.matchAll(pattern)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      nodes.push({ type: "text", text: text.slice(lastIndex, idx) });
+    }
+    if (match[2] !== undefined) {
+      nodes.push({ type: "text", text: match[2], marks: [{ type: "bold" }] });
+    } else if (match[3] !== undefined) {
+      nodes.push({ type: "text", text: match[3], marks: [{ type: "strike" }] });
+    } else if (match[4] !== undefined) {
+      nodes.push({ type: "text", text: match[4], marks: [{ type: "code" }] });
+    } else if (match[5] !== undefined) {
+      nodes.push({ type: "text", text: match[5], marks: [{ type: "italic" }] });
+    }
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    nodes.push({ type: "text", text: text.slice(lastIndex) });
+  }
+  return nodes;
+}
+
+function parseInlineMarkdownWithMath(line: string): RichTextInlineNode[] {
+  const spans = parseDelimitedMathSpans(line);
+  const content: RichTextInlineNode[] = [];
+  for (const span of spans) {
+    if (span.type === "text") {
+      content.push(...parseInlineMarkdownMarks(span.content));
+    } else {
+      const compiled = compileMathInput(span.content);
+      content.push({
+        type: span.display ? "displayMath" : "inlineMath",
+        attrs: compiled,
+      });
+    }
+  }
+  return content;
+}
+
+/**
+ * Parse Markdown + `$math$` / `$$displayMath$$` into a bounded `RichTextDoc`
+ * preserving headings, bullet/ordered lists, blockquotes, and inline marks.
+ */
+export function markdownToRichText(source: string): RichTextDoc {
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: RichTextBlockNode[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4) {
+      const compiled = compileMathInput(trimmed.slice(2, -2));
+      blocks.push({ type: "displayMath", attrs: { ...compiled } });
+      continue;
+    }
+
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(line);
+    if (headingMatch) {
+      blocks.push({
+        type: "heading",
+        attrs: { level: headingMatch[1].length },
+        content: parseInlineMarkdownWithMath(headingMatch[2]),
+      });
+      continue;
+    }
+
+    if (/^[-*]\s+/.test(line)) {
+      const items: RichTextBlockNode[] = [];
+      while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+        const body = lines[i].replace(/^[-*]\s+/, "");
+        items.push({
+          type: "listItem",
+          content: [{ type: "paragraph", content: parseInlineMarkdownWithMath(body) }],
+        });
+        i += 1;
+      }
+      i -= 1;
+      blocks.push({ type: "bulletList", content: items });
+      continue;
+    }
+
+    if (/^\d+\.\s+/.test(line)) {
+      const items: RichTextBlockNode[] = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
+        const body = lines[i].replace(/^\d+\.\s+/, "");
+        items.push({
+          type: "listItem",
+          content: [{ type: "paragraph", content: parseInlineMarkdownWithMath(body) }],
+        });
+        i += 1;
+      }
+      i -= 1;
+      blocks.push({ type: "orderedList", content: items });
+      continue;
+    }
+
+    if (line.startsWith("> ")) {
+      blocks.push({
+        type: "blockquote",
+        content: [{ type: "paragraph", content: parseInlineMarkdownWithMath(line.slice(2)) }],
+      });
+      continue;
+    }
+
+    const inline = parseInlineMarkdownWithMath(line);
+    blocks.push(inline.length > 0 ? { type: "paragraph", content: inline } : { type: "paragraph" });
+  }
+
+  return blocks.length > 0 ? { type: "doc", content: blocks } : createEmptyRichTextDoc();
+}
+
+/** Serialize a `RichTextDoc` back to editable Markdown + `$math$` without losing marks or blocks. */
+export function richTextToMarkdown(doc: RichTextDoc): string {
+  const lines: string[] = [];
+
+  const renderInline = (nodes: readonly RichTextNode[] | undefined): string => {
+    if (!nodes) return "";
+    let out = "";
+    for (const node of nodes) {
+      if (node.type === "text") {
+        let seg = node.text;
+        for (const mark of node.marks ?? []) {
+          if (mark.type === "bold") seg = `**${seg}**`;
+          else if (mark.type === "italic") seg = `*${seg}*`;
+          else if (mark.type === "strike") seg = `~~${seg}~~`;
+          else if (mark.type === "code") seg = `\`${seg}\``;
+        }
+        out += seg;
+      } else if (node.type === "inlineMath") {
+        out += `$${node.attrs.input || node.attrs.latex}$`;
+      } else if (node.type === "displayMath") {
+        const attrs = node.attrs as { input?: string; latex?: string } | undefined;
+        out += `$$${attrs?.input || attrs?.latex || ""}$$`;
+      } else if (node.type === "hardBreak") {
+        out += "\n";
+      } else if ("content" in node) {
+        out += renderInline(node.content);
+      }
+    }
+    return out;
+  };
+
+  for (const block of doc.content) {
+    if (block.type === "displayMath") {
+      const attrs = block.attrs as { input?: string; latex?: string } | undefined;
+      lines.push(`$$${attrs?.input || attrs?.latex || ""}$$`);
+    } else if (block.type === "heading") {
+      const level = typeof block.attrs?.level === "number" ? block.attrs.level : 1;
+      lines.push(`${"#".repeat(Math.max(1, Math.min(3, level)))} ${renderInline(block.content)}`);
+    } else if (block.type === "paragraph") {
+      lines.push(renderInline(block.content));
+    } else if (block.type === "bulletList") {
+      for (const item of block.content ?? []) {
+        if (item.type === "listItem") {
+          const first = item.content?.[0];
+          lines.push(`- ${first && "content" in first ? renderInline(first.content) : ""}`);
+        }
+      }
+    } else if (block.type === "orderedList") {
+      let n = 1;
+      for (const item of block.content ?? []) {
+        if (item.type === "listItem") {
+          const first = item.content?.[0];
+          lines.push(`${n}. ${first && "content" in first ? renderInline(first.content) : ""}`);
+          n += 1;
+        }
+      }
+    } else if (block.type === "blockquote") {
+      const first = block.content?.[0];
+      lines.push(`> ${first && "content" in first ? renderInline(first.content) : ""}`);
+    }
+  }
+
+  return lines.join("\n");
+}

@@ -9,6 +9,7 @@ import {
 } from "@orbmeet/whiteboard-client/react";
 import type { AssistantAudienceRequest, AssistantEntry, AssistantRun } from "@orbmeet/whiteboard-core/assistant";
 import { privateAudience, WHITEBOARD_ORB_PATH } from "@orbmeet/whiteboard-core/assistant";
+import { elementPlainText, pageElements } from "@orbmeet/whiteboard-core/document";
 import { decodeUnverifiedWhiteboardJwtPayload } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import * as stylex from "@stylexjs/stylex";
 import { useResponsive } from "@/lib/hooks/use-responsive";
@@ -76,6 +77,7 @@ export function MeetingWhiteboard({
   onContentStateChange,
   aiEnabled = true,
   assistantHost,
+  onPendingEditorRequestsChange,
   onFollowStateChange,
 }: MeetingWhiteboardProps) {
   const responsive = useResponsive();
@@ -89,13 +91,14 @@ export function MeetingWhiteboard({
   );
 
   const boardRef = useRef<SyncedWhiteboardHandle | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const getToken = useCallback(() => token, [token]);
 
   const [entries, setEntries] = useState<AssistantEntry[]>([]);
   const [runs, setRuns] = useState<AssistantRun[]>([]);
   const [live, setLive] = useState(false);
 
-  const { uploadImage, uploads } = useWhiteboardDocumentAssets({
+  const { uploadImage, importPdf, uploads } = useWhiteboardDocumentAssets({
     whiteboardId,
     meeting: { meetingId, connectionId },
   });
@@ -167,6 +170,22 @@ export function MeetingWhiteboard({
 
       try {
         const screenshot = await handle.capturePagePng(pageId).catch(() => null);
+        const doc = handle.getDocument();
+        const activePage = doc.pages.find((p) => p.id === pageId);
+        const selectedSet = handle.controller.ui.selectedIds;
+        const els = pageElements(doc, pageId);
+        const topZIndex = els.at(-1)?.zIndex;
+        const pageContext = els
+          .slice(0, 60)
+          .map((el) => {
+            const label = elementPlainText(el).replace(/\s+/g, " ").slice(0, 160);
+            const tag = selectedSet.has(el.id) ? "[SELECTED] " : "";
+            const kind = el.type === "shape" ? `shape:${el.kind}` : el.type;
+            return `${tag}${kind} (${Math.round(el.x)},${Math.round(el.y)},${Math.round(el.w)}x${Math.round(el.h)})${label ? `: ${label}` : ""}`;
+          })
+          .join("\n")
+          .slice(0, 14_000);
+
         const res = await fetch(WHITEBOARD_ORB_PATH, {
           method: "POST",
           headers: {
@@ -177,7 +196,10 @@ export function MeetingWhiteboard({
             whiteboardId,
             text,
             pageId,
-            selectedIds: [...handle.controller.ui.selectedIds],
+            selectedIds: [...selectedSet],
+            ...(pageContext ? { pageContext } : {}),
+            ...(topZIndex ? { topZIndex } : {}),
+            ...(activePage ? { pageWidth: activePage.width, pageHeight: activePage.height } : {}),
             audience: options?.audience,
             said: options?.said,
             ...(screenshot ? { pageScreenshotDataUrl: screenshot } : {}),
@@ -272,7 +294,9 @@ export function MeetingWhiteboard({
   useImperativeHandle(
     ref,
     () => ({
-      clearPendingRequest: () => undefined,
+      clearPendingRequest: (principalKey: string) => {
+        boardRef.current?.clearPendingEditRequest(principalKey);
+      },
       presentCurrentPage: () => {
         const ctrl = boardRef.current?.controller;
         if (!ctrl) return;
@@ -316,6 +340,8 @@ export function MeetingWhiteboard({
         plugins={plugins}
         uploadImage={uploadImage}
         onAddPage={handleAddPage}
+        onTriggerPdfImport={() => pdfInputRef.current?.click()}
+        onPendingEditRequestsChange={onPendingEditorRequestsChange}
         onAskOrb={
           aiEnabled
             ? () => {
@@ -336,6 +362,33 @@ export function MeetingWhiteboard({
         }}
         onFollowStateChange={onFollowStateChange}
         surfaceOverlay={<WhiteboardUploadProgress uploads={uploads} />}
+      />
+      <input
+        ref={pdfInputRef}
+        type="file"
+        accept="application/pdf"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          const handle = boardRef.current;
+          const doc = handle?.getDocument();
+          const activeId = handle?.controller.ui.activePageId;
+          const activeIdx = doc ? doc.pages.findIndex((p) => p.id === activeId) : -1;
+          void importPdf(file, getToken(), activeIdx >= 0 ? activeIdx + 1 : undefined)
+            .then((res) => {
+              const firstId = res.insertedPageIds[0];
+              if (firstId) handle?.controller.navigateToPage(firstId);
+              handle?.controller.showToast(`Imported ${res.insertedPageIds.length} PDF page${res.insertedPageIds.length === 1 ? "" : "s"}`, "success");
+            })
+            .catch((err: unknown) => {
+              handle?.controller.showToast(
+                err instanceof Error ? err.message : "PDF import failed",
+                "error",
+              );
+            });
+        }}
       />
     </div>
   );

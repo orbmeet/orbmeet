@@ -52,4 +52,24 @@ describe("fractional-index", () => {
     }
     expect(compareFractionalIndex(prev, hi)).toBe(-1);
   });
+
+  it("handles 50 repeated Send-to-Back insertions above PDF background a0 without trailing zeroes", () => {
+    let upper = generateKeyBetween("a0", null);
+    for (let i = 0; i < 50; i += 1) {
+      const next = generateKeyBetween("a0", upper);
+      expect(isFractionalIndex(next)).toBe(true);
+      expect(compareFractionalIndex("a0", next)).toBe(-1);
+      expect(compareFractionalIndex(next, upper)).toBe(-1);
+      upper = next;
+    }
+  });
+
+  it("structurally validates fractional index keys", () => {
+    expect(isFractionalIndex("a0")).toBe(true);
+    expect(isFractionalIndex("a0V")).toBe(true);
+    expect(isFractionalIndex("a00")).toBe(false);
+    expect(isFractionalIndex("z1")).toBe(false);
+    expect(isFractionalIndex("A00000000000000000000000000")).toBe(false);
+    expect(isFractionalIndex("")).toBe(false);
+  });
 });

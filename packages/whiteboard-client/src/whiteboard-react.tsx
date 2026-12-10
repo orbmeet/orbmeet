@@ -30,6 +30,7 @@ export {
   type BoardToast,
   type BoardTool,
   type BoardUiState,
+  type PendingEditRequest,
 } from "./engine/controller.ts";
 export { BoardStore } from "./engine/store.ts";
 export {

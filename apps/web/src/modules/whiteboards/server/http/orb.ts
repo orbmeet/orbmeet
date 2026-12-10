@@ -1,8 +1,8 @@
 import { createDb } from "@orbmeet/db";
 import { assistantPromptRequestSchema } from "@orbmeet/whiteboard-core/assistant";
 import type { BoardElement } from "@orbmeet/whiteboard-core/document";
-import { generateKeyBetween } from "@orbmeet/whiteboard-core/fractional-index";
-import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
+import { generateKeyBetween, isFractionalIndex } from "@orbmeet/whiteboard-core/fractional-index";
+import { markdownToRichText } from "@orbmeet/whiteboard-core/math";
 import type { BoardOp } from "@orbmeet/whiteboard-core/ops";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import * as v from "valibot";
@@ -11,26 +11,51 @@ import { noStoreJsonResponse } from "./json-proxy-helpers";
 import { runSyncCommand } from "../sync-commands.server";
 
 interface OrbDrawDirective {
-  type: "text" | "sticky";
+  type: "text" | "sticky" | "rect" | "ellipse" | "arrow" | "table";
   x: number;
   y: number;
   w?: number;
-  text: string;
+  h?: number;
+  x2?: number;
+  y2?: number;
+  text?: string;
+  color?: string;
+  fillColor?: string;
+  cells?: string[][];
 }
 
 const ORB_SYSTEM_PROMPT = [
   "You are Orb, an intelligent collaborative whiteboard tutor and assistant inside Orb Meet.",
   "Be concise, rigorous, and clear. Use `$...$` for inline math and `$$...$$` for display math.",
-  "Respond with JSON matching `{ \"reply\": string, \"draw\"?: [{ \"type\": \"text\" | \"sticky\", \"x\": number, \"y\": number, \"w\"?: number, \"text\": string }] }`.",
-  "Only populate `draw` when the user asks you to write, solve, annotate, or diagram on the board and drawing is allowed. Coordinates fit inside a 1200x900 page.",
+  "Respond with JSON matching:",
+  "{",
+  '  "reply": string,',
+  '  "draw"?: Array<',
+  '    | { "type": "text", "x": number, "y": number, "w"?: number, "text": string, "color"?: string }',
+  '    | { "type": "sticky", "x": number, "y": number, "w"?: number, "text": string }',
+  '    | { "type": "rect" | "ellipse", "x": number, "y": number, "w": number, "h": number, "text"?: string, "color"?: string, "fillColor"?: string }',
+  '    | { "type": "arrow", "x": number, "y": number, "x2": number, "y2": number, "color"?: string }',
+  '    | { "type": "table", "x": number, "y": number, "w"?: number, "h"?: number, "cells": string[][] }',
+  "  >",
+  "}",
+  "Only populate `draw` when the user asks you to write, solve, annotate, tabulate, or diagram on the board and drawing is allowed.",
+  "Place new elements cleanly in open space on the 1200x900 page without overlapping existing elements described in `Current page elements`.",
 ].join("\n");
+
+function clampCoord(val: unknown, fallback: number, min: number, max: number): number {
+  return typeof val === "number" && Number.isFinite(val) ? Math.max(min, Math.min(max, val)) : fallback;
+}
+
+function safeHex(val: unknown, fallback: string): string {
+  return typeof val === "string" && /^#[0-9a-fA-F]{3,8}$/.test(val.trim()) ? val.trim() : fallback;
+}
 
 /**
  * Worker-hosted Orb AI prompt endpoint (`POST /api/whiteboard/orb`).
  *
  * Keeps `AI_API_KEY` on Cloudflare edge (never on sync nodes), reads structured
- * board/transcript/image context, and writes native `BoardOp`s directly via
- * `applyOps` on the owning sync server — zero reverse-RPC browser round-trips.
+ * board/selection/transcript/image context, and writes native `BoardOp`s directly
+ * via `applyOps` on the owning sync server.
  */
 export async function handleOrbPrompt(request: Request, env: Env): Promise<Response> {
   const apiKey = env.AI_API_KEY?.trim();
@@ -53,12 +78,25 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
     return noStoreJsonResponse({ error: parsed.issues[0]?.message ?? "Invalid request" }, 400);
   }
   const input = parsed.output;
+  // Strictly bind request whiteboardId to the active board matching the verified bearer token's syncRoomId
+  const board = await db.query.whiteboards.findFirst({
+    where: { id: input.whiteboardId, status: "active" },
+    columns: { id: true, syncRoomId: true },
+  });
+  if (!board || board.syncRoomId !== auth.syncRoomId) {
+    return noStoreJsonResponse({ error: "Forbidden" }, 403);
+  }
+
+  const pageWidth = input.pageWidth ?? 1200;
+  const pageHeight = input.pageHeight ?? 900;
   const mayDraw = Boolean(input.canDraw && auth.access.capabilities.canEditWhiteboard);
 
   const parts: Array<Record<string, unknown>> = [
     {
       text: [
         `Drawing allowed: ${mayDraw ? "yes" : "no"}`,
+        `Page dimensions: ${Math.round(pageWidth)}x${Math.round(pageHeight)}`,
+        input.pageContext ? `Current page elements:\n${input.pageContext}` : "",
         input.said ? `Recent meeting conversation:\n${input.said}` : "",
         `User (${auth.access.participantIdentity || "Participant"}) asks: ${input.text}`,
       ].filter(Boolean).join("\n\n"),
@@ -105,24 +143,29 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
   try {
     const structured = JSON.parse(rawText) as { reply?: string; draw?: OrbDrawDirective[] };
     if (typeof structured.reply === "string") reply = structured.reply;
-    if (Array.isArray(structured.draw)) drawItems = structured.draw.slice(0, 12);
+    if (Array.isArray(structured.draw)) drawItems = structured.draw.slice(0, 16);
   } catch {
     // Plain text fallback
   }
 
-  const createdIds: string[] = [];
+  let createdIds: string[] = [];
+  let drawError: string | undefined;
   if (mayDraw && drawItems.length > 0) {
     const ops: BoardOp[] = [];
-    let z = generateKeyBetween("a5", null);
+    const candidateIds: string[] = [];
+    const baseZ = input.topZIndex && isFractionalIndex(input.topZIndex) ? input.topZIndex : "a5";
+    let z = generateKeyBetween(baseZ, null);
+    const maxX = Math.max(120, pageWidth - 120);
+    const maxY = Math.max(100, pageHeight - 100);
+
     for (const item of drawItems) {
-      if (typeof item.text !== "string" || !item.text.trim()) continue;
       const id = `orb_${crypto.randomUUID().slice(0, 12)}`;
-      createdIds.push(id);
-      const x = Math.max(24, Math.min(1000, Number.isFinite(item.x) ? item.x : 80));
-      const y = Math.max(24, Math.min(780, Number.isFinite(item.y) ? item.y : 80));
-      const w = Math.max(160, Math.min(700, Number.isFinite(item.w) ? item.w! : 360));
-      const element: BoardElement = item.type === "sticky"
-        ? {
+      const x = clampCoord(item.x, 80, 24, maxX);
+      const y = clampCoord(item.y, 80, 24, maxY);
+      let element: BoardElement | null = null;
+
+      if (item.type === "sticky" && typeof item.text === "string" && item.text.trim()) {
+        element = {
           id,
           type: "shape",
           kind: "sticky",
@@ -130,8 +173,8 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
           zIndex: z,
           x,
           y,
-          w: Math.min(w, 260),
-          h: 180,
+          w: clampCoord(item.w, 220, 140, 320),
+          h: clampCoord(item.h, 180, 120, 320),
           rotation: 0,
           locked: false,
           strokeColor: "#ca8a04",
@@ -139,43 +182,117 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
           strokeWidth: 1.5,
           dash: "solid",
           opacity: 1,
-          label: plainTextToRichText(item.text),
+          label: markdownToRichText(item.text),
           fontSize: 16,
-        }
-        : {
+        };
+      } else if (item.type === "rect" || item.type === "ellipse") {
+        element = {
+          id,
+          type: "shape",
+          kind: item.type,
+          pageId: input.pageId,
+          zIndex: z,
+          x,
+          y,
+          w: clampCoord(item.w, 180, 40, Math.min(720, pageWidth - 48)),
+          h: clampCoord(item.h, 96, 40, Math.min(520, pageHeight - 48)),
+          rotation: 0,
+          locked: false,
+          strokeColor: safeHex(item.color, "#2563eb"),
+          fillColor: item.fillColor === "transparent" ? "transparent" : safeHex(item.fillColor, "#eff6ff"),
+          strokeWidth: 2,
+          dash: "solid",
+          opacity: 1,
+          ...(typeof item.text === "string" && item.text.trim()
+            ? { label: markdownToRichText(item.text), fontSize: 16 }
+            : {}),
+        };
+      } else if (item.type === "arrow") {
+        const x2 = clampCoord(item.x2, x + 120, 24, Math.max(40, pageWidth - 24));
+        const y2 = clampCoord(item.y2, y, 24, Math.max(40, pageHeight - 24));
+        const minX = Math.min(x, x2);
+        const minY = Math.min(y, y2);
+        element = {
+          id,
+          type: "shape",
+          kind: "arrow",
+          pageId: input.pageId,
+          zIndex: z,
+          x: minX,
+          y: minY,
+          w: Math.max(2, Math.abs(x2 - x)),
+          h: Math.max(2, Math.abs(y2 - y)),
+          rotation: 0,
+          locked: false,
+          strokeColor: safeHex(item.color, "#1e3a8a"),
+          fillColor: "transparent",
+          strokeWidth: 2.5,
+          dash: "solid",
+          opacity: 1,
+          points: [
+            [x - minX, y - minY],
+            [x2 - minX, y2 - minY],
+          ],
+        };
+      } else if (item.type === "table" && Array.isArray(item.cells) && item.cells.length > 0) {
+        const colCount = Math.max(1, Math.min(12, item.cells[0]?.length ?? 1));
+        const normalizedCells = item.cells.slice(0, 16).map((row) =>
+          Array.from({ length: colCount }, (_, c) => String(row?.[c] ?? "").slice(0, 200)),
+        );
+        element = {
+          id,
+          type: "table",
+          pageId: input.pageId,
+          zIndex: z,
+          x,
+          y,
+          w: clampCoord(item.w, colCount * 110, 160, Math.min(800, pageWidth - 48)),
+          h: clampCoord(item.h, normalizedCells.length * 38, 72, Math.min(600, pageHeight - 48)),
+          rotation: 0,
+          locked: false,
+          cells: normalizedCells,
+          headerRow: true,
+          color: "#111827",
+        };
+      } else if (typeof item.text === "string" && item.text.trim()) {
+        element = {
           id,
           type: "text",
           pageId: input.pageId,
           zIndex: z,
           x,
           y,
-          w,
-          h: 64,
+          w: clampCoord(item.w, 380, 160, Math.min(740, pageWidth - 48)),
+          h: clampCoord(item.h, 64, 40, Math.min(500, pageHeight - 48)),
           rotation: 0,
           locked: false,
-          content: plainTextToRichText(item.text),
-          color: "#1e3a8a",
+          content: markdownToRichText(item.text),
+          color: safeHex(item.color, "#1e3a8a"),
           fontSize: 18,
           align: "left",
           autoHeight: true,
         };
-      ops.push({ op: "element.upsert", element });
-      z = generateKeyBetween(z, null);
+      }
+
+      if (element) {
+        candidateIds.push(id);
+        ops.push({ op: "element.upsert", element });
+        z = generateKeyBetween(z, null);
+      }
     }
 
     if (ops.length > 0) {
-      const board = await db.query.whiteboards.findFirst({
-        where: { id: input.whiteboardId },
-        columns: { syncRoomId: true },
-      });
-      if (board) {
+      try {
         await runSyncCommand(env, "applyOps", {
           whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
-          whiteboardId: input.whiteboardId,
+          whiteboardId: board.id,
           actorId: "assistant:orb",
           actorName: "Orb",
           ops,
-        }).catch(() => undefined);
+        });
+        createdIds = candidateIds;
+      } catch (err) {
+        drawError = err instanceof Error ? err.message : "Could not place Orb drawings on the board";
       }
     }
   }
@@ -186,6 +303,7 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
       reply,
       pageId: input.pageId,
       createdIds,
+      ...(drawError ? { drawError } : {}),
     },
     200,
   );

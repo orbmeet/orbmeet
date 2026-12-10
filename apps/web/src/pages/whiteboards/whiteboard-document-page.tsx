@@ -3,7 +3,7 @@ import * as React from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, ArrowLeft, Check, Copy, History, MoreHorizontal, Pencil, PenTool } from "lucide-react";
-import { resolveWhiteboardChrome, SyncedWhiteboard } from "@orbmeet/whiteboard-client/react";
+import { resolveWhiteboardChrome, SyncedWhiteboard, type SyncedWhiteboardHandle } from "@orbmeet/whiteboard-client/react";
 import { buildWhiteboardConnectUrl } from "@orbmeet/whiteboard-core/protocol";
 import {
   addStandaloneWhiteboardPage,
@@ -257,7 +257,9 @@ export function WhiteboardDocumentPage() {
   // this same query beside the document; on a cold load the entry is already
   // dehydrated into the client cache, so this rarely re-rolls the server fn.
   const access = useQuery(standaloneWhiteboardAccessQueryOptions(document.id));
-  const { uploadImage, uploads } = useWhiteboardDocumentAssets({
+  const boardRef = React.useRef<SyncedWhiteboardHandle | null>(null);
+  const pdfInputRef = React.useRef<HTMLInputElement | null>(null);
+  const { uploadImage, importPdf, uploads } = useWhiteboardDocumentAssets({
     whiteboardId: document.id,
   });
   const standaloneToken = access.data?.token ?? "";
@@ -427,15 +429,44 @@ export function WhiteboardDocumentPage() {
           ) : (
             <div {...stylex.props(styles.canvas)}>
               <SyncedWhiteboard
+                ref={boardRef}
                 whiteboardId={document.id}
                 whiteboardUrl={access.data.whiteboardUrl}
                 token={access.data.token}
                 getWebSocketUri={getStandaloneWebSocketUri}
                 plugins={plugins}
                 onAddPage={handleAddPage}
+                onTriggerPdfImport={() => pdfInputRef.current?.click()}
                 uploadImage={uploadImage}
                 surfaceOverlay={<WhiteboardUploadProgress uploads={uploads} />}
                 chrome={chrome}
+              />
+              <input
+                ref={pdfInputRef}
+                type="file"
+                accept="application/pdf"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file || !access.data?.token) return;
+                  const handle = boardRef.current;
+                  const doc = handle?.getDocument();
+                  const activeId = handle?.controller.ui.activePageId;
+                  const activeIdx = doc ? doc.pages.findIndex((p) => p.id === activeId) : -1;
+                  void importPdf(file, access.data.token, activeIdx >= 0 ? activeIdx + 1 : undefined)
+                    .then((res) => {
+                      const firstId = res.insertedPageIds[0];
+                      if (firstId) handle?.controller.navigateToPage(firstId);
+                      handle?.controller.showToast(`Imported ${res.insertedPageIds.length} PDF page${res.insertedPageIds.length === 1 ? "" : "s"}`, "success");
+                    })
+                    .catch((err: unknown) => {
+                      handle?.controller.showToast(
+                        err instanceof Error ? err.message : "PDF import failed",
+                        "error",
+                      );
+                    });
+                }}
               />
             </div>
           )}

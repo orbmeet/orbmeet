@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { TextElement } from "@orbmeet/whiteboard-core/document";
 import {
-  plainTextToRichText,
-  richTextToPlainText,
+  markdownToRichText,
+  richTextToMarkdown,
   type RichTextBlockNode,
   type RichTextNode,
 } from "@orbmeet/whiteboard-core/math";
@@ -51,6 +51,30 @@ const styles = stylex.create({
     boxShadow: "0 4px 12px rgba(15, 23, 42, 0.08)",
     color: "#111827",
   },
+  formatBar: {
+    display: "inline-flex",
+    gap: 4,
+    marginBottom: 4,
+    paddingBlock: 3,
+    paddingInline: 5,
+    borderRadius: 7,
+    backgroundColor: "rgba(255, 255, 255, 0.98)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.14)",
+    boxShadow: "0 2px 8px rgba(15, 23, 42, 0.1)",
+  },
+  fmtBtn: {
+    paddingBlock: 2,
+    paddingInline: 6,
+    borderRadius: 5,
+    borderWidth: 0,
+    backgroundColor: "#f1f5f9",
+    color: "#0f172a",
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+  },
   hint: {
     fontSize: 11,
     color: "#64748b",
@@ -77,11 +101,10 @@ function renderInlineNodes(nodes: readonly RichTextNode[] | undefined, keyPrefix
         display: false,
         syntax: "latex",
       });
-      return (
-        <span
-          key={key}
-          dangerouslySetInnerHTML={{ __html: rendered.html || `$${node.attrs.input}$` }}
-        />
+      return rendered.html ? (
+        <span key={key} dangerouslySetInnerHTML={{ __html: rendered.html }} />
+      ) : (
+        <span key={key}>{`$${node.attrs.input}$`}</span>
       );
     }
     if (node.type === "displayMath") {
@@ -90,11 +113,10 @@ function renderInlineNodes(nodes: readonly RichTextNode[] | undefined, keyPrefix
         display: true,
         syntax: "latex",
       });
-      return (
-        <div
-          key={key}
-          dangerouslySetInnerHTML={{ __html: rendered.html || `$$${attrs.input}$$` }}
-        />
+      return rendered.html ? (
+        <div key={key} dangerouslySetInnerHTML={{ __html: rendered.html }} />
+      ) : (
+        <div key={key}>{`$$${attrs.input}$$`}</div>
       );
     }
     if (node.type === "hardBreak") return <br key={key} />;
@@ -111,11 +133,10 @@ function renderBlockNodes(blocks: readonly RichTextBlockNode[], keyPrefix = "b")
         display: true,
         syntax: "latex",
       });
-      return (
-        <div
-          key={key}
-          dangerouslySetInnerHTML={{ __html: rendered.html || `$$${attrs.input ?? ""}$$` }}
-        />
+      return rendered.html ? (
+        <div key={key} dangerouslySetInnerHTML={{ __html: rendered.html }} />
+      ) : (
+        <div key={key}>{`$$${attrs.input ?? ""}$$`}</div>
       );
     }
     if (block.type === "heading") {
@@ -183,7 +204,7 @@ export function RichTextBlock({
   onCommit,
   onExitEdit,
 }: RichTextBlockProps) {
-  const initialSource = useMemo(() => richTextToPlainText(element.content), [element.content]);
+  const initialSource = useMemo(() => richTextToMarkdown(element.content), [element.content]);
   const [draft, setDraft] = useState(initialSource);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef(draft);
@@ -199,12 +220,26 @@ export function RichTextBlock({
     }
   }, [isEditing, initialSource]);
 
-  const previewDoc = useMemo(() => plainTextToRichText(draft), [draft]);
-  const hasMathInDraft = draft.includes("$");
+  const previewDoc = useMemo(() => markdownToRichText(draft), [draft]);
+  const hasRichPreview = draft.includes("$") || draft.includes("**") || draft.includes("`") || draft.startsWith("# ");
+
+  const wrapSelection = (before: string, after: string, fallback: string) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const start = ta.selectionStart ?? draft.length;
+    const end = ta.selectionEnd ?? draft.length;
+    const selected = draft.slice(start, end) || fallback;
+    const next = `${draft.slice(0, start)}${before}${selected}${after}${draft.slice(end)}`;
+    setDraft(next);
+    requestAnimationFrame(() => {
+      ta.focus();
+      ta.setSelectionRange(start + before.length, start + before.length + selected.length);
+    });
+  };
 
   const flushAndExit = () => {
     const text = draftRef.current;
-    const nextDoc = plainTextToRichText(text);
+    const nextDoc = markdownToRichText(text);
     const measuredH = textareaRef.current?.scrollHeight;
     onCommit(nextDoc, measuredH && measuredH > element.h ? measuredH : undefined);
     onExitEdit();
@@ -230,12 +265,35 @@ export function RichTextBlock({
     >
       {isEditing && canEdit ? (
         <div>
+          <div
+            role="toolbar"
+            aria-label="Text formatting"
+            tabIndex={-1}
+            {...stylex.props(styles.formatBar)}
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            <button type="button" {...stylex.props(styles.fmtBtn)} onClick={() => wrapSelection("**", "**", "bold")}>
+              B
+            </button>
+            <button type="button" {...stylex.props(styles.fmtBtn)} onClick={() => wrapSelection("*", "*", "italic")}>
+              I
+            </button>
+            <button type="button" {...stylex.props(styles.fmtBtn)} onClick={() => wrapSelection("`", "`", "code")}>
+              Code
+            </button>
+            <button type="button" {...stylex.props(styles.fmtBtn)} onClick={() => wrapSelection("$", "$", "x^2")}>
+              $Math$
+            </button>
+            <button type="button" {...stylex.props(styles.fmtBtn)} onClick={() => wrapSelection("\n$$", "$$\n", "int_0^1 x^2 dx")}>
+              $$Block$$
+            </button>
+          </div>
           <textarea
             ref={textareaRef}
             className="om-wb-text-editor"
             rows={Math.max(2, draft.split("\n").length)}
             value={draft}
-            placeholder="Type text or $math$..."
+            placeholder="Type text, **bold**, or $math$..."
             onChange={(e) => setDraft(e.target.value)}
             onBlur={flushAndExit}
             onKeyDown={(e) => {
@@ -246,12 +304,12 @@ export function RichTextBlock({
               }
             }}
           />
-          {hasMathInDraft && (
+          {hasRichPreview && (
             <div {...stylex.props(styles.previewStrip)}>
               <div className="om-wb-text-content">
                 {renderBlockNodes(previewDoc.content)}
               </div>
-              <div {...stylex.props(styles.hint)}>Use $x^2$ inline or $$…$$ on its own line · Esc or ⌘↵ to finish</div>
+              <div {...stylex.props(styles.hint)}>Use **bold**, *italic*, $x^2$, or $$…$$ · Esc or ⌘↵ to finish</div>
             </div>
           )}
         </div>

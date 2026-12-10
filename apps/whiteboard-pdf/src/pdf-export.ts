@@ -3,11 +3,18 @@ import {
   pageElements,
   type BoardDocument,
   type BoardElement,
+  type ElementBinding,
   type PageRecord,
+  type ShapeElement,
 } from "@orbmeet/whiteboard-core/document";
-import { isDarkPageBackground } from "@orbmeet/whiteboard-core/page-background";
+import {
+  parseDelimitedMathSpans,
+  type RichTextDoc,
+  type RichTextNode,
+} from "@orbmeet/whiteboard-core/math";
+import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import { PDF_A4_WIDTH_PT } from "@orbmeet/whiteboard-core/pdf-geometry";
-import { PDFDocument, rgb, StandardFonts, type RGB } from "pdf-lib";
+import { degrees, LineCapStyle, PDFDocument, rgb, StandardFonts, type RGB } from "pdf-lib";
 
 function hexToRgb(hex: string, fallback: RGB = rgb(0.07, 0.09, 0.15)): RGB {
   const clean = hex.trim().replace(/^#/, "");
@@ -29,42 +36,255 @@ function hexToRgb(hex: string, fallback: RGB = rgb(0.07, 0.09, 0.15)): RGB {
   return fallback;
 }
 
+function rotatePoint(
+  px: number,
+  py: number,
+  cx: number,
+  cy: number,
+  angle: number,
+): { x: number; y: number } {
+  if (!angle) return { x: px, y: py };
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const dx = px - cx;
+  const dy = py - cy;
+  return {
+    x: cx + dx * cos - dy * sin,
+    y: cy + dx * sin + dy * cos,
+  };
+}
+
+function resolveLinePagePoints(
+  doc: BoardDocument,
+  el: ShapeElement,
+): {
+  points: Array<[number, number]>;
+  bendControl: [number, number] | null;
+} {
+  const rawPts = el.points ?? [[0, 0], [el.w, el.h]];
+  const pts: Array<[number, number]> = rawPts.map(([px, py]) => [el.x + px, el.y + py]);
+
+  const resolveBinding = (binding: ElementBinding | null | undefined): [number, number] | null => {
+    if (!binding) return null;
+    const target = Object.hasOwn(doc.elements, binding.elementId)
+      ? doc.elements[binding.elementId]
+      : undefined;
+    if (!target || target.pageId !== el.pageId) return null;
+    const tx = target.x + target.w * binding.anchorX;
+    const ty = target.y + target.h * binding.anchorY;
+    if (target.rotation) {
+      const r = rotatePoint(tx, ty, target.x + target.w / 2, target.y + target.h / 2, target.rotation);
+      return [r.x, r.y];
+    }
+    return [tx, ty];
+  };
+
+  if (pts.length >= 2) {
+    const startBound = resolveBinding(el.startBinding);
+    if (startBound) pts[0] = startBound;
+    const endBound = resolveBinding(el.endBinding);
+    if (endBound) pts[pts.length - 1] = endBound;
+  }
+
+  let bendControl: [number, number] | null = null;
+  if (pts.length === 2 && el.bend && Math.abs(el.bend) > 0.5) {
+    const [ax, ay] = pts[0];
+    const [bx, by] = pts[1];
+    const mx = (ax + bx) / 2;
+    const my = (ay + by) / 2;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len = Math.hypot(dx, dy) || 1;
+    bendControl = [mx + (-dy / len) * el.bend, my + (dx / len) * el.bend];
+  }
+
+  return { points: pts, bendControl };
+}
+
+function isPngBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4
+    && bytes[0] === 0x89
+    && bytes[1] === 0x50
+    && bytes[2] === 0x4e
+    && bytes[3] === 0x47
+  );
+}
+
+function isJpegBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 3
+    && bytes[0] === 0xff
+    && bytes[1] === 0xd8
+    && bytes[2] === 0xff
+  );
+}
+
+function drawPdfBackground(
+  pdfPage: ReturnType<PDFDocument["addPage"]>,
+  page: PageRecord,
+  scale: number,
+  pdfWidth: number,
+  pdfHeight: number,
+): void {
+  const bg: PageBackground = page.background;
+  const dark = isDarkPageBackground(bg);
+  pdfPage.drawRectangle({
+    x: 0,
+    y: 0,
+    width: pdfWidth,
+    height: pdfHeight,
+    color: dark ? rgb(0.08, 0.08, 0.09) : rgb(1, 1, 1),
+  });
+  if (bg === "white" || bg === "dark") return;
+
+  const patternColor = dark ? rgb(0.28, 0.28, 0.32) : rgb(0.86, 0.88, 0.91);
+  const step = 32 * scale;
+  if (bg.endsWith("dots")) {
+    for (let y = step; y < pdfHeight; y += step) {
+      for (let x = step; x < pdfWidth; x += step) {
+        pdfPage.drawCircle({ x, y, size: Math.max(0.5, 0.9 * scale), color: patternColor });
+      }
+    }
+    return;
+  }
+  if (bg.endsWith("lines") || bg.endsWith("grid")) {
+    for (let y = step; y < pdfHeight; y += step) {
+      pdfPage.drawLine({
+        start: { x: 0, y: pdfHeight - y },
+        end: { x: pdfWidth, y: pdfHeight - y },
+        thickness: 0.4,
+        color: patternColor,
+      });
+    }
+  }
+  if (bg.endsWith("grid")) {
+    for (let x = step; x < pdfWidth; x += step) {
+      pdfPage.drawLine({
+        start: { x, y: 0 },
+        end: { x, y: pdfHeight },
+        thickness: 0.4,
+        color: patternColor,
+      });
+    }
+  }
+}
+
 /**
- * Render a `BoardDocument` directly into a clean vector + embedded-image PDF
+ * Render one or more `BoardDocument`s directly into a single vector + embedded-image PDF
+ * without mounting a browser DOM or merging separate boards past the per-board page limit.
+ */
+export async function exportBoardDocumentsToPdf(
+  docs: readonly BoardDocument[],
+  resolveAssetBytes: (src: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>,
+): Promise<Uint8Array> {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const boldFont = await pdf.embedFont(StandardFonts.HelveticaBold);
+
+  for (const doc of docs) {
+    for (const page of doc.pages) {
+      const scale = PDF_A4_WIDTH_PT / page.width;
+      const pdfWidth = PDF_A4_WIDTH_PT;
+      const pdfHeight = page.height * scale;
+      const pdfPage = pdf.addPage([pdfWidth, pdfHeight]);
+
+      drawPdfBackground(pdfPage, page, scale, pdfWidth, pdfHeight);
+
+      const toPdfX = (x: number) => x * scale;
+      const toPdfY = (y: number) => pdfHeight - y * scale;
+
+      for (const el of pageElements(doc, page.id)) {
+        await drawElementOnPdfPage(
+          pdf,
+          pdfPage,
+          el,
+          doc,
+          scale,
+          pdfHeight,
+          toPdfX,
+          toPdfY,
+          font,
+          boldFont,
+          resolveAssetBytes,
+        );
+      }
+    }
+  }
+
+  return pdf.save();
+}
+
+/**
+ * Render a single `BoardDocument` directly into a clean vector + embedded-image PDF
  * without mounting a browser DOM.
  */
 export async function exportBoardDocumentToPdf(
   doc: BoardDocument,
   resolveAssetBytes: (src: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>,
 ): Promise<Uint8Array> {
-  const pdf = await PDFDocument.create();
-  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  return exportBoardDocumentsToPdf([doc], resolveAssetBytes);
+}
 
-  for (const page of doc.pages) {
-    const scale = PDF_A4_WIDTH_PT / page.width;
-    const pdfWidth = PDF_A4_WIDTH_PT;
-    const pdfHeight = page.height * scale;
-    const pdfPage = pdf.addPage([pdfWidth, pdfHeight]);
+function drawPolygonSvg(
+  pdfPage: ReturnType<PDFDocument["addPage"]>,
+  screenPts: ReadonlyArray<{ x: number; y: number }>,
+  scale: number,
+  pdfHeight: number,
+  thickness: number,
+  borderColor: RGB,
+  fillColor: RGB | undefined,
+  opacity: number,
+): void {
+  if (screenPts.length < 3) return;
+  const path = `${screenPts
+    .map((pt, i) => `${i === 0 ? "M" : "L"} ${(pt.x * scale).toFixed(3)} ${(pt.y * scale).toFixed(3)}`)
+    .join(" ")} Z`;
+  pdfPage.drawSvgPath(path, {
+    x: 0,
+    y: pdfHeight,
+    ...(fillColor ? { color: fillColor, opacity } : {}),
+    borderColor,
+    borderWidth: thickness,
+    borderOpacity: opacity,
+    borderLineCap: LineCapStyle.Round,
+  });
+}
 
-    // Page background
-    const dark = isDarkPageBackground(page.background);
-    pdfPage.drawRectangle({
-      x: 0,
-      y: 0,
-      width: pdfWidth,
-      height: pdfHeight,
-      color: dark ? rgb(0.07, 0.07, 0.08) : rgb(1, 1, 1),
-    });
-
-    const toPdfX = (x: number) => x * scale;
-    const toPdfY = (y: number) => pdfHeight - y * scale;
-
-    for (const el of pageElements(doc, page.id)) {
-      await drawElementOnPdfPage(pdf, pdfPage, el, doc, scale, toPdfX, toPdfY, font, resolveAssetBytes);
-    }
-  }
-
-  return pdf.save();
+function drawRotatedEllipseSvg(
+  pdfPage: ReturnType<PDFDocument["addPage"]>,
+  el: ShapeElement,
+  scale: number,
+  pdfHeight: number,
+  thickness: number,
+  borderColor: RGB,
+  fillColor: RGB | undefined,
+): void {
+  const cx = el.x + el.w / 2;
+  const cy = el.y + el.h / 2;
+  const rx = el.w / 2;
+  const ry = el.h / 2;
+  const k = 0.5522847498307936;
+  const rot = (x: number, y: number) => {
+    const p = rotatePoint(x, y, cx, cy, el.rotation);
+    return `${(p.x * scale).toFixed(3)} ${(p.y * scale).toFixed(3)}`;
+  };
+  const path = [
+    `M ${rot(cx + rx, cy)}`,
+    `C ${rot(cx + rx, cy + k * ry)} ${rot(cx + k * rx, cy + ry)} ${rot(cx, cy + ry)}`,
+    `C ${rot(cx - k * rx, cy + ry)} ${rot(cx - rx, cy + k * ry)} ${rot(cx - rx, cy)}`,
+    `C ${rot(cx - rx, cy - k * ry)} ${rot(cx - k * rx, cy - ry)} ${rot(cx, cy - ry)}`,
+    `C ${rot(cx + k * rx, cy - ry)} ${rot(cx + rx, cy - k * ry)} ${rot(cx + rx, cy)}`,
+    "Z",
+  ].join(" ");
+  pdfPage.drawSvgPath(path, {
+    x: 0,
+    y: pdfHeight,
+    ...(fillColor ? { color: fillColor, opacity: el.opacity } : {}),
+    borderColor,
+    borderWidth: thickness,
+    borderOpacity: el.opacity,
+  });
 }
 
 async function drawElementOnPdfPage(
@@ -73,46 +293,80 @@ async function drawElementOnPdfPage(
   el: BoardElement,
   doc: BoardDocument,
   scale: number,
+  pdfHeight: number,
   toPdfX: (x: number) => number,
   toPdfY: (y: number) => number,
   font: Awaited<ReturnType<PDFDocument["embedFont"]>>,
+  boldFont: Awaited<ReturnType<PDFDocument["embedFont"]>>,
   resolveAssetBytes: (src: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>,
 ): Promise<void> {
+  const cx = el.x + el.w / 2;
+  const cy = el.y + el.h / 2;
+  const pdfRotate = el.rotation ? degrees((-el.rotation * 180) / Math.PI) : undefined;
+
   switch (el.type) {
     case "image": {
-      const asset = doc.assets[el.assetId];
+      const asset = Object.hasOwn(doc.assets, el.assetId) ? doc.assets[el.assetId] : undefined;
       if (!asset) return;
       const loaded = await resolveAssetBytes(asset.src);
       if (!loaded) return;
       try {
-        const embedded = loaded.mimeType.includes("png")
+        const isPng = isPngBytes(loaded.bytes) || (!isJpegBytes(loaded.bytes) && loaded.mimeType.includes("png"));
+        const isJpg = isJpegBytes(loaded.bytes) || (!isPng && /jpe?g/i.test(loaded.mimeType));
+        if (!isPng && !isJpg) return;
+        const embedded = isPng
           ? await pdf.embedPng(loaded.bytes)
           : await pdf.embedJpg(loaded.bytes);
+        const bl = rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation);
         pdfPage.drawImage(embedded, {
-          x: toPdfX(el.x),
-          y: toPdfY(el.y + el.h),
+          x: toPdfX(bl.x),
+          y: toPdfY(bl.y),
           width: el.w * scale,
           height: el.h * scale,
           opacity: el.opacity,
+          ...(pdfRotate ? { rotate: pdfRotate } : {}),
         });
       } catch {
-        // Unsupported image format (e.g. WebP) skipped cleanly
+        // Unsupported or corrupt image bytes skipped cleanly
       }
       return;
     }
 
     case "stroke": {
       const color = hexToRgb(el.color);
-      const thickness = Math.max(0.5, el.size * scale);
-      for (let i = 1; i < el.points.length; i += 1) {
+      const isHighlighter = el.tool === "highlighter";
+      const baseThickness = Math.max(0.5, (isHighlighter ? el.size * 3.0 : el.size) * scale);
+      const opacity = isHighlighter ? Math.min(el.opacity, 0.36) : el.opacity;
+      if (el.points.length === 1) {
+        const p = el.points[0];
+        const pt = rotatePoint(el.x + p[0], el.y + p[1], cx, cy, el.rotation);
+        pdfPage.drawCircle({
+          x: toPdfX(pt.x),
+          y: toPdfY(pt.y),
+          size: baseThickness * 0.5,
+          color,
+          opacity,
+        });
+        return;
+      }
+      const lastIdx = el.points.length - 1;
+      for (let i = 1; i <= lastIdx; i += 1) {
         const p0 = el.points[i - 1];
         const p1 = el.points[i];
+        const s0 = rotatePoint(el.x + p0[0], el.y + p0[1], cx, cy, el.rotation);
+        const s1 = rotatePoint(el.x + p1[0], el.y + p1[1], cx, cy, el.rotation);
+        const pressure = (p0[2] + p1[2]) * 0.5;
+        const taper = i < 3 ? 0.65 + (i / 3) * 0.35 : i > lastIdx - 3 ? 0.65 + ((lastIdx - i) / 3) * 0.35 : 1;
+        const thickness = isHighlighter
+          ? baseThickness
+          : Math.max(0.45, baseThickness * (0.55 + pressure * 0.75) * taper);
         pdfPage.drawLine({
-          start: { x: toPdfX(el.x + p0[0]), y: toPdfY(el.y + p0[1]) },
-          end: { x: toPdfX(el.x + p1[0]), y: toPdfY(el.y + p1[1]) },
+          start: { x: toPdfX(s0.x), y: toPdfY(s0.y) },
+          end: { x: toPdfX(s1.x), y: toPdfY(s1.y) },
           thickness,
           color,
-          opacity: el.opacity,
+          opacity,
+          lineCap: LineCapStyle.Round,
         });
       }
       return;
@@ -122,71 +376,152 @@ async function drawElementOnPdfPage(
       const borderColor = hexToRgb(el.strokeColor);
       const hasFill = el.fillColor !== "" && el.fillColor !== "transparent";
       const fillColor = hasFill ? hexToRgb(el.fillColor) : undefined;
+      const strokeW = Math.max(0.6, el.strokeWidth * scale);
+
       if (el.kind === "line" || el.kind === "arrow") {
-        const pts = el.points ?? [[0, 0], [el.w, el.h]];
-        for (let i = 1; i < pts.length; i += 1) {
-          const p0 = pts[i - 1];
-          const p1 = pts[i];
+        const resolved = resolveLinePagePoints(doc, el);
+        let drawPts = resolved.points;
+        if (resolved.points.length === 2 && resolved.bendControl) {
+          const [a, b] = resolved.points;
+          const [bcx, bcy] = resolved.bendControl;
+          drawPts = [];
+          for (let s = 0; s <= 16; s += 1) {
+            const t = s / 16;
+            const u = 1 - t;
+            drawPts.push([
+              u * u * a[0] + 2 * u * t * bcx + t * t * b[0],
+              u * u * a[1] + 2 * u * t * bcy + t * t * b[1],
+            ]);
+          }
+        }
+        for (let i = 1; i < drawPts.length; i += 1) {
+          const p0 = drawPts[i - 1];
+          const p1 = drawPts[i];
           pdfPage.drawLine({
-            start: { x: toPdfX(el.x + p0[0]), y: toPdfY(el.y + p0[1]) },
-            end: { x: toPdfX(el.x + p1[0]), y: toPdfY(el.y + p1[1]) },
-            thickness: Math.max(0.75, el.strokeWidth * scale),
+            start: { x: toPdfX(p0[0]), y: toPdfY(p0[1]) },
+            end: { x: toPdfX(p1[0]), y: toPdfY(p1[1]) },
+            thickness: strokeW,
             color: borderColor,
             opacity: el.opacity,
+            lineCap: LineCapStyle.Round,
           });
         }
+        if (el.kind === "arrow" && drawPts.length >= 2) {
+          const prev = drawPts[drawPts.length - 2];
+          const tip = drawPts[drawPts.length - 1];
+          const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
+          const headLen = Math.max(10, el.strokeWidth * 4);
+          const wingA = [tip[0] - headLen * Math.cos(angle - Math.PI / 6), tip[1] - headLen * Math.sin(angle - Math.PI / 6)];
+          const wingB = [tip[0] - headLen * Math.cos(angle + Math.PI / 6), tip[1] - headLen * Math.sin(angle + Math.PI / 6)];
+          for (const wing of [wingA, wingB]) {
+            pdfPage.drawLine({
+              start: { x: toPdfX(tip[0]), y: toPdfY(tip[1]) },
+              end: { x: toPdfX(wing[0]), y: toPdfY(wing[1]) },
+              thickness: strokeW,
+              color: borderColor,
+              opacity: el.opacity,
+              lineCap: LineCapStyle.Round,
+            });
+          }
+        }
       } else if (el.kind === "ellipse") {
-        pdfPage.drawEllipse({
-          x: toPdfX(el.x + el.w / 2),
-          y: toPdfY(el.y + el.h / 2),
-          xScale: (el.w / 2) * scale,
-          yScale: (el.h / 2) * scale,
-          borderColor,
-          borderWidth: el.strokeWidth * scale,
-          ...(fillColor ? { color: fillColor } : {}),
-          opacity: el.opacity,
-        });
+        if (el.rotation) {
+          drawRotatedEllipseSvg(pdfPage, el, scale, pdfHeight, strokeW, borderColor, fillColor);
+        } else {
+          pdfPage.drawEllipse({
+            x: toPdfX(cx),
+            y: toPdfY(cy),
+            xScale: (el.w / 2) * scale,
+            yScale: (el.h / 2) * scale,
+            borderColor,
+            borderWidth: strokeW,
+            ...(fillColor ? { color: fillColor } : {}),
+            opacity: el.opacity,
+            borderOpacity: el.opacity,
+          });
+        }
+      } else if (el.kind === "diamond") {
+        const pts = [
+          rotatePoint(el.x + el.w / 2, el.y, cx, cy, el.rotation),
+          rotatePoint(el.x + el.w, el.y + el.h / 2, cx, cy, el.rotation),
+          rotatePoint(el.x + el.w / 2, el.y + el.h, cx, cy, el.rotation),
+          rotatePoint(el.x, el.y + el.h / 2, cx, cy, el.rotation),
+        ];
+        drawPolygonSvg(pdfPage, pts, scale, pdfHeight, strokeW, borderColor, fillColor, el.opacity);
+      } else if (el.kind === "triangle") {
+        const pts = [
+          rotatePoint(el.x + el.w / 2, el.y, cx, cy, el.rotation),
+          rotatePoint(el.x + el.w, el.y + el.h, cx, cy, el.rotation),
+          rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation),
+        ];
+        drawPolygonSvg(pdfPage, pts, scale, pdfHeight, strokeW, borderColor, fillColor, el.opacity);
       } else {
+        const bl = rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation);
         pdfPage.drawRectangle({
-          x: toPdfX(el.x),
-          y: toPdfY(el.y + el.h),
+          x: toPdfX(bl.x),
+          y: toPdfY(bl.y),
           width: el.w * scale,
           height: el.h * scale,
           borderColor,
-          borderWidth: el.strokeWidth * scale,
+          borderWidth: strokeW,
           ...(fillColor ? { color: fillColor } : {}),
           opacity: el.opacity,
+          borderOpacity: el.opacity,
+          ...(pdfRotate ? { rotate: pdfRotate } : {}),
         });
       }
-      const label = elementPlainText(el);
-      if (label) {
-        const safeText = sanitizeWinAnsi(label);
-        if (safeText) {
-          pdfPage.drawText(safeText, {
-            x: toPdfX(el.x + 8),
-            y: toPdfY(el.y + el.h / 2),
-            size: Math.max(8, (el.fontSize ?? 16) * scale),
-            font,
-            color: borderColor,
-          });
+
+      if (el.label) {
+        const label = sanitizeWinAnsi(richTextToReadablePdfText(el.label));
+        if (label) {
+          const safeLines = label.split("\n");
+          const size = Math.max(8, (el.fontSize ?? 15) * scale);
+          const textColor = el.kind === "sticky" ? rgb(0.12, 0.16, 0.22) : borderColor;
+          for (let i = 0; i < safeLines.length; i += 1) {
+            if (!safeLines[i]) continue;
+            const origin = rotatePoint(
+              el.x + 10,
+              el.y + 18 + i * ((el.fontSize ?? 15) * 1.35),
+              cx,
+              cy,
+              el.rotation,
+            );
+            pdfPage.drawText(safeLines[i], {
+              x: toPdfX(origin.x),
+              y: toPdfY(origin.y),
+              size,
+              font,
+              color: textColor,
+              ...(pdfRotate ? { rotate: pdfRotate } : {}),
+            });
+          }
         }
       }
       return;
     }
 
     case "text": {
-      const text = sanitizeWinAnsi(elementPlainText(el));
+      const text = sanitizeWinAnsi(richTextToReadablePdfText(el.content));
       if (!text) return;
       const size = Math.max(8, el.fontSize * scale);
       const color = hexToRgb(el.color);
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i += 1) {
+        if (!lines[i]) continue;
+        const origin = rotatePoint(
+          el.x,
+          el.y + (i + 1) * (el.fontSize * 1.35),
+          cx,
+          cy,
+          el.rotation,
+        );
         pdfPage.drawText(lines[i], {
-          x: toPdfX(el.x),
-          y: toPdfY(el.y + (i + 1) * (el.fontSize * 1.35)),
+          x: toPdfX(origin.x),
+          y: toPdfY(origin.y),
           size,
           font,
           color,
+          ...(pdfRotate ? { rotate: pdfRotate } : {}),
         });
       }
       return;
@@ -197,7 +532,9 @@ async function drawElementOnPdfPage(
       const cols = el.cells[0]?.length ?? 1;
       const cellW = el.w / cols;
       const cellH = el.h / rows;
-      const border = hexToRgb(el.color);
+      const border = rgb(0.79, 0.83, 0.88);
+      const textColor = hexToRgb(el.color);
+
       pdfPage.drawRectangle({
         x: toPdfX(el.x),
         y: toPdfY(el.y + el.h),
@@ -207,16 +544,45 @@ async function drawElementOnPdfPage(
         borderWidth: Math.max(0.5, scale),
         color: rgb(1, 1, 1),
       });
+
+      if (el.headerRow && rows > 0) {
+        pdfPage.drawRectangle({
+          x: toPdfX(el.x),
+          y: toPdfY(el.y + cellH),
+          width: el.w * scale,
+          height: cellH * scale,
+          color: rgb(0.95, 0.96, 0.98),
+        });
+      }
+
+      // Draw inner cell gridlines
+      for (let r = 1; r < rows; r += 1) {
+        pdfPage.drawLine({
+          start: { x: toPdfX(el.x), y: toPdfY(el.y + r * cellH) },
+          end: { x: toPdfX(el.x + el.w), y: toPdfY(el.y + r * cellH) },
+          thickness: Math.max(0.4, 0.75 * scale),
+          color: border,
+        });
+      }
+      for (let c = 1; c < cols; c += 1) {
+        pdfPage.drawLine({
+          start: { x: toPdfX(el.x + c * cellW), y: toPdfY(el.y) },
+          end: { x: toPdfX(el.x + c * cellW), y: toPdfY(el.y + el.h) },
+          thickness: Math.max(0.4, 0.75 * scale),
+          color: border,
+        });
+      }
+
       for (let r = 0; r < rows; r += 1) {
         for (let c = 0; c < cols; c += 1) {
-          const text = sanitizeWinAnsi(el.cells[r][c] ?? "");
+          const text = sanitizeWinAnsi(formatTableCellForPdf(el.cells[r][c] ?? ""));
           if (text) {
             pdfPage.drawText(text, {
               x: toPdfX(el.x + c * cellW + 6),
-              y: toPdfY(el.y + r * cellH + cellH * 0.65),
+              y: toPdfY(el.y + r * cellH + cellH * 0.64),
               size: Math.max(7, 13 * scale),
-              font,
-              color: border,
+              font: el.headerRow && r === 0 ? boldFont : font,
+              color: textColor,
             });
           }
         }
@@ -226,8 +592,87 @@ async function drawElementOnPdfPage(
   }
 }
 
+/**
+ * Convert a LaTeX expression (already extracted from a math node or delimited math span)
+ * into readable WinAnsi/ASCII text without touching literal `$` characters in plain prose.
+ */
+function formatReadableLatex(latex: string): string {
+  return latex
+    .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1)/($2)")
+    .replace(/\\sqrt\{([^}]+)\}/g, "sqrt($1)")
+    .replace(/\\times/g, "×")
+    .replace(/\\div/g, "÷")
+    .replace(/\\pm/g, "±")
+    .replace(/\\cdot/g, "·")
+    .replace(/\\le\b|\\leq\b/g, "<=")
+    .replace(/\\ge\b|\\geq\b/g, ">=")
+    .replace(/\\ne\b|\\neq\b/g, "!=")
+    .replace(/\\to\b|\\rightarrow\b/g, "->")
+    .replace(/\\leftarrow\b/g, "<-")
+    .replace(/\\pi\b/g, "pi")
+    .replace(/\\infty\b/g, "inf")
+    .replace(/\\left|\\right/g, "");
+}
+
+/**
+ * Walk a `RichTextDoc` AST directly for PDF export: literal text nodes retain `$`
+ * (e.g. `$25`) verbatim while only `inlineMath`/`displayMath` nodes are formatted.
+ */
+export function richTextToReadablePdfText(doc: RichTextDoc): string {
+  const lines: string[] = [];
+
+  const renderInline = (nodes: readonly RichTextNode[] | undefined): string => {
+    if (!nodes) return "";
+    let out = "";
+    for (const node of nodes) {
+      if (node.type === "text") {
+        out += node.text;
+      } else if (node.type === "inlineMath") {
+        out += formatReadableLatex(node.attrs.latex || node.attrs.input);
+      } else if (node.type === "displayMath") {
+        const attrs = node.attrs as { input?: string; latex?: string } | undefined;
+        out += formatReadableLatex(attrs?.latex || attrs?.input || "");
+      } else if (node.type === "hardBreak") {
+        out += "\n";
+      } else if ("content" in node) {
+        out += renderInline(node.content);
+      }
+    }
+    return out;
+  };
+
+  const walkBlocks = (blocks: readonly RichTextNode[] | undefined): void => {
+    if (!blocks) return;
+    for (const block of blocks) {
+      if (block.type === "displayMath") {
+        const attrs = block.attrs as { input?: string; latex?: string } | undefined;
+        lines.push(formatReadableLatex(attrs?.latex || attrs?.input || ""));
+      } else if (block.type === "paragraph" || block.type === "heading") {
+        lines.push(renderInline(block.content));
+      } else if (
+        block.type === "bulletList"
+        || block.type === "orderedList"
+        || block.type === "blockquote"
+        || block.type === "listItem"
+      ) {
+        walkBlocks(block.content);
+      }
+    }
+  };
+
+  walkBlocks(doc.content);
+  return lines.join("\n").trim();
+}
+
+function formatTableCellForPdf(cell: string): string {
+  const spans = parseDelimitedMathSpans(cell);
+  return spans
+    .map((span) => (span.type === "math" ? formatReadableLatex(span.content) : span.content))
+    .join("");
+}
+
 function sanitizeWinAnsi(text: string): string {
-  // Standard PDF Helvetica supports basic Latin / WinAnsi; replace unsupported glyphs gracefully
+  // Standard PDF Helvetica supports WinAnsi (0x20..0x7E, 0xA0..0xFF)
   return text.replace(/[^\x20-\x7E\xA0-\xFF\n]/g, " ");
 }
 
@@ -243,34 +688,47 @@ export function renderPagePreviewSvg(doc: BoardDocument, pageIndex = 0): string 
   ];
 
   for (const el of pageElements(doc, page.id)) {
+    const cx = el.x + el.w / 2;
+    const cy = el.y + el.h / 2;
+    const transform = el.rotation
+      ? ` transform="rotate(${((el.rotation * 180) / Math.PI).toFixed(2)} ${cx.toFixed(1)} ${cy.toFixed(1)})"`
+      : "";
     if (el.type === "stroke" && el.points.length > 0) {
       const d = el.points
         .map(([px, py], i) => `${i === 0 ? "M" : "L"}${(el.x + px).toFixed(1)},${(el.y + py).toFixed(1)}`)
         .join(" ");
       parts.push(
-        `<path d="${d}" fill="none" stroke="${escapeAttr(el.color)}" stroke-width="${el.size}" stroke-linecap="round" stroke-linejoin="round" opacity="${el.opacity}"/>`,
+        `<path d="${d}" fill="none" stroke="${escapeAttr(el.color)}" stroke-width="${el.size}" stroke-linecap="round" stroke-linejoin="round" opacity="${el.opacity}"${transform}/>`,
       );
     } else if (el.type === "shape") {
       const fill = el.fillColor && el.fillColor !== "transparent" ? escapeAttr(el.fillColor) : "none";
       const stroke = escapeAttr(el.strokeColor);
       if (el.kind === "ellipse") {
         parts.push(
-          `<ellipse cx="${(el.x + el.w / 2).toFixed(1)}" cy="${(el.y + el.h / 2).toFixed(1)}" rx="${(el.w / 2).toFixed(1)}" ry="${(el.h / 2).toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"/>`,
+          `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${(el.w / 2).toFixed(1)}" ry="${(el.h / 2).toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`,
         );
+      } else if (el.kind === "diamond") {
+        const pts = `${cx.toFixed(1)},${el.y.toFixed(1)} ${(el.x + el.w).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(el.y + el.h).toFixed(1)} ${el.x.toFixed(1)},${cy.toFixed(1)}`;
+        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`);
+      } else if (el.kind === "triangle") {
+        const pts = `${cx.toFixed(1)},${el.y.toFixed(1)} ${(el.x + el.w).toFixed(1)},${(el.y + el.h).toFixed(1)} ${el.x.toFixed(1)},${(el.y + el.h).toFixed(1)}`;
+        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`);
       } else if (el.kind === "line" || el.kind === "arrow") {
-        const pts = el.points ?? [[0, 0], [el.w, el.h]];
-        const d = pts.map(([px, py], i) => `${i === 0 ? "M" : "L"}${(el.x + px).toFixed(1)},${(el.y + py).toFixed(1)}`).join(" ");
+        const resolved = resolveLinePagePoints(doc, el);
+        const d = resolved.points.length === 2 && resolved.bendControl
+          ? `M${resolved.points[0][0].toFixed(1)},${resolved.points[0][1].toFixed(1)} Q${resolved.bendControl[0].toFixed(1)},${resolved.bendControl[1].toFixed(1)} ${resolved.points[1][0].toFixed(1)},${resolved.points[1][1].toFixed(1)}`
+          : resolved.points.map(([px, py], i) => `${i === 0 ? "M" : "L"}${px.toFixed(1)},${py.toFixed(1)}`).join(" ");
         parts.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${el.strokeWidth}" stroke-linecap="round"/>`);
       } else {
         parts.push(
-          `<rect x="${el.x.toFixed(1)}" y="${el.y.toFixed(1)}" width="${el.w.toFixed(1)}" height="${el.h.toFixed(1)}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"/>`,
+          `<rect x="${el.x.toFixed(1)}" y="${el.y.toFixed(1)}" width="${el.w.toFixed(1)}" height="${el.h.toFixed(1)}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`,
         );
       }
     } else if (el.type === "text") {
       const text = escapeXml(elementPlainText(el).slice(0, 200));
       if (text) {
         parts.push(
-          `<text x="${el.x.toFixed(1)}" y="${(el.y + el.fontSize).toFixed(1)}" fill="${escapeAttr(el.color)}" font-family="system-ui, sans-serif" font-size="${el.fontSize}">${text}</text>`,
+          `<text x="${el.x.toFixed(1)}" y="${(el.y + el.fontSize).toFixed(1)}" fill="${escapeAttr(el.color)}" font-family="system-ui, sans-serif" font-size="${el.fontSize}"${transform}>${text}</text>`,
         );
       }
     }

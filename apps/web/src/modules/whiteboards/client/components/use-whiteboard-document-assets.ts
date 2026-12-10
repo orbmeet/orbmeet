@@ -126,6 +126,37 @@ export function useWhiteboardDocumentAssets({
     [connectionId, meetingId, whiteboardId],
   );
 
+  const importPdf = useCallback(
+    async (
+      file: File,
+      token: string,
+      afterPageNumber?: number,
+    ): Promise<{ insertedPageIds: string[]; firstPageNumber: number }> => {
+      const uploadId = `pdf-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      setUploads((current) => [...current, { id: uploadId, name: `Importing ${file.name}…`, progress: null }]);
+      try {
+        const params = new URLSearchParams({ whiteboardId });
+        if (afterPageNumber !== undefined) params.set("afterPageNumber", String(afterPageNumber));
+        const res = await fetch(`/api/whiteboard/pdf-import?${params.toString()}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/pdf",
+            Authorization: `Bearer ${token}`,
+          },
+          body: file,
+        });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(body.error ?? `PDF import failed (${res.status})`);
+        }
+        return await res.json<{ insertedPageIds: string[]; firstPageNumber: number }>();
+      } finally {
+        setUploads((current) => current.filter((u) => u.id !== uploadId));
+      }
+    },
+    [whiteboardId],
+  );
+
   const resolveAssetUrl = useCallback(
     (src: string) => buildWhiteboardAssetViewerUrl(src, whiteboardId),
     [whiteboardId],
@@ -134,6 +165,7 @@ export function useWhiteboardDocumentAssets({
   return {
     resolveAssetUrl,
     uploadImage,
+    importPdf,
     uploads,
   };
 }
