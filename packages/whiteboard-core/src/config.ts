@@ -1,15 +1,10 @@
 /**
- * Values that every Whiteboard participant must apply identically.
+ * Canonical values shared by every Whiteboard client, sync server, and PDF
+ * worker so layout, size limits, and validation stay in strict lockstep.
  *
- * CANONICAL PAGE SIZE: a fixed 4:3 page (1200×900) on every device, so content
- * drawn on one looks identical on another. Each device fits the page width
- * inside its usable canvas band on entry; the page itself never changes size,
- * only the local camera adapts.
- *
- * 4:3 gives generous vertical room for handwriting, math, and diagrams on
- * laptops and vertical iPads alike without forcing constant page turns. Pages
- * already drawn keep the height stored on their own frame shape, so old boards
- * still render exactly as they were authored.
+ * Pages default to a fixed 4:3 aspect (1200x900) so spatial layout matches
+ * identically across laptops, iPads, and phones while each local camera fits
+ * the page into its usable viewport band.
  */
 export const WHITEBOARD_CONFIG = {
   PAGE_WIDTH: 1200,
@@ -17,24 +12,31 @@ export const WHITEBOARD_CONFIG = {
   PAGE_SPACING: 40,
   CAMERA_PADDING: 40,
   MAX_PAGES: 100,
-  ZOOM_STEPS: [0.5, 0.75, 1, 1.5, 2, 3, 4],
+  MAX_PAGE_DIMENSION: 10_000,
+  MIN_PAGE_DIMENSION: 100,
+  MAX_PAGE_NAME_LENGTH: 255,
+
+  ZOOM_STEPS: [0.5, 0.75, 0.9, 1, 1.1, 1.2, 1.25, 1.5, 1.75, 2, 3, 4],
+  MIN_ZOOM: 0.25,
+  MAX_ZOOM: 8,
+
+  MAX_ELEMENTS_TOTAL: 25_000,
+  MAX_ELEMENTS_PER_PAGE: 5_000,
+  MAX_STROKE_POINTS: 10_000,
+  MAX_SHAPE_POINTS: 64,
+  MAX_TABLE_ROWS: 30,
+  MAX_TABLE_COLS: 30,
+  MAX_TABLE_CELL_LENGTH: 500,
+  MAX_BATCH_OPS: 500,
+
   MAX_ROOM_WRITE_BYTES: 20 * 1024 * 1024,
   MAX_SNAPSHOT_BYTES: 25 * 1024 * 1024,
-  MAX_CLIENT_MESSAGE_BYTES: 16 * 1024 * 1024,
-  // The sync server's WebSocket frame ceiling (its `maxPayload`). Client
-  // chunking and server admission must share this value or a config change can make every large message fail.
   MAX_CLIENT_FRAME_BYTES: 1 * 1024 * 1024,
-  // Presence is broadcast to every peer and is never persisted. Keep it far
-  // below the document-message ceiling so one cursor update cannot become a
-  // room-wide memory and bandwidth amplifier.
-  MAX_PRESENCE_MESSAGE_BYTES: 16 * 1024,
-  // A page's label, whether it lives on a native tldraw page record or on a
-  // page-frame shape. The live room and the snapshot validator have to agree:
-  // a restore that plants names the room would refuse produces a document
-  // nobody can subsequently edit back into policy.
-  MAX_PAGE_NAME_LENGTH: 255,
+  MAX_EPHEMERAL_FRAME_BYTES: 16 * 1024,
   MAX_BOOKMARK_TITLE_LENGTH: 512,
   MAX_BOOKMARK_DESCRIPTION_LENGTH: 2048,
-  CLIENT_INGRESS_HEADROOM_BYTES: 8 * 1024 * 1024,
-  CLIENT_INGRESS_BYTES_PER_SECOND: 24 * 1024 * 1024,
+
+  CLIENT_INGRESS_OPS_PER_SECOND: 120,
+  CLIENT_INGRESS_EPHEMERAL_PER_SECOND: 180,
+  CLIENT_INGRESS_BYTES_PER_SECOND: 8 * 1024 * 1024,
 } as const;

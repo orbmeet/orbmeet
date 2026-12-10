@@ -20,7 +20,6 @@
   "**/worker-configuration.d.ts",
   "GitHub/**",
   "scratch/**",
-  "packages/whiteboard-client/src/overrides/**",
   "**/.cloudflare/**"
  ],
  "categories": {

@@ -32,10 +32,6 @@ declare global {
     MATHATIC_ORIGIN_URL?: string;
     /** Shared bearer secret for Mathatic's private /api/* endpoints. */
     MATHATIC_API_SECRET?: string;
-    /** Shared with the orbmeet-code-runner Worker; absent locally. */
-    CODE_RUNNER_SECRET?: string;
-    /** Local code runner URL for development. */
-    CODE_RUNNER_URL?: string;
   }
 }
 

@@ -1,4 +1,5 @@
 import "@tanstack/react-start/server-only";
+import { postSignedJson } from "@orbmeet/primitives";
 import {
   parseSyncCommandResult,
   syncCommandFailure,
@@ -9,29 +10,22 @@ import {
   type SyncCommandResult,
 } from "@orbmeet/whiteboard-core/sync-commands";
 import { logError, logWarn } from "@/lib/logger";
-import { postSignedJson } from "@orbmeet/primitives";
 import type { WhiteboardNode } from "./config.server";
 
-/**
- * How long each command may take. A command that may read or write a stored
- * snapshot or a saved room in R2 gets the long budget. Every command must
- * choose: one added to `SyncCommands` does not typecheck until it is listed
- * here.
- */
 const SHORT_TIMEOUT_MS = 6_000;
 const LONG_TIMEOUT_MS = 60_000;
 const COMMAND_TIMEOUT_MS: Record<SyncCommandName, number> = {
   open: LONG_TIMEOUT_MS,
+  drain: LONG_TIMEOUT_MS,
+  updatePermissions: SHORT_TIMEOUT_MS,
   capture: LONG_TIMEOUT_MS,
   restore: LONG_TIMEOUT_MS,
   seed: LONG_TIMEOUT_MS,
   purge: LONG_TIMEOUT_MS,
-  copySnapshot: LONG_TIMEOUT_MS,
-  readSnapshot: LONG_TIMEOUT_MS,
   pageAdd: LONG_TIMEOUT_MS,
+  insertPdfPages: LONG_TIMEOUT_MS,
+  applyOps: SHORT_TIMEOUT_MS,
   refreshAuthority: SHORT_TIMEOUT_MS,
-  editRequest: SHORT_TIMEOUT_MS,
-  editResolve: SHORT_TIMEOUT_MS,
   navigationControllerSet: SHORT_TIMEOUT_MS,
   navigationControllerRelease: SHORT_TIMEOUT_MS,
 };
@@ -48,7 +42,6 @@ function isTimeout(error: unknown): boolean {
   return error instanceof Error && error.name === "TimeoutError";
 }
 
-/** One command to one node, signed with that node's command key, answered with its typed result. */
 export async function postSyncCommand<C extends SyncCommandName>(
   node: WhiteboardNode,
   name: C,
@@ -69,7 +62,6 @@ export async function postSyncCommand<C extends SyncCommandName>(
     return unreachable();
   }
   if (response.status === 401) {
-    // Only a key mismatch between the two services produces this.
     logError("[whiteboard] Sync server rejected the command signature", { name, node: node.id });
     return syncCommandFailure("unavailable", "Whiteboard service unavailable");
   }
@@ -77,9 +69,7 @@ export async function postSyncCommand<C extends SyncCommandName>(
     const result = parseSyncCommandResult(await response.json());
     if (result) return result;
   } catch (error) {
-    // The answer started but did not finish in time: still running there.
     if (isTimeout(error)) return timedOut();
-    // Fall through: anything but a typed result is an outage, not an answer.
   }
   logWarn("[whiteboard] sync server answered a command without a result", {
     name,

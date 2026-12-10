@@ -1,30 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { WHITEBOARD_PAGE_SHAPE_TYPE } from "@orbmeet/whiteboard-core/page-shape-schema";
+import { createEmptyBoardDocument } from "@orbmeet/whiteboard-core/document";
 import { filterCapturedHandoutPageIds } from "./handout-pages";
 
 describe("filterCapturedHandoutPageIds", () => {
-  it("keeps only page frames present in the captured Snapshot", () => {
-    const snapshot = {
-      documents: [
-        {
-          state: {
-            id: "shape:page-1",
-            typeName: "shape",
-            type: WHITEBOARD_PAGE_SHAPE_TYPE,
-          },
-        },
-        { state: { id: "shape:note-1", typeName: "shape", type: "note" } },
-      ],
-    };
+  it("keeps only page IDs present in the captured BoardDocument", () => {
+    const doc = createEmptyBoardDocument();
+    const firstPageId = doc.pages[0].id;
 
-    expect(filterCapturedHandoutPageIds(snapshot, [
-      "shape:deleted-page",
-      "shape:page-1",
-      "shape:note-1",
-    ])).toEqual(["shape:page-1"]);
+    expect(filterCapturedHandoutPageIds(doc, [
+      "page_deleted",
+      firstPageId,
+      "el_not_a_page",
+    ])).toEqual([firstPageId]);
   });
 
   it("fails closed for a malformed Snapshot", () => {
-    expect(filterCapturedHandoutPageIds({}, ["shape:page-1"])).toEqual([]);
+    expect(filterCapturedHandoutPageIds({}, ["page_1"])).toEqual([]);
   });
 });

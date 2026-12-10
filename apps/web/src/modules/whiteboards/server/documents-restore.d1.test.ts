@@ -15,7 +15,7 @@ import {
   installFakeSyncServer,
 } from "@/test/fake-sync-server";
 import { TEST_WHITEBOARD_D1_ENV } from "@/test/whiteboard-d1-env";
-import { seedMeeting, fakeR2, syncServer, syncEnv, rooms } from "@/test/documents-test-support";
+import { seedMeeting, fakeR2, syncServer, syncEnv, rooms, testSnapshotJson } from "@/test/documents-test-support";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -24,8 +24,8 @@ afterEach(() => {
 describe("Meeting Whiteboard documents: restoring", () => {
   it("freezes the live state as a pre_restore Snapshot before a restore", async () => {
     const { db, now } = await seedMeeting("ended");
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
-    const archived = JSON.stringify({ documents: [{ state: { id: "page:archived" } }] });
+    const live = testSnapshotJson("live");
+    const archived = testSnapshotJson("archived");
     const r2 = fakeR2({
       "whiteboards/whiteboard_1/revisions/rev_old.json": archived,
     });
@@ -75,8 +75,8 @@ describe("Meeting Whiteboard documents: restoring", () => {
 
   it("rolls restore history forward after reaching the plan limit", async () => {
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
+    const snapshot = testSnapshotJson("empty");
+    const live = testSnapshotJson("live");
     const stored = Object.fromEntries(
       Array.from({ length: 25 }, (_, index) => [
         `whiteboards/whiteboard_1/revisions/restore-${index + 1}.json`,
@@ -130,8 +130,8 @@ describe("Meeting Whiteboard documents: restoring", () => {
     // restore-point key and persists the restored generation itself; the
     // Worker asks it from the board's serial scope and records the rows.
     const { db, now } = await seedMeeting("ended");
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
-    const archived = JSON.stringify({ documents: [{ state: { id: "page:archived" } }] });
+    const live = testSnapshotJson("live");
+    const archived = testSnapshotJson("archived");
     const r2 = fakeR2({
       "whiteboards/whiteboard_1/revisions/rev_old.json": archived,
     });
@@ -187,8 +187,8 @@ describe("Meeting Whiteboard documents: restoring", () => {
     // restore anyway. Asking again with the same command id must return that
     // run's restore point, not report a board that is already restored.
     const { db, now } = await seedMeeting("ended");
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
-    const archived = JSON.stringify({ documents: [{ state: { id: "page:archived" } }] });
+    const live = testSnapshotJson("live");
+    const archived = testSnapshotJson("archived");
     const r2 = fakeR2({
       "whiteboards/whiteboard_1/revisions/rev_old.json": archived,
     });
@@ -245,8 +245,8 @@ describe("Meeting Whiteboard documents: restoring", () => {
     // The restore point comes from the room itself: every acknowledged edit is
     // part of what the restore replaces, so it must be part of the way back.
     const { db, now } = await seedMeeting("ended");
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
-    const archived = JSON.stringify({ documents: [{ state: { id: "page:archived" } }] });
+    const live = testSnapshotJson("live");
+    const archived = testSnapshotJson("archived");
     const r2 = fakeR2({
       "whiteboards/whiteboard_1/revisions/rev_old.json": archived,
     });
@@ -272,12 +272,7 @@ describe("Meeting Whiteboard documents: restoring", () => {
     const server = syncServer(r2);
     server.rooms.set(
       "whiteboard_1",
-      JSON.stringify({
-        documents: [
-          { state: { id: "page:live" } },
-          { state: { id: "shape:acknowledged", typeName: "shape" } },
-        ],
-      }),
+      testSnapshotJson("shape:acknowledged"),
     );
 
     const { restorePointRevisionId } = await restoreWhiteboardFromRevision(db, withInlineJobs(server.env), {
@@ -296,8 +291,8 @@ describe("Meeting Whiteboard documents: restoring", () => {
 
   it("leaves no trace when the sync server refuses a restore", async () => {
     const { db, now } = await seedMeeting("ended");
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
-    const archived = JSON.stringify({ documents: [{ state: { id: "page:archived" } }] });
+    const live = testSnapshotJson("live");
+    const archived = testSnapshotJson("archived");
     const r2 = fakeR2({
       "whiteboards/whiteboard_1/revisions/rev_old.json": archived,
     });
@@ -336,15 +331,8 @@ describe("Meeting Whiteboard documents: restoring", () => {
 
   it("treats a retry as complete when the target document content is already live", async () => {
     const { db, now } = await seedMeeting("ended");
-    const state = { id: "page:same", typeName: "page", name: "Restored" };
-    const live = JSON.stringify({
-      documentClock: 99,
-      documents: [{ lastChangedClock: 99, state }],
-    });
-    const archived = JSON.stringify({
-      documentClock: 4,
-      documents: [{ state: { name: "Restored", typeName: "page", id: "page:same" }, lastChangedClock: 4 }],
-    });
+    const live = testSnapshotJson("Restored");
+    const archived = testSnapshotJson("Restored");
     const r2 = fakeR2({
       "whiteboards/whiteboard_1/revisions/rev_old.json": archived,
     });
@@ -379,7 +367,7 @@ describe("Meeting Whiteboard documents: restoring", () => {
     // A revision id would otherwise be a key to any board's history: read one
     // and you could paste that class's work onto a board you do own.
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
+    const snapshot = testSnapshotJson("empty");
     const r2 = fakeR2({ "other.json": snapshot });
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_1",
@@ -425,7 +413,7 @@ describe("Meeting Whiteboard documents: restoring", () => {
     // Restoring onto a blank board is legitimate. Its empty state is frozen
     // like any other, so even this restore can be undone.
     const { db, now } = await seedMeeting();
-    const archived = JSON.stringify({ documents: [{ state: { id: "page:archived" } }] });
+    const archived = testSnapshotJson("archived");
     const r2 = fakeR2({ "whiteboards/whiteboard_blank/revisions/rev_old.json": archived });
     await db.insert(whiteboards).values({
       id: "whiteboard_blank",

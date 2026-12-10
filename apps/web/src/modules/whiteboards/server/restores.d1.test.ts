@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { users, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
+import { createEmptyBoardDocument, type BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { createTestDb } from "@/test/db";
 import { seedPersonalSpace } from "@/test/fixtures";
 import {
@@ -13,8 +14,15 @@ import { restoreWhiteboardFromRevision } from "./restores";
 
 const BOARD = "whiteboard_1";
 const SOURCE_KEY = `whiteboards/${BOARD}/revisions/rev_old.json`;
-const LIVE = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
-const OLD = JSON.stringify({ documents: [{ state: { id: "page:old" } }] });
+
+function docWithName(pageName: string): BoardDocument {
+  const doc = createEmptyBoardDocument();
+  doc.pages[0].name = pageName;
+  return doc;
+}
+
+const LIVE = JSON.stringify(docWithName("Live"));
+const OLD = JSON.stringify(docWithName("Old"));
 const LATER = Date.now() + 60 * 60_000;
 
 afterEach(() => {
@@ -57,6 +65,24 @@ async function seedBoard() {
   const objects = new Map([[SOURCE_KEY, OLD]]);
   const rooms = new Map([[BOARD, LIVE]]);
   const bucket = {
+    async get(key: string) {
+      const body = objects.get(key);
+      if (body === undefined) return null;
+      const bytes = new TextEncoder().encode(body);
+      return {
+        key,
+        size: bytes.byteLength,
+        customMetadata: {},
+        arrayBuffer: async () => bytes.slice().buffer,
+        text: async () => body,
+      };
+    },
+    async put(key: string, value: ArrayBuffer | Uint8Array | string) {
+      const text = typeof value === "string"
+        ? value
+        : new TextDecoder().decode(value instanceof Uint8Array ? value : new Uint8Array(value));
+      objects.set(key, text);
+    },
     async delete(key: string) {
       objects.delete(key);
     },
@@ -77,6 +103,37 @@ async function preRestoreRevisions(db: Awaited<ReturnType<typeof seedBoard>>["db
   return db.query.whiteboardRevisions.findMany({ where: { whiteboardId: BOARD, kind: "pre_restore" } });
 }
 
+function docWithAssetKeys(assetKeys: string[]): BoardDocument {
+  const doc = createEmptyBoardDocument();
+  const pageId = doc.pages[0].id;
+  for (let i = 0; i < assetKeys.length; i++) {
+    const assetId = `asset_${i}`;
+    doc.assets[assetId] = {
+      id: assetId,
+      src: assetKeys[i],
+      mimeType: "image/png",
+      width: 100,
+      height: 100,
+    };
+    doc.elements[`img_${i}`] = {
+      id: `img_${i}`,
+      type: "image",
+      pageId,
+      zIndex: `a${i}`,
+      x: 0,
+      y: 0,
+      w: 100,
+      h: 100,
+      rotation: 0,
+      locked: false,
+      assetId,
+      opacity: 1,
+      isPageBackground: false,
+    };
+  }
+  return doc;
+}
+
 describe("whiteboard restores", () => {
   it("restores the board and records the state it replaced in History", async () => {
     const { db, env, objects, rooms, emulated } = await seedBoard();
@@ -92,8 +149,6 @@ describe("whiteboard restores", () => {
   it("keeps a restored board's undo point when History cannot record it at first", async () => {
     const { db, env, objects, rooms, emulated } = await seedBoard();
     installFakeSyncServer(emulated);
-    // The job opens its own database on the D1 binding: fail the binding's
-    // first batch once the restore point exists, which is History's.
     const batch = env.DB.batch.bind(env.DB);
     let failed = false;
     vi.spyOn(env.DB, "batch").mockImplementation(async (statements) => {
@@ -116,24 +171,19 @@ describe("whiteboard restores", () => {
   it("keeps the restore point from the cleanup queue while History may still record it", async () => {
     const { db, env, objects, rooms, emulated } = await seedBoard();
     let swept = false;
-    const readSnapshot = vi.fn(emulated.readSnapshot);
     installFakeSyncServer({
       ...emulated,
       restore: async (request) => {
         const result = await emulated.restore(request);
-        // Simulate the cleanup queue running an hour later between `restore`
-        // and the History-recording step.
         swept = true;
         await cleanupQueuedR2Objects(db, env.R2_BUCKET, new Date(Date.now() + 60 * 60_000));
         return result;
       },
-      readSnapshot,
     });
 
     const outcome = await restore(db, env);
 
     expect(swept).toBe(true);
-    expect(readSnapshot).not.toHaveBeenCalled();
     expect(rooms.get(BOARD)).toBe(OLD);
     const restorePointKey = `whiteboards/${BOARD}/revisions/${outcome.restorePointRevisionId}.json`;
     expect(objects.get(restorePointKey)).toBe(LIVE);
@@ -143,14 +193,11 @@ describe("whiteboard restores", () => {
 
   it("records the restore point of a board whose asset list is large", async () => {
     const { db, env, rooms, emulated } = await seedBoard();
-    const documents = Array.from({ length: 800 }, (_, index) => ({
-      state: {
-        typeName: "asset",
-        id: `asset:${index}`,
-        props: { src: `whiteboards/${BOARD}/assets/page-${String(index).padStart(4, "0")}-imported-from-pdf.png` },
-      },
-    }));
-    rooms.set(BOARD, JSON.stringify({ documents }));
+    const assetKeys = Array.from(
+      { length: 800 },
+      (_, index) => `whiteboards/${BOARD}/assets/page-${String(index).padStart(4, "0")}-imported-from-pdf.png`,
+    );
+    rooms.set(BOARD, JSON.stringify(docWithAssetKeys(assetKeys)));
     installFakeSyncServer(emulated);
 
     const outcome = await restore(db, env);
@@ -160,12 +207,12 @@ describe("whiteboard restores", () => {
 
   it("pins every asset of a restore point that references more than one statement can bind", async () => {
     const { db, env, objects, rooms, emulated } = await seedBoard();
-    const assetKeys = Array.from({ length: 60 }, (_, index) =>
-      `whiteboards/${BOARD}/assets/page-${String(index).padStart(4, "0")}-imported-from-pdf.png`);
+    const assetKeys = Array.from(
+      { length: 60 },
+      (_, index) => `whiteboards/${BOARD}/assets/page-${String(index).padStart(4, "0")}-imported-from-pdf.png`,
+    );
     for (const key of assetKeys) objects.set(key, "png");
-    rooms.set(BOARD, JSON.stringify({
-      documents: assetKeys.map((src, index) => ({ state: { typeName: "asset", id: `asset:${index}`, props: { src } } })),
-    }));
+    rooms.set(BOARD, JSON.stringify(docWithAssetKeys(assetKeys)));
     installFakeSyncServer(emulated);
 
     const outcome = await restore(db, env);
@@ -187,7 +234,6 @@ describe("whiteboard restores", () => {
       restore: async (request) => {
         calls += 1;
         const result = await emulated.restore(request);
-        // The first run happened; its answer never arrived.
         return calls === 1 ? { ok: false, reason: "unavailable", message: "Timed out" } : result;
       },
     });
@@ -206,7 +252,6 @@ describe("whiteboard restores", () => {
       restore: (request) => {
         calls += 1;
         if (calls < 3) return { ok: false, reason: "unavailable", message: "Unreachable" };
-        // Reachable again, but only after the start window closed.
         vi.spyOn(Date, "now").mockReturnValue(LATER);
         return emulated.restore(request);
       },

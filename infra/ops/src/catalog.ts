@@ -21,12 +21,6 @@ export const AGE_IDENTITY = process.env.ORBMEET_AGE_KEY ?? join(homedir(), ".con
 // what Chrome's sandbox is permitted to do and must be a deliberate revendoring.
 export const EGRESS_SECCOMP_SHA256 = "53fb08509c52e0ae6a6c08130136b24f69553cafb11b59cf12c251e2ee25af4a";
 
-/**
- * The whiteboard assistant's model, as `<provider>/<model id>`. It runs only
- * once AI_API_KEY, that provider's key, is set with `set-secret`.
- */
-export const ASSISTANT_MODEL = "google/gemini-3.8-flash";
-
 /** The Axiom dataset nodes send their logs to: the Worker's, so one query covers both. */
 export const AXIOM_DATASET = "orbmeet";
 
@@ -37,6 +31,7 @@ export const AXIOM_DATASET = "orbmeet";
 export const BRIDGE_SUBNET = "172.30.22.0/28";
 export const GATEWAY = "172.30.22.1";
 export const WHITEBOARD = "172.30.22.3";
+export const WHITEBOARD_PDF = "172.30.22.4";
 export const REDIS = "172.30.22.10";
 export const EGRESS = "172.30.22.11";
 export const TRANSCRIPTION = "172.30.22.12";
@@ -59,7 +54,7 @@ export const SERVICES = {
   media: ["caddy", "livekit", "redis", "egress", "transcription"],
   // Served by the node's Caddy at its whiteboard name, beside its media: the
   // Worker sends each board to one node, and its clients to that node's name.
-  whiteboard: ["caddy", "whiteboard"],
+  whiteboard: ["caddy", "whiteboard", "whiteboard-pdf"],
 } as const;
 export type Service = keyof typeof SERVICES;
 export type Container = (typeof SERVICES)[Service][number];
@@ -76,18 +71,19 @@ export const PUBLIC_PORTS: Record<Service, { tcp: string[]; udp: string[] }> = {
  * must fit in its memory, so no container can starve LiveKit of it.
  */
 export const MEMORY_LIMITS = {
-  caddy: "256m", livekit: "4g", redis: "512m", egress: "4g", transcription: "2g", whiteboard: "2g",
+  caddy: "256m", livekit: "4g", redis: "512m", egress: "4g", transcription: "2g", whiteboard: "1g", "whiteboard-pdf": "1g",
 } as const satisfies Record<Container, string>;
 
 /** What the host keeps for itself, Docker and the page cache. */
 export const HOST_MEMORY_RESERVE = "512m";
 
 /** Ports that must never answer at a node's public address. */
-export const INTERNAL_PORTS = [111, 2019, 5350, 6379, 6789, 7880, 8787, 9090, 9091];
+export const INTERNAL_PORTS = [111, 2019, 5350, 6379, 6789, 7880, 8787, 8788, 9090, 9091];
 
 /** Images built on the nodes, by Compose service. */
 export const DOCKERFILES = {
   whiteboard: "apps/whiteboard-server/Dockerfile",
+  "whiteboard-pdf": "apps/whiteboard-pdf/Dockerfile",
   transcription: "apps/transcription-agent/Dockerfile",
 } as const;
 

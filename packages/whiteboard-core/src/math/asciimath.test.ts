@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+import {
+  asciiMathToLatex,
+  compileMathInput,
+  parseDelimitedMathSpans,
+} from "./asciimath.ts";
+import {
+  isValidRichTextDoc,
+  plainTextToRichText,
+  richTextHasMath,
+  richTextToPlainText,
+} from "./rich-text.ts";
+
+describe("asciiMathToLatex", () => {
+  it("compiles fractions, scripts, roots, greek, and logic symbols", () => {
+    expect(asciiMathToLatex("(a+b)/c")).toBe("\\frac{a + b}{c}");
+    expect(asciiMathToLatex("x^2 + y_1")).toBe("x^{2} + y_{1}");
+    expect(asciiMathToLatex("sqrt(x^2 + 1)")).toBe("\\sqrt{x^{2} + 1}");
+    expect(asciiMathToLatex("root(3)(x)")).toBe("\\sqrt[3]{x}");
+    expect(asciiMathToLatex("alpha + beta <= gamma")).toBe("\\alpha + \\beta \\le \\gamma");
+    expect(asciiMathToLatex("p and not q => r")).toBe("p \\land \\neg q \\implies r");
+    expect(asciiMathToLatex("x in RR")).toBe("x \\in \\mathbb{R}");
+  });
+
+  it("compiles bars, norms, and matrices", () => {
+    expect(asciiMathToLatex("|x - 1|")).toBe("\\left|x - 1\\right|");
+    expect(asciiMathToLatex("||v||")).toBe("\\left\\|v\\right\\|");
+    expect(asciiMathToLatex("[[1, 2], [3, 4]]")).toBe("\\begin{bmatrix}1 & 2 \\\\ 3 & 4\\end{bmatrix}");
+  });
+
+  it("completes in linear time on adversarial deeply nested input", () => {
+    const hostile = "(".repeat(200) + "x" + ")".repeat(200);
+    const start = performance.now();
+    const out = asciiMathToLatex(hostile);
+    const elapsedMs = performance.now() - start;
+    expect(typeof out).toBe("string");
+    expect(elapsedMs).toBeLessThan(50);
+  });
+
+  it("respects explicit latex vs asciimath syntax without \\relax hacks", () => {
+    expect(compileMathInput("x^2 + 1", "latex")).toEqual({
+      input: "x^2 + 1",
+      latex: "x^2 + 1",
+      syntax: "latex",
+    });
+    expect(compileMathInput("\\frac{1}{2}")).toEqual({
+      input: "\\frac{1}{2}",
+      latex: "\\frac{1}{2}",
+      syntax: "latex",
+    });
+    expect(compileMathInput("1/2")).toEqual({
+      input: "1/2",
+      latex: "\\frac{1}{2}",
+      syntax: "asciimath",
+    });
+  });
+});
+
+describe("rich-text & delimited math spans", () => {
+  it("parses inline and display spans while honoring escaped dollar signs", () => {
+    const spans = parseDelimitedMathSpans("Price is \\$5, area is $pi r^2$, total $$a^2 + b^2 = c^2$$");
+    expect(spans).toEqual([
+      { type: "text", content: "Price is $5, area is " },
+      { type: "math", content: "pi r^2", display: false },
+      { type: "text", content: ", total " },
+      { type: "math", content: "a^2 + b^2 = c^2", display: true },
+    ]);
+  });
+
+  it("round-trips plainTextToRichText and richTextToPlainText with math", () => {
+    const doc = plainTextToRichText("Solve $x^2 - 4 = 0$\n$$(x-2)(x+2)=0$$");
+    expect(isValidRichTextDoc(doc)).toBe(true);
+    expect(richTextHasMath(doc)).toBe(true);
+    expect(richTextToPlainText(doc)).toBe("Solve $x^{2} - 4 = 0$\n$$\\left(x - 2\\right) \\left(x + 2\\right) = 0$$");
+  });
+
+  it("rejects excessively nested rich text documents", () => {
+    let node: Record<string, unknown> = { type: "paragraph", content: [{ type: "text", text: "deep" }] };
+    for (let i = 0; i < 40; i += 1) {
+      node = { type: "blockquote", content: [node] };
+    }
+    expect(isValidRichTextDoc({ type: "doc", content: [node] })).toBe(false);
+  });
+});

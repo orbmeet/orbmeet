@@ -1,0 +1,98 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PDF_MAX_RENDER_PAGES } from "@orbmeet/whiteboard-core/pdf-geometry";
+
+export interface RasterizedPage {
+  pageNumber: number;
+  png: Uint8Array;
+  width: number;
+  height: number;
+}
+
+const RENDER_DPI = 144;
+const RENDER_TIMEOUT_MS = 120_000;
+
+/** Read PNG dimensions from the IHDR chunk (bytes 16..23). */
+function readPngDimensions(png: Uint8Array): { width: number; height: number } {
+  if (png.byteLength < 24) return { width: 1200, height: 900 };
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  return {
+    width: view.getUint32(16, false),
+    height: view.getUint32(20, false),
+  };
+}
+
+async function runMutool(args: string[], timeoutMs = RENDER_TIMEOUT_MS): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = spawn("mutool", args, { stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  proc.stdout.setEncoding("utf8");
+  proc.stderr.setEncoding("utf8");
+  proc.stdout.on("data", (chunk: string) => { stdout += chunk; });
+  proc.stderr.on("data", (chunk: string) => { stderr += chunk; });
+
+  const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
+  try {
+    const [code] = (await once(proc, "close")) as [number | null, NodeJS.Signals | null];
+    return { code: code ?? 1, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Rasterize a 1-based inclusive page range of a PDF buffer into PNGs via MuPDF. */
+export async function rasterizePdfPages(
+  pdfBytes: Uint8Array,
+  options: { startPage?: number; endPage?: number } = {},
+): Promise<{ totalPages: number; pages: RasterizedPage[] }> {
+  const workDir = await mkdtemp(join(tmpdir(), "pdf-render-"));
+  try {
+    const inputPath = join(workDir, "input.pdf");
+    await writeFile(inputPath, pdfBytes);
+
+    const info = await runMutool(["show", inputPath, "trailer/Root/Pages/Count"], 15_000);
+    const parsedCount = Number.parseInt(info.stdout.trim(), 10);
+    const totalPages = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 1;
+
+    const start = Math.max(1, options.startPage ?? 1);
+    const end = Math.min(totalPages, options.endPage ?? totalPages, start + PDF_MAX_RENDER_PAGES - 1);
+    if (start > end) {
+      return { totalPages, pages: [] };
+    }
+
+    const outPattern = join(workDir, "page-%d.png");
+    const render = await runMutool([
+      "draw",
+      "-F", "png",
+      "-r", String(RENDER_DPI),
+      "-o", outPattern,
+      inputPath,
+      `${start}-${end}`,
+    ]);
+    if (render.code !== 0) {
+      throw new Error(`mutool draw failed (${render.code}): ${render.stderr.slice(0, 300)}`);
+    }
+
+    const files = await readdir(workDir);
+    const matched = files
+      .map((name) => {
+        const m = /^page-(\d+)\.png$/.exec(name);
+        return m ? { name, pageNumber: Number(m[1]) } : null;
+      })
+      .filter((entry): entry is { name: string; pageNumber: number } => entry !== null)
+      .sort((a, b) => a.pageNumber - b.pageNumber);
+
+    const pages: RasterizedPage[] = [];
+    for (const file of matched) {
+      const png = new Uint8Array(await readFile(join(workDir, file.name)));
+      const { width, height } = readPngDimensions(png);
+      pages.push({ pageNumber: file.pageNumber, png, width, height });
+    }
+    return { totalPages, pages };
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}

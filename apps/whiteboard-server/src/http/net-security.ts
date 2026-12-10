@@ -20,8 +20,6 @@ export class UnsafeUnfurlTargetError extends Error {
   }
 }
 
-export const MAX_UNFURL_REDIRECTS = 5;
-
 export type TrustedProxyMatcher =
   | { type: "exact"; ip: string }
   | { type: "ipv4-cidr"; base: number; mask: number };

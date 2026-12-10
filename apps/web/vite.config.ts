@@ -1,11 +1,9 @@
 import { defineConfig } from "vite";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import viteReact from "@vitejs/plugin-react";
-import { readClientVar } from "./scripts/lib/web-config.ts";
 import { stylexOptions } from "../../stylex.config.ts";
 import { localDevBindingOverrides } from "./build/config/cloudflare.ts";
 import { createBuildEnvironments } from "./build/config/environments.ts";
-import { privateAddonPlugins } from "./build/private-addon.ts";
 
 import stylex from "@stylexjs/unplugin";
 import { cloudflare } from "@cloudflare/vite-plugin";
@@ -17,17 +15,12 @@ import { visualizer } from "rollup-plugin-visualizer";
 
 const enableCloudflareInspector = process.env.CLOUDFLARE_INSPECTOR === "true";
 
-export default defineConfig(async ({ command, mode }) => {
-  const useDevVars = command === "serve" || mode === "development";
+export default defineConfig(({ command, mode }) => {
   // `vite dev --mode e2e` is the browser smoke-test stack (e2e/run.ts). It
   // has its own vars file and persisted state, so a run never touches the dev
   // database or the remote scratch bucket.
   const e2e = mode === "e2e";
-  const clientVarOptions = {
-    devVarsUrl: new URL(e2e ? "./.dev.vars.e2e" : "./.dev.vars", import.meta.url),
-    useDevVars,
-  };
-  const tldrawLicenseKey = readClientVar("VITE_TLDRAW_LICENSE_KEY", undefined, clientVarOptions) ?? "";
+  const devVarsUrl = new URL(e2e ? "./.dev.vars.e2e" : "./.dev.vars", import.meta.url);
 
   return {
     define: {
@@ -35,7 +28,6 @@ export default defineConfig(async ({ command, mode }) => {
       // built-in import.meta.env.DEV differs between those transforms while
       // Start renders its React-owned document shell.
       __STYLEX_DEV__: JSON.stringify(command === "serve"),
-      "import.meta.env.VITE_TLDRAW_LICENSE_KEY": JSON.stringify(tldrawLicenseKey),
       // Dev-only opt-in so the production intent-preload path can be exercised
       // locally: `ROUTER_PRELOAD=intent pnpm dev`. See src/router.tsx.
       "import.meta.env.VITE_ROUTER_PRELOAD": JSON.stringify(
@@ -52,9 +44,6 @@ export default defineConfig(async ({ command, mode }) => {
       ],
     },
     plugins: [
-      // Substitute the private tldraw license override and fail the build if
-      // it stops matching upstream (no-op in OSS clones without the addon).
-      ...(await privateAddonPlugins()),
       workerModuleGuard(),
       // Cloudflare must precede tanstackStart: this is the plugin order every
       // TanStack Start hosting example uses, and the one upstream tests against.
@@ -69,7 +58,7 @@ export default defineConfig(async ({ command, mode }) => {
         // production bindings, and the build-time prerender crawl runs through
         // worker-entry.ts's loopback-request gate instead.
         ...(command === "serve" &&
-          localDevBindingOverrides(clientVarOptions.devVarsUrl)),
+          localDevBindingOverrides(devVarsUrl)),
       }),
       tanstackStart({
         importProtection: {

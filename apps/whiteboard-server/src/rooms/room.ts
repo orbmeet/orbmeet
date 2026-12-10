@@ -1,537 +1,688 @@
-import {
-  TLSyncErrorCloseEventReason,
-  type TLSocketRoom,
-} from "@tldraw/sync-core";
-import type { RoomSnapshot } from "@tldraw/sync-core";
-import type { TLRecord } from "@tldraw/tlschema";
-import { WHITEBOARD_EVENTS } from "@orbmeet/whiteboard-core/protocol";
+import { randomUUID } from "node:crypto";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
-import type { SessionMeta, TldrawSocket, SocketSession } from "./room-types.ts";
-import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
-import { syncCommandFailure, type SyncCommandResult } from "@orbmeet/whiteboard-core/sync-commands";
-import type { AssistantEvent } from "@orbmeet/whiteboard-core/assistant";
-import { RoomEditRequests } from "./room-edit-requests.ts";
-import { RoomConnections } from "./room-connections.ts";
-import { RoomNavigation } from "./room-navigation.ts";
+import type { BoardDocument, PageId } from "@orbmeet/whiteboard-core/document";
 import {
-  RoomPageCommands,
-  type ImportedPagesApplyResult,
-  type ImportedPdfPageSpec,
-} from "./room-page-commands.ts";
-import { RoomMessageGuard, type PresenceOp } from "./room-message-guard.ts";
-import { RoomPresenceState } from "./room-presence.ts";
-import { ROOM_NAVIGATION_ID, type RoomNavigationRecord } from "@orbmeet/whiteboard-core/room-navigation";
-import { roomRecordAuthorizers } from "./room-record-authorizers.ts";
-import { isValidRoomRecord } from "./record-rules.ts";
-import { shapeAuthorOf } from "@orbmeet/whiteboard-core/shape-author";
-import { attachLooseShapesToPages } from "@orbmeet/whiteboard-core/page-frame-model";
-import type { SnapshotStore } from "../persistence/snapshot-store.ts";
-import { RoomDocument } from "./room-document.ts";
+  applyBoardOp,
+  estimateJsonBytes,
+  type BoardOp,
+  type OpActor,
+} from "@orbmeet/whiteboard-core/ops";
+import {
+  authorityClaimKey,
+  type AuthorityClaim,
+} from "@orbmeet/whiteboard-core/sync-commands";
+import {
+  whiteboardGrantPrincipalKey,
+} from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
+import type {
+  WhiteboardCapabilities,
+  WhiteboardJWTClaims,
+} from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
+import {
+  parseClientWireMessage,
+  WHITEBOARD_CLOSE_CODES,
+  WHITEBOARD_CLOSE_REASONS,
+  type ConnectedParticipant,
+  type EphemeralEvent,
+  type ServerWireMessage,
+  type WhiteboardRoomState,
+} from "@orbmeet/whiteboard-core/wire";
 import type { AuthorityValidator } from "../http/authority-client.ts";
-import { RoomAuthority, canEditWhiteboardForMeta, isBaseManager } from "./room-authority.ts";
-import { RoomBroadcaster } from "./room-broadcaster.ts";
-import { RoomAssistant } from "../assistant/room-assistant.ts";
-import type { AssistantModel } from "../assistant/assistant-model.ts";
-import { Reply } from "../http/reply.ts";
-import { logError, logInfo, logWarn } from "../lib/log.ts";
+import { logWarn } from "../lib/log.ts";
+import { RateLimiter } from "../lib/rate-limiter.ts";
+import type { RoomStore } from "../persistence/room-store.ts";
 
-export interface RoomDependencies {
-  snapshots: SnapshotStore;
-  authority: AuthorityValidator;
-  /** Known from the admitting token or command; otherwise read from the room database. */
-  whiteboardId?: string | null;
-  /** The first state of a board whose database does not exist yet. */
-  initialSnapshot?: RoomSnapshot;
-  /** Null when the server has no model configured. */
-  assistantModel?: AssistantModel | null;
+export interface RoomSocket {
+  readonly readyState: number;
+  readonly bufferedAmount: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
 }
 
-export class Room {
-  /** The board: its database, tldraw room and the Worker's commands on it. */
-  readonly document: RoomDocument;
-  private readonly sync: TLSocketRoom<TLRecord, SessionMeta>;
-  /** Who drives the room's navigation. */
-  readonly navigation: RoomNavigation;
-  readonly assistant: RoomAssistant;
-  /** Who may do what, and the Worker's verdicts on it. */
-  readonly authority: RoomAuthority;
-  /** Sockets, rate limits, and what holds the room open. */
-  readonly connections: RoomConnections;
-  private readonly broadcaster: RoomBroadcaster;
-  private readonly messageGuard: RoomMessageGuard;
-  private readonly presence = new RoomPresenceState();
-  private readonly editRequests: RoomEditRequests;
-  private readonly pageCommands: RoomPageCommands;
-  /**
-   * Whiteboard asset keys already referenced by this board's server-loaded
-   * document/snapshots (e.g. inherited from a duplicated or cross-space board).
-   * Clients may update or undo-recreate these assets, while arbitrary foreign
-   * board asset URLs remain refused.
-   */
-  private readonly inheritedAssetKeys = new Set<string>();
-  private closed = false;
+export interface RoomSession {
+  readonly sessionId: string;
+  readonly socket: RoomSocket;
+  readonly userId: string;
+  readonly userName: string;
+  readonly role: string;
+  readonly connectionId: string;
+  readonly principalKey: string;
+  readonly service?: string;
+  readonly documentId?: string;
+  capabilities: WhiteboardCapabilities;
+  welcomed: boolean;
+  writesSuspended: boolean;
+}
 
-  readonly whiteboardRoomId: WhiteboardRoomId;
-  private onEmpty: () => void;
+const WS_OPEN = 1;
+const MAX_CONNECTIONS_PER_ROOM = 500;
+const MAX_CONNECTIONS_PER_USER = 3;
+const MAX_SOCKET_BUFFERED_BYTES = 16 * 1024 * 1024;
+const IDLE_CLOSE_DELAY_MS = 15 * 60_000;
+const AUTHORITY_STALE_ALLOW_MS = 30_000;
+
+export function authorityClaimForToken(claims: WhiteboardJWTClaims): AuthorityClaim {
+  return {
+    sub: claims.sub,
+    role: claims.role,
+    connectionId: claims.connectionId,
+    grantPrincipalKey: whiteboardGrantPrincipalKey(claims.grantPrincipal),
+    capabilities: { ...claims.capabilities },
+    ...(claims.service ? { service: claims.service } : {}),
+    ...(claims.documentId ? { documentId: claims.documentId } : {}),
+  };
+}
+
+function authorityClaimForSession(session: RoomSession): AuthorityClaim {
+  return {
+    sub: session.userId,
+    role: session.role,
+    connectionId: session.connectionId,
+    grantPrincipalKey: session.principalKey,
+    capabilities: { ...session.capabilities },
+    ...(session.service ? { service: session.service } : {}),
+    ...(session.documentId ? { documentId: session.documentId } : {}),
+  };
+}
+
+/**
+ * One live whiteboard room: owns the authoritative in-memory `BoardDocument`,
+ * ordered `seq`, connected WebSocket sessions, two-lane message routing
+ * (ephemeral ink/presence vs. durable SQLite ops), and in-place RBAC updates.
+ */
+export class Room {
+  readonly roomId: WhiteboardRoomId;
+  readonly store: RoomStore;
+  private readonly authority: AuthorityValidator;
+  private readonly onIdleClose: (roomId: WhiteboardRoomId) => void;
+
+  private _document: BoardDocument;
+  private _seq: number;
+  private _bytes: number;
+  private _generation: number;
+  private _whiteboardId: string | null;
+  private _navControllerUserId: string | null;
+  private _dirtyForR2 = false;
+  private _drained = false;
+  private _closed = false;
+
+  private readonly sessions = new Map<string, RoomSession>();
+  private readonly opLimiter = new RateLimiter(
+    WHITEBOARD_CONFIG.CLIENT_INGRESS_OPS_PER_SECOND,
+    1_000,
+    { maxBytesPerSecond: WHITEBOARD_CONFIG.CLIENT_INGRESS_BYTES_PER_SECOND, maxKeys: 2_000 },
+  );
+  private readonly ephemeralLimiter = new RateLimiter(
+    WHITEBOARD_CONFIG.CLIENT_INGRESS_EPHEMERAL_PER_SECOND,
+    1_000,
+    { maxKeys: 2_000 },
+  );
+
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeOperations = 0;
+  private lastAuthoritySuccessAt = Date.now();
+  private lastRoomSizeExceeded = false;
 
   constructor(
-    whiteboardRoomId: WhiteboardRoomId,
-    dataDir: string,
-    onEmpty: () => void,
-    dependencies: RoomDependencies,
+    roomId: WhiteboardRoomId,
+    store: RoomStore,
+    authority: AuthorityValidator,
+    onIdleClose: (roomId: WhiteboardRoomId) => void,
   ) {
-    this.whiteboardRoomId = whiteboardRoomId;
-    this.onEmpty = onEmpty;
-    this.document = new RoomDocument(
-      whiteboardRoomId,
-      `${dataDir}/${whiteboardRoomId}.db`,
-      dependencies.snapshots,
-      {
-        beginOperation: () => this.connections.beginOperation(),
-        endOperation: () => this.connections.endOperation(),
-        documentReplaced: () => {
-          this.rememberDocumentAssetKeys();
-          this.attachLoosePageContent();
-          this.messageGuard.noteServerSnapshotReplacement();
-        },
-        ensureInitialPage: () => this.pageCommands.ensureInitialPage(),
-        recordAuthorizers: roomRecordAuthorizers({
-          roomLabel: whiteboardRoomId,
-          sessionMeta: (sessionId) => this.connections.meta(sessionId),
-          canAcceptMutations: () => this.document.canAcceptMutations(),
-          isActiveNavigator: (userId) => this.navigation.isActiveNavigator(userId),
-          allowedAssetKeys: this.inheritedAssetKeys,
-        }),
-      },
-      { whiteboardId: dependencies.whiteboardId, initialSnapshot: dependencies.initialSnapshot },
-    );
-    this.sync = this.document.sync;
-    // Reading the navigation state and the page frames can still throw on a corrupt
-    // database. Nothing before here owns a timer, so the document is all there
-    // is to release.
-    try {
-      this.rememberDocumentAssetKeys();
-      this.navigation = new RoomNavigation({
-        whiteboardRoomId,
-        getMeta: this.document.store.getMeta,
-        setMeta: this.document.store.setMeta,
-        liveConnections: () => this.connections.live(),
-        canManageWhiteboard: (userId) => this.authority.canManageWhiteboard(userId),
-        stateChanged: () => this.broadcastWhiteboardState(),
-      });
-      this.authority = new RoomAuthority({
-        whiteboardRoomId,
-        validator: dependencies.authority,
-        generation: () => this.document.generation,
-        liveConnections: () => this.connections.live(),
-        sessionMetas: () => this.connections.allMetas(),
-        sessionMeta: (tldrawSessionId) => this.connections.meta(tldrawSessionId),
-        isClosed: () => this.closed,
-        reconnect: (tldrawSessionId) => this.connections.reconnect(tldrawSessionId),
-        deny: (tldrawSessionId) => this.connections.revoke(tldrawSessionId, TLSyncErrorCloseEventReason.FORBIDDEN),
-        disconnectAll: () => this.connections.revokeAll(TLSyncErrorCloseEventReason.UNKNOWN_ERROR),
-        stateChanged: () => this.broadcastWhiteboardState(),
-      });
-      this.messageGuard = new RoomMessageGuard({
-        whiteboardRoomId,
-        getSnapshot: () => this.sync.getCurrentSnapshot(),
-        measureSnapshotBytes: () => this.document.store.measureSnapshotBytes(),
-        readPageFrameIds: () => this.document.store.readPageFrameIds(),
-        getRecord: (id) => this.document.store.getDocumentRecord(id),
-        getPresence: (tldrawSessionId) => this.presence.getBelieved(tldrawSessionId),
-        getSessionMeta: (tldrawSessionId) => this.connections.meta(tldrawSessionId),
-        canEditWhiteboardForMeta,
-        canAcceptDocumentMutations: () => this.document.canAcceptMutations(),
-        sendCustomMessage: (tldrawSessionId, data) => this.connections.send(tldrawSessionId, data),
-        discardPush: (tldrawSessionId, clientClock, presence) =>
-          this.forwardPush(tldrawSessionId, { type: "push", clientClock, diff: {} }, presence),
-        onRoomSizeRecovered: () => {
-          this.broadcaster.broadcastToLiveConnections({
-            type: WHITEBOARD_EVENTS.ROOM_SIZE_RECOVERED,
-            maxBytes: WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES,
-          });
-          this.broadcastWhiteboardState();
-        },
-        closeSession: (tldrawSessionId, reason) => this.connections.closeOffending(tldrawSessionId, reason),
-        closeSessionTransiently: (tldrawSessionId) => this.connections.closeTransiently(tldrawSessionId),
-      });
-      this.editRequests = new RoomEditRequests({
-        liveConnections: () => this.connections.live(),
-        isBaseManager,
-        canEditWhiteboardForMeta,
-        canManageWhiteboard: (userId) => this.authority.canManageWhiteboard(userId),
-        sendCustomMessage: (sessionId, data) => this.connections.send(sessionId, data),
-        noteEditApproved: (principalKey) => this.authority.noteEditApproved(principalKey),
-        broadcastState: () => this.broadcastWhiteboardState(),
-        refreshAuthority: () => this.authority.refresh(),
-      });
-      this.pageCommands = new RoomPageCommands(whiteboardRoomId, {
-        runTransaction: (operation) =>
-          this.sync.storage.transaction((transaction) => operation(transaction)).result,
-        canAddPages: (userId) => this.canUserAddPages(userId),
-        canReplaceExistingPage: (userId) => this.canUserReplaceExistingPage(userId),
-        navigationForPageMutation: (current, target, userId) =>
-          this.navigation.navigationForPageMutation(current, target, userId),
-        navigated: (userId) => this.navigation.navigated(userId),
-        getEstimatedRoomBytes: () => this.messageGuard.getEstimatedRoomBytes(),
-        verifyRoomSizeEstimate: () => this.messageGuard.verifyRoomSizeEstimate(),
-        noteMutationBytes: (byteLength) => this.messageGuard.noteServerMutationBytes(byteLength),
-        notePageFramesChanged: () => this.messageGuard.noteServerPageFrameMutation(),
-      });
-      this.attachLoosePageContent();
-    } catch (error) {
-      this.document.close();
-      throw error;
+    this.roomId = roomId;
+    this.store = store;
+    this.authority = authority;
+    this.onIdleClose = onIdleClose;
+
+    const meta = store.readMeta();
+    const state = store.loadState();
+    this._document = state.document;
+    this._seq = state.seq;
+    this._bytes = state.bytes;
+    this._generation = meta.generation;
+    this._whiteboardId = meta.whiteboardId;
+    this._navControllerUserId = meta.navControllerUserId;
+    this._dirtyForR2 = state.seq > meta.lastFlushedSeq;
+    this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
+  }
+
+  get document(): BoardDocument { return this._document; }
+  get seq(): number { return this._seq; }
+  get bytes(): number { return this._bytes; }
+  get generation(): number { return this._generation; }
+  get whiteboardId(): string | null { return this._whiteboardId; }
+  get navControllerUserId(): string | null { return this._navControllerUserId; }
+  get dirtyForR2(): boolean { return this._dirtyForR2; }
+  get isDrained(): boolean { return this._drained; }
+  get isClosed(): boolean { return this._closed; }
+  get sessionCount(): number { return this.sessions.size; }
+
+  isIdle(): boolean {
+    return this.sessions.size === 0 && this.activeOperations === 0;
+  }
+
+  markFlushed(): void {
+    this._dirtyForR2 = false;
+  }
+
+  beginOperation(): void {
+    this.activeOperations += 1;
+    this.clearIdleTimer();
+  }
+
+  endOperation(): void {
+    this.activeOperations = Math.max(0, this.activeOperations - 1);
+    this.scheduleIdleIfEmpty();
+  }
+
+  ensureWhiteboardId(whiteboardId: string): boolean {
+    if (this._whiteboardId && this._whiteboardId !== whiteboardId) {
+      return false;
     }
-
-    // Nothing from here on reads persisted state.
-    this.connections = new RoomConnections({
-      whiteboardRoomId,
-      sync: this.sync,
-      sessionAdded: (tldrawSessionId) => this.messageGuard.addSession(tldrawSessionId),
-      sessionRemoved: (tldrawSessionId) => {
-        this.messageGuard.deleteSession(tldrawSessionId);
-        this.presence.deleteSession(tldrawSessionId);
-      },
-      connectionEnded: (connectionId) => this.assistant.connectionEnded(connectionId),
-      stateChanged: (connectionsChanged) => this.broadcastWhiteboardState(connectionsChanged),
-      idle: () => {
-        try {
-          this.close();
-        } catch (error) {
-          logError(`[Room ${this.whiteboardRoomId}] Failed to close after idle cleanup:`, error);
-        } finally {
-          this.vacateSlot();
-        }
-      },
-    });
-    this.assistant = new RoomAssistant(
-      {
-        whiteboardRoomId,
-        broadcast: (event) => this.broadcaster.broadcastToLiveConnections(event),
-        sendToParticipants: (participants, event) => this.sendToParticipants(participants, event),
-        sendToConnection: (connectionId, event) => this.sendToConnection(connectionId, event),
-        presentName: (participant) =>
-          this.connections.live().find(({ meta }) => meta.grantPrincipalKey === participant)?.meta.userName ?? null,
-        canEdit: (userId) => this.authority.canUserEditWhiteboard(userId),
-        canManage: (userId) => this.authority.canManageWhiteboard(userId),
-      },
-      dependencies.assistantModel ?? null,
-    );
-    this.broadcaster = new RoomBroadcaster({
-      whiteboardRoomId,
-      liveConnections: () => this.connections.live(),
-      sendToSession: (sessionId, data) => this.connections.send(sessionId, data),
-      authority: this.authority,
-      collectStateInputs: () => ({
-        editorPrincipalKeys: this.authority.grantedEditorPrincipalKeys(),
-        pendingEditorRequests: this.editRequests.list(),
-        roomSizeLimited: this.messageGuard.isRoomSizeLimited(),
-        navigationControllerUserId: this.navigation.activeController()?.meta.userId ?? null,
-        navigationControllerName: this.navigation.activeController()?.meta.userName ?? null,
-      }),
-    });
-  }
-
-  // Adding pages mutates the shared document, so it requires canvas-edit
-  // access (moderator or a granted editor). View-only participants
-  // must not be able to insert pages.
-  canUserAddPages(userId: string): boolean {
-    if (!this.document.canAcceptMutations()) return false;
-    if (this.authority.canManageWhiteboard(userId)) return true;
-    return this.connections.live().some(
-      ({ meta }) => meta.userId === userId && canEditWhiteboardForMeta(meta),
-    );
-  }
-
-  /** Whether a live connection of `principalKey` currently has edit access to add pages. */
-  canPrincipalAddPages(principalKey: string): boolean {
-    if (!this.document.canAcceptMutations()) return false;
-    return this.connections.live().some(
-      ({ meta }) => meta.grantPrincipalKey === principalKey && canEditWhiteboardForMeta(meta),
-    );
-  }
-
-  /** Replacing a page's content (a PDF imported onto it) is a manager's. */
-  canUserReplaceExistingPage(userId: string): boolean {
-    return this.authority.canManageWhiteboard(userId);
-  }
-
-  /** Whether a live connection of `principalKey` currently manages the whiteboard. */
-  canPrincipalReplaceExistingPage(principalKey: string): boolean {
-    return this.connections.live().some(
-      ({ meta }) => meta.grantPrincipalKey === principalKey && isBaseManager(meta),
-    );
-  }
-
-  /**
-   * Latest live editable `userId` for `principalKey` (e.g. after a meeting
-   * rejoin), or null if none. Pass `{ requireManager: true }` when the
-   * operation requires manager authority (such as replacing an existing page
-   * during PDF import) so a non-manager standalone tab for the same principal
-   * is not chosen ahead of a managing meeting tab.
-   */
-  activeUserIdForPrincipal(
-    principalKey: string,
-    options: { requireManager?: boolean } = {},
-  ): string | null {
-    const live = this.connections.live();
-    if (options.requireManager) {
-      return live.find(
-        ({ meta }) => meta.grantPrincipalKey === principalKey && isBaseManager(meta),
-      )?.meta.userId ?? null;
+    if (!this._whiteboardId) {
+      this._whiteboardId = whiteboardId;
+      this.store.setWhiteboardId(whiteboardId);
     }
-    return live.find(
-      ({ meta }) => meta.grantPrincipalKey === principalKey && canEditWhiteboardForMeta(meta),
-    )?.meta.userId ?? null;
-  }
-
-  private rememberDocumentAssetKeys(): void {
-    for (const key of this.document.assetKeys()) this.inheritedAssetKeys.add(key);
-  }
-
-  /**
-   * Put content from before everything was kept on a page — an older board,
-   * a restored revision — onto the page it belongs to, once, as the document
-   * is opened or replaced. From then on, moving pages moves everything.
-   *
-   * Moving a shape never makes it less valid, but a board can hold one the
-   * schema refuses today. That one stays where it is: writing it would send
-   * every client a record none can apply (see `assertValidRoomRecord`), and
-   * refusing the whole move would leave the board unable to open.
-   */
-  private attachLoosePageContent(): void {
-    const { attached, refused } = this.sync.storage.transaction((transaction) => {
-      const shapes = attachLooseShapesToPages([...transaction.values()] as TLRecord[]);
-      const valid = shapes.filter(isValidRoomRecord);
-      for (const shape of valid) transaction.set(shape.id, shape);
-      return { attached: valid.length, refused: shapes.length - valid.length };
-    }).result;
-    if (attached > 0) logInfo(`[Room ${this.whiteboardRoomId}] Put ${attached} loose shape(s) on their pages`);
-    if (refused > 0) logWarn(`[Room ${this.whiteboardRoomId}] Left ${refused} loose shape(s) the schema refuses where they are`);
-  }
-
-  private sendToParticipants(participants: readonly string[], event: AssistantEvent): void {
-    for (const { tldrawSessionId, meta } of this.connections.live()) {
-      if (participants.includes(meta.grantPrincipalKey)) this.connections.send(tldrawSessionId, event);
-    }
-  }
-
-  private sendToConnection(connectionId: string, event: AssistantEvent): number {
-    let sent = 0;
-    for (const { tldrawSessionId, meta } of this.connections.live()) {
-      if (meta.connectionId !== connectionId) continue;
-      this.connections.send(tldrawSessionId, event);
-      sent += 1;
-    }
-    return sent;
-  }
-
-  handleConnect(ws: TldrawSocket, data: SocketSession): void {
-    // A token for another whiteboard is refused, or the session would carry
-    // the wrong document id into every asset check.
-    if (data.documentId && !this.document.bindWhiteboard(data.documentId)) {
-      ws.close(1008, "Token is for a different whiteboard");
-      return;
-    }
-    this.connections.connect(ws, data);
-  }
-
-  /** Forward a push to TLSyncRoom, enforcing per-message and retained presence ceilings. */
-  private forwardPush(
-    tldrawSessionId: string,
-    message: Record<string, unknown>,
-    presence: PresenceOp | null,
-    rawStringified: string | null = null,
-  ): boolean {
-    let forwardedPresence: PresenceOp | null = null;
-    if (presence) {
-      forwardedPresence = this.presence.prepareForward(tldrawSessionId, presence);
-      if (forwardedPresence === null) {
-        this.connections.closeOffending(tldrawSessionId, TLSyncErrorCloseEventReason.INVALID_RECORD);
-        return false;
-      }
-    }
-    this.sync.handleSocketMessage(
-      tldrawSessionId,
-      forwardedPresence
-        ? JSON.stringify({ ...message, presence: forwardedPresence })
-        : rawStringified ?? JSON.stringify(message),
-    );
     return true;
   }
 
-  handleMessage(tldrawSessionId: string, message: string | Uint8Array, ws?: TldrawSocket): void {
-    if (this.closed) return;
-    // A superseded socket's straggling messages must not disrupt the newer
-    // socket that now owns `tldrawSessionId`.
-    if (ws && !this.connections.isCurrentSocket(tldrawSessionId, ws)) return;
-    const sessionMeta = this.connections.meta(tldrawSessionId);
-    const userId = sessionMeta?.userId ?? tldrawSessionId;
-    if (!this.connections.admitIngress(tldrawSessionId, userId, message)) return;
+  setGeneration(generation: number): void {
+    this._generation = generation;
+    this.store.setGeneration(generation);
+  }
 
-    const decision = this.messageGuard.evaluate(tldrawSessionId, message);
-    if (!decision.accept || decision.forward === null) {
+  setNavController(userId: string | null): void {
+    if (this._navControllerUserId === userId) return;
+    this._navControllerUserId = userId;
+    this.store.setNavController(userId);
+    this.broadcastRoomState();
+  }
+
+  /** Replace the entire document (used by seed/restore), pushing a full reload to live peers. */
+  replaceDocument(nextDoc: BoardDocument): number {
+    this._seq += 1;
+    this._bytes = this.store.replaceDocument(this._seq, nextDoc);
+    this._document = nextDoc;
+    this._dirtyForR2 = true;
+    this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
+    for (const session of this.sessions.values()) {
+      this.sendMessage(session, {
+        type: "welcome",
+        seq: this._seq,
+        document: this._document,
+        capabilities: session.capabilities,
+        roomState: this.buildRoomState(session),
+      });
+    }
+    return this._seq;
+  }
+
+  /** Apply an authoritative server-originated op (e.g. pageAdd, insertPdfPages, Orb AI). */
+  applyServerOp(
+    op: BoardOp,
+    actor: OpActor,
+  ): { ok: true; seq: number; changedPageIds: PageId[] } | { ok: false; reason: string; message: string } {
+    if (this._drained || this._closed) {
+      return { ok: false, reason: "conflict", message: "Room is draining" };
+    }
+    const result = applyBoardOp(this._document, op, actor);
+    if (!result.ok) {
+      return { ok: false, reason: result.reason, message: result.message };
+    }
+    const nextBytes = estimateJsonBytes(result.doc);
+    if (nextBytes > WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES) {
+      return { ok: false, reason: "too_large", message: "Board exceeds maximum size limit" };
+    }
+    this._seq += 1;
+    this._bytes = this.store.commitOp(this._seq, actor.userId, op, result.doc);
+    this._document = result.doc;
+    this._dirtyForR2 = true;
+
+    const msg: ServerWireMessage = {
+      type: "op",
+      seq: this._seq,
+      actorId: actor.userId,
+      op,
+    };
+    const encoded = JSON.stringify(msg);
+    for (const session of this.sessions.values()) {
+      if (session.welcomed) this.sendRaw(session, encoded);
+    }
+    this.checkRoomSizeTransition();
+    return { ok: true, seq: this._seq, changedPageIds: result.changedPageIds };
+  }
+
+  /** Attach an authenticated WebSocket session. */
+  connect(socket: RoomSocket, claims: WhiteboardJWTClaims): RoomSession | null {
+    if (this._drained || this._closed) {
+      socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.DRAINING);
+      return null;
+    }
+    if (claims.documentId && !this.ensureWhiteboardId(claims.documentId)) {
+      socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.FORBIDDEN);
+      return null;
+    }
+
+    // Evict dead sockets & supersede duplicate (userId, connectionId)
+    let userConnections = 0;
+    for (const existing of Array.from(this.sessions.values())) {
+      if (existing.socket.readyState !== WS_OPEN) {
+        this.sessions.delete(existing.sessionId);
+        continue;
+      }
+      if (existing.userId === claims.sub) {
+        if (existing.connectionId === claims.connectionId) {
+          this.sessions.delete(existing.sessionId);
+          existing.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.SUPERSEDED);
+        } else {
+          userConnections += 1;
+        }
+      }
+    }
+
+    if (this.sessions.size >= MAX_CONNECTIONS_PER_ROOM || userConnections >= MAX_CONNECTIONS_PER_USER) {
+      socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.ROOM_FULL);
+      return null;
+    }
+
+    const session: RoomSession = {
+      sessionId: randomUUID(),
+      socket,
+      userId: claims.sub,
+      userName: claims.name,
+      role: claims.role,
+      connectionId: claims.connectionId,
+      principalKey: whiteboardGrantPrincipalKey(claims.grantPrincipal),
+      service: claims.service,
+      documentId: claims.documentId,
+      capabilities: { ...claims.capabilities },
+      welcomed: false,
+      writesSuspended: false,
+    };
+
+    this.sessions.set(session.sessionId, session);
+    this.clearIdleTimer();
+    return session;
+  }
+
+  disconnect(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    this.sessions.delete(sessionId);
+
+    // If the navigation controller left with no remaining sockets, release control
+    if (this._navControllerUserId === session.userId) {
+      const stillPresent = [...this.sessions.values()].some((s) => s.userId === session.userId);
+      if (!stillPresent) {
+        this._navControllerUserId = null;
+        this.store.setNavController(null);
+      }
+    }
+
+    this.broadcastRoomState();
+    this.scheduleIdleIfEmpty();
+  }
+
+  /** Route an incoming text frame from a connected client. */
+  handleMessage(sessionId: string, raw: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || this._closed) return;
+
+    const parsed = parseClientWireMessage(raw);
+    if (!parsed.ok) {
+      logWarn(`[room ${this.roomId}] invalid frame from ${session.userId}: ${parsed.message}`);
       return;
     }
+    const msg = parsed.message;
 
-    // The guard's reassembly, not the raw frame: a chunked message reaches
-    // TLSyncRoom only once whole and approved. Its presence goes on as the
-    // presence lane decides — whole, as an operation, or not at all — while the
-    // rest of the push, and the client clock it carries, always does.
-    if (
-      !this.forwardPush(
-        tldrawSessionId,
-        decision.forward.message,
-        decision.forward.presence,
-        decision.rawStringified,
-      )
-    ) {
-      return;
-    }
-    // Read only records touched by the accepted diff, keeping the page-frame
-    // index synchronous.
-    this.messageGuard.recordAcceptedMessage(decision);
-    // A presenter's move that landed: one by a manager while the persisted
-    // controller is away releases them.
-    if (decision.touchesNavigation && this.readNavigation()?.presenterId === userId) {
-      this.navigation.navigated(userId);
-    }
-    // Applying the connect request is what promotes the session from
-    // AwaitingConnectMessage to Connected (TLSyncRoom.handleConnectRequest),
-    // and only a Connected session receives custom messages. This is the
-    // earliest point at which the new client can be told its write access —
-    // a broadcast from handleConnect would be silently dropped.
-    if (decision.isConnectRequest) {
-      this.broadcastWhiteboardState(true);
-    }
-  }
+    switch (msg.type) {
+      case "ping": {
+        this.sendMessage(session, { type: "pong", t: msg.t });
+        return;
+      }
 
-  handleClose(tldrawSessionId: string, code: number, ws?: TldrawSocket, reason?: string): void {
-    this.connections.handleClose(tldrawSessionId, code, ws, reason);
-  }
+      case "hello": {
+        if (session.welcomed) return;
+        session.welcomed = true;
+        const delta = msg.lastSeq !== undefined
+          ? this.store.readOpsAfter(msg.lastSeq, this._seq)
+          : null;
+        const welcome: ServerWireMessage = delta !== null
+          ? {
+            type: "welcome",
+            seq: this._seq,
+            ops: delta,
+            capabilities: session.capabilities,
+            roomState: this.buildRoomState(session),
+          }
+          : {
+            type: "welcome",
+            seq: this._seq,
+            document: this._document,
+            capabilities: session.capabilities,
+            roomState: this.buildRoomState(session),
+          };
+        this.sendMessage(session, welcome);
+        this.broadcastRoomState();
+        return;
+      }
 
-  isClosed(): boolean {
-    return this.closed;
-  }
+      case "ephemeral": {
+        if (!session.welcomed) return;
+        if (raw.length > WHITEBOARD_CONFIG.MAX_EPHEMERAL_FRAME_BYTES) return;
+        if (!this.ephemeralLimiter.check(session.userId, raw.length)) return;
+        this.handleEphemeral(session, msg.event);
+        return;
+      }
 
-  private vacateSlot(): void {
-    try {
-      this.onEmpty();
-    } catch (error) {
-      logError(`[Room ${this.whiteboardRoomId}] Failed to vacate room slot:`, error);
-    }
-  }
-
-  close(): void {
-    if (this.closed) return; // Guard against double-close
-    this.closed = true;
-
-    logInfo(`[Room ${this.whiteboardRoomId}] Cleanup: closing room and database`);
-    for (const [name, release] of [
-      ["connections", () => this.connections.close()],
-      ["edit requests", () => this.editRequests.clear()],
-      ["assistant", () => this.assistant.close()],
-      ["message guard", () => this.messageGuard.clearSessions()],
-      ["presence", () => this.presence.clear()],
-      ["database", () => this.document.close()],
-    ] as const) {
-      try {
-        release();
-      } catch (error) {
-        logError(`[Room ${this.whiteboardRoomId}] Failed to clean up ${name}:`, error);
+      case "op": {
+        if (!session.welcomed) return;
+        if (!this.opLimiter.check(session.userId, raw.length)) {
+          this.sendMessage(session, {
+            type: "nack",
+            clientOpId: msg.clientOpId,
+            reason: "limit_exceeded",
+            message: "Too many edits per second",
+          });
+          return;
+        }
+        this.handleClientOp(session, msg.clientOpId, msg.op);
+        return;
       }
     }
   }
 
-  isEmpty(): boolean {
-    return this.connections.isEmpty();
-  }
-
-  /** The board is being deleted: disconnect everyone for good and release the database. */
-  closeForPurge(): void {
-    this.connections.revokeAll(TLSyncErrorCloseEventReason.NOT_FOUND);
-    this.close();
-  }
-
-  private broadcastWhiteboardState(connectionsChanged = false): void {
-    this.broadcaster.broadcastWhiteboardState(connectionsChanged);
-  }
-
-  // ─── Live commands ─────────────────────────────────────────────────────
-
-  editRequest(
-    principalKey: string,
-    userId: string,
-    userName: string | null,
-  ): SyncCommandResult<"editRequest"> {
-    return this.editRequests.request(principalKey, userId, userName);
-  }
-
-  editResolve(
-    targetPrincipalKey: string,
-    approverId: string,
-    outcome: "approved" | "denied",
-  ): SyncCommandResult<"editResolve"> {
-    return this.editRequests.resolve(targetPrincipalKey, approverId, outcome);
-  }
-
-  addPage(userId: string, afterPageNumber?: number): SyncCommandResult<"pageAdd"> {
-    const result = this.pageCommands.addPage(userId, afterPageNumber);
-    if (!result.ok) return result;
-    if (result.status === "already_initialized") {
-      // addPage never runs in initialize-only mode; this arm exists for the type.
-      return syncCommandFailure("conflict", "No page was added");
+  private handleEphemeral(session: RoomSession, event: EphemeralEvent): void {
+    // Only writers may broadcast live stroke previews or laser pointers
+    const isStroke = event.kind === "stroke.start" || event.kind === "stroke.points" || event.kind === "stroke.end";
+    if (isStroke && (!session.capabilities.canEditWhiteboard || session.writesSuspended || this._drained)) {
+      return;
     }
-    return result;
+    const out: ServerWireMessage = {
+      type: "ephemeral",
+      sessionId: session.sessionId,
+      userId: session.userId,
+      userName: session.userName,
+      event,
+    };
+    const encoded = JSON.stringify(out);
+    for (const peer of this.sessions.values()) {
+      if (peer.sessionId !== session.sessionId && peer.welcomed) {
+        this.sendRaw(peer, encoded);
+      }
+    }
   }
 
-  private readNavigation(): RoomNavigationRecord | null {
-    return (this.document.store.getDocumentRecord(ROOM_NAVIGATION_ID) as RoomNavigationRecord | undefined) ?? null;
+  private handleClientOp(session: RoomSession, clientOpId: string, op: BoardOp): void {
+    if (this._drained) {
+      this.sendMessage(session, {
+        type: "nack",
+        clientOpId,
+        reason: "conflict",
+        message: "Board is moving to another server",
+      });
+      return;
+    }
+    if (!session.capabilities.canEditWhiteboard || session.writesSuspended) {
+      this.sendMessage(session, {
+        type: "nack",
+        clientOpId,
+        reason: "forbidden",
+        message: "You do not have edit access to this whiteboard",
+      });
+      return;
+    }
+
+    const result = applyBoardOp(this._document, op, {
+      userId: session.userId,
+      userName: session.userName,
+      canManagePages: session.capabilities.canManageWhiteboard,
+    });
+    if (!result.ok) {
+      this.sendMessage(session, {
+        type: "nack",
+        clientOpId,
+        reason: result.reason,
+        message: result.message,
+      });
+      return;
+    }
+
+    const nextBytes = estimateJsonBytes(result.doc);
+    // Allow shrinking edits even when already over ceiling so users can recover
+    if (nextBytes > WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES && nextBytes >= this._bytes) {
+      this.sendMessage(session, {
+        type: "nack",
+        clientOpId,
+        reason: "room_too_large",
+        message: "Board has reached its maximum size limit",
+      });
+      return;
+    }
+
+    this._seq += 1;
+    this._bytes = this.store.commitOp(this._seq, session.userId, op, result.doc);
+    this._document = result.doc;
+    this._dirtyForR2 = true;
+
+    // Sender receives `clientOpId` to resolve its pending optimistic op; peers do not need it
+    const peerEncoded = JSON.stringify({
+      type: "op",
+      seq: this._seq,
+      actorId: session.userId,
+      op,
+    } satisfies ServerWireMessage);
+
+    this.sendMessage(session, {
+      type: "op",
+      seq: this._seq,
+      actorId: session.userId,
+      clientOpId,
+      op,
+    });
+    for (const peer of this.sessions.values()) {
+      if (peer.sessionId !== session.sessionId && peer.welcomed) {
+        this.sendRaw(peer, peerEncoded);
+      }
+    }
+    this.checkRoomSizeTransition();
   }
 
-  // Server-side PDF import application. Page frames are privileged mutations, and
-  // the imported page image must never be separated from its frame; create both
-  // in one authoritative storage transaction.
-  insertImportedPages(
-    userId: string,
-    spec: {
-      importId: string;
-      insertIndex: number;
-      pages: ImportedPdfPageSpec[];
-      reuse?: { frameId: string; height: number };
-      after?: { pageIndex: number };
-    },
-  ): ImportedPagesApplyResult {
-    // The request reads its JSON body before applying. Shutdown or the idle
-    // reaper may close the captured room during that await; return a retryable
-    // verdict instead of touching a closed SQLite transaction and surfacing an
-    // opaque 500.
-    if (this.closed || !this.connections.beginOperation()) {
-      return {
-        reply: Reply.json(
-          { error: "Whiteboard room is no longer available" },
-          409,
-        ),
-        placedPageIndices: [],
-      };
+  /**
+   * Update capabilities for a connected principal IN-PLACE over their live
+   * WebSocket — zero forced reconnects, instant edit grant or revocation!
+   */
+  updatePermissions(principalKey: string, capabilities: WhiteboardCapabilities): number {
+    let updated = 0;
+    for (const session of this.sessions.values()) {
+      if (session.principalKey !== principalKey) continue;
+      session.capabilities = { ...capabilities };
+      session.writesSuspended = false;
+      updated += 1;
+      if (session.welcomed) {
+        this.sendMessage(session, { type: "permissions", capabilities: session.capabilities });
+      }
+    }
+    if (updated > 0) this.broadcastRoomState();
+    return updated;
+  }
+
+  suspendPrincipalWrites(principalKey: string): void {
+    for (const session of this.sessions.values()) {
+      if (session.principalKey === principalKey) {
+        session.writesSuspended = true;
+      }
+    }
+  }
+
+  /** Periodic / nudged authority revalidation against the Worker. */
+  async revalidateAuthority(): Promise<void> {
+    if (this._closed || this.sessions.size === 0) return;
+
+    const groups = new Map<string, { claim: AuthorityClaim; sessions: RoomSession[] }>();
+    for (const session of this.sessions.values()) {
+      const claim = authorityClaimForSession(session);
+      const key = authorityClaimKey(claim);
+      const existing = groups.get(key);
+      if (existing) existing.sessions.push(session);
+      else groups.set(key, { claim, sessions: [session] });
+    }
+
+    const entries = [...groups.values()];
+    const verdicts = await this.authority.verdicts(
+      this.roomId,
+      entries.map((e) => e.claim),
+      this._generation,
+    );
+
+    if (verdicts === "unavailable") {
+      if (Date.now() - this.lastAuthoritySuccessAt > AUTHORITY_STALE_ALLOW_MS) {
+        for (const session of this.sessions.values()) {
+          session.writesSuspended = true;
+        }
+      }
+      return;
+    }
+
+    this.lastAuthoritySuccessAt = Date.now();
+    for (let i = 0; i < entries.length; i += 1) {
+      const verdict = verdicts[i];
+      const sessions = entries[i].sessions;
+      if (verdict === "active") {
+        for (const s of sessions) s.writesSuspended = false;
+      } else if (verdict === "refresh") {
+        for (const s of sessions) {
+          this.sendMessage(s, { type: "reconnect", reason: "authority" });
+          s.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED);
+          this.sessions.delete(s.sessionId);
+        }
+      } else {
+        for (const s of sessions) {
+          s.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.FORBIDDEN);
+          this.sessions.delete(s.sessionId);
+        }
+      }
+    }
+  }
+
+  /** Freeze writes, ask every peer to reconnect to the new generation, and close sockets. */
+  drain(): void {
+    this._drained = true;
+    for (const session of Array.from(this.sessions.values())) {
+      this.sendMessage(session, { type: "reconnect", reason: "drain" });
+      session.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.DRAINING);
+      this.sessions.delete(session.sessionId);
+    }
+  }
+
+  close(closeReason: string = WHITEBOARD_CLOSE_REASONS.DRAINING): void {
+    if (this._closed) return;
+    this._closed = true;
+    this.clearIdleTimer();
+    for (const session of Array.from(this.sessions.values())) {
+      session.socket.close(WHITEBOARD_CLOSE_CODES.ERROR, closeReason);
+      this.sessions.delete(session.sessionId);
+    }
+    this.store.close();
+  }
+
+  getTotalBufferedBytes(): number {
+    let total = 0;
+    for (const s of this.sessions.values()) {
+      total += s.socket.bufferedAmount;
+    }
+    return total;
+  }
+
+  shedSlowestSocket(): boolean {
+    let worst: RoomSession | null = null;
+    for (const s of this.sessions.values()) {
+      if (!worst || s.socket.bufferedAmount > worst.socket.bufferedAmount) {
+        worst = s;
+      }
+    }
+    if (!worst || worst.socket.bufferedAmount === 0) return false;
+    this.sessions.delete(worst.sessionId);
+    worst.socket.terminate();
+    return true;
+  }
+
+  private buildRoomState(forSession: RoomSession): WhiteboardRoomState {
+    const base: WhiteboardRoomState = {
+      navigationControllerUserId: this._navControllerUserId,
+      roomSizeBytes: this._bytes,
+      roomSizeLimitBytes: WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES,
+      roomSizeExceeded: this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES,
+    };
+    if (forSession.capabilities.canManageWhiteboard) {
+      const byPrincipal = new Map<string, ConnectedParticipant>();
+      for (const s of this.sessions.values()) {
+        if (!s.welcomed) continue;
+        byPrincipal.set(s.principalKey, {
+          userId: s.userId,
+          userName: s.userName,
+          principalKey: s.principalKey,
+          canEdit: s.capabilities.canEditWhiteboard,
+          canManage: s.capabilities.canManageWhiteboard,
+        });
+      }
+      base.connectedUsers = [...byPrincipal.values()];
+    }
+    return base;
+  }
+
+  private broadcastRoomState(): void {
+    for (const session of this.sessions.values()) {
+      if (!session.welcomed) continue;
+      this.sendMessage(session, { type: "room.state", state: this.buildRoomState(session) });
+    }
+  }
+
+  private checkRoomSizeTransition(): void {
+    const exceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
+    if (exceeded !== this.lastRoomSizeExceeded) {
+      this.lastRoomSizeExceeded = exceeded;
+      this.broadcastRoomState();
+    }
+  }
+
+  private sendMessage(session: RoomSession, message: ServerWireMessage): void {
+    this.sendRaw(session, JSON.stringify(message));
+  }
+
+  private sendRaw(session: RoomSession, encoded: string): void {
+    if (session.socket.readyState !== WS_OPEN) return;
+    if (session.socket.bufferedAmount > MAX_SOCKET_BUFFERED_BYTES) {
+      logWarn(`[room ${this.roomId}] terminating slow reader ${session.userId}`);
+      this.sessions.delete(session.sessionId);
+      session.socket.terminate();
+      return;
     }
     try {
-      // The import request names only the user; their display name is on the
-      // connection they imported from. If every one of their tabs has closed
-      // since, the pages go in without an author rather than a made-up name.
-      const importer = [...this.connections.allMetas()].find((meta) => meta.userId === userId);
-      return this.pageCommands.insertImportedPages(userId, {
-        ...spec,
-        author: importer ? shapeAuthorOf(importer.userId, importer.userName) : null,
-      });
-    } finally {
-      this.connections.endOperation();
+      session.socket.send(encoded);
+    } catch {
+      this.sessions.delete(session.sessionId);
+      session.socket.terminate();
     }
   }
 
-  canUserEditWhiteboard(userId: string): boolean {
-    return this.authority.canUserEditWhiteboard(userId);
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
   }
 
+  private scheduleIdleIfEmpty(): void {
+    if (!this.isIdle() || this._closed) return;
+    this.clearIdleTimer();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.isIdle() && !this._closed) {
+        this.onIdleClose(this.roomId);
+      }
+    }, IDLE_CLOSE_DELAY_MS);
+  }
 }

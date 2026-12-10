@@ -55,7 +55,7 @@ describe("document responses", () => {
     // The app can client-navigate from /meetings into a live Whiteboard
     // without another document response, so its policy already covers it.
     expect(csp).toContain("wss://*.whiteboard.orbmeet.com");
-    expect(csp).toContain("'unsafe-eval'");
+    expect(csp).not.toContain("'unsafe-eval'");
     expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
     expect(csp).toContain("font-src 'self' data:");
     const body = await response.text();

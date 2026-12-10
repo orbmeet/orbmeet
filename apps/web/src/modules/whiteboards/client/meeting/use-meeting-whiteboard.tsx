@@ -5,12 +5,8 @@ import type { LiveMeetingState } from "@/modules/meetings/client/use-live-meetin
 import { toLocalTime } from "@/modules/meetings/client/meeting-clock";
 import type { JoinResult } from "@/modules/meetings/contract/types";
 import type { MeetingSurfaceState } from "@/modules/meetings/contract/live-state";
-import type {
-  AssistantHost,
-  AssistantView,
-  WhiteboardConnectAttempt,
-  WhiteboardFollowState,
-} from "@orbmeet/whiteboard-client/react";
+import type { WhiteboardConnectAttempt } from "@orbmeet/whiteboard-client/react";
+import type { MeetingAssistant } from "@/modules/meetings/client/orb";
 import { logError } from "@/lib/logger";
 import { getServerErrorCode } from "@/lib/error-inspection";
 import { reportBoundaryError } from "@/lib/telemetry/client-errors";
@@ -18,8 +14,10 @@ import { markMeetingEntryMetric } from "@/modules/meetings/client/entry-metrics"
 import {
   grantWhiteboardEditAccess,
   denyWhiteboardEditAccess,
+  revokeWhiteboardEditAccess,
 } from "@/modules/whiteboards/server/meeting-actions.functions";
 import type {
+  AssistantHost,
   MeetingWhiteboardHandle,
   PendingEditorAccessRequest,
 } from "@/modules/whiteboards/client/meeting/connected-whiteboard";
@@ -127,22 +125,12 @@ export function useMeetingWhiteboard({
   isAuthenticated,
 }: UseMeetingWhiteboardParams): UseMeetingWhiteboardReturn {
   const whiteboardRef = React.useRef<MeetingWhiteboardHandle | null>(null);
-  // Whose view the board is following, as the board reports it; the meeting's
-  // command palette offers the same choice as the board's own pill.
-  const [whiteboardFollow, setWhiteboardFollow] = React.useState<WhiteboardFollowState | null>(null);
   const [whiteboardRequests, setWhiteboardRequests] = React.useState<
     PendingEditorAccessRequest[]
   >([]);
   const [showWhiteboardPicker, setShowWhiteboardPicker] = React.useState(false);
-  // Orb is the board's: it is here while the board is mounted, and its
-  // conversation is shown in the Timeline rather than on the board.
-  const [orbAssistant, setOrbAssistant] = React.useState<AssistantView | null>(null);
-  // What Orb said stays in the Timeline after the board closes; the board
-  // brings the conversation back up to date when it opens again.
-  const [orbHistory, setOrbHistory] = React.useState<AssistantView["entries"]>([]);
-  // Orb's entries are stamped by the board's server; the Timeline sorts them
-  // among chat and speech stamped by this browser, so each is put on this
-  // browser's clock as it arrives.
+  const [orbAssistant, setOrbAssistant] = React.useState<MeetingAssistant | null>(null);
+  const [orbHistory, setOrbHistory] = React.useState<MeetingAssistant["entries"]>([]);
   const { meetingClock } = meeting;
   const orbHost = React.useMemo<AssistantHost>(
     () => ({
@@ -406,7 +394,7 @@ export function useMeetingWhiteboard({
             </div>
           }
         >
-          {/* Keep the actual tldraw surface mounted and visible whenever it
+          {/* Keep the whiteboard surface mounted and visible whenever it
               exists. The whiteboard component owns its loading/error states. */}
           <div
             {...stylex.props(wbStyles.surface)}
@@ -429,7 +417,6 @@ export function useMeetingWhiteboard({
                 aiEnabled
                 assistantHost={orbHost}
                 onPendingEditorRequestsChange={setWhiteboardRequests}
-                onFollowStateChange={setWhiteboardFollow}
                 isAuthenticated={isAuthenticated}
               />
             </WhiteboardSurfaceErrorBoundary>
@@ -471,15 +458,7 @@ export function useMeetingWhiteboard({
           : undefined,
       chooseExistingLabel: "Open a Whiteboard",
       onSync: handleSyncWhiteboard,
-      follow:
-        showWhiteboard && whiteboardFollow
-          ? {
-              presenterName: whiteboardFollow.presenterName,
-              following: whiteboardFollow.following,
-              onFollow: whiteboardFollow.follow,
-              onStopFollowing: whiteboardFollow.stopFollowing,
-            }
-          : undefined,
+      follow: undefined,
       disabled: !whiteboardCanAttemptOpen,
       disabledReason: null,
     },
@@ -512,6 +491,27 @@ export function useMeetingWhiteboard({
       if (requestId.startsWith(BOARD_REQUEST_PREFIX)) declineBoardRequest(requestId.slice(BOARD_REQUEST_PREFIX.length));
       else if (requestId.startsWith(EDIT_REQUEST_PREFIX)) void handleWhiteboardEditDecision("deny", requestId.slice(EDIT_REQUEST_PREFIX.length));
     },
+    onRevokeBoardEdit: meeting.canModerate
+      ? (principalKey: string) => {
+          void revokeWhiteboardEditAccess({
+            data: {
+              meetingId: joinResult.meetingId,
+              targetPrincipalKey: principalKey,
+              connectionId: joinResult.connectionId,
+            },
+          })
+            .then(() => {
+              addToast({ title: "Board edit access revoked", data: { variant: "info" } });
+            })
+            .catch(() => {
+              addToast({
+                title: "Couldn't revoke board edit access",
+                description: "Please try again.",
+                data: { variant: "error" },
+              });
+            });
+        }
+      : undefined,
     overlay: (
       <React.Suspense fallback={null}>
         <LazyMeetingWhiteboardPicker

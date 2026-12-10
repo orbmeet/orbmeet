@@ -23,16 +23,14 @@ describe("Vite build environments", () => {
   it("groups whiteboard dependencies by surface", () => {
     const groups = createBuildEnvironments(false).client.build
       .rolldownOptions.output.codeSplitting.groups;
-    const surfaceGroup = groups.find((group) => group.name === "vendor-surface-core");
     const whiteboardGroup = groups.find((group) => group.name === "vendor-whiteboard-core");
 
-    expect(surfaceGroup?.test).toBeTypeOf("function");
     expect(whiteboardGroup?.test).toBeTypeOf("function");
-    if (typeof surfaceGroup?.test !== "function" || typeof whiteboardGroup?.test !== "function") {
-      throw new Error("Whiteboard build groups must use classifier functions");
+    if (typeof whiteboardGroup?.test !== "function") {
+      throw new Error("Whiteboard build group must use a classifier function");
     }
 
-    expect(surfaceGroup.test("/node_modules/rbush/index.js")).toBe(true);
-    expect(whiteboardGroup.test("/node_modules/tldraw/index.js")).toBe(true);
+    expect(whiteboardGroup.test("/node_modules/katex/dist/katex.mjs")).toBe(true);
+    expect(whiteboardGroup.test("/node_modules/perfect-freehand/dist/esm/index.mjs")).toBe(true);
   });
 });

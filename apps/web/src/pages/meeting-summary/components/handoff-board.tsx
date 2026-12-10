@@ -1,36 +1,18 @@
-import { useMemo } from "react";
-import type { TLAssetStore } from "tldraw";
-import {
-  roomSnapshotToStoreSnapshot,
-  WHITEBOARD_TLDRAW_OPTIONS,
-  whiteboardShapeUtils,
-} from "@orbmeet/whiteboard-client/react";
-import { WhiteboardTldraw } from "@/modules/whiteboards/client/surface/whiteboard-canvas";
+import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
+import { ReadOnlyWhiteboard } from "@orbmeet/whiteboard-client/react";
 
-/** A meeting's board on the handoff page, read-only. */
+/** A meeting's board on the guest/participant handoff page, read-only and server-filtered. */
 export function HandoffBoard({
   snapshot,
-  assets,
+  resolveAssetUrl,
 }: {
-  snapshot: Parameters<typeof roomSnapshotToStoreSnapshot>[0];
-  assets: TLAssetStore;
+  snapshot: BoardDocument;
+  resolveAssetUrl: (src: string) => string;
 }) {
-  const storeSnapshot = useMemo(() => roomSnapshotToStoreSnapshot(snapshot), [snapshot]);
   return (
-    <WhiteboardTldraw
-      snapshot={storeSnapshot}
-      assets={assets}
-      shapeUtils={whiteboardShapeUtils}
-      hideUi
-      onMount={(editor) => {
-        // The whole board in view, as the host's recap shows it: opened at
-        // the camera's origin, a phone showed one box of a flowchart.
-        const bounds = editor.getCurrentPageBounds();
-        if (bounds) editor.zoomToBounds(bounds, { inset: 16 });
-        editor.updateInstanceState({ isReadonly: true });
-      }}
-      options={WHITEBOARD_TLDRAW_OPTIONS}
-      licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
+    <ReadOnlyWhiteboard
+      document={snapshot}
+      resolveAssetUrl={resolveAssetUrl}
     />
   );
 }

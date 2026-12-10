@@ -19,7 +19,7 @@ describe("inventory", () => {
     const inv = loadInventory(INVENTORY);
     expect(mediaNodes(inv)).toEqual(["sg1", "my1"]);
     expect(whiteboardNodes(inv)).toEqual(["sg1"]);
-    expect(inv.nodes.sg1.containers).toEqual(["caddy", "livekit", "redis", "egress", "transcription", "whiteboard"]);
+    expect(inv.nodes.sg1.containers).toEqual(["caddy", "livekit", "redis", "egress", "transcription", "whiteboard", "whiteboard-pdf"]);
     expect(inv.nodes.my1.containers).toEqual(["caddy", "livekit", "redis", "egress", "transcription"]);
     expect(inv.nodes.my1.weight).toBe(1);
     // No region given: the node is a region of its own.
@@ -54,7 +54,7 @@ describe("inventory", () => {
   it("fits every node's containers in its memory, with the host's reserve", () => {
     const inv = loadInventory(INVENTORY);
     expect(inv.nodes.sg1.memoryLimits).toEqual({
-      caddy: "256m", livekit: "4g", redis: "512m", egress: "4g", transcription: "2g", whiteboard: "2g",
+      caddy: "256m", livekit: "4g", redis: "512m", egress: "4g", transcription: "2g", whiteboard: "1g", "whiteboard-pdf": "1g",
     });
     expect(inv.nodes.my1.memoryLimits.livekit).toBe("2g");
     expect(inv.nodes.my1.mediaCapacity).toBe(30);

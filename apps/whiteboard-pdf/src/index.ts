@@ -1,0 +1,222 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFileSync } from "node:fs";
+import { parseKeyring, SIGNATURE_HEADER, verifySignedRequest, type Keyring } from "@orbmeet/primitives";
+import { validateBoardDocument } from "@orbmeet/whiteboard-core/snapshot";
+import { buildWhiteboardPdfImportAssetKey } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
+import { AwsClient } from "aws4fetch";
+import * as v from "valibot";
+import { rasterizePdfPages } from "./mutool.ts";
+import { exportBoardDocumentToPdf, renderPagePreviewSvg } from "./pdf-export.ts";
+
+function readSecret(envVar: string): string {
+  const fileVar = process.env[`${envVar}_FILE`];
+  if (fileVar) return readFileSync(fileVar, "utf8").trim();
+  return process.env[envVar] ?? "";
+}
+
+const rasterizeRequestSchema = v.strictObject({
+  whiteboardId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+  importId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+  sourceKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+  startPage: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1))),
+  endPage: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1))),
+});
+
+const exportPdfRequestSchema = v.strictObject({
+  document: v.unknown(),
+  destinationKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+});
+
+const previewRequestSchema = v.strictObject({
+  document: v.unknown(),
+  destinationKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+});
+
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buf.byteLength;
+    if (total > maxBytes) throw new Error("payload_too_large");
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json;charset=utf-8",
+    "Content-Length": Buffer.byteLength(text),
+  });
+  res.end(text);
+}
+
+function startServer(): void {
+  const port = Number(process.env.PORT ?? 8788);
+  const commandKeyring: Keyring | null = parseKeyring(readSecret("WHITEBOARD_COMMAND_KEYS"));
+  if (!commandKeyring) {
+    console.error("[whiteboard-pdf] WHITEBOARD_COMMAND_KEYS is required");
+    process.exit(1);
+  }
+
+  const r2AccountId = readSecret("R2_ACCOUNT_ID");
+  const r2Bucket = readSecret("R2_BUCKET_NAME");
+  const r2 = new AwsClient({
+    accessKeyId: readSecret("R2_ACCESS_KEY_ID"),
+    secretAccessKey: readSecret("R2_SECRET_ACCESS_KEY"),
+  });
+  const r2Url = (key: string) =>
+    `https://${r2AccountId}.r2.cloudflarestorage.com/${r2Bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (req.method === "GET" && url.pathname === "/health") {
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (req.method !== "POST") {
+        sendJson(res, 404, { error: "Not Found" });
+        return;
+      }
+
+      let bodyBytes: Buffer;
+      try {
+        bodyBytes = await readBody(req, 32 * 1024 * 1024);
+      } catch {
+        sendJson(res, 413, { error: "Payload too large" });
+        return;
+      }
+
+      const sig = await verifySignedRequest({
+        header: typeof req.headers[SIGNATURE_HEADER] === "string" ? req.headers[SIGNATURE_HEADER] : null,
+        method: "POST",
+        target: `${url.pathname}${url.search}`,
+        body: new Uint8Array(bodyBytes),
+        keyring: commandKeyring,
+      });
+      if (!sig.ok) {
+        sendJson(res, 401, { error: "Unauthorized" });
+        return;
+      }
+
+      const payload = JSON.parse(bodyBytes.toString("utf8")) as unknown;
+
+      if (url.pathname === "/rasterize") {
+        const parsed = v.safeParse(rasterizeRequestSchema, payload);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.issues[0]?.message ?? "Invalid request" });
+          return;
+        }
+        const sourceRes = await r2.fetch(r2Url(parsed.output.sourceKey), { method: "GET" });
+        if (!sourceRes.ok) {
+          sendJson(res, 404, { error: "Source PDF not found" });
+          return;
+        }
+        const pdfBytes = new Uint8Array(await sourceRes.arrayBuffer());
+        const rendered = await rasterizePdfPages(pdfBytes, {
+          startPage: parsed.output.startPage,
+          endPage: parsed.output.endPage,
+        });
+        const uploaded = [];
+        for (const page of rendered.pages) {
+          const assetKey = buildWhiteboardPdfImportAssetKey(
+            parsed.output.whiteboardId,
+            parsed.output.importId,
+            page.pageNumber,
+          );
+          const putRes = await r2.fetch(r2Url(assetKey), {
+            method: "PUT",
+            headers: { "Content-Type": "image/png" },
+            body: page.png as BodyInit,
+          });
+          if (!putRes.ok) {
+            sendJson(res, 502, { error: `Failed uploading rendered page ${page.pageNumber}` });
+            return;
+          }
+          uploaded.push({
+            pageNumber: page.pageNumber,
+            assetKey,
+            width: page.width,
+            height: page.height,
+            bytes: page.png.byteLength,
+          });
+        }
+        sendJson(res, 200, { ok: true, totalPages: rendered.totalPages, pages: uploaded });
+        return;
+      }
+
+      if (url.pathname === "/export-pdf") {
+        const parsed = v.safeParse(exportPdfRequestSchema, payload);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: "Invalid export request" });
+          return;
+        }
+        const docResult = validateBoardDocument(parsed.output.document);
+        if (!docResult.ok) {
+          sendJson(res, 400, { error: docResult.message });
+          return;
+        }
+        const pdfBytes = await exportBoardDocumentToPdf(docResult.document, async (src) => {
+          const key = src.replace(/^\/api\/wb-assets\//, "");
+          const r = await r2.fetch(r2Url(key), { method: "GET" });
+          if (!r.ok) return null;
+          return {
+            bytes: new Uint8Array(await r.arrayBuffer()),
+            mimeType: r.headers.get("content-type") ?? "image/png",
+          };
+        });
+        const putRes = await r2.fetch(r2Url(parsed.output.destinationKey), {
+          method: "PUT",
+          headers: { "Content-Type": "application/pdf" },
+          body: pdfBytes as BodyInit,
+        });
+        if (!putRes.ok) {
+          sendJson(res, 502, { error: "Failed uploading exported PDF" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, size: pdfBytes.byteLength, pages: docResult.document.pages.length });
+        return;
+      }
+
+      if (url.pathname === "/render-preview") {
+        const parsed = v.safeParse(previewRequestSchema, payload);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: "Invalid preview request" });
+          return;
+        }
+        const docResult = validateBoardDocument(parsed.output.document);
+        if (!docResult.ok) {
+          sendJson(res, 400, { error: docResult.message });
+          return;
+        }
+        const svg = renderPagePreviewSvg(docResult.document, 0);
+        const putRes = await r2.fetch(r2Url(parsed.output.destinationKey), {
+          method: "PUT",
+          headers: { "Content-Type": "image/svg+xml" },
+          body: svg,
+        });
+        if (!putRes.ok) {
+          sendJson(res, 502, { error: "Failed uploading preview" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, size: Buffer.byteLength(svg) });
+        return;
+      }
+
+      sendJson(res, 404, { error: "Not Found" });
+    })().catch((error) => {
+      console.error("[whiteboard-pdf] unhandled error", error);
+      if (!res.headersSent) sendJson(res, 500, { error: "Internal Server Error" });
+    });
+  });
+
+  server.requestTimeout = 300_000;
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`[whiteboard-pdf] listening on 0.0.0.0:${port}`);
+  });
+}
+
+startServer();

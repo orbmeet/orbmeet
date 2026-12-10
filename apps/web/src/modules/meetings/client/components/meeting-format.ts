@@ -40,9 +40,13 @@ export function peopleInMeeting(count: number): string {
   return `${count} ${count === 1 ? "person" : "people"} in it`;
 }
 
-/** The first word of a display name: "Atiq Rahman" is "Atiq". */
+const HONORIFIC_PREFIX = /^(?:md|mr|mrs|ms|miss|dr|prof|engr|adv|sheikh|sk)\.?$/i;
+
+/** The first given name of a display name: "Atiq Rahman" is "Atiq"; "Md. Atiqur Rahman" is "Atiqur". */
 export function firstName(name: string): string {
-  return name.trim().split(/\s+/)[0] || name;
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2 && HONORIFIC_PREFIX.test(parts[0])) return parts[1];
+  return parts[0] || name;
 }
 
 /**

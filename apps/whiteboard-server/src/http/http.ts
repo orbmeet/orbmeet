@@ -1,8 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { Readable } from "node:stream";
-import { Reply } from "./reply.ts";
 
-export const MAX_HTTP_BODY_BYTES = 64 * 1024;
+const MAX_HTTP_BODY_BYTES = 64 * 1024;
 const HTTP_BODY_READ_TIMEOUT_MS = 30_000;
 const utf8Decoder = new TextDecoder();
 
@@ -126,39 +125,4 @@ export async function readBoundedJson<T>(
   maxBytes = MAX_HTTP_BODY_BYTES,
 ): Promise<T> {
   return parseJsonObject<T>(await readBoundedBody(req, maxBytes));
-}
-
-export function jsonBodyErrorReply(error: unknown): Reply {
-  if (error instanceof Error) {
-    if (error.message === "payload_too_large") return Reply.json({ error: "Payload too large" }, 413);
-    if (error.message === "read_timeout") return Reply.json({ error: "Request timeout" }, 408);
-  }
-  return Reply.json({ error: "Invalid JSON" }, 400);
-}
-
-export function createCorsHelpers({
-  allowedOrigins,
-  allowInsecureAllOrigins,
-}: {
-  allowedOrigins: string[];
-  allowInsecureAllOrigins: boolean;
-}) {
-  function corsHeaders(req: IncomingMessage): Record<string, string> {
-    const origin = header(req, "Origin");
-    if (!origin) return {};
-    if (allowedOrigins.length > 0 && !allowedOrigins.includes(origin)) return {};
-    if (allowedOrigins.length === 0 && !allowInsecureAllOrigins) return {};
-    return {
-      "Access-Control-Allow-Origin": origin,
-      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      "Access-Control-Max-Age": "86400",
-    };
-  }
-
-  function withCors(reply: Reply, req: IncomingMessage): Reply {
-    return { ...reply, headers: { ...reply.headers, Vary: "Origin", ...corsHeaders(req) } };
-  }
-
-  return { corsHeaders, withCors };
 }

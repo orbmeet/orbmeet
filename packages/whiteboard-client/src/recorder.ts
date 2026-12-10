@@ -1,2 +1,4 @@
-export { RecorderWhiteboard } from "./recorder-whiteboard";
-export type { RecorderWhiteboardProps } from "./recorder-whiteboard";
+export {
+  RecorderWhiteboard,
+  type RecorderWhiteboardProps,
+} from "./react/recorder-whiteboard.tsx";

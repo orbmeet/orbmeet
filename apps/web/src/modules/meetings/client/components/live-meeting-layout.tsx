@@ -193,6 +193,7 @@ export interface MeetingExtensions {
   extraPermissions?: HostPermissionRequest[];
   onApproveExtraPermission?: (requestId: string) => void;
   onDenyExtraPermission?: (requestId: string) => void;
+  onRevokeBoardEdit?: (participantKey: string) => void;
   leaveOverlay?: React.ReactNode;
   /** Portal-style UI owned by an extension, such as a document chooser. */
   overlay?: React.ReactNode;
@@ -472,6 +473,7 @@ export function LiveMeetingLayout({
     <ParticipantsPanel
       participants={meeting.connectedParticipants}
       {...participantManagement}
+      onRevokeBoardEdit={extensions?.onRevokeBoardEdit}
       onInvite={() => void copyMeetingLink()}
       security={security}
       transcription={{

@@ -13,16 +13,14 @@ import { standaloneWhiteboardAccessQueryOptions } from "@/modules/whiteboards/cl
 import { archiveWhiteboard, duplicateWhiteboard, renameWhiteboard } from "@/modules/whiteboards/server/api.functions";
 import { MenuContent, MenuItem, MenuRoot, MenuTrigger } from "@orbmeet/ui/react";
 import { WhiteboardHistoryPanel } from "@/modules/whiteboards/client/components/whiteboard-history-panel";
-import { WHITEBOARD_ASSET_URLS } from "@/modules/whiteboards/client/surface/whiteboard-canvas";
 import { Spinner } from "@orbmeet/ui/react";
 import { getErrorMessage } from "@/lib/error-inspection";
 import { queryKeys } from "@/lib/query-keys";
 import { Button } from "@orbmeet/ui/react";
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@orbmeet/ui/react";
-import { useWhiteboardToastAdapter } from "@/modules/whiteboards/client/use-whiteboard-toast-adapter";
 import { useWhiteboardDocumentAssets } from "@/modules/whiteboards/client/components/use-whiteboard-document-assets";
 import { WhiteboardUploadProgress } from "@/modules/whiteboards/client/components/whiteboard-upload-progress";
-import { getWhiteboardClientCapabilities } from "@/lib/browser-capabilities";
+import { createMathInkPlugin } from "@/modules/whiteboards/plugins/mathink";
 import { useResponsive } from "@/lib/hooks/use-responsive";
 import { dialogLayout } from "@orbmeet/ui/react";
 import { focus, layout, motion, pressable, row } from "@orbmeet/ui/styles/atoms";
@@ -259,23 +257,20 @@ export function WhiteboardDocumentPage() {
   // this same query beside the document; on a cold load the entry is already
   // dehydrated into the client cache, so this rarely re-rolls the server fn.
   const access = useQuery(standaloneWhiteboardAccessQueryOptions(document.id));
-  const {
-    pdfLibrary,
-    resolveAssetUrl,
-    uploadFile,
-    uploads,
-  } = useWhiteboardDocumentAssets({
+  const { uploadImage, uploads } = useWhiteboardDocumentAssets({
     whiteboardId: document.id,
   });
-  const handleWhiteboardToast = useWhiteboardToastAdapter();
-  const handleAddPage = React.useCallback((target?: { afterPageNumber?: number }) => (
-    addStandaloneWhiteboardPage({
+  const standaloneToken = access.data?.token ?? "";
+  const plugins = React.useMemo(() => [createMathInkPlugin(() => standaloneToken)], [standaloneToken]);
+  const handleAddPage = React.useCallback(async (afterPageNumber?: number) => {
+    const res = await addStandaloneWhiteboardPage({
       data: {
         whiteboardId: document.id,
-        afterPageNumber: target?.afterPageNumber,
+        afterPageNumber,
       },
-    })
-  ), [document.id]);
+    });
+    return res.page ? { pageId: res.page.pageId } : null;
+  }, [document.id]);
 
   // Keep one stable per-tab `solo_<uuid>` connectionId across token refreshes
   // on this board so reconnects cleanly supersede stale sockets and preserve
@@ -432,17 +427,13 @@ export function WhiteboardDocumentPage() {
           ) : (
             <div {...stylex.props(styles.canvas)}>
               <SyncedWhiteboard
-                capabilities={getWhiteboardClientCapabilities()}
-                licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
+                whiteboardId={document.id}
                 whiteboardUrl={access.data.whiteboardUrl}
                 token={access.data.token}
                 getWebSocketUri={getStandaloneWebSocketUri}
-                assetUrls={WHITEBOARD_ASSET_URLS}
+                plugins={plugins}
                 onAddPage={handleAddPage}
-                onToast={handleWhiteboardToast}
-                pdfLibrary={pdfLibrary}
-                resolveAssetUrl={resolveAssetUrl}
-                uploadFile={uploadFile}
+                uploadImage={uploadImage}
                 surfaceOverlay={<WhiteboardUploadProgress uploads={uploads} />}
                 chrome={chrome}
               />
@@ -461,7 +452,7 @@ export function WhiteboardDocumentPage() {
           <DialogBody sx={dialogLayout.padded}>
             <DialogTitle>Archive this Whiteboard?</DialogTitle>
             <DialogDescription>
-              It will leave active lists and stop counting toward the Space limit. Its Meeting snapshots remain available, and you can restore it later.
+              It will leave active lists. Its Meeting snapshots remain available, and you can restore it later.
             </DialogDescription>
             {archiveMutation.error ? (
               <p {...stylex.props(styles.archiveError)}>{getErrorMessage(archiveMutation.error)}</p>

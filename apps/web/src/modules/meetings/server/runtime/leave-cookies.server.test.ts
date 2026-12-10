@@ -34,9 +34,7 @@ function makeContext(): RequestFnContext {
       from: () => ({
         innerJoin: () => ({
           where: () => ({
-            orderBy: () => ({
-              limit: async () => [{ whiteboardId: "wb_1", syncRoomId: "sync_1" }],
-            }),
+            orderBy: async () => [{ whiteboardId: "wb_1", syncRoomId: "sync_1" }],
           }),
         }),
       }),

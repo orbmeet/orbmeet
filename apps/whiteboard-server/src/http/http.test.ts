@@ -1,7 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { IncomingMessage } from "node:http";
 import { PassThrough } from "node:stream";
-import { incomingRequest } from "../../test/requests.ts";
 import { getContentLength, readBoundedJson, readStreamWithTimeouts } from "./http.ts";
+
+function incomingRequest(opts: { method: string; headers?: Record<string, string>; body?: string }): IncomingMessage {
+  const stream = new PassThrough();
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(opts.headers ?? {})) headers[k.toLowerCase()] = v;
+  const req = Object.assign(stream, { method: opts.method, headers }) as unknown as IncomingMessage;
+  if (opts.body !== undefined) stream.end(opts.body);
+  else stream.end();
+  return req;
+}
 
 /** A body the test writes into as it goes. */
 function controlledBody(): { body: PassThrough; controller: { enqueue(chunk: Uint8Array): void; close(): void } } {

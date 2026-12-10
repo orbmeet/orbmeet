@@ -2,7 +2,7 @@ import "@tanstack/react-start/server-only";
 import type * as v from "valibot";
 import type { Database } from "@orbmeet/db";
 import { files } from "@orbmeet/db/schema";
-import { and, desc, eq, gt, lt, lte, or } from "drizzle-orm";
+import { and, desc, eq, lt, or } from "drizzle-orm";
 import { buildPresignedUploadHeaders } from "@/modules/assets/server/upload-headers";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import { Errors } from "@/lib/app-errors";
@@ -23,7 +23,6 @@ import {
   MAX_SPACE_PDF_BYTES,
   type FinalizePdfFileUploadInput,
   type GrantPdfFileUploadInput,
-  type ListInsertablePdfsInput,
 } from "./files.functions";
 
 /**
@@ -47,45 +46,6 @@ async function resolveWhiteboardSpaceForFiles(
     throw Errors.NOT_FOUND("Whiteboard");
   });
   return board.spaceId;
-}
-
-/**
- * PDFs already filed in this Whiteboard's Space, for "Insert PDF → choose from
- * this Space's files".
- *
- * A Meeting's Whiteboard export is an output, not a reusable source file.
- */
-export async function listInsertablePdfsImpl({
-  data,
-  context: { user, db },
-}: {
-  data: ListInsertablePdfsInput;
-  context: AuthFnContext;
-}) {
-  const spaceId = await resolveWhiteboardSpaceForFiles(db, data.whiteboardId, user.id);
-  const rows = await db.query.files.findMany({
-    where: {
-      RAW: (row) =>
-        and(
-          eq(row.spaceId, spaceId),
-          eq(row.type, "pdf"),
-          eq(row.status, "committed"),
-          gt(row.size, 0),
-          lte(row.size, MAX_SPACE_PDF_BYTES),
-        )!,
-    },
-    columns: { id: true, filename: true, size: true, createdAt: true },
-    orderBy: { createdAt: "desc" },
-    limit: 100,
-  });
-  return {
-    files: rows.map((row) => ({
-      id: row.id,
-      filename: row.filename,
-      size: row.size,
-      createdAt: row.createdAt.toISOString(),
-    })),
-  };
 }
 
 export async function listFilesImpl({

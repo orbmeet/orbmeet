@@ -1,0 +1,265 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { TextElement } from "@orbmeet/whiteboard-core/document";
+import {
+  plainTextToRichText,
+  richTextToPlainText,
+  type RichTextBlockNode,
+  type RichTextNode,
+} from "@orbmeet/whiteboard-core/math";
+import * as stylex from "@stylexjs/stylex";
+import { renderMathToHtml } from "../engine/katex.ts";
+
+const styles = stylex.create({
+  box: (
+    left: number,
+    top: number,
+    width: number,
+    minHeight: number,
+    color: string,
+    fontSize: number,
+    textAlign: "left" | "center" | "right",
+  ) => ({
+    position: "absolute",
+    boxSizing: "border-box",
+    lineHeight: 1.4,
+    wordBreak: "break-word",
+    paddingBlock: 4,
+    paddingInline: 6,
+    left,
+    top,
+    width,
+    minHeight,
+    color,
+    fontSize,
+    textAlign,
+  }),
+  interactive: {
+    pointerEvents: "auto",
+  },
+  passthrough: {
+    pointerEvents: "none",
+  },
+  previewStrip: {
+    marginTop: 6,
+    paddingBlock: 4,
+    paddingInline: 8,
+    borderRadius: 6,
+    backgroundColor: "rgba(255, 255, 255, 0.96)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.14)",
+    boxShadow: "0 4px 12px rgba(15, 23, 42, 0.08)",
+    color: "#111827",
+  },
+  hint: {
+    fontSize: 11,
+    color: "#64748b",
+    marginTop: 4,
+  },
+});
+
+function renderInlineNodes(nodes: readonly RichTextNode[] | undefined, keyPrefix: string) {
+  if (!nodes || nodes.length === 0) return "\u00A0";
+  return nodes.map((node, index) => {
+    const key = `${keyPrefix}-${index}`;
+    if (node.type === "text") {
+      let el: React.ReactNode = node.text;
+      for (const mark of node.marks ?? []) {
+        if (mark.type === "bold") el = <strong key={`${key}-b`}>{el}</strong>;
+        else if (mark.type === "italic") el = <em key={`${key}-i`}>{el}</em>;
+        else if (mark.type === "strike") el = <s key={`${key}-s`}>{el}</s>;
+        else if (mark.type === "code") el = <code key={`${key}-c`}>{el}</code>;
+      }
+      return <span key={key}>{el}</span>;
+    }
+    if (node.type === "inlineMath") {
+      const rendered = renderMathToHtml(node.attrs.latex || node.attrs.input, {
+        display: false,
+        syntax: "latex",
+      });
+      return (
+        <span
+          key={key}
+          dangerouslySetInnerHTML={{ __html: rendered.html || `$${node.attrs.input}$` }}
+        />
+      );
+    }
+    if (node.type === "displayMath") {
+      const attrs = node.attrs as { input: string; latex: string };
+      const rendered = renderMathToHtml(attrs.latex || attrs.input, {
+        display: true,
+        syntax: "latex",
+      });
+      return (
+        <div
+          key={key}
+          dangerouslySetInnerHTML={{ __html: rendered.html || `$$${attrs.input}$$` }}
+        />
+      );
+    }
+    if (node.type === "hardBreak") return <br key={key} />;
+    return null;
+  });
+}
+
+function renderBlockNodes(blocks: readonly RichTextBlockNode[], keyPrefix = "b") {
+  return blocks.map((block, index) => {
+    const key = `${keyPrefix}-${index}`;
+    if (block.type === "displayMath") {
+      const attrs = (block.attrs ?? {}) as { input?: string; latex?: string };
+      const rendered = renderMathToHtml(attrs.latex || attrs.input || "", {
+        display: true,
+        syntax: "latex",
+      });
+      return (
+        <div
+          key={key}
+          dangerouslySetInnerHTML={{ __html: rendered.html || `$$${attrs.input ?? ""}$$` }}
+        />
+      );
+    }
+    if (block.type === "heading") {
+      return <p key={key} style={{ fontWeight: 700 }}>{renderInlineNodes(block.content, key)}</p>;
+    }
+    if (block.type === "paragraph") {
+      return <p key={key}>{renderInlineNodes(block.content, key)}</p>;
+    }
+    if (block.type === "bulletList") {
+      return (
+        <ul key={key} style={{ margin: "0.2em 0", paddingLeft: "1.4em" }}>
+          {(block.content ?? []).map((item, idx) => (
+            <li key={`${key}-li-${idx}`}>
+              {item.type === "listItem" && item.content
+                ? renderBlockNodes(item.content as RichTextBlockNode[], `${key}-li-${idx}`)
+                : null}
+            </li>
+          ))}
+        </ul>
+      );
+    }
+    if (block.type === "orderedList") {
+      return (
+        <ol key={key} style={{ margin: "0.2em 0", paddingLeft: "1.4em" }}>
+          {(block.content ?? []).map((item, idx) => (
+            <li key={`${key}-li-${idx}`}>
+              {item.type === "listItem" && item.content
+                ? renderBlockNodes(item.content as RichTextBlockNode[], `${key}-li-${idx}`)
+                : null}
+            </li>
+          ))}
+        </ol>
+      );
+    }
+    if (block.type === "blockquote") {
+      return (
+        <blockquote key={key} style={{ margin: "0.2em 0", paddingLeft: "0.8em", borderLeft: "3px solid currentColor", opacity: 0.85 }}>
+          {renderBlockNodes((block.content ?? []) as RichTextBlockNode[], key)}
+        </blockquote>
+      );
+    }
+    return null;
+  });
+}
+
+interface RichTextBlockProps {
+  element: TextElement;
+  isEditing: boolean;
+  canEdit: boolean;
+  onCommit: (nextContent: TextElement["content"], nextHeight?: number) => void;
+  onExitEdit: () => void;
+}
+
+/**
+ * Unified text + inline/display KaTeX math block.
+ *
+ * Typing `$a^2 + b^2$` or `$$int_0^1 x^2 dx$$` compiles in linear time via
+ * `whiteboard-core/math` with live KaTeX preview, eliminating the dual
+ * MathShape / TipTap split and multi-client measurement ping-pong.
+ */
+export function RichTextBlock({
+  element,
+  isEditing,
+  canEdit,
+  onCommit,
+  onExitEdit,
+}: RichTextBlockProps) {
+  const initialSource = useMemo(() => richTextToPlainText(element.content), [element.content]);
+  const [draft, setDraft] = useState(initialSource);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const draftRef = useRef(draft);
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    if (!isEditing) {
+      setDraft(initialSource);
+    } else {
+      textareaRef.current?.focus();
+    }
+  }, [isEditing, initialSource]);
+
+  const previewDoc = useMemo(() => plainTextToRichText(draft), [draft]);
+  const hasMathInDraft = draft.includes("$");
+
+  const flushAndExit = () => {
+    const text = draftRef.current;
+    const nextDoc = plainTextToRichText(text);
+    const measuredH = textareaRef.current?.scrollHeight;
+    onCommit(nextDoc, measuredH && measuredH > element.h ? measuredH : undefined);
+    onExitEdit();
+  };
+
+  return (
+    <div
+      {...stylex.props(
+        styles.box(
+          element.x,
+          element.y,
+          element.w,
+          element.h,
+          element.color,
+          element.fontSize,
+          element.align,
+        ),
+        isEditing ? styles.interactive : styles.passthrough,
+      )}
+      onPointerDown={(e) => {
+        if (isEditing) e.stopPropagation();
+      }}
+    >
+      {isEditing && canEdit ? (
+        <div>
+          <textarea
+            ref={textareaRef}
+            className="om-wb-text-editor"
+            rows={Math.max(2, draft.split("\n").length)}
+            value={draft}
+            placeholder="Type text or $math$..."
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={flushAndExit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey))) {
+                e.preventDefault();
+                flushAndExit();
+              }
+            }}
+          />
+          {hasMathInDraft && (
+            <div {...stylex.props(styles.previewStrip)}>
+              <div className="om-wb-text-content">
+                {renderBlockNodes(previewDoc.content)}
+              </div>
+              <div {...stylex.props(styles.hint)}>Use $x^2$ inline or $$…$$ on its own line · Esc or ⌘↵ to finish</div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="om-wb-text-content">
+          {renderBlockNodes(element.content.content)}
+        </div>
+      )}
+    </div>
+  );
+}

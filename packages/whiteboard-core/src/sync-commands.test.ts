@@ -1,101 +1,53 @@
 import { describe, expect, it } from "vitest";
 import {
+  authorityClaimKey,
   parseSyncCommandPath,
   parseSyncCommandRequest,
-  parseSyncCommandResult,
   readPageTarget,
   syncCommandPath,
-  type SyncCommandName,
-  type SyncCommandRequest,
 } from "./sync-commands.ts";
 
-describe("parseSyncCommandPath", () => {
-  it("round-trips a command's path", () => {
-    expect(parseSyncCommandPath(syncCommandPath("capture"))).toBe("capture");
-    expect(parseSyncCommandPath(syncCommandPath("navigationControllerRelease"))).toBe(
-      "navigationControllerRelease",
-    );
-  });
+describe("sync-commands", () => {
+  it("routes and validates clean v2 commands", () => {
+    expect(parseSyncCommandPath(syncCommandPath("updatePermissions"))).toBe("updatePermissions");
+    expect(parseSyncCommandPath(syncCommandPath("drain"))).toBe("drain");
+    expect(parseSyncCommandPath(syncCommandPath("insertPdfPages"))).toBe("insertPdfPages");
+    expect(parseSyncCommandPath(syncCommandPath("applyOps"))).toBe("applyOps");
+    expect(parseSyncCommandPath("/commands/copySnapshot")).toBeNull();
 
-  it("refuses unknown names, inherited keys and other prefixes", () => {
-    expect(parseSyncCommandPath("/commands/checkpoint")).toBeNull();
-    expect(parseSyncCommandPath("/commands/toString")).toBeNull();
-    expect(parseSyncCommandPath("/commands/__proto__")).toBeNull();
-    expect(parseSyncCommandPath("/capture")).toBeNull();
-  });
-});
-
-describe("parseSyncCommandResult", () => {
-  it("accepts a success and a failure with a known reason", () => {
-    expect(parseSyncCommandResult({ ok: true, status: "purged" })).toEqual({ ok: true, status: "purged" });
-    const failure = { ok: false, reason: "busy", message: "Busy" };
-    expect(parseSyncCommandResult(failure)).toEqual(failure);
-  });
-
-  it("refuses anything that is not a typed result", () => {
-    expect(parseSyncCommandResult(null)).toBeNull();
-    expect(parseSyncCommandResult("ok")).toBeNull();
-    expect(parseSyncCommandResult({ ok: "true" })).toBeNull();
-    expect(parseSyncCommandResult({ ok: false, reason: "teapot", message: "x" })).toBeNull();
-    expect(parseSyncCommandResult({ ok: false, reason: "toString", message: "x" })).toBeNull();
-    expect(parseSyncCommandResult({ ok: false, reason: "busy" })).toBeNull();
-  });
-});
-
-describe("parseSyncCommandRequest", () => {
-  // One request per command, written as a sender writes it: the contract's
-  // own type. Each must read back as itself, so the schema accepts what the
-  // type allows.
-  const room = { whiteboardRoomId: "meet-room_1" as const, generation: 3 };
-  const document = { ...room, whiteboardId: "wb_1", commandId: "cmd_0123456789", startBefore: 1_000 };
-  const requests: { [C in SyncCommandName]: SyncCommandRequest<C> } = {
-    open: document,
-    capture: { ...document, toKey: "whiteboards/wb_1/revisions/r.json" },
-    restore: { ...document, sourceKey: "a.json", restorePointKey: "b.json" },
-    seed: { ...document, source: { whiteboardRoomId: "meet-room_2", whiteboardId: "wb_2" } },
-    purge: { ...room, whiteboardId: "wb_1" },
-    refreshAuthority: { ...room, principalKey: "user:user_1" },
-    copySnapshot: { sourceKey: "a.json", destinationKey: "b.json" },
-    readSnapshot: { key: "a.json" },
-    editRequest: { ...room, principalKey: "user:user_1", userId: "user_1", userName: "Ada" },
-    editResolve: { ...room, targetPrincipalKey: "user:user_1", approverId: "user_2", outcome: "approved" },
-    pageAdd: { ...room, userId: "user_1", afterPageNumber: 2 },
-    navigationControllerSet: { ...room, targetUserId: "user_1", approverId: "user_2" },
-    navigationControllerRelease: { ...room, requesterId: "user_1" },
-  };
-
-  it.each(Object.keys(requests) as SyncCommandName[])("reads a %s request as the sender wrote it", (name) => {
-    expect(parseSyncCommandRequest(name, JSON.parse(JSON.stringify(requests[name])))).toEqual(requests[name]);
-  });
-
-  it("refuses a request the contract does not allow, saying what is wrong", () => {
-    expect(parseSyncCommandRequest("open", { ...document, whiteboardRoomId: "room_1" }))
-      .toMatchObject({ ok: false, reason: "invalid", message: expect.stringContaining("whiteboardRoomId") });
-    expect(parseSyncCommandRequest("capture", { ...document, toKey: "" }))
-      .toMatchObject({ ok: false, reason: "invalid" });
-    expect(parseSyncCommandRequest("purge", { ...room, whiteboardId: "../wb" }))
-      .toMatchObject({ ok: false, reason: "invalid" });
-    expect(parseSyncCommandRequest("open", { ...document, generation: -1 }))
-      .toMatchObject({ ok: false, reason: "invalid" });
-  });
-
-  it("cuts a requester's name to fit and drops control characters", () => {
-    const parsed = parseSyncCommandRequest("editRequest", {
-      ...room, principalKey: "user:user_1", userId: "user_1", userName: `A\u0007${"é".repeat(200)}`,
+    const ok = parseSyncCommandRequest("updatePermissions", {
+      whiteboardRoomId: "meet-wb_123",
+      principalKey: "user:u_1",
+      capabilities: {
+        canEditWhiteboard: true,
+        canControlSurface: false,
+        canManageWhiteboard: false,
+      },
     });
-    expect(parsed).toMatchObject({ userName: `A${"é".repeat(127)}` });
-  });
-});
+    expect("ok" in ok).toBe(false);
 
-describe("readPageTarget", () => {
-  it("reads the page a page add answered with", () => {
-    expect(readPageTarget({ pageId: "shape:page_2", pageNumber: 2 })).toEqual({ pageId: "shape:page_2", pageNumber: 2 });
+    const bad = parseSyncCommandRequest("open", { whiteboardRoomId: "bad" });
+    expect("ok" in bad && !bad.ok && bad.reason === "invalid").toBe(true);
   });
 
-  it("reads nothing from an answer without a usable page", () => {
-    expect(readPageTarget(undefined)).toBeNull();
-    expect(readPageTarget({ pageId: "page:page", pageNumber: 1 })).toBeNull();
-    expect(readPageTarget({ pageId: "shape:page_2", pageNumber: 0 })).toBeNull();
-    expect(readPageTarget({ pageId: "shape:page_2", pageNumber: 1.5 })).toBeNull();
+  it("reads page targets and hashes authority claim keys unambiguously", () => {
+    expect(readPageTarget({ pageId: "page_2", pageNumber: 2 })).toEqual({ pageId: "page_2", pageNumber: 2 });
+    expect(readPageTarget({ pageId: "", pageNumber: 1 })).toBeNull();
+
+    const k1 = authorityClaimKey({
+      sub: "u1",
+      role: "participant",
+      connectionId: "c1",
+      grantPrincipalKey: "user:u1",
+      capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+    });
+    const k2 = authorityClaimKey({
+      sub: "u1",
+      role: "participant",
+      connectionId: "c1",
+      grantPrincipalKey: "user:u1",
+      capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+    });
+    expect(k1).not.toBe(k2);
   });
 });

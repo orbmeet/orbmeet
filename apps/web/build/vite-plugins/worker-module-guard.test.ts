@@ -15,7 +15,8 @@ describe("workerModuleGuard", () => {
 
   it("rejects browser runtime dependencies and permits SSR-capable UI", () => {
     expect(forbiddenWorkerDependencyReason("/repo/node_modules/livekit-client/dist/index.js")).toContain("browser entry");
-    expect(forbiddenWorkerDependencyReason("/repo/node_modules/tldraw/dist/index.js")).toContain("browser entry");
+    expect(forbiddenWorkerDependencyReason("/repo/node_modules/perfect-freehand/dist/esm/index.mjs")).toContain("browser entry");
+    expect(forbiddenWorkerDependencyReason("/repo/node_modules/katex/dist/katex.mjs")).toContain("browser entry");
     expect(forbiddenWorkerDependencyReason("/repo/node_modules/@base-ui/react/index.js")).toBeUndefined();
   });
 

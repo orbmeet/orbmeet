@@ -4,8 +4,8 @@ const forbiddenDependencies = new Map<string, string>([
   ["livekit-client", "LiveKit browser capture belongs in the browser entry."],
   ["@livekit/track-processors", "Media processors belong in the browser entry."],
   ["@simplewebauthn/browser", "WebAuthn browser code belongs in the browser entry."],
-  ["tldraw", "The editor belongs in the browser entry."],
-  ["@tldraw/sync", "The sync client belongs in the browser entry."],
+  ["perfect-freehand", "Whiteboard canvas ink rendering belongs in the browser entry."],
+  ["katex", "Whiteboard KaTeX rendering belongs in the browser entry."],
   ["three", "The landing WebGL scene belongs in the browser entry."],
   ["gsap", "The landing animation director belongs in the browser entry."],
 ]);

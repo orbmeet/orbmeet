@@ -1,0 +1,285 @@
+import * as v from "valibot";
+import {
+  compileMathInput,
+  MAX_MATH_INPUT_LENGTH,
+  MAX_MATH_LATEX_LENGTH,
+  parseDelimitedMathSpans,
+  type MathSyntax,
+} from "./asciimath.ts";
+
+/**
+ * Bounded rich-text AST shared by text blocks, shape labels, and Orb AI.
+ *
+ * Mirrors TipTap/ProseMirror JSON so the browser editor binds directly without
+ * translation, while iterative validation enforces strict depth, node-count,
+ * and character budgets on both client and server.
+ */
+
+export const MAX_RICH_TEXT_DEPTH = 32;
+export const MAX_RICH_TEXT_NODES = 10_000;
+export const MAX_RICH_TEXT_CHARS = 100_000;
+
+export const RICH_TEXT_MARKS = ["bold", "italic", "strike", "code"] as const;
+export type RichTextMarkType = (typeof RICH_TEXT_MARKS)[number];
+
+export interface RichTextMark {
+  type: RichTextMarkType;
+}
+
+export interface RichTextTextNode {
+  type: "text";
+  text: string;
+  marks?: RichTextMark[];
+}
+
+export interface RichTextMathNode {
+  type: "inlineMath" | "displayMath";
+  attrs: {
+    input: string;
+    latex: string;
+    syntax: MathSyntax;
+  };
+}
+
+export interface RichTextHardBreakNode {
+  type: "hardBreak";
+}
+
+export type RichTextInlineNode =
+  | RichTextTextNode
+  | RichTextMathNode
+  | RichTextHardBreakNode;
+
+export type RichTextJsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | RichTextJsonValue[]
+  | { [key: string]: RichTextJsonValue };
+
+export interface RichTextBlockNode {
+  type: "paragraph" | "heading" | "bulletList" | "orderedList" | "listItem" | "blockquote" | "displayMath";
+  attrs?: Record<string, RichTextJsonValue>;
+  content?: RichTextNode[];
+}
+
+export type RichTextNode = RichTextInlineNode | RichTextBlockNode;
+
+export interface RichTextDoc {
+  type: "doc";
+  content: RichTextBlockNode[];
+}
+
+const VALID_MARKS = new Set<string>(RICH_TEXT_MARKS);
+const VALID_BLOCK_TYPES = new Set<string>([
+  "paragraph",
+  "heading",
+  "bulletList",
+  "orderedList",
+  "listItem",
+  "blockquote",
+  "displayMath",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidMathAttrs(attrs: unknown): boolean {
+  if (!isPlainRecord(attrs)) return false;
+  const { input, latex, syntax } = attrs;
+  return (
+    typeof input === "string" && input.length <= MAX_MATH_INPUT_LENGTH
+    && typeof latex === "string" && latex.length <= MAX_MATH_LATEX_LENGTH
+    && (syntax === "asciimath" || syntax === "latex")
+  );
+}
+
+/** Iterative bounded validation of a RichTextDoc. */
+export function isValidRichTextDoc(value: unknown): value is RichTextDoc {
+  if (!isPlainRecord(value) || value.type !== "doc" || !Array.isArray(value.content)) {
+    return false;
+  }
+
+  let nodes = 0;
+  let chars = 0;
+  const stack: Array<{ node: unknown; depth: number; isBlock: boolean }> = [];
+  for (let i = value.content.length - 1; i >= 0; i -= 1) {
+    stack.push({ node: value.content[i], depth: 1, isBlock: true });
+  }
+
+  while (stack.length > 0) {
+    const { node, depth, isBlock } = stack.pop()!;
+    if (depth > MAX_RICH_TEXT_DEPTH) return false;
+    nodes += 1;
+    if (nodes > MAX_RICH_TEXT_NODES) return false;
+    if (!isPlainRecord(node) || typeof node.type !== "string") return false;
+
+    if (node.type === "text") {
+      if (isBlock) return false;
+      if (typeof node.text !== "string") return false;
+      chars += node.text.length;
+      if (chars > MAX_RICH_TEXT_CHARS) return false;
+      if (node.marks !== undefined) {
+        if (!Array.isArray(node.marks) || node.marks.length > 8) return false;
+        for (const mark of node.marks) {
+          if (!isPlainRecord(mark) || typeof mark.type !== "string" || !VALID_MARKS.has(mark.type)) {
+            return false;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (node.type === "inlineMath") {
+      if (isBlock || !isValidMathAttrs(node.attrs)) return false;
+      chars += (node.attrs as { input: string }).input.length;
+      if (chars > MAX_RICH_TEXT_CHARS) return false;
+      continue;
+    }
+
+    if (node.type === "displayMath") {
+      if (!isValidMathAttrs(node.attrs)) return false;
+      chars += (node.attrs as { input: string }).input.length;
+      if (chars > MAX_RICH_TEXT_CHARS) return false;
+      continue;
+    }
+
+    if (node.type === "hardBreak") {
+      if (isBlock) return false;
+      continue;
+    }
+
+    if (!VALID_BLOCK_TYPES.has(node.type)) return false;
+
+    if (node.type === "heading" && node.attrs !== undefined) {
+      if (!isPlainRecord(node.attrs)) return false;
+      const level = node.attrs.level;
+      if (level !== undefined && (typeof level !== "number" || !Number.isInteger(level) || level < 1 || level > 3)) {
+        return false;
+      }
+    }
+
+    if (node.content !== undefined) {
+      if (!Array.isArray(node.content)) return false;
+      const childrenAreBlocks =
+        node.type === "bulletList"
+        || node.type === "orderedList"
+        || node.type === "listItem"
+        || node.type === "blockquote";
+      for (let i = node.content.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: node.content[i], depth: depth + 1, isBlock: childrenAreBlocks });
+      }
+    }
+  }
+
+  return true;
+}
+
+export const richTextDocSchema = v.custom<RichTextDoc>(
+  isValidRichTextDoc,
+  "Invalid rich text document",
+);
+
+export function createEmptyRichTextDoc(): RichTextDoc {
+  return { type: "doc", content: [{ type: "paragraph" }] };
+}
+
+/**
+ * Build a RichTextDoc from plain text, converting `$...$` into `inlineMath`
+ * nodes and standalone `$$...$$` lines into `displayMath` blocks.
+ */
+export function plainTextToRichText(text: string): RichTextDoc {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: RichTextBlockNode[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4) {
+      const compiled = compileMathInput(trimmed.slice(2, -2));
+      blocks.push({
+        type: "displayMath",
+        attrs: { ...compiled },
+      });
+      continue;
+    }
+
+    const spans = parseDelimitedMathSpans(line);
+    if (spans.length === 0) {
+      blocks.push({ type: "paragraph" });
+      continue;
+    }
+
+    const content: RichTextInlineNode[] = [];
+    for (const span of spans) {
+      if (span.type === "text") {
+        content.push({ type: "text", text: span.content });
+      } else {
+        const compiled = compileMathInput(span.content);
+        content.push({
+          type: span.display ? "displayMath" : "inlineMath",
+          attrs: compiled,
+        });
+      }
+    }
+    blocks.push({ type: "paragraph", content });
+  }
+
+  return blocks.length > 0 ? { type: "doc", content: blocks } : createEmptyRichTextDoc();
+}
+
+/** Extract readable plain text (preserving `$latex$` for math) for AI, search, and recaps. */
+export function richTextToPlainText(doc: RichTextDoc): string {
+  const lines: string[] = [];
+
+  const renderInline = (nodes: readonly RichTextNode[] | undefined): string => {
+    if (!nodes) return "";
+    let out = "";
+    for (const node of nodes) {
+      if (node.type === "text") {
+        out += node.text;
+      } else if (node.type === "inlineMath") {
+        out += `$${node.attrs.latex || node.attrs.input}$`;
+      } else if (node.type === "displayMath") {
+        const attrs = node.attrs as { input?: string; latex?: string } | undefined;
+        out += `$$${attrs?.latex || attrs?.input || ""}$$`;
+      } else if (node.type === "hardBreak") {
+        out += "\n";
+      } else if ("content" in node) {
+        out += renderInline(node.content);
+      }
+    }
+    return out;
+  };
+
+  const walkBlocks = (blocks: readonly RichTextNode[] | undefined): void => {
+    if (!blocks) return;
+    for (const block of blocks) {
+      if (block.type === "displayMath") {
+        const attrs = block.attrs as { input?: string; latex?: string } | undefined;
+        lines.push(`$$${attrs?.latex || attrs?.input || ""}$$`);
+      } else if (block.type === "paragraph" || block.type === "heading") {
+        lines.push(renderInline(block.content));
+      } else if (block.type === "bulletList" || block.type === "orderedList" || block.type === "blockquote" || block.type === "listItem") {
+        walkBlocks(block.content);
+      }
+    }
+  };
+
+  walkBlocks(doc.content);
+  return lines.join("\n").trim();
+}
+
+/** Whether a RichTextDoc contains any inline or display math node. */
+export function richTextHasMath(doc: RichTextDoc): boolean {
+  const stack: RichTextNode[] = [...doc.content];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "inlineMath" || node.type === "displayMath") return true;
+    if ("content" in node && Array.isArray(node.content)) {
+      for (const child of node.content) stack.push(child);
+    }
+  }
+  return false;
+}

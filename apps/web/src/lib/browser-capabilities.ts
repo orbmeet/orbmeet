@@ -203,15 +203,6 @@ export function hasUnreliableCoalescedPointerEvents(env: PlatformEnvironment): b
   return isAppleTouchDevice(env);
 }
 
-export function getWhiteboardClientCapabilities(
-  env: PlatformEnvironment = getPlatformEnvironment(),
-) {
-  return {
-    reduceRasterMemory: prefersLowRasterMemory(env),
-    disableCoalescedPointerEvents: hasUnreliableCoalescedPointerEvents(env),
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Presentation
 // ---------------------------------------------------------------------------

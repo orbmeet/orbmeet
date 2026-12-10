@@ -7,7 +7,7 @@
       // Installed globally (Homebrew `cf`), not from npm.
       "ignoreBinaries": ["cf"]
     },
-    "apps/whiteboard-server": {
+    "apps/whiteboard-pdf": {
       // Installed in the image (mupdf-tools), not from npm.
       "ignoreBinaries": ["mutool"]
     },
@@ -15,19 +15,6 @@
       // The jq the nodes run node/ship-logs.jq with, which its tests run on
       // the operator's machine: a system tool, like ssh and rsync.
       "ignoreBinaries": ["jq"]
-    },
-    "packages/whiteboard-client": {
-      // tldraw's own editor package, which the tldraw contract tests read as
-      // shipped (src/editor/tldraw-contract.test.ts); the board imports it
-      // only through tldraw.
-      "ignoreDependencies": ["@tldraw/editor"]
-    },
-    "apps/code-runner": {
-      "entry": ["src/index.ts", "cloudflare.config.ts", "wrangler.config.ts"],
-      // `cf dev` runs this Worker through the wrangler delegate (the only one
-      // with Containers), and the generated worker types import from it.
-      "ignoreDependencies": ["wrangler"],
-      "ignoreBinaries": ["cf"]
     }
   }
 }

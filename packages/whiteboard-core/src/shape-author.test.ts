@@ -6,7 +6,6 @@ import {
   shapeAuthorOf,
   withShapeAuthor,
 } from "./shape-author.ts";
-import { isPdfPageShapeId, pdfPageAssetName, pdfPageShapeKey } from "./pdf-page-asset.ts";
 
 const MAYA = { id: "user-maya", name: "Maya" };
 
@@ -38,13 +37,3 @@ describe("shape author", () => {
   });
 });
 
-describe("pdf page asset naming", () => {
-  it("names a page's image by its place in the import", () => {
-    expect(pdfPageAssetName("pdf-import-abc.pdf", 2)).toBe("pdf-import-abc.pdf-page-3.png");
-  });
-
-  it("recognises the shape ids the importer places", () => {
-    expect(isPdfPageShapeId(`shape:${pdfPageShapeKey("abc", 0)}`)).toBe(true);
-    expect(isPdfPageShapeId("shape:abc")).toBe(false);
-  });
-});

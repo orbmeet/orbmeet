@@ -1,0 +1,50 @@
+import { compileMathInput, type MathSyntax } from "@orbmeet/whiteboard-core/math";
+import katex from "katex";
+
+export interface RenderedMath {
+  html: string;
+  latex: string;
+  syntax: MathSyntax;
+  error: string | null;
+}
+
+const cache = new Map<string, RenderedMath>();
+const MAX_CACHE = 400;
+
+/** Compile AsciiMath/LaTeX and render HTML safely via KaTeX with LRU-ish memoization. */
+export function renderMathToHtml(
+  input: string,
+  options: { display?: boolean; syntax?: MathSyntax } = {},
+): RenderedMath {
+  const display = options.display ?? false;
+  const cacheKey = `${display ? "D" : "I"}:${options.syntax ?? "auto"}:${input}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return cached;
+
+  const compiled = compileMathInput(input, options.syntax);
+  let html = "";
+  let error: string | null = null;
+
+  if (compiled.latex) {
+    try {
+      html = katex.renderToString(compiled.latex, {
+        displayMode: display,
+        throwOnError: false,
+        strict: false,
+        trust: false,
+        output: "html",
+      });
+    } catch (err) {
+      error = err instanceof Error ? err.message : "Invalid math expression";
+      html = "";
+    }
+  }
+
+  const result: RenderedMath = { html, latex: compiled.latex, syntax: compiled.syntax, error };
+  if (cache.size >= MAX_CACHE) {
+    const first = cache.keys().next().value;
+    if (first !== undefined) cache.delete(first);
+  }
+  cache.set(cacheKey, result);
+  return result;
+}

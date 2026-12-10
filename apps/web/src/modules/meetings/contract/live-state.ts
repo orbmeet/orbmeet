@@ -28,6 +28,8 @@ export const PARTICIPANT_ATTRIBUTE = {
   screenShare: "orbmeet.screenshare",
   /** `requested` while an attendee asks for the board to open, else empty. */
   board: "orbmeet.board",
+  /** `1` while an attendee has been granted edit access to the meeting's boards, else empty. */
+  boardEdit: "orbmeet.board_edit",
   /** `requested` while an attendee asks for transcription to stop, else empty. */
   transcriptionStop: "orbmeet.transcription_stop",
   captionLanguage: "orbmeet.caption_language",

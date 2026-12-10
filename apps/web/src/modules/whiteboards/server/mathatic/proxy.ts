@@ -1,7 +1,7 @@
 import {
   MATHATIC_ALLOWED_ENDPOINTS,
   MATHATIC_ALLOWED_OLYMPIADS,
-} from "@orbmeet/whiteboard-core/mathatic-contract";
+} from "@/modules/whiteboards/plugins/mathatic/contract";
 import { createDb } from "@orbmeet/db";
 import { logWarn } from "@/lib/logger";
 import { verifyActiveWhiteboardBearer } from "@/modules/whiteboards/server/http/active-whiteboard-auth";

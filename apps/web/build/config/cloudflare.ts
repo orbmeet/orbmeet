@@ -34,7 +34,7 @@ export function resolveRemoteDevBucket(devVarsSource: string): string | null {
  * 1. `.dev.vars` overrides the plain-text bindings (the v2 plugin resolves
  *    declared secrets from it but passes configured text bindings through
  *    untouched), and keys the config does not declare — optional integration
- *    secrets, CODE_RUNNER_URL, ... — become dev-only env vars.
+ *    secrets, MATHATIC_ORIGIN_URL, ... — become dev-only env vars.
  * 2. The R2_BUCKET binding points at the scratch bucket from `.dev.vars` as a
  *    remote binding: real storage, real reads, without touching the deployed
  *    bucket.

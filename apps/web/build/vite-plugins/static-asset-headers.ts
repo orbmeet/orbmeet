@@ -26,12 +26,10 @@ const CACHE_RULES = `# Vite-generated assets have content hashes in their filena
 /manifest.json
   Cache-Control: no-cache
 
-# MediaPipe and the whiteboard engine's assets live under versioned paths
-# (/wasm/mediapipe/<version>/, /wasm/models/<name>-<hash>, /wb-assets/<version>/),
+# MediaPipe assets live under versioned paths
+# (/wasm/mediapipe/<version>/, /wasm/models/<name>-<hash>),
 # so a URL always names the same bytes.
 /wasm/*
-  Cache-Control: public, max-age=31536000, immutable
-/wb-assets/*
   Cache-Control: public, max-age=31536000, immutable
 
 # Fonts, sounds, images, and PWA icons change rarely but are not hash-versioned.

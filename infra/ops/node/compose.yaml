@@ -113,8 +113,6 @@ services:
       NODE_ENV: production
       APP_URL: ${APP_URL}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
-      # Caddy on the host, whose connections come from the bridge's gateway
-      # and carry the client's address in X-Forwarded-For.
       TRUST_PROXY_IPS: 172.30.22.1
       LOG_FORMAT: json
       DATA_DIR: /data/rooms
@@ -125,8 +123,6 @@ services:
       R2_SECRET_ACCESS_KEY_FILE: /run/secrets/r2_secret_access_key
       R2_ACCOUNT_ID_FILE: /run/secrets/r2_account_id
       R2_BUCKET_NAME_FILE: /run/secrets/r2_bucket_name
-      ASSISTANT_MODEL: ${ASSISTANT_MODEL:-}
-      AI_API_KEY_FILE: /run/secrets/ai_api_key
     volumes:
       - /var/lib/orbmeet/whiteboard:/data/rooms
       - /etc/orbmeet/runtime/whiteboard_command_keys:/run/secrets/whiteboard_command_keys:ro
@@ -136,19 +132,16 @@ services:
       - /etc/orbmeet/runtime/r2_secret_access_key:/run/secrets/r2_secret_access_key:ro
       - /etc/orbmeet/runtime/r2_account_id:/run/secrets/r2_account_id:ro
       - /etc/orbmeet/runtime/r2_bucket_name:/run/secrets/r2_bucket_name:ro
-      - /etc/orbmeet/runtime/ai_api_key:/run/secrets/ai_api_key:ro
     labels: {org.orbmeet.config: "${WHITEBOARD_CONFIG:-}"}
     read_only: true
-    tmpfs: ["/tmp:size=1g,mode=1777"]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    # PDF rendering may borrow idle CPU, but yields to the SFU under contention.
-    cpus: 3
-    cpu_shares: 256
+    cpus: 2
+    cpu_shares: 512
     mem_limit: ${WHITEBOARD_MEMORY}
-    oom_score_adj: 500
-    pids_limit: 512
-    stop_grace_period: 2m
+    oom_score_adj: 200
+    pids_limit: 256
+    stop_grace_period: 45s
     ulimits:
       nofile: {soft: 65535, hard: 65535}
     healthcheck:
@@ -158,6 +151,46 @@ services:
       retries: 5
     networks:
       bridge: {ipv4_address: 172.30.22.3}
+
+  whiteboard-pdf:
+    <<: *service
+    profiles: [whiteboard-pdf]
+    image: orbmeet-whiteboard-pdf:${WHITEBOARD_PDF_BUILD:-none}
+    build:
+      context: ../../..
+      dockerfile: apps/whiteboard-pdf/Dockerfile
+      provenance: false
+    environment:
+      NODE_ENV: production
+      WHITEBOARD_COMMAND_KEYS_FILE: /run/secrets/whiteboard_command_keys
+      R2_ACCESS_KEY_ID_FILE: /run/secrets/r2_access_key_id
+      R2_SECRET_ACCESS_KEY_FILE: /run/secrets/r2_secret_access_key
+      R2_ACCOUNT_ID_FILE: /run/secrets/r2_account_id
+      R2_BUCKET_NAME_FILE: /run/secrets/r2_bucket_name
+    volumes:
+      - /etc/orbmeet/runtime/whiteboard_command_keys:/run/secrets/whiteboard_command_keys:ro
+      - /etc/orbmeet/runtime/r2_access_key_id:/run/secrets/r2_access_key_id:ro
+      - /etc/orbmeet/runtime/r2_secret_access_key:/run/secrets/r2_secret_access_key:ro
+      - /etc/orbmeet/runtime/r2_account_id:/run/secrets/r2_account_id:ro
+      - /etc/orbmeet/runtime/r2_bucket_name:/run/secrets/r2_bucket_name:ro
+    labels: {org.orbmeet.config: "${WHITEBOARD_PDF_CONFIG:-}"}
+    read_only: true
+    tmpfs: ["/tmp:size=512m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2
+    cpu_shares: 128
+    mem_limit: ${WHITEBOARD_PDF_MEMORY}
+    oom_score_adj: 800
+    pids_limit: 256
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8788/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      bridge: {ipv4_address: 172.30.22.4}
 
   egress:
     <<: *service

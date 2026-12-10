@@ -90,6 +90,8 @@ export type Command =
   | { kind: "setCaptionLanguage"; subject: Subject; attemptId: string; language: string }
   /** Let an attendee edit the meeting's boards, named as the board server names people. */
   | { kind: "grantBoardEdit"; subject: Subject; principal: WhiteboardGrantPrincipal }
+  /** Take back an attendee's board edit access. */
+  | { kind: "revokeBoardEdit"; subject: Subject; principal: WhiteboardGrantPrincipal }
   | { kind: "stopScreenShare"; subject: Subject; attemptId: string }
   /** An attendee asks for the board to open for everyone, or takes the ask back. */
   | { kind: "requestBoard"; subject: Subject; attemptId: string; requested: boolean }

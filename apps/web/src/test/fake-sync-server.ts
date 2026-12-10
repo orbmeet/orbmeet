@@ -7,11 +7,13 @@ import {
   signatureTarget,
   verifySignedRequest,
 } from "@orbmeet/primitives";
+import { createEmptyBoardDocument } from "@orbmeet/whiteboard-core/document";
 import {
-  computeWhiteboardDocumentContentHash,
-  computeWhiteboardSnapshotHash,
-} from "@orbmeet/whiteboard-core/room-snapshot-validation";
-import { extractSnapshotAssetKeys } from "@orbmeet/whiteboard-core/snapshot-assets";
+  computeBoardContentHash,
+  computeBoardSnapshotHash,
+  extractBoardAssetKeys,
+  validateBoardDocument,
+} from "@orbmeet/whiteboard-core/snapshot";
 import {
   parseSyncCommandPath,
   syncCommandFailure,
@@ -129,27 +131,26 @@ export function emulatedSyncServer(
   let documentClock = 100;
   const restoreResults = new Map<string, SyncCommandResult<"restore">>();
   const seeds = new Map<string, string>();
-  const meta = async (key: string, body: string): Promise<SnapshotMeta> => ({
-    key,
-    hash: await computeWhiteboardSnapshotHash(body),
-    documentClock: ++documentClock,
-    size: new TextEncoder().encode(body).byteLength,
-    assetKeys: extractSnapshotAssetKeys(JSON.parse(body)),
-  });
-  const parses = (body: string) => {
-    try {
-      JSON.parse(body);
-      return true;
-    } catch {
-      return false;
-    }
+  const UTF8 = new TextEncoder();
+  const parseDoc = (body: string) => {
+    const res = validateBoardDocument(body);
+    return res.ok ? res.document : null;
   };
-  const roomBody = (whiteboardId: string) => rooms.get(whiteboardId) ?? JSON.stringify({ documents: [] });
+  const meta = async (key: string, body: string): Promise<SnapshotMeta> => {
+    const bytes = UTF8.encode(body);
+    const doc = parseDoc(body);
+    return {
+      key,
+      hash: await computeBoardSnapshotHash(bytes),
+      documentClock: ++documentClock,
+      size: bytes.byteLength,
+      assetKeys: doc ? extractBoardAssetKeys(doc) : [],
+    };
+  };
+  const roomBody = (whiteboardId: string) => rooms.get(whiteboardId) ?? JSON.stringify(createEmptyBoardDocument());
 
   return {
     capture: async ({ whiteboardId, toKey, startBefore }) => {
-      // Like the sync server: a copy that already landed is the command's
-      // answer, and a command past its start deadline is never started.
       const copied = objects.get(toKey);
       if (copied !== undefined) return { ok: true, copy: await meta(toKey, copied) };
       if (startBefore !== undefined && Date.now() >= startBefore) {
@@ -161,37 +162,27 @@ export function emulatedSyncServer(
     },
     seed: async ({ whiteboardId, commandId, source }) => {
       if (seeds.get(whiteboardId) === commandId) {
-        return { ok: true, assetKeys: extractSnapshotAssetKeys(JSON.parse(roomBody(whiteboardId))) };
+        const doc = parseDoc(roomBody(whiteboardId));
+        return { ok: true, assetKeys: doc ? extractBoardAssetKeys(doc) : [] };
       }
       if (rooms.has(whiteboardId)) {
         return syncCommandFailure("conflict", "The destination whiteboard already has state");
       }
       const body = "key" in source ? objects.get(source.key) : roomBody(source.whiteboardId);
       if (body === undefined) return syncCommandFailure("not_found", "Source snapshot not found");
-      if (!parses(body)) return syncCommandFailure("conflict", "Source snapshot is unreadable");
+      const doc = parseDoc(body);
+      if (!doc) return syncCommandFailure("conflict", "Source snapshot is unreadable");
       rooms.set(whiteboardId, body);
       seeds.set(whiteboardId, commandId);
-      return { ok: true, assetKeys: extractSnapshotAssetKeys(JSON.parse(body)) };
+      return { ok: true, assetKeys: extractBoardAssetKeys(doc) };
     },
     purge: async ({ whiteboardId }) => {
       rooms.delete(whiteboardId);
       return { ok: true, status: "purged" };
     },
-    copySnapshot: async ({ sourceKey, destinationKey }) => {
-      const body = objects.get(sourceKey);
-      if (body === undefined) return syncCommandFailure("not_found", "Source snapshot not found");
-      if (!parses(body)) return syncCommandFailure("conflict", "Source snapshot is unreadable");
-      objects.set(destinationKey, body);
-      return { ok: true, copy: await meta(destinationKey, body) };
-    },
-    readSnapshot: async ({ key }) => {
-      const body = objects.get(key);
-      if (body === undefined) return syncCommandFailure("not_found", "Snapshot not found");
-      return { ok: true, snapshot: JSON.parse(body), meta: await meta(key, body) };
-    },
+    updatePermissions: async () => ({ ok: true, status: "updated", updatedSessions: 1 }),
+    drain: async () => ({ ok: true, status: "drained", seq: documentClock }),
     restore: async ({ commandId, startBefore, whiteboardId, sourceKey, restorePointKey }) => {
-      // Like the sync server: a finished command answers with its first
-      // result, and one past its start deadline is never started.
       const finished = restoreResults.get(commandId);
       if (finished) return finished;
       if (startBefore !== undefined && Date.now() >= startBefore) {
@@ -199,14 +190,16 @@ export function emulatedSyncServer(
       }
       const target = objects.get(sourceKey);
       if (target === undefined) return syncCommandFailure("not_found", "Source snapshot not found");
-      const replaced = roomBody(whiteboardId);
-      const [replacedContent, targetContent] = await Promise.all([
-        computeWhiteboardDocumentContentHash(JSON.parse(replaced)),
-        computeWhiteboardDocumentContentHash(JSON.parse(target)),
-      ]);
-      if (targetContent === null) {
+      const targetDoc = parseDoc(target);
+      if (!targetDoc) {
         return syncCommandFailure("conflict", "This revision's stored state could not be read");
       }
+      const replaced = roomBody(whiteboardId);
+      const replacedDoc = parseDoc(replaced) ?? createEmptyBoardDocument();
+      const [replacedContent, targetContent] = await Promise.all([
+        computeBoardContentHash(replacedDoc),
+        computeBoardContentHash(targetDoc),
+      ]);
       let restorePoint: SnapshotMeta | null = null;
       if (replacedContent !== targetContent) {
         objects.set(restorePointKey, replaced);

@@ -6,10 +6,11 @@
 
 import type { Database } from "@orbmeet/db";
 import { meetingWhiteboardPages, meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
+import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
+import { filterBoardDocumentPages } from "@orbmeet/whiteboard-core/snapshot";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { boundedStatements } from "@/platform/database/db-batching";
-import type { TLStoreSnapshot } from "tldraw";
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { readStoredSnapshot } from "@/modules/whiteboards/server/sync-commands.server";
 import { duplicateWhiteboard } from "@/modules/whiteboards/server/document-revisions";
@@ -17,33 +18,15 @@ import { filterCapturedHandoutPageIds } from "@/modules/whiteboards/server/hando
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import type { SaveMeetingCopyInput } from "./export.functions";
 import type { HistoryRequestInput } from "./export.functions";
-import type { GetMeetingWhiteboardSnapshotsInput } from "./export.functions";
 import { ensurePersonalSpace } from "@/modules/spaces/server/personal";
 
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-
-export interface WhiteboardSnapshotExport {
-  schema: TLStoreSnapshot["schema"];
-  documents: Array<{
-    state: Record<string, JsonValue>;
-    lastChangedClock?: number;
-  }>;
-}
+export type WhiteboardSnapshotExport = BoardDocument;
 
 async function assertExportAccess(db: Database, meetingId: string, userId: string) {
   if (!(await canAccessMeetingHistory(db, meetingId, userId))) {
     throw Errors.FORBIDDEN();
   }
 }
-
-/**
- * How many bytes of captured snapshot one combined export response may hold.
- *
- * Deliberately far below the isolate's memory: these are parsed into objects
- * and held simultaneously, and the request shares its isolate with every other
- * request on the same worker.
- */
-const MAX_EXPORT_SNAPSHOT_TOTAL_BYTES = 16 * 1024 * 1024;
 
 async function findCapturedWhiteboardRevisions(
   db: Database,
@@ -163,8 +146,9 @@ export async function getWhiteboardSnapshotImpl({
   if (!snapshot) return { snapshot: null, whiteboard: null, pageIds: [] };
   const recordedPageIds = handoutPages.get(captured.meetingWhiteboardId) ?? [];
   const pageIds = filterCapturedHandoutPageIds(snapshot, recordedPageIds);
+  const filteredSnapshot = pageIds.length > 0 ? filterBoardDocumentPages(snapshot, pageIds) : snapshot;
   return {
-    snapshot,
+    snapshot: filteredSnapshot,
     whiteboard: {
       ...captured,
       capturedAt: captured.capturedAt?.toISOString() ?? null,
@@ -172,56 +156,6 @@ export async function getWhiteboardSnapshotImpl({
     },
     pageIds,
   };
-}
-
-export async function getMeetingWhiteboardSnapshotsImpl({
-  data,
-  context: { user, db, env },
-}: {
-  data: GetMeetingWhiteboardSnapshotsInput;
-  context: AuthFnContext;
-}) {
-  await assertExportAccess(db, data.meetingId, user.id);
-  const captured = await findCapturedWhiteboardRevisions(db, data.meetingId);
-  const pages = await findHandoutPages(
-    db,
-    captured.map((item) => item.meetingWhiteboardId),
-  );
-  // One response used to hold every captured board at once: fetched with
-  // Promise.all and retained together, with no bound but the number of
-  // Whiteboards a meeting happened to present. Each capture may be up to
-  // MAX_SNAPSHOT_BYTES, and parsed JSON costs several times its encoded size,
-  // so a meeting with a handful of large boards could exhaust the isolate —
-  // taking unrelated requests sharing it down too.
-  //
-  // The recorded size is known before anything is read, so the budget is
-  // spent up front and sequentially. A board that does not fit comes back
-  // with a null snapshot, exactly like one whose object is missing, and the
-  // caller can still fetch it on its own through
-  // `getMeetingWhiteboardSnapshot`.
-  let remainingBytes = MAX_EXPORT_SNAPSHOT_TOTAL_BYTES;
-  let omittedForSize = 0;
-  const snapshots = [];
-  for (const item of captured) {
-    const withinBudget = item.snapshotSize <= remainingBytes;
-    if (!withinBudget) omittedForSize += 1;
-    const snapshot = withinBudget
-      ? await readStoredSnapshot<WhiteboardSnapshotExport>(env, item.r2Key)
-      : null;
-    if (snapshot) remainingBytes -= item.snapshotSize;
-    snapshots.push({
-      whiteboard: {
-        ...item,
-        capturedAt: item.capturedAt?.toISOString() ?? null,
-        attachedAt: item.attachedAt.toISOString(),
-      },
-      pageIds: snapshot
-        ? filterCapturedHandoutPageIds(snapshot, pages.get(item.meetingWhiteboardId) ?? [])
-        : [],
-      snapshot,
-    });
-  }
-  return { whiteboards: snapshots, omittedForSize };
 }
 
 export async function getMeetingWhiteboardHistoryImpl({

@@ -1,769 +1,738 @@
-import { TLSyncErrorCloseEventReason, type RoomSnapshot } from "@tldraw/sync-core";
-import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
+import {
+  createEmptyBoardDocument,
+  createPageRecord,
+  type BoardElement,
+  type PageRecord,
+} from "@orbmeet/whiteboard-core/document";
+import { SNAPSHOT_METADATA } from "@orbmeet/whiteboard-core/document-keys";
+import { generateKeyBetween } from "@orbmeet/whiteboard-core/fractional-index";
+import type { AtomicBoardOp } from "@orbmeet/whiteboard-core/ops";
+import {
+  computeBoardContentHash,
+  computeBoardSnapshotHash,
+  extractBoardAssetKeys,
+  validateBoardDocument,
+} from "@orbmeet/whiteboard-core/snapshot";
 import {
   syncCommandFailure,
-  type SyncCommandFailure,
+  type SnapshotMeta,
+  type SyncCommandName,
+  type SyncCommandRequest,
   type SyncCommandResult,
-  type SyncCommands,
 } from "@orbmeet/whiteboard-core/sync-commands";
-import { isWhiteboardRevisionKey, whiteboardIdOfDocumentKey } from "@orbmeet/whiteboard-core/document-keys";
-import { Room } from "./room.ts";
-import type { CloseReason } from "./room-connections.ts";
-import {
-  ensureRoomDataDir,
-  removeRoomFiles,
-  roomDatabaseExists,
-} from "../persistence/room-storage.ts";
-import { SnapshotStore, SnapshotUnreadableError } from "../persistence/snapshot-store.ts";
-import type { ObjectStore } from "../persistence/r2.ts";
-import { acquireSingleWriterLock, type WriterLock } from "../persistence/writer-lock.ts";
+import { buildWhiteboardAssetApiPath } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
+import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
+import { WHITEBOARD_CLOSE_REASONS } from "@orbmeet/whiteboard-core/wire";
 import type { AuthorityValidator } from "../http/authority-client.ts";
-import type { AssistantModel } from "../assistant/assistant-model.ts";
-import { mapWithConcurrency } from "@orbmeet/primitives";
+import { logError, logWarn } from "../lib/log.ts";
+import type { ObjectStore } from "../persistence/r2.ts";
 import {
-  deleteRoomCopies,
-  forgetRoomCopy,
-  isRoomCopyCurrent,
-  loadRoomCopy,
-  newestRoomCopy,
-  roomGenerationOnDisk,
-  roomIds,
-  saveRoomCopy,
-  writeGenerationOnDisk,
-} from "../persistence/room-copies.ts";
-import { logError } from "../lib/log.ts";
+  hydrateRoomFromR2,
+  purgeRoomFromR2,
+  removeLocalRoomFiles,
+  RoomStore,
+} from "../persistence/room-store.ts";
+import { Room } from "./room.ts";
 
-export type { SocketSession } from "./room-types.ts";
+const MAX_ROOMS = 500;
+const FLUSH_INTERVAL_MS = 5_000;
+const AUTHORITY_INTERVAL_MS = 15_000;
+const FLUSH_CONCURRENCY = 4;
+const UTF8_ENCODER = new TextEncoder();
 
-export class RoomManagerUnavailableError extends Error {
-  constructor(message = "Whiteboard room manager is unavailable") {
-    super(message);
-    this.name = "RoomManagerUnavailableError";
-  }
-}
-
-export class RoomCapacityError extends Error {
-  constructor() {
-    super("Maximum concurrent whiteboard rooms reached");
-    this.name = "RoomCapacityError";
-  }
-}
-
-export interface RoomManagerOptions {
-  objects: ObjectStore;
-  authority: AuthorityValidator;
-  /** Authority sweep cadence across every resident room. */
-  tickIntervalMs?: number;
-  /** The pause between rounds that save each resident room that changed to R2. */
-  saveIntervalMs?: number;
-  onWriterLockLost?: () => void;
-  /** Shared by every room's assistant; null when no model is configured. */
-  assistantModel?: AssistantModel | null;
-}
-
-type SeedSource = SyncCommands["seed"]["request"]["source"];
-
-/**
- * Every room this process hosts.
- *
- * A board lives on one node at a time, at the generation D1 gives it there,
- * and its room database on that node is the working copy, saved to R2 as it
- * changes (`room-copies.ts`). A request carrying a generation is prepared
- * first: a node holding an older copy, or none, loads the newest saved one,
- * and one holding a newer copy refuses the request as sent before the board
- * moved on. After that, opening a room only opens its file, which is
- * synchronous, so a decision about a room and the act it decides are never
- * separated by an await. Snapshots in R2 (revisions, captures, restore
- * points) are immutable copies and are never read to open a room.
- */
 export class RoomManager {
-  private static readonly MAX_ROOMS = 500;
-  /** Room saves running at once during live traffic; libuv's thread pool has four threads by default. */
-  private static readonly SAVE_CONCURRENCY = 2;
-  /** Higher save concurrency once live traffic has stopped, so shutdown drains well within the 110s budget. */
-  private static readonly SHUTDOWN_SAVE_CONCURRENCY = 8;
-  private readonly rooms = new Map<WhiteboardRoomId, Room>();
-  /** Boards being deleted: their rooms take no new work and are never reopened. */
-  private readonly purges = new Map<WhiteboardRoomId, Promise<SyncCommandResult<"purge">>>();
-  /** Rooms being brought to a newer generation; they open once it lands. */
-  private readonly preparing = new Map<
-    WhiteboardRoomId,
-    { generation: number; promise: Promise<SyncCommandFailure | null> }
-  >();
-  /**
-   * The generation a board this node has no database for yet is created at:
-   * what the last `prepare` found when the board was nowhere, here or in R2.
-   * It describes that absence only, so whatever decides the board's state
-   * otherwise (a later prepare, a purge) forgets it, and it is applied only
-   * to a database created new.
-   */
-  private readonly newBoardGenerations = new Map<WhiteboardRoomId, number>();
-  /** Each room's save in flight. A room is saved by at most one at a time. */
-  private readonly saves = new Map<WhiteboardRoomId, Promise<number | null>>();
-  /**
-   * Rooms whose last save failed (including rooms that went idle and left
-   * `this.rooms`) so the next periodic save round or graceful shutdown retries
-   * them instead of silently dropping their dirty SQLite state.
-   */
-  private readonly pendingSaveRooms = new Set<WhiteboardRoomId>();
-  private activeSaves = 0;
-  private readonly saveWaiters: Array<() => void> = [];
-  private saveTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly snapshots: SnapshotStore;
-  private tickTimer: ReturnType<typeof setInterval> | null = null;
-  private writerLock: WriterLock | null = null;
-  private writerLockLost = false;
-  private lifecycle: "active" | "closing" | "closed" = "active";
-
   private readonly dataDir: string;
-  private readonly options: RoomManagerOptions;
+  private readonly objects: ObjectStore;
+  private readonly authority: AuthorityValidator;
+  private readonly assertOwned: () => void;
 
-  constructor(
-    dataDir: string,
-    options: RoomManagerOptions,
-  ) {
-    this.dataDir = dataDir;
-    this.options = options;
-    this.snapshots = new SnapshotStore(options.objects);
-    ensureRoomDataDir(this.dataDir);
-    this.writerLock = acquireSingleWriterLock(this.dataDir, {
-      onLost: () => this.handleWriterLockLost(),
-    });
-    this.tickTimer = setInterval(() => this.tick(), options.tickIntervalMs ?? 15_000);
-    this.tickTimer.unref?.();
-    this.scheduleSaveRound();
+  private readonly rooms = new Map<WhiteboardRoomId, Room>();
+  private readonly prepareInFlight = new Map<WhiteboardRoomId, Promise<Room | "conflict">>();
+  private readonly commandQueues = new Map<WhiteboardRoomId, Promise<unknown>>();
+  private readonly flushing = new Set<WhiteboardRoomId>();
+
+  private flushTimer: ReturnType<typeof setInterval> | null = null;
+  private authorityTimer: ReturnType<typeof setInterval> | null = null;
+  private shuttingDown = false;
+
+  constructor(options: {
+    dataDir: string;
+    objects: ObjectStore;
+    authority: AuthorityValidator;
+    assertOwned: () => void;
+  }) {
+    this.dataDir = options.dataDir;
+    this.objects = options.objects;
+    this.authority = options.authority;
+    this.assertOwned = options.assertOwned;
+    mkdirSync(this.dataDir, { recursive: true });
   }
 
-  /**
-   * The next round of saves, once the pause after the last one has passed. A
-   * round never overlaps the one before it, so a slow R2 stretches the
-   * cadence rather than piling rounds up behind it.
-   */
-  private scheduleSaveRound(): void {
-    this.saveTimer = setTimeout(() => void this.runSaveRound(), this.options.saveIntervalMs ?? 60_000);
-    this.saveTimer.unref?.();
+  start(): void {
+    this.flushTimer = setInterval(() => {
+      void this.flushDirtyRooms();
+    }, FLUSH_INTERVAL_MS);
+    this.authorityTimer = setInterval(() => {
+      void this.revalidateAllRooms();
+    }, AUTHORITY_INTERVAL_MS);
   }
 
-  private async runSaveRound(): Promise<void> {
-    const roomIdsToSave = [...new Set([...this.rooms.keys(), ...this.pendingSaveRooms])];
-    await this.saveRooms(roomIdsToSave, { fresh: false });
-    if (this.lifecycle === "active") this.scheduleSaveRound();
+  getRoomIfExists(roomId: WhiteboardRoomId): Room | null {
+    return this.rooms.get(roomId) ?? null;
   }
 
-  get roomCount(): number {
-    return this.rooms.size;
+  getAllRooms(): IterableIterator<Room> {
+    return this.rooms.values();
   }
 
-  /**
-   * The room for a board whose database exists, opened if it is not resident.
-   * Null when there is none, it cannot be opened, it holds a different board,
-   * or the board is being purged. Never creates a board.
-   */
-  openRoom(whiteboardRoomId: WhiteboardRoomId, whiteboardId?: string): Room | null {
-    this.assertAcceptingWork();
-    if (this.isFenced(whiteboardRoomId)) return null;
-    const room = this.rooms.get(whiteboardRoomId)
-      ?? (roomDatabaseExists(this.dataDir, whiteboardRoomId)
-        ? this.createRoom(whiteboardRoomId, whiteboardId)
-        : null);
-    return room && this.hostsBoard(room, whiteboardRoomId, whiteboardId) ? room : null;
-  }
-
-  /**
-   * The board's room, creating its database when it has none: for callers
-   * the Worker has already confirmed the board exists for (an admitted
-   * socket, a document command).
-   */
-  private openOrCreateRoom(whiteboardRoomId: WhiteboardRoomId, whiteboardId: string | undefined): Room | null {
-    this.assertAcceptingWork();
-    if (this.isFenced(whiteboardRoomId)) return null;
-    const room = this.rooms.get(whiteboardRoomId) ?? this.createRoom(whiteboardRoomId, whiteboardId);
-    return room && this.hostsBoard(room, whiteboardRoomId, whiteboardId) ? room : null;
-  }
-
-  /** Purged or still loading a newer copy: the room must not open now. */
-  private isFenced(whiteboardRoomId: WhiteboardRoomId): boolean {
-    return this.purges.has(whiteboardRoomId)
-      || this.preparing.has(whiteboardRoomId);
-  }
-
-  /**
-   * Bring the room to `generation` before a request for it is served: load
-   * the newest saved copy when this node's copy is older (or absent), and
-   * refuse with `conflict` when it is newer, since the request was made for
-   * a generation the board has moved on from.
-   */
-  async prepare(whiteboardRoomId: WhiteboardRoomId, generation: number | undefined): Promise<SyncCommandFailure | null> {
-    if (generation === undefined) return null;
-    this.assertAcceptingWork();
-    for (;;) {
-      if (this.purges.has(whiteboardRoomId)) return syncCommandFailure("not_found", "This whiteboard is being deleted");
-      const running = this.preparing.get(whiteboardRoomId);
-      if (running) {
-        if (running.generation === generation) return running.promise;
-        await running.promise;
-        this.assertAcceptingWork();
-        continue;
-      }
-      const resident = this.rooms.get(whiteboardRoomId);
-      if (resident) {
-        const held = resident.document.generation;
-        if (held === generation) return null;
-        if (held > generation) {
-          return syncCommandFailure("conflict", "This whiteboard has moved to another node");
-        }
-      }
-      break;
+  getTotalBufferedBytes(): number {
+    let total = 0;
+    for (const room of this.rooms.values()) {
+      total += room.getTotalBufferedBytes();
     }
-    const promise = this.prepareNow(whiteboardRoomId, generation)
-      .catch((error: unknown) => {
-        logError(`[RoomManager] ${whiteboardRoomId}: could not load generation ${generation}`, error);
-        return syncCommandFailure("unavailable", "Whiteboard state could not be loaded");
-      })
-      .finally(() => {
-        if (this.preparing.get(whiteboardRoomId)?.promise === promise) {
-          this.preparing.delete(whiteboardRoomId);
-        }
-      });
-    this.preparing.set(whiteboardRoomId, { generation, promise });
+    return total;
+  }
+
+  shedSlowestSocket(): boolean {
+    let worstRoom: Room | null = null;
+    let worstBytes = 0;
+    for (const room of this.rooms.values()) {
+      const b = room.getTotalBufferedBytes();
+      if (b > worstBytes) {
+        worstBytes = b;
+        worstRoom = room;
+      }
+    }
+    return worstRoom ? worstRoom.shedSlowestSocket() : false;
+  }
+
+  /**
+   * Ensure `roomId` is open and hydrated to at least `generation`.
+   * Returns `"conflict"` if this node already holds a strictly newer generation.
+   */
+  async prepare(roomId: WhiteboardRoomId, generation?: number): Promise<Room | "conflict"> {
+    const existing = this.rooms.get(roomId);
+    if (existing && !existing.isClosed && !existing.isDrained) {
+      if (generation === undefined || existing.generation === generation) {
+        return existing;
+      }
+      if (existing.generation > generation) {
+        return "conflict";
+      }
+    }
+
+    const inFlight = this.prepareInFlight.get(roomId);
+    if (inFlight) return inFlight;
+
+    const promise = this.prepareInternal(roomId, generation).finally(() => {
+      this.prepareInFlight.delete(roomId);
+    });
+    this.prepareInFlight.set(roomId, promise);
     return promise;
   }
 
-  /**
-   * Check a resident room's generation for live-only commands without loading
-   * cold state from R2. Refuses stale commands when the resident room is newer,
-   * and closes an older resident room if the board moved away and returned.
-   */
-  async fenceResident(whiteboardRoomId: WhiteboardRoomId, generation: number | undefined): Promise<SyncCommandFailure | null> {
-    if (generation === undefined) return null;
-    const resident = this.getRoomIfExists(whiteboardRoomId);
-    if (!resident) return null;
-    const held = resident.document.generation;
-    if (held === generation) return null;
-    if (held > generation) {
-      return syncCommandFailure("conflict", "This whiteboard has moved to another node");
+  private async prepareInternal(roomId: WhiteboardRoomId, generation?: number): Promise<Room | "conflict"> {
+    const existing = this.rooms.get(roomId);
+    if (existing && !existing.isClosed) {
+      if (generation !== undefined && existing.generation > generation) {
+        return "conflict";
+      }
+      if (generation === undefined || (existing.generation === generation && !existing.isDrained)) {
+        return existing;
+      }
+      // Generation advanced: flush & close old resident copy before loading newer R2 state
+      if (existing.dirtyForR2) {
+        await existing.store.flushToR2(this.objects, { forceCheckpoint: true }).catch(() => undefined);
+      }
+      existing.close(WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED);
+      this.rooms.delete(roomId);
     }
-    await this.closeResidentRoom(resident, TLSyncErrorCloseEventReason.NOT_AUTHENTICATED);
-    return null;
+
+    this.evictIfFull();
+
+    // Open local store and check its generation against requested generation
+    let store = new RoomStore(this.dataDir, roomId, this.assertOwned);
+    const localMeta = store.readMeta();
+
+    if (generation !== undefined && localMeta.generation > generation) {
+      store.close();
+      return "conflict";
+    }
+
+    const needsHydrate =
+      (generation !== undefined && localMeta.generation < generation)
+      || (localMeta.generation === 0 && store.loadState().seq === 0);
+
+    if (needsHydrate) {
+      const hydrated = await hydrateRoomFromR2(
+        this.objects,
+        roomId,
+        generation ?? Number.MAX_SAFE_INTEGER,
+      );
+      if (hydrated) {
+        store.close();
+        removeLocalRoomFiles(this.dataDir, roomId);
+        store = new RoomStore(this.dataDir, roomId, this.assertOwned);
+        if (hydrated.whiteboardId) store.setWhiteboardId(hydrated.whiteboardId);
+        store.setNavController(hydrated.navControllerUserId);
+        store.replaceDocument(hydrated.seq, hydrated.document);
+        store.setGeneration(generation ?? hydrated.generation);
+      } else if (generation !== undefined) {
+        store.setGeneration(generation);
+      }
+    }
+
+    const room = new Room(roomId, store, this.authority, (id) => {
+      void this.closeIdleRoom(id);
+    });
+    this.rooms.set(roomId, room);
+    return room;
   }
 
-  private async prepareNow(whiteboardRoomId: WhiteboardRoomId, generation: number): Promise<SyncCommandFailure | null> {
-    const moved = () => syncCommandFailure("conflict", "This whiteboard has moved to another node");
-    const resident = this.rooms.get(whiteboardRoomId);
-    if (resident) {
-      const held = resident.document.generation;
-      if (held === generation) return null;
-      if (held > generation) return moved();
-      // The board went elsewhere and came back without this node hearing:
-      // what it holds is older than what was saved meanwhile.
-      await this.closeResidentRoom(resident, TLSyncErrorCloseEventReason.NOT_AUTHENTICATED);
-    }
-    // Wait for any in-flight save of an older generation to finish before
-    // touching or replacing the database files on disk.
-    await this.saves.get(whiteboardRoomId)?.catch(() => undefined);
-    this.assertAcceptingWork();
-    const onDisk = roomGenerationOnDisk(this.dataDir, whiteboardRoomId);
-    if (onDisk === generation) return null;
-    if (onDisk !== null && onDisk > generation) return moved();
-    const newest = await newestRoomCopy(this.options.objects, whiteboardRoomId, generation);
-    this.assertAcceptingWork();
-    if (newest && (onDisk === null || newest.generation > onDisk)) {
-      await loadRoomCopy({ dataDir: this.dataDir, objects: this.options.objects, whiteboardRoomId, key: newest.key });
-    }
-    this.newBoardGenerations.delete(whiteboardRoomId);
-    if (onDisk === null && !newest) {
-      // Nothing of this board anywhere: it is new, and is created here.
-      this.newBoardGenerations.set(whiteboardRoomId, generation);
-    } else {
-      writeGenerationOnDisk(this.dataDir, whiteboardRoomId, generation);
-    }
-    return null;
-  }
-
-  /** Close a resident room once its running commands finish, sending its clients away with `reason`. */
-  private async closeResidentRoom(room: Room, reason: CloseReason): Promise<void> {
-    room.connections.stopAcceptingOperations();
-    room.assistant.close();
-    await room.connections.waitForOperations();
-    room.connections.revokeAll(reason);
-    room.close();
-    if (!this.purges.has(room.whiteboardRoomId) && roomDatabaseExists(this.dataDir, room.whiteboardRoomId)) {
-      this.pendingSaveRooms.add(room.whiteboardRoomId);
-    }
-    if (this.rooms.get(room.whiteboardRoomId) === room) this.rooms.delete(room.whiteboardRoomId);
-  }
-
-  /**
-   * Save the room's database to R2 if it changed since its last copy.
-   *
-   * A room is saved by one save at a time. With `fresh: false` (the periodic
-   * round) a save already running is the answer: it began moments ago, and
-   * what changed since is the next round's. With `fresh: true` (a shutdown)
-   * the save starts after any running one, so it holds everything written
-   * before it was asked for.
-   */
-  private saveRoom(whiteboardRoomId: WhiteboardRoomId, { fresh }: { fresh: boolean }): Promise<number | null> {
-    const running = this.saves.get(whiteboardRoomId);
-    if (running && !fresh) return running;
-    const save: Promise<number | null> = (running ?? Promise.resolve())
-      .catch(() => undefined)
-      .then(() => this.withSaveSlot(async () => {
-        // Checked once it is this save's turn: a board being deleted or replaced
-        // by a newer generation is not saved, because its copy would outlive
-        // the purge or overwrite the newer copy state.
-        if (this.purges.has(whiteboardRoomId) || this.preparing.has(whiteboardRoomId)) return null;
-        this.assertStorageWriterOwned();
-        try {
-          const saved = await saveRoomCopy({ dataDir: this.dataDir, objects: this.options.objects, whiteboardRoomId });
-          this.pendingSaveRooms.delete(whiteboardRoomId);
-          return saved;
-        } catch (error) {
-          if (!this.purges.has(whiteboardRoomId) && roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
-            this.pendingSaveRooms.add(whiteboardRoomId);
-          } else {
-            this.pendingSaveRooms.delete(whiteboardRoomId);
-          }
-          throw error;
-        }
-      }))
-      .finally(() => {
-        if (this.saves.get(whiteboardRoomId) === save) this.saves.delete(whiteboardRoomId);
-      });
-    this.saves.set(whiteboardRoomId, save);
-    return save;
-  }
-
-  private saveConcurrency(): number {
-    return this.lifecycle === "active"
-      ? RoomManager.SAVE_CONCURRENCY
-      : RoomManager.SHUTDOWN_SAVE_CONCURRENCY;
-  }
-
-  private drainSaveWaiters(): void {
-    const limit = this.saveConcurrency();
-    while (this.activeSaves < limit && this.saveWaiters.length > 0) {
-      this.activeSaves += 1;
-      const next = this.saveWaiters.shift()!;
-      next();
+  private evictIfFull(): void {
+    if (this.rooms.size < MAX_ROOMS) return;
+    for (const [id, room] of this.rooms) {
+      if (room.isIdle()) {
+        void this.closeIdleRoom(id);
+        return;
+      }
     }
   }
 
-  /**
-   * Run one save under the node-wide limit. Periodic rounds, rooms going idle,
-   * handoffs and shutdown each start saves of their own, so the limit has to
-   * sit here, where they meet: each save copies a database on libuv's small
-   * thread pool, reads it into memory and uploads it.
-   */
-  private async withSaveSlot<T>(save: () => T | Promise<T>): Promise<T> {
-    if (this.activeSaves >= this.saveConcurrency()) {
-      // Wait until a slot opens (either a save finishes or shutdown raises the limit).
-      await new Promise<void>((resolve) => this.saveWaiters.push(resolve));
-    } else {
-      this.activeSaves += 1;
-    }
-    try {
-      return await save();
-    } finally {
-      this.activeSaves -= 1;
-      this.drainSaveWaiters();
-    }
-  }
-
-  /** Save each of these rooms that changed. A failure is logged and the room tried again next round. */
-  async saveRooms(
-    whiteboardRoomIds: readonly WhiteboardRoomId[],
-    { fresh, concurrency }: { fresh: boolean; concurrency?: number },
-  ): Promise<void> {
-    const limit = concurrency ?? this.saveConcurrency();
-    await mapWithConcurrency(whiteboardRoomIds, limit, async (whiteboardRoomId) => {
+  private async closeIdleRoom(roomId: WhiteboardRoomId): Promise<void> {
+    const room = this.rooms.get(roomId);
+    if (!room || !room.isIdle() || room.isClosed) return;
+    if (room.dirtyForR2) {
       try {
-        await this.saveRoom(whiteboardRoomId, { fresh });
+        await room.store.flushToR2(this.objects, { forceCheckpoint: true });
+        room.markFlushed();
       } catch (error) {
-        logError(`[RoomManager] ${whiteboardRoomId}: could not save to R2`, error);
+        logWarn(`[room-manager] failed flushing idle room ${roomId}`, error);
+      }
+    }
+    if (room.isIdle() && !room.isClosed) {
+      room.close();
+      this.rooms.delete(roomId);
+    }
+  }
+
+  /** Serialize document commands per room to guarantee non-overlapping writes. */
+  private enqueue<T>(roomId: WhiteboardRoomId, fn: () => Promise<T>): Promise<T> {
+    const prev = this.commandQueues.get(roomId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tracked = next.finally(() => {
+      if (this.commandQueues.get(roomId) === tracked) {
+        this.commandQueues.delete(roomId);
+      }
+    });
+    this.commandQueues.set(roomId, tracked);
+    return next;
+  }
+
+  async executeCommand<C extends SyncCommandName>(
+    name: C,
+    req: SyncCommandRequest<C>,
+  ): Promise<SyncCommandResult<C>> {
+    if (this.shuttingDown && name !== "drain" && name !== "purge") {
+      return syncCommandFailure("unavailable", "Server is shutting down");
+    }
+
+    switch (name) {
+      case "open":
+        return (await this.cmdOpen(req as SyncCommandRequest<"open">));
+      case "drain":
+        return (await this.cmdDrain(req as SyncCommandRequest<"drain">));
+      case "updatePermissions":
+        return this.cmdUpdatePermissions(req as SyncCommandRequest<"updatePermissions">);
+      case "capture":
+        return (await this.cmdCapture(req as SyncCommandRequest<"capture">));
+      case "restore":
+        return (await this.cmdRestore(req as SyncCommandRequest<"restore">));
+      case "seed":
+        return (await this.cmdSeed(req as SyncCommandRequest<"seed">));
+      case "purge":
+        return (await this.cmdPurge(req as SyncCommandRequest<"purge">));
+      case "refreshAuthority":
+        return this.cmdRefreshAuthority(req);
+      case "pageAdd":
+        return (await this.cmdPageAdd(req as SyncCommandRequest<"pageAdd">));
+      case "insertPdfPages":
+        return (await this.cmdInsertPdfPages(req as SyncCommandRequest<"insertPdfPages">));
+      case "applyOps":
+        return (await this.cmdApplyOps(req as SyncCommandRequest<"applyOps">));
+      case "navigationControllerSet":
+        return this.cmdNavControllerSet(req as SyncCommandRequest<"navigationControllerSet">);
+      case "navigationControllerRelease":
+        return this.cmdNavControllerRelease(req as SyncCommandRequest<"navigationControllerRelease">);
+    }
+  }
+
+  private async withPreparedRoom<T>(
+    roomId: WhiteboardRoomId,
+    generation: number | undefined,
+    whiteboardId: string | undefined,
+    fn: (room: Room) => Promise<SyncCommandResult<SyncCommandName>>,
+  ): Promise<T> {
+    return this.enqueue(roomId, async () => {
+      const prepared = await this.prepare(roomId, generation);
+      if (prepared === "conflict") {
+        return syncCommandFailure("conflict", "Room generation is stale") as T;
+      }
+      if (whiteboardId && !prepared.ensureWhiteboardId(whiteboardId)) {
+        return syncCommandFailure("conflict", "Room is bound to a different whiteboard") as T;
+      }
+      prepared.beginOperation();
+      try {
+        return (await fn(prepared)) as T;
+      } finally {
+        prepared.endOperation();
       }
     });
   }
 
-  /** Save every room database on this node that changed since its last copy: on start, what a stop left unsaved. */
-  saveAllRooms(): Promise<void> {
-    return this.saveRooms(roomIds(this.dataDir) as WhiteboardRoomId[], { fresh: true });
-  }
-
-  private hostsBoard(room: Room, whiteboardRoomId: WhiteboardRoomId, whiteboardId: string | undefined): boolean {
-    if (whiteboardId === undefined || room.document.whiteboardId === whiteboardId) return true;
-    logError(`[RoomManager] ${whiteboardRoomId} holds whiteboard ${room.document.whiteboardId}, not ${whiteboardId}`);
-    return false;
-  }
-
-  /**
-   * The room an admitted socket joins. The caller connects the socket in the
-   * same synchronous turn; a room whose socket never arrives is retired by
-   * its own idle reaper.
-   */
-  openRoomForSocket(whiteboardRoomId: WhiteboardRoomId, whiteboardId?: string): Room | null {
-    return this.openOrCreateRoom(whiteboardRoomId, whiteboardId);
-  }
-
-  /** Run `operation` on the board's room, opening it first. */
-  withRoom<T>(
-    whiteboardRoomId: WhiteboardRoomId,
-    whiteboardId: string,
-    operation: (room: Room) => T,
-  ): T | SyncCommandFailure {
-    const room = this.openOrCreateRoom(whiteboardRoomId, whiteboardId);
-    if (!room) return syncCommandFailure("unavailable", "Whiteboard state could not be loaded");
-    return operation(room);
-  }
-
-  /**
-   * Give a new board its first state. The source is read first, and only
-   * reading it awaits; whether the board is new is decided after it.
-   */
-  async seed(
-    whiteboardRoomId: WhiteboardRoomId,
-    whiteboardId: string,
-    commandId: string,
-    source: SeedSource,
-  ): Promise<SyncCommandResult<"seed">> {
-    this.assertAcceptingWork();
-    let snapshot: RoomSnapshot | undefined;
-    if ("key" in source) {
-      if (!whiteboardIdOfDocumentKey(source.key)) {
-        return syncCommandFailure("invalid", "The seed must name a revision or capture");
+  private async cmdOpen(req: SyncCommandRequest<"open">): Promise<SyncCommandResult<"open">> {
+    return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
+      const cached = room.store.getCommandResult<SyncCommandResult<"open">>(req.commandId);
+      if (cached) return cached;
+      if (req.startBefore !== undefined && Date.now() > req.startBefore) {
+        return syncCommandFailure("expired", "Command expired before start");
       }
-      try {
-        const loaded = await this.snapshots.load(source.key);
-        if (!loaded) return syncCommandFailure("not_found", "Source snapshot not found");
-        snapshot = loaded.snapshot;
-      } catch (error) {
-        if (error instanceof SnapshotUnreadableError) {
-          return syncCommandFailure("conflict", "Source snapshot is unreadable");
-        }
-        logError(`[RoomManager] Reading seed ${source.key} failed:`, error);
-        return syncCommandFailure("unavailable", "Source snapshot could not be read");
-      }
-    } else {
-      // The source at the generation D1 gives it, as any command for it
-      // would be: a board that just moved here has no database until its
-      // saved copy is loaded, and one that came back holds an older one.
-      const failure = await this.prepare(source.whiteboardRoomId, source.generation);
-      if (failure) return failure;
-      if (this.rooms.has(source.whiteboardRoomId) || roomDatabaseExists(this.dataDir, source.whiteboardRoomId)) {
-        const sourceRoom = this.openRoom(source.whiteboardRoomId, source.whiteboardId);
-        if (!sourceRoom) return syncCommandFailure("unavailable", "Source whiteboard could not be loaded");
-        snapshot = sourceRoom.document.currentSnapshot();
-      }
-      // Otherwise the source has no database here or in R2: nobody has
-      // opened it, so it is empty and so is its copy. The source itself is
-      // left as it is; reading it must not create it.
-    }
-
-    if (this.isFenced(whiteboardRoomId)) {
-      return syncCommandFailure("conflict", "The destination whiteboard is being deleted, moved or loaded");
-    }
-    if (this.rooms.has(whiteboardRoomId) || roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
-      const existing = this.openRoom(whiteboardRoomId, whiteboardId);
-      return existing?.document.seededBy(commandId)
-        ? { ok: true, assetKeys: existing.document.assetKeys() }
-        : syncCommandFailure("conflict", "The destination whiteboard already has state");
-    }
-    this.assertAcceptingWork();
-    const room = this.createRoom(whiteboardRoomId, whiteboardId, snapshot);
-    if (!room) return syncCommandFailure("unavailable", "Whiteboard state could not be saved");
-    room.document.recordSeed(commandId);
-    return { ok: true, assetKeys: room.document.assetKeys() };
+      const status = room.seq === 0 && room.document.pages.length === 1 ? "initialized" : "already_initialized";
+      const result: SyncCommandResult<"open"> = { ok: true, status };
+      room.store.saveCommandResult(req.commandId, result);
+      return result;
+    });
   }
 
-  /**
-   * Delete the board: refuse new work on its room, let running commands
-   * finish (a capture mid-upload lands before the board's objects are
-   * deleted, not after), then close it and delete its database and copies.
-   * Idempotent; a purge already running is joined.
-   *
-   * The purge is fenced in before any of its work runs, so nothing that
-   * writes the board's files can start once it has begun: `prepare` and
-   * `seed` refuse, the room does not open, and a save that has not started
-   * yet saves nothing. What had already started — a load of a newer copy, a
-   * handoff, a save on its way to R2 — is waited for, so it lands before the
-   * files and copies are deleted, never after, and the room is looked at only
-   * once it has.
-   */
-  purge(whiteboardRoomId: WhiteboardRoomId, whiteboardId: string): Promise<SyncCommandResult<"purge">> {
-    this.assertAcceptingWork();
-    const running = this.purges.get(whiteboardRoomId);
-    if (running) return running;
-    const purge = Promise.resolve()
-      .then(() => this.purgeNow(whiteboardRoomId, whiteboardId))
-      .finally(() => this.purges.delete(whiteboardRoomId));
-    this.purges.set(whiteboardRoomId, purge);
-    return purge;
-  }
-
-  private async purgeNow(whiteboardRoomId: WhiteboardRoomId, whiteboardId: string): Promise<SyncCommandResult<"purge">> {
-    await Promise.allSettled([
-      this.preparing.get(whiteboardRoomId)?.promise,
-      this.saves.get(whiteboardRoomId),
-    ]);
-    this.assertAcceptingWork();
-    const resident = this.rooms.get(whiteboardRoomId);
-    const room = resident
-      ?? (roomDatabaseExists(this.dataDir, whiteboardRoomId) ? this.createRoom(whiteboardRoomId) : null);
-    // A room that never recorded its board is this room id's board all the same.
-    if (room && room.document.whiteboardId !== null && room.document.whiteboardId !== whiteboardId) {
-      // Opened only to look: it goes back to how it was found.
-      if (!resident) {
-        room.close();
-        if (this.rooms.get(whiteboardRoomId) === room) this.rooms.delete(whiteboardRoomId);
+  private async cmdDrain(req: SyncCommandRequest<"drain">): Promise<SyncCommandResult<"drain">> {
+    return this.enqueue(req.whiteboardRoomId, async () => {
+      const room = this.rooms.get(req.whiteboardRoomId);
+      if (!room || room.isClosed) {
+        return { ok: true, status: "not_resident", seq: 0 };
       }
-      return syncCommandFailure("conflict", "This room hosts a different whiteboard");
-    }
-    if (room) {
-      room.connections.stopAcceptingOperations();
-      await room.connections.waitForOperations();
-      room.closeForPurge();
-      if (this.rooms.get(whiteboardRoomId) === room) this.rooms.delete(whiteboardRoomId);
-    }
-    // Shutdown may have begun while commands drained; the files are then
-    // no longer this process's to delete, and the Worker retries.
-    this.assertAcceptingWork();
-    this.pendingSaveRooms.delete(whiteboardRoomId);
-    removeRoomFiles(this.dataDir, whiteboardRoomId);
-    forgetRoomCopy(this.dataDir, whiteboardRoomId);
-    this.newBoardGenerations.delete(whiteboardRoomId);
-    await deleteRoomCopies(this.options.objects, whiteboardRoomId);
-    return { ok: true, status: "purged" };
-  }
-
-  /** Copy a stored snapshot (a revision or capture) to a revision key. */
-  async copySnapshot(sourceKey: string, destinationKey: string): Promise<SyncCommandResult<"copySnapshot">> {
-    this.assertAcceptingWork();
-    const destinationBoard = whiteboardIdOfDocumentKey(destinationKey);
-    if (
-      !whiteboardIdOfDocumentKey(sourceKey)
-      || !destinationBoard
-      || !isWhiteboardRevisionKey(destinationBoard, destinationKey)
-    ) {
-      return syncCommandFailure("invalid", "Copies go from a stored snapshot to a revision");
-    }
-    try {
-      const source = await this.snapshots.load(sourceKey);
-      if (!source) return syncCommandFailure("not_found", "Source snapshot not found");
-      return { ok: true, copy: await this.snapshots.writeAt(destinationKey, source.snapshot) };
-    } catch (error) {
-      if (error instanceof SnapshotUnreadableError) {
-        return syncCommandFailure("conflict", "Source snapshot is unreadable");
+      if (req.generation !== undefined && room.generation > req.generation) {
+        return syncCommandFailure("conflict", "Room generation is newer than drain target");
       }
-      logError(`[RoomManager] Copy ${sourceKey} -> ${destinationKey} failed:`, error);
-      return syncCommandFailure("unavailable", "Snapshot could not be copied");
-    }
+      room.drain();
+      await room.store.flushToR2(this.objects, { forceCheckpoint: true });
+      room.markFlushed();
+      const seq = room.seq;
+      room.close(WHITEBOARD_CLOSE_REASONS.DRAINING);
+      this.rooms.delete(req.whiteboardRoomId);
+      return { ok: true, status: "drained", seq };
+    });
   }
 
-  async readSnapshot(key: string): Promise<SyncCommandResult<"readSnapshot">> {
-    if (!whiteboardIdOfDocumentKey(key)) {
-      return syncCommandFailure("invalid", "Key must name a revision or capture");
+  private cmdUpdatePermissions(
+    req: SyncCommandRequest<"updatePermissions">,
+  ): SyncCommandResult<"updatePermissions"> {
+    const room = this.rooms.get(req.whiteboardRoomId);
+    if (!room || room.isClosed) {
+      return { ok: true, status: "not_resident", updatedSessions: 0 };
     }
-    try {
-      const loaded = await this.snapshots.load(key);
-      if (!loaded) return syncCommandFailure("not_found", "Snapshot not found");
-      return { ok: true, snapshot: loaded.snapshot, meta: loaded.meta };
-    } catch (error) {
-      if (error instanceof SnapshotUnreadableError) {
-        return syncCommandFailure("conflict", "Snapshot is unreadable");
-      }
-      logError(`[RoomManager] Read ${key} failed:`, error);
-      return syncCommandFailure("unavailable", "Snapshot could not be read");
+    if (req.generation !== undefined && room.generation !== req.generation) {
+      return syncCommandFailure("conflict", "Room generation mismatch");
     }
+    const updatedSessions = room.updatePermissions(req.principalKey, req.capabilities);
+    return { ok: true, status: "updated", updatedSessions };
   }
 
-  /**
-   * Open a board's database as a resident room. A board can only be created
-   * under a known whiteboard id; one whose database cannot be opened stays
-   * unavailable, with the file left where it is for recovery.
-   */
-  private createRoom(
-    whiteboardRoomId: WhiteboardRoomId,
-    whiteboardId?: string,
-    initialSnapshot?: RoomSnapshot,
-  ): Room | null {
-    const created = !roomDatabaseExists(this.dataDir, whiteboardRoomId);
-    if (whiteboardId === undefined && created) return null;
-    if (this.rooms.size >= RoomManager.MAX_ROOMS) {
-      // Evict the oldest idle resident room (0 live sockets, 0 active operations)
-      // before refusing capacity so command-opened rooms waiting out the 15m idle
-      // timer cannot starve active meetings.
-      let evicted = false;
-      for (const [id, candidate] of this.rooms) {
-        if (candidate.connections.isIdle() && !candidate.assistant.hasActiveRuns()) {
-          this.rooms.delete(id);
-          if (!this.purges.has(id) && roomDatabaseExists(this.dataDir, id)) {
-            this.pendingSaveRooms.add(id);
-          }
-          candidate.close();
-          if (this.servesLiveTraffic()) void this.saveRooms([id], { fresh: true });
-          evicted = true;
-          break;
+  private async writeSnapshotObject(
+    key: string,
+    document: Room["document"],
+    seq: number,
+    options: { overwrite?: boolean } = {},
+  ): Promise<SnapshotMeta> {
+    const json = JSON.stringify(document);
+    const bytes = UTF8_ENCODER.encode(json);
+    const hash = await computeBoardSnapshotHash(bytes);
+    const assetKeys = extractBoardAssetKeys(document);
+    await this.objects.put(
+      key,
+      bytes,
+      {
+        [SNAPSHOT_METADATA.hash]: hash,
+        [SNAPSHOT_METADATA.documentClock]: String(seq),
+      },
+      options.overwrite ? undefined : null,
+    );
+    return { key, hash, documentClock: seq, size: bytes.byteLength, assetKeys };
+  }
+
+  private async cmdCapture(req: SyncCommandRequest<"capture">): Promise<SyncCommandResult<"capture">> {
+    return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
+      const cached = room.store.getCommandResult<SyncCommandResult<"capture">>(req.commandId);
+      if (cached) return cached;
+
+      // If destination object already exists from an earlier attempt, return its metadata idempotently
+      const existingObj = await this.objects.get(req.toKey);
+      if (existingObj) {
+        const validated = validateBoardDocument(existingObj.body);
+        if (validated.ok) {
+          const hash = await computeBoardSnapshotHash(existingObj.body);
+          const result: SyncCommandResult<"capture"> = {
+            ok: true,
+            copy: {
+              key: req.toKey,
+              hash,
+              documentClock: Number(existingObj.metadata[SNAPSHOT_METADATA.documentClock] ?? room.seq),
+              size: existingObj.body.byteLength,
+              assetKeys: extractBoardAssetKeys(validated.document),
+            },
+          };
+          room.store.saveCommandResult(req.commandId, result);
+          return result;
         }
       }
-      if (!evicted) throw new RoomCapacityError();
+
+      if (req.startBefore !== undefined && Date.now() > req.startBefore) {
+        return syncCommandFailure("expired", "Capture expired before start");
+      }
+
+      const copy = await this.writeSnapshotObject(req.toKey, room.document, room.seq);
+      const result: SyncCommandResult<"capture"> = { ok: true, copy };
+      room.store.saveCommandResult(req.commandId, result);
+      return result;
+    });
+  }
+
+  private async cmdRestore(req: SyncCommandRequest<"restore">): Promise<SyncCommandResult<"restore">> {
+    return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
+      const cached = room.store.getCommandResult<SyncCommandResult<"restore">>(req.commandId);
+      if (cached) return cached;
+      if (req.startBefore !== undefined && Date.now() > req.startBefore) {
+        return syncCommandFailure("expired", "Restore expired before start");
+      }
+
+      const sourceObj = await this.objects.get(req.sourceKey);
+      if (!sourceObj) return syncCommandFailure("not_found", "Restore snapshot not found");
+      const validated = validateBoardDocument(sourceObj.body);
+      if (!validated.ok) return syncCommandFailure("invalid", validated.message);
+
+      const currentHash = await computeBoardContentHash(room.document);
+      const targetHash = await computeBoardContentHash(validated.document);
+      if (currentHash === targetHash) {
+        const result: SyncCommandResult<"restore"> = { ok: true, restorePoint: null };
+        room.store.saveCommandResult(req.commandId, result);
+        return result;
+      }
+
+      const restorePoint = await this.writeSnapshotObject(
+        req.restorePointKey,
+        room.document,
+        room.seq,
+        { overwrite: true },
+      );
+      room.replaceDocument(validated.document);
+      await room.store.flushToR2(this.objects, { forceCheckpoint: true });
+      room.markFlushed();
+
+      const result: SyncCommandResult<"restore"> = { ok: true, restorePoint };
+      room.store.saveCommandResult(req.commandId, result);
+      return result;
+    });
+  }
+
+  private async cmdSeed(req: SyncCommandRequest<"seed">): Promise<SyncCommandResult<"seed">> {
+    return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
+      const cached = room.store.getCommandResult<SyncCommandResult<"seed">>(req.commandId);
+      if (cached) return cached;
+      if (req.startBefore !== undefined && Date.now() > req.startBefore) {
+        return syncCommandFailure("expired", "Seed expired before start");
+      }
+      if (room.seq > 0) {
+        return syncCommandFailure("conflict", "Target room already initialized");
+      }
+
+      let sourceDoc = createEmptyBoardDocument();
+      if ("key" in req.source) {
+        const obj = await this.objects.get(req.source.key);
+        if (!obj) return syncCommandFailure("not_found", "Seed snapshot not found");
+        const validated = validateBoardDocument(obj.body);
+        if (!validated.ok) return syncCommandFailure("invalid", validated.message);
+        sourceDoc = validated.document;
+      } else {
+        const srcRoom = await this.prepare(req.source.whiteboardRoomId, req.source.generation);
+        if (srcRoom === "conflict") return syncCommandFailure("conflict", "Source room generation conflict");
+        sourceDoc = structuredClone(srcRoom.document);
+      }
+
+      room.replaceDocument(sourceDoc);
+      await room.store.flushToR2(this.objects, { forceCheckpoint: true });
+      room.markFlushed();
+
+      const result: SyncCommandResult<"seed"> = { ok: true, assetKeys: extractBoardAssetKeys(sourceDoc) };
+      room.store.saveCommandResult(req.commandId, result);
+      return result;
+    });
+  }
+
+  private async cmdPurge(req: SyncCommandRequest<"purge">): Promise<SyncCommandResult<"purge">> {
+    return this.enqueue(req.whiteboardRoomId, async () => {
+      const room = this.rooms.get(req.whiteboardRoomId);
+      if (room) {
+        room.close(WHITEBOARD_CLOSE_REASONS.NOT_FOUND);
+        this.rooms.delete(req.whiteboardRoomId);
+      }
+      removeLocalRoomFiles(this.dataDir, req.whiteboardRoomId);
+      await purgeRoomFromR2(this.objects, req.whiteboardRoomId);
+      return { ok: true, status: "purged" };
+    });
+  }
+
+  private cmdRefreshAuthority(req: SyncCommandRequest<"refreshAuthority">): SyncCommandResult<"refreshAuthority"> {
+    const room = this.rooms.get(req.whiteboardRoomId);
+    if (!room || room.isClosed) {
+      return { ok: true, status: "not_resident" };
     }
-    let room: Room;
-    try {
-      room = new Room(whiteboardRoomId, this.dataDir, () => {
-        // Nobody is left: mark dirty before leaving `this.rooms` and save now
-        // rather than at the next tick; if that upload fails, the next round or
-        // closeAll retries it.
-        if (!this.purges.has(whiteboardRoomId) && roomDatabaseExists(this.dataDir, whiteboardRoomId)) {
-          this.pendingSaveRooms.add(whiteboardRoomId);
-        }
-        if (this.rooms.get(whiteboardRoomId) === room) this.rooms.delete(whiteboardRoomId);
-        if (this.servesLiveTraffic()) void this.saveRooms([whiteboardRoomId], { fresh: true });
-      }, {
-        snapshots: this.snapshots,
-        authority: this.options.authority,
-        whiteboardId: whiteboardId ?? null,
-        initialSnapshot,
-        assistantModel: this.options.assistantModel ?? null,
+    if (req.principalKey) {
+      room.suspendPrincipalWrites(req.principalKey);
+    }
+    void room.revalidateAuthority();
+    return { ok: true, status: "scheduled" };
+  }
+
+  private async cmdPageAdd(req: SyncCommandRequest<"pageAdd">): Promise<SyncCommandResult<"pageAdd">> {
+    return this.withPreparedRoom(req.whiteboardRoomId, req.generation, undefined, async (room) => {
+      const currentPages = room.document.pages;
+      if (currentPages.length >= WHITEBOARD_CONFIG.MAX_PAGES) {
+        return syncCommandFailure("too_large", `Maximum of ${WHITEBOARD_CONFIG.MAX_PAGES} pages reached`);
+      }
+      const insertIndex = req.afterPageNumber !== undefined
+        ? Math.max(0, Math.min(Math.floor(req.afterPageNumber), currentPages.length))
+        : currentPages.length;
+      const pageNumber = insertIndex + 1;
+      const pageId = `page_${randomUUID().slice(0, 12)}`;
+      const templateBg = currentPages[Math.max(0, insertIndex - 1)]?.background ?? "white";
+      const page: PageRecord = createPageRecord({
+        id: pageId,
+        name: `Page ${pageNumber}`,
+        background: templateBg,
       });
-    } catch (error) {
-      logError(`[RoomManager] ${whiteboardRoomId}: its database could not be opened; not serving it`, error);
-      return null;
-    }
-    const generation = this.newBoardGenerations.get(whiteboardRoomId);
-    this.newBoardGenerations.delete(whiteboardRoomId);
-    // A database that already existed has its generation recorded in it.
-    if (generation !== undefined && created) {
-      try {
-        room.document.setGeneration(generation);
-      } catch (error) {
-        logError(`[RoomManager] ${whiteboardRoomId}: could not record its generation; not serving it`, error);
-        room.close();
-        return null;
+
+      const ops: AtomicBoardOp[] = [{ op: "page.insert", page, index: insertIndex }];
+      if (room.navControllerUserId === req.userId || room.document.nav.presenterId === req.userId) {
+        ops.push({ op: "nav.set", pageId });
       }
-    }
-    this.rooms.set(whiteboardRoomId, room);
-    return room;
-  }
 
-  getRoomIfExists(whiteboardRoomId: WhiteboardRoomId): Room | null {
-    if (!this.servesLiveTraffic()) return null;
-    // A room draining for a purge, handoff, or prepare takes no more work.
-    if (this.isFenced(whiteboardRoomId)) return null;
-    return this.rooms.get(whiteboardRoomId) ?? null;
-  }
-
-  /**
-   * Unfenced lookup for teardown only. Releasing in-memory session state is
-   * always safe, and a close that arrives during shutdown must still reach
-   * `handleClose`.
-   */
-  getRoomForTeardown(whiteboardRoomId: WhiteboardRoomId): Room | null {
-    return this.rooms.get(whiteboardRoomId) ?? null;
-  }
-
-  private tick(): void {
-    if (!this.servesLiveTraffic()) return;
-    const rooms = [...this.rooms.values()];
-    if (rooms.length <= 1) {
-      for (const room of rooms) room.authority.tick();
-      return;
-    }
-    // Spread authority checks across a bounded jitter window so resident rooms
-    // do not fire synchronized bursts against the Worker every tick.
-    const spreadMs = Math.min(5_000, Math.floor((this.options.tickIntervalMs ?? 15_000) / 3));
-    for (const room of rooms) {
-      const delayMs = Math.floor(Math.random() * spreadMs);
-      if (delayMs === 0) {
-        room.authority.tick();
-        continue;
+      const applied = room.applyServerOp(
+        ops.length === 1 ? ops[0] : { op: "batch", ops },
+        { userId: req.userId, userName: "", trustAuthorship: true },
+      );
+      if (!applied.ok) {
+        return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "conflict", applied.message);
       }
-      const timer = setTimeout(() => {
-        if (!this.servesLiveTraffic()) return;
-        if (this.rooms.get(room.whiteboardRoomId) === room) room.authority.tick();
-      }, delayMs);
-      timer.unref?.();
-    }
+      return { ok: true, status: "page_added", page: { pageId, pageNumber } };
+    });
   }
 
-  beginShutdown(): void {
-    if (this.lifecycle !== "active") return;
-    this.lifecycle = "closing";
-    if (this.tickTimer) clearInterval(this.tickTimer);
-    this.tickTimer = null;
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = null;
-    this.drainSaveWaiters();
-  }
+  private async cmdInsertPdfPages(
+    req: SyncCommandRequest<"insertPdfPages">,
+  ): Promise<SyncCommandResult<"insertPdfPages">> {
+    return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
+      const cached = room.store.getCommandResult<SyncCommandResult<"insertPdfPages">>(req.commandId);
+      if (cached) return cached;
+      if (req.startBefore !== undefined && Date.now() > req.startBefore) {
+        return syncCommandFailure("expired", "PDF page insert expired");
+      }
+      const currentPages = room.document.pages;
+      if (currentPages.length + req.pages.length > WHITEBOARD_CONFIG.MAX_PAGES) {
+        return syncCommandFailure("too_large", `Cannot exceed ${WHITEBOARD_CONFIG.MAX_PAGES} pages`);
+      }
 
-  /** Let running commands finish, then close every room. Each database already holds its state. */
-  async closeAll(): Promise<void> {
-    if (this.lifecycle === "closed") return;
-    this.beginShutdown();
-    const rooms = [...this.rooms.values()];
-    for (const room of rooms) {
-      room.connections.stopAcceptingOperations();
-      room.assistant.close();
-    }
-    await Promise.allSettled(rooms.map((room) => room.connections.waitForOperations()));
-    for (const room of rooms) room.close();
-    this.rooms.clear();
-    // What the closed rooms did since their last save goes to R2 before the
-    // process stops: the next node to hold them starts from it. Rooms whose
-    // database already matches their last saved copy are skipped outright.
-    if (!this.writerLockLost) {
-      const candidates = new Set<WhiteboardRoomId>([
-        ...rooms.map((room) => room.whiteboardRoomId),
-        ...this.pendingSaveRooms,
-      ]);
-      const dirtyRoomIds = [...candidates]
-        .filter((id) =>
-          roomDatabaseExists(this.dataDir, id)
-          && (this.saves.has(id) || this.pendingSaveRooms.has(id) || !isRoomCopyCurrent(this.dataDir, id)),
+      let insertIndex = req.afterPageNumber !== undefined
+        ? Math.max(0, Math.min(Math.floor(req.afterPageNumber), currentPages.length))
+        : currentPages.length;
+      const firstPageNumber = insertIndex + 1;
+      const insertedPageIds: string[] = [];
+      const ops: AtomicBoardOp[] = [];
+
+      for (const spec of req.pages) {
+        const pageId = `page_${randomUUID().slice(0, 12)}`;
+        const assetId = `asset_${randomUUID().slice(0, 12)}`;
+        const elementId = `img_${randomUUID().slice(0, 12)}`;
+        insertedPageIds.push(pageId);
+
+        const aspect = spec.height / spec.width;
+        const pageW = WHITEBOARD_CONFIG.PAGE_WIDTH;
+        const pageH = Math.max(
+          WHITEBOARD_CONFIG.MIN_PAGE_DIMENSION,
+          Math.min(WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION, Math.round(pageW * aspect)),
         );
-      if (dirtyRoomIds.length > 0) {
-        await this.saveRooms(dirtyRoomIds, {
-          fresh: true,
-          concurrency: RoomManager.SHUTDOWN_SAVE_CONCURRENCY,
+
+        const page = createPageRecord({
+          id: pageId,
+          name: `Page ${insertIndex + 1}`,
+          width: pageW,
+          height: pageH,
+          background: "white",
+          ...(spec.fileId
+            ? {
+              source: {
+                fileId: spec.fileId,
+                pageNumber: spec.pageNumber,
+                ...(spec.importId ? { importId: spec.importId } : {}),
+              },
+            }
+            : {}),
+        });
+
+        const img: BoardElement = {
+          id: elementId,
+          type: "image",
+          pageId,
+          zIndex: generateKeyBetween(null, null),
+          x: 0,
+          y: 0,
+          w: pageW,
+          h: pageH,
+          rotation: 0,
+          locked: true,
+          assetId,
+          opacity: 1,
+          isPageBackground: true,
+        };
+
+        ops.push(
+          { op: "page.insert", page, index: insertIndex },
+          {
+            op: "asset.upsert",
+            asset: {
+              id: assetId,
+              src: buildWhiteboardAssetApiPath(spec.assetKey),
+              mimeType: "image/png",
+              width: spec.width,
+              height: spec.height,
+            },
+          },
+          { op: "element.upsert", element: img },
+        );
+        insertIndex += 1;
+      }
+
+      const applied = room.applyServerOp(
+        { op: "batch", ops },
+        { userId: "system:pdf", userName: "PDF Import", trustAuthorship: true },
+      );
+      if (!applied.ok) {
+        return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "conflict", applied.message);
+      }
+
+      const result: SyncCommandResult<"insertPdfPages"> = {
+        ok: true,
+        insertedPageIds,
+        firstPageNumber,
+      };
+      room.store.saveCommandResult(req.commandId, result);
+      return result;
+    });
+  }
+
+  private async cmdApplyOps(req: SyncCommandRequest<"applyOps">): Promise<SyncCommandResult<"applyOps">> {
+    return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
+      const changed = new Set<string>();
+      let seq = room.seq;
+      for (const op of req.ops) {
+        const applied = room.applyServerOp(op, {
+          userId: req.actorId,
+          userName: req.actorName,
+          trustAuthorship: false,
+        });
+        if (!applied.ok) {
+          return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "invalid", applied.message);
+        }
+        seq = applied.seq;
+        for (const p of applied.changedPageIds) changed.add(p);
+      }
+      return { ok: true, seq, changedPageIds: [...changed] };
+    });
+  }
+
+  private cmdNavControllerSet(
+    req: SyncCommandRequest<"navigationControllerSet">,
+  ): SyncCommandResult<"navigationControllerSet"> {
+    const room = this.rooms.get(req.whiteboardRoomId);
+    if (!room || room.isClosed) {
+      return syncCommandFailure("unavailable", "Room is not resident");
+    }
+    room.setNavController(req.targetUserId);
+    return {
+      ok: true,
+      status: "navigation_controller_set",
+      navigationControllerUserId: req.targetUserId,
+    };
+  }
+
+  private cmdNavControllerRelease(
+    req: SyncCommandRequest<"navigationControllerRelease">,
+  ): SyncCommandResult<"navigationControllerRelease"> {
+    const room = this.rooms.get(req.whiteboardRoomId);
+    if (!room || room.isClosed) {
+      return syncCommandFailure("unavailable", "Room is not resident");
+    }
+    room.setNavController(null);
+    return { ok: true, status: "navigation_controller_released" };
+  }
+
+  /** Flush all dirty rooms incrementally to R2 in bounded concurrency batches. */
+  async flushDirtyRooms(options: { forceCheckpoint?: boolean } = {}): Promise<void> {
+    const dirty: Room[] = [];
+    for (const room of this.rooms.values()) {
+      if (!room.isClosed && (room.dirtyForR2 || options.forceCheckpoint) && !this.flushing.has(room.roomId)) {
+        dirty.push(room);
+      }
+    }
+    if (dirty.length === 0) return;
+
+    let idx = 0;
+    const worker = async () => {
+      while (idx < dirty.length) {
+        const room = dirty[idx++];
+        this.flushing.add(room.roomId);
+        try {
+          await room.store.flushToR2(this.objects, options);
+          room.markFlushed();
+        } catch (error) {
+          logError(`[room-manager] failed R2 flush for ${room.roomId}`, error);
+        } finally {
+          this.flushing.delete(room.roomId);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(FLUSH_CONCURRENCY, dirty.length) }, worker));
+  }
+
+  private async revalidateAllRooms(): Promise<void> {
+    const rooms = [...this.rooms.values()];
+    for (const room of rooms) {
+      if (room.sessionCount > 0 && !room.isClosed) {
+        await room.revalidateAuthority().catch((err) => {
+          logWarn(`[room-manager] authority check failed for ${room.roomId}`, err);
         });
       }
     }
-    // So does what is already on its way: a room that went idle just before
-    // has its save running on its own, and a handoff, purge or load may still
-    // be writing the data directory. The lock is held until all of it is
-    // done, so the next process never shares the directory with this one.
-    await Promise.allSettled([
-      ...this.saves.values(),
-      ...this.purges.values(),
-      ...Array.from(this.preparing.values(), (entry) => entry.promise),
-    ]);
-    this.writerLock?.release();
-    this.writerLock = null;
-    this.lifecycle = "closed";
   }
 
-  /** Storage-side helpers outside RoomManager share the same data directory. */
-  assertStorageWriterOwned(): void {
-    if (!this.writerLock || this.writerLockLost || this.lifecycle === "closed") {
-      throw new RoomManagerUnavailableError("Whiteboard writer lock is not owned");
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
     }
-    this.writerLock.assertOwned();
-  }
-
-  private servesLiveTraffic(): boolean {
-    return this.lifecycle === "active" && !this.writerLockLost;
-  }
-
-  private assertAcceptingWork(): void {
-    if (this.lifecycle !== "active") {
-      throw new RoomManagerUnavailableError("Whiteboard room manager is shutting down");
+    if (this.authorityTimer) {
+      clearInterval(this.authorityTimer);
+      this.authorityTimer = null;
     }
-    this.assertStorageWriterOwned();
-  }
-
-  private handleWriterLockLost(): void {
-    if (this.writerLockLost) return;
-    this.writerLockLost = true;
-    for (const room of this.rooms.values()) room.connections.stopAcceptingOperations();
-    logError("[RoomManager] Writer lock ownership lost; refusing further room access");
-    this.options.onWriterLockLost?.();
+    for (const room of this.rooms.values()) {
+      room.drain();
+    }
+    await this.flushDirtyRooms({ forceCheckpoint: true });
+    for (const room of this.rooms.values()) {
+      room.close(WHITEBOARD_CLOSE_REASONS.DRAINING);
+    }
+    this.rooms.clear();
   }
 }

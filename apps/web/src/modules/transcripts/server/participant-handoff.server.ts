@@ -8,6 +8,7 @@ import type { Database } from "@orbmeet/db";
 import { meetingSummaries, meetingWhiteboardPages, meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
 import { filterCapturedHandoutPageIds } from "@/modules/whiteboards/server/handout-pages";
 import { Errors } from "@/lib/app-errors";
+import { filterBoardDocumentPages } from "@orbmeet/whiteboard-core/snapshot";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { canAccessMeetingHistory, guestCanAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { summaryMatchesTranscriptSnapshot } from "./transcript-chunks";
@@ -217,16 +218,23 @@ export async function getParticipantHandoffWhiteboardImpl({
       .select({ pageId: meetingWhiteboardPages.pageId })
       .from(meetingWhiteboardPages)
       .where(eq(meetingWhiteboardPages.meetingWhiteboardId, captured.meetingWhiteboardId))
-      .orderBy(asc(meetingWhiteboardPages.handoutOrder)),
+      .orderBy(
+        asc(meetingWhiteboardPages.handoutOrder),
+        asc(meetingWhiteboardPages.firstPresentedAt),
+        asc(meetingWhiteboardPages.firstEditedAt),
+        asc(meetingWhiteboardPages.pageId),
+      ),
   ]);
   if (!snapshot) throw Errors.NOT_FOUND("Meeting Whiteboard version");
+  const pageIds = filterCapturedHandoutPageIds(
+    snapshot,
+    pages.map((page) => page.pageId),
+  );
+  const filteredSnapshot = pageIds.length > 0 ? filterBoardDocumentPages(snapshot, pageIds) : snapshot;
   return {
     revisionId: captured.revisionId,
-    pageIds: filterCapturedHandoutPageIds(
-      snapshot,
-      pages.map((page) => page.pageId),
-    ),
-    snapshot,
+    pageIds,
+    snapshot: filteredSnapshot,
   };
 }
 

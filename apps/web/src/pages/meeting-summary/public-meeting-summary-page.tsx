@@ -4,7 +4,6 @@ import { lazy, Suspense, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Clock, Users, FileText, AlertTriangle, MicOff, PenTool, RefreshCw } from "lucide-react";
-import type { TLAssetStore } from "tldraw";
 import { BrandMark, Button, buttonStyles } from "@orbmeet/ui/react";
 import { Card } from "@orbmeet/ui/react";
 import { Spinner } from "@orbmeet/ui/react";
@@ -326,7 +325,7 @@ export function PublicMeetingSummaryPage() {
   });
   const selectedWhiteboardIdForAssets = selectedWhiteboard?.whiteboardId;
   const selectedRevisionIdForAssets = selectedWhiteboard?.revisionId;
-  const whiteboardAssets = useMemo<TLAssetStore>(() => {
+  const resolveHandoffAssetUrl = useMemo(() => {
     const scope = selectedWhiteboardIdForAssets && selectedRevisionIdForAssets
       ? {
           whiteboardId: selectedWhiteboardIdForAssets,
@@ -335,14 +334,7 @@ export function PublicMeetingSummaryPage() {
           admissionId: admissionId ?? "",
         }
       : null;
-    return {
-      async upload() {
-        return { src: "" };
-      },
-      resolve(asset) {
-        return revisionAssetUrl(asset.props.src ?? null, scope);
-      },
-    };
+    return (src: string) => revisionAssetUrl(src, scope) ?? "";
   }, [
     admissionId,
     meetingId,
@@ -397,7 +389,7 @@ export function PublicMeetingSummaryPage() {
               </div>
             )}
           >
-            <HandoffBoard snapshot={whiteboardQuery.data.snapshot} assets={whiteboardAssets} />
+            <HandoffBoard snapshot={whiteboardQuery.data.snapshot} resolveAssetUrl={resolveHandoffAssetUrl} />
           </Suspense>
         ) : (
           <div {...stylex.props(styles.boardError)}>

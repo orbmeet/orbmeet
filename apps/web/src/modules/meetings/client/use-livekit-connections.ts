@@ -21,6 +21,7 @@ export interface ParticipantConnection {
   userName: string;
   role: MeetingRole;
   isGuest: boolean;
+  canEditBoard?: boolean;
   joinedAt: number;
   isActive: boolean;
   isCameraEnabled?: boolean;
@@ -50,6 +51,7 @@ function toConnection(participant: Participant): ParticipantConnection {
     userName: name || identity || "Unknown",
     role: parseParticipantRole(participant.attributes[PARTICIPANT_ATTRIBUTE.role]) ?? "attendee",
     isGuest: isGuestIdentity(identity),
+    canEditBoard: participant.attributes[PARTICIPANT_ATTRIBUTE.boardEdit] === "1",
     joinedAt: participant.joinedAt?.getTime() ?? 0,
     isActive: participant.isActive,
     isCameraEnabled: participant.isCameraEnabled,

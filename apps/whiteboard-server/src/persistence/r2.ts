@@ -24,7 +24,7 @@ export function hasR2Config(config: R2Config | undefined): config is R2Config {
   );
 }
 
-export function buildR2Client(config: R2Config): { client: AwsClient; endpoint: string } {
+function buildR2Client(config: R2Config): { client: AwsClient; endpoint: string } {
   return {
     client: new AwsClient({
       accessKeyId: config.accessKeyId,

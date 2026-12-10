@@ -30,15 +30,18 @@ import { callCoordinator, requestSubject } from "./client.server";
 import type { EgressView, Reply } from "./protocol";
 
 async function clearMeetingWhiteboardCookies(db: Database, env: Env, meetingId: string): Promise<void> {
-  const [board] = await db
+  const boards = await db
     .select({ whiteboardId: whiteboards.id, syncRoomId: whiteboards.syncRoomId })
     .from(meetingWhiteboards)
     .innerJoin(whiteboards, eq(whiteboards.id, meetingWhiteboards.whiteboardId))
     .where(eq(meetingWhiteboards.meetingId, meetingId))
-    .orderBy(desc(meetingWhiteboards.focusedAt), desc(meetingWhiteboards.lastPresentedAt), desc(meetingWhiteboards.attachedAt))
-    .limit(1);
-  const scopeIds = board ? [meetingId, board.syncRoomId, board.whiteboardId] : [meetingId];
-  for (const scopeId of new Set(scopeIds)) {
+    .orderBy(desc(meetingWhiteboards.focusedAt), desc(meetingWhiteboards.lastPresentedAt), desc(meetingWhiteboards.attachedAt));
+  const scopeIds = new Set<string>([meetingId]);
+  for (const board of boards) {
+    scopeIds.add(board.syncRoomId);
+    scopeIds.add(board.whiteboardId);
+  }
+  for (const scopeId of scopeIds) {
     clearWhiteboardAssetCookie(scopeId, {
       appUrl: env.APP_URL,
       environment: env.ENVIRONMENT,

@@ -1,0 +1,515 @@
+import { Popover } from "@base-ui/react/popover";
+import {
+  PAGE_BACKGROUNDS,
+  type PageBackground,
+} from "@orbmeet/whiteboard-core/page-background";
+import type { ShapeKind } from "@orbmeet/whiteboard-core/document";
+import * as stylex from "@stylexjs/stylex";
+import {
+  ArrowRight,
+  Circle,
+  Crop,
+  Diamond,
+  Eraser,
+  Grid,
+  Hand,
+  Highlighter,
+  ImagePlus,
+  Minus,
+  MousePointer2,
+  Pen,
+  Plus,
+  Redo2,
+  Shapes,
+  Sparkles,
+  Square,
+  StickyNote,
+  Table,
+  Triangle,
+  Type,
+  Undo2,
+} from "lucide-react";
+import {
+  BOARD_COLORS,
+  HIGHLIGHTER_COLORS,
+  type BoardController,
+  type BoardTool,
+} from "../engine/controller.ts";
+import type { WhiteboardChromeConfig } from "./chrome.ts";
+
+const styles = stylex.create({
+  rail: {
+    position: "absolute",
+    left: 8,
+    top: "50%",
+    transform: "translateY(-50%)",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 4,
+    paddingBlock: 6,
+    paddingInline: 5,
+    borderRadius: 12,
+    backgroundColor: "rgba(255, 255, 255, 0.96)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.1)",
+    boxShadow: "0 4px 16px rgba(15, 23, 42, 0.1)",
+    zIndex: 20,
+  },
+  strip: {
+    position: "absolute",
+    top: 8,
+    left: "50%",
+    transform: "translateX(-50%)",
+    display: "flex",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    maxWidth: "calc(100% - 16px)",
+    overflowX: "auto",
+    paddingBlock: 5,
+    paddingInline: 6,
+    borderRadius: 12,
+    backgroundColor: "rgba(255, 255, 255, 0.96)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.1)",
+    boxShadow: "0 4px 16px rgba(15, 23, 42, 0.1)",
+    zIndex: 20,
+  },
+  btn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: 34,
+    height: 34,
+    borderRadius: 8,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    color: "#334155",
+    cursor: "pointer",
+    flexShrink: 0,
+  },
+  btnActive: {
+    backgroundColor: "#eff6ff",
+    color: "#1d4ed8",
+  },
+  btnDisabled: {
+    opacity: 0.38,
+    cursor: "default",
+  },
+  dividerH: {
+    width: 22,
+    height: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.1)",
+    marginBlock: 2,
+  },
+  dividerV: {
+    width: 1,
+    height: 22,
+    backgroundColor: "rgba(15, 23, 42, 0.1)",
+    marginInline: 2,
+  },
+  swatch: {
+    width: 18,
+    height: 18,
+    borderRadius: 999,
+    borderWidth: 2,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.2)",
+  },
+  popover: {
+    paddingBlock: 10,
+    paddingInline: 10,
+    borderRadius: 12,
+    backgroundColor: "#ffffff",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.12)",
+    boxShadow: "0 10px 30px rgba(15, 23, 42, 0.16)",
+    zIndex: 50,
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+    minWidth: 180,
+  },
+  swatchGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(4, 1fr)",
+    gap: 6,
+  },
+  swatchBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 999,
+    borderWidth: 2,
+    borderStyle: "solid",
+    borderColor: "rgba(15, 23, 42, 0.15)",
+    cursor: "pointer",
+  },
+  swatchSelected: {
+    borderColor: "#2563eb",
+    boxShadow: "0 0 0 2px rgba(37, 99, 235, 0.25)",
+  },
+  swatchFill: (backgroundColor: string) => ({
+    backgroundColor,
+  }),
+  sizeRow: {
+    display: "flex",
+    gap: 6,
+  },
+  sizeBtn: {
+    flex: "1",
+    paddingBlock: 4,
+    paddingInline: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "#e2e8f0",
+    backgroundColor: "#f8fafc",
+    color: "#0f172a",
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: "pointer",
+  },
+  menuItem: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    paddingBlock: 6,
+    paddingInline: 8,
+    borderRadius: 7,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    color: "#0f172a",
+    fontSize: 13,
+    textAlign: "left",
+    cursor: "pointer",
+  },
+  bgGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(2, 1fr)",
+    gap: 6,
+  },
+});
+
+const STROKE_SIZES = [
+  { label: "S", value: 2 },
+  { label: "M", value: 3.5 },
+  { label: "L", value: 6 },
+  { label: "XL", value: 10 },
+] as const;
+
+const SHAPE_OPTIONS: readonly { kind: ShapeKind; label: string; icon: typeof Square }[] = [
+  { kind: "rect", label: "Rectangle", icon: Square },
+  { kind: "ellipse", label: "Ellipse", icon: Circle },
+  { kind: "diamond", label: "Diamond", icon: Diamond },
+  { kind: "triangle", label: "Triangle", icon: Triangle },
+  { kind: "arrow", label: "Arrow", icon: ArrowRight },
+  { kind: "line", label: "Line", icon: Minus },
+  { kind: "sticky", label: "Sticky note", icon: StickyNote },
+];
+
+const BG_LABELS: Record<PageBackground, string> = {
+  white: "Plain",
+  "white-dots": "Dots",
+  "white-lines": "Lines",
+  "white-grid": "Grid",
+  dark: "Dark",
+  "dark-dots": "Dark Dots",
+  "dark-lines": "Dark Lines",
+  "dark-grid": "Dark Grid",
+};
+
+interface WhiteboardToolbarProps {
+  controller: BoardController;
+  chrome: WhiteboardChromeConfig;
+  onTriggerImageUpload?: () => void;
+  onTriggerPdfImport?: () => void;
+}
+
+export function WhiteboardToolbar({
+  controller,
+  chrome,
+  onTriggerImageUpload,
+  onTriggerPdfImport,
+}: WhiteboardToolbarProps) {
+  const ui = controller.ui;
+  const canEdit = controller.canMutate;
+  const isRegular = chrome.variant === "regular";
+  const activePage = controller.document.pages.find((p) => p.id === ui.activePageId);
+
+  const selectTool = (tool: BoardTool) => {
+    controller.patchUi({ tool, editingElementId: null });
+  };
+
+  const activeColor = ui.tool === "highlighter" ? ui.highlighterColor : ui.strokeColor;
+  const palette = ui.tool === "highlighter" ? HIGHLIGHTER_COLORS : BOARD_COLORS;
+  const pluginInsertActions = controller.getPlugins().flatMap((p) => p.insertActions ?? []);
+
+  return (
+    <div
+      {...stylex.props(isRegular ? styles.rail : styles.strip)}
+      role="toolbar"
+      aria-label="Whiteboard tools"
+    >
+      <button
+        type="button"
+        title="Select (V)"
+        aria-label="Select"
+        {...stylex.props(styles.btn, ui.tool === "select" && styles.btnActive)}
+        onClick={() => selectTool("select")}
+      >
+        <MousePointer2 size={17} />
+      </button>
+
+      <button
+        type="button"
+        title="Pan (H)"
+        aria-label="Pan"
+        {...stylex.props(styles.btn, ui.tool === "hand" && styles.btnActive)}
+        onClick={() => selectTool("hand")}
+      >
+        <Hand size={17} />
+      </button>
+
+      {canEdit && (
+        <>
+          <div {...stylex.props(isRegular ? styles.dividerH : styles.dividerV)} />
+
+          <button
+            type="button"
+            title="Pen (P)"
+            aria-label="Pen"
+            {...stylex.props(styles.btn, ui.tool === "pen" && styles.btnActive)}
+            onClick={() => selectTool("pen")}
+          >
+            <Pen size={17} />
+          </button>
+
+          <button
+            type="button"
+            title="Highlighter"
+            aria-label="Highlighter"
+            {...stylex.props(styles.btn, ui.tool === "highlighter" && styles.btnActive)}
+            onClick={() => selectTool("highlighter")}
+          >
+            <Highlighter size={17} />
+          </button>
+
+          <button
+            type="button"
+            title="Stroke eraser (E)"
+            aria-label="Stroke eraser"
+            {...stylex.props(styles.btn, ui.tool === "eraser" && styles.btnActive)}
+            onClick={() => selectTool("eraser")}
+          >
+            <Eraser size={17} />
+          </button>
+
+          <button
+            type="button"
+            title="Laser pointer (L)"
+            aria-label="Laser pointer"
+            {...stylex.props(styles.btn, ui.tool === "laser" && styles.btnActive)}
+            onClick={() => selectTool("laser")}
+          >
+            <Sparkles size={17} />
+          </button>
+
+          <Popover.Root>
+            <Popover.Trigger
+              aria-label="Shapes"
+              title="Shapes"
+              {...stylex.props(styles.btn, ui.tool === "shape" && styles.btnActive)}
+            >
+              <Shapes size={17} />
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
+                <Popover.Popup {...stylex.props(styles.popover)}>
+                  {SHAPE_OPTIONS.map(({ kind, label, icon: Icon }) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      {...stylex.props(styles.menuItem)}
+                      onClick={() => {
+                        controller.patchUi({ tool: "shape", shapeKind: kind, editingElementId: null });
+                      }}
+                    >
+                      <Icon size={15} />
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
+
+          <button
+            type="button"
+            title="Text & Math ($x^2$)"
+            aria-label="Text and Math"
+            {...stylex.props(styles.btn, ui.tool === "text" && styles.btnActive)}
+            onClick={() => selectTool("text")}
+          >
+            <Type size={17} />
+          </button>
+
+          <button
+            type="button"
+            title="Truth Table / Grid"
+            aria-label="Table"
+            {...stylex.props(styles.btn, ui.tool === "table" && styles.btnActive)}
+            onClick={() => selectTool("table")}
+          >
+            <Table size={17} />
+          </button>
+
+          <button
+            type="button"
+            title="Snip area to image"
+            aria-label="Snip screenshot"
+            {...stylex.props(styles.btn, ui.tool === "snip" && styles.btnActive)}
+            onClick={() => selectTool("snip")}
+          >
+            <Crop size={17} />
+          </button>
+
+          <div {...stylex.props(isRegular ? styles.dividerH : styles.dividerV)} />
+
+          {/* Color & stroke size popover */}
+          <Popover.Root>
+            <Popover.Trigger aria-label="Color and size" title="Color and size" {...stylex.props(styles.btn)}>
+              <span {...stylex.props(styles.swatch, styles.swatchFill(activeColor))} />
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
+                <Popover.Popup {...stylex.props(styles.popover)}>
+                  <div {...stylex.props(styles.swatchGrid)}>
+                    {palette.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        aria-label={`Color ${hex}`}
+                        {...stylex.props(
+                          styles.swatchBtn,
+                          styles.swatchFill(hex),
+                          activeColor === hex && styles.swatchSelected,
+                        )}
+                        onClick={() => {
+                          if (ui.tool === "highlighter") controller.patchUi({ highlighterColor: hex });
+                          else controller.patchUi({ strokeColor: hex });
+                        }}
+                      />
+                    ))}
+                  </div>
+                  <div {...stylex.props(styles.sizeRow)}>
+                    {STROKE_SIZES.map((s) => (
+                      <button
+                        key={s.label}
+                        type="button"
+                        {...stylex.props(styles.sizeBtn, ui.strokeSize === s.value && styles.btnActive)}
+                        onClick={() => controller.patchUi({ strokeSize: s.value })}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
+
+          {/* Insert menu (Image, PDF, Plugin actions like Mathatic!) */}
+          <Popover.Root>
+            <Popover.Trigger aria-label="Insert" title="Insert" {...stylex.props(styles.btn)}>
+              <Plus size={17} />
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
+                <Popover.Popup {...stylex.props(styles.popover)}>
+                  {onTriggerImageUpload && (
+                    <button type="button" {...stylex.props(styles.menuItem)} onClick={onTriggerImageUpload}>
+                      <ImagePlus size={15} />
+                      <span>Upload image</span>
+                    </button>
+                  )}
+                  {onTriggerPdfImport && (
+                    <button type="button" {...stylex.props(styles.menuItem)} onClick={onTriggerPdfImport}>
+                      <Plus size={15} />
+                      <span>Import PDF pages</span>
+                    </button>
+                  )}
+                  {pluginInsertActions.map((action) => (
+                    <button
+                      key={action.id}
+                      type="button"
+                      {...stylex.props(styles.menuItem)}
+                      onClick={() => action.onSelect(controller)}
+                    >
+                      {action.icon}
+                      <span>{action.label}</span>
+                    </button>
+                  ))}
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
+
+          {/* Page background popover */}
+          {activePage && (
+            <Popover.Root>
+              <Popover.Trigger aria-label="Page background" title="Page background" {...stylex.props(styles.btn)}>
+                <Grid size={17} />
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
+                  <Popover.Popup {...stylex.props(styles.popover)}>
+                    <div {...stylex.props(styles.bgGrid)}>
+                      {PAGE_BACKGROUNDS.map((bg) => (
+                        <button
+                          key={bg}
+                          type="button"
+                          {...stylex.props(styles.sizeBtn, activePage.background === bg && styles.btnActive)}
+                          onClick={() => controller.setPageBackground(activePage.id, bg)}
+                        >
+                          {BG_LABELS[bg]}
+                        </button>
+                      ))}
+                    </div>
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
+          )}
+
+          <div {...stylex.props(isRegular ? styles.dividerH : styles.dividerV)} />
+
+          <button
+            type="button"
+            title="Undo (⌘Z)"
+            aria-label="Undo"
+            disabled={!controller.store.canUndo}
+            {...stylex.props(styles.btn, !controller.store.canUndo && styles.btnDisabled)}
+            onClick={() => controller.store.undo()}
+          >
+            <Undo2 size={16} />
+          </button>
+
+          <button
+            type="button"
+            title="Redo (⇧⌘Z)"
+            aria-label="Redo"
+            disabled={!controller.store.canRedo}
+            {...stylex.props(styles.btn, !controller.store.canRedo && styles.btnDisabled)}
+            onClick={() => controller.store.redo()}
+          >
+            <Redo2 size={16} />
+          </button>
+        </>
+      )}
+    </div>
+  );
+}

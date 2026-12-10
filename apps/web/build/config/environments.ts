@@ -24,8 +24,7 @@ export function createBuildEnvironments(analyze: boolean) {
         // needs. Vite's own default is older, and would promise support the
         // code does not deliver.
         target: BUILD_TARGET,
-        // tldraw ships a ~6 MB pre-built distribution bundle.
-        chunkSizeWarningLimit: 6500,
+        chunkSizeWarningLimit: 1000,
         rolldownOptions: {
           output: {
             codeSplitting: {
@@ -45,14 +44,6 @@ export function createBuildEnvironments(analyze: boolean) {
                     id.includes("/node_modules/tiny-invariant/") ||
                     id.includes("/node_modules/use-sync-external-store/"),
                   priority: 9,
-                },
-                // Keep eager surface helpers together. Splitting these by entry
-                // creates circular chunks with module-initialization hazards.
-                {
-                  name: "vendor-surface-core",
-                  test: (id: string) =>
-                    classifyWhiteboardChunk(id) === "vendor-surface-core",
-                  priority: 8.5,
                 },
                 {
                   debugName: "whiteboard-surface-chunks",

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Captions, Hand, Mic, MicOff, MoreHorizontal, X, DoorOpen, Lock, LockOpen, MessageSquareLock, ShieldCheck, UserMinus, UserPlus } from "lucide-react";
+import { Captions, Hand, Mic, MicOff, MoreHorizontal, PencilOff, X, DoorOpen, Lock, LockOpen, MessageSquareLock, ShieldCheck, UserMinus, UserPlus } from "lucide-react";
 import { useParticipants, useSpeakingParticipants } from "@/modules/meetings/client/livekit-react";
 import { RoomEvent } from "livekit-client";
 import { enter, progress } from "@orbmeet/ui/styles/animations";
@@ -39,6 +39,8 @@ interface ParticipantsPanelProps {
   onRemoveParticipant?: (participantIdentity: string) => void;
   /** Opens a private thread with someone in the Timeline. */
   onMessagePrivately?: (participant: { id: string; name: string }) => void;
+  /** Takes back an attendee's board edit access. */
+  onRevokeBoardEdit?: (participantKey: string) => void;
   /** Copies the meeting's link: who else should be here. */
   onInvite?: () => void;
   /** Who may walk in. The switch is there for whoever may change it. */
@@ -254,6 +256,7 @@ export function ParticipantsPanel({
   removalPending,
   onRemoveParticipant,
   onMessagePrivately,
+  onRevokeBoardEdit,
   onInvite,
   security,
   transcription,
@@ -357,6 +360,7 @@ export function ParticipantsPanel({
             const canRemove = canRemoveParticipant(p, management);
             const canMessage = canMessagePrivately(p, management);
             const canModerate = canChangeModerator(p, management);
+            const canRevokeEdit = Boolean(onRevokeBoardEdit && !isYou && p.role === "attendee" && p.canEditBoard);
 
             return (
               <div
@@ -402,8 +406,10 @@ export function ParticipantsPanel({
                   ) : p.isGuest && !isYou ? (
                     <div {...stylex.props(styles.guestLine)}>
                       <DoorOpen size={12} />
-                      <span>Guest</span>
+                      <span>{p.canEditBoard ? "Guest · Can edit board" : "Guest"}</span>
                     </div>
+                  ) : p.canEditBoard ? (
+                    <div {...stylex.props(styles.guestLine)}>Can edit board</div>
                   ) : null}
                 </div>
 
@@ -427,7 +433,7 @@ export function ParticipantsPanel({
                 </div>
 
                 {/* What can be done to someone, folded away so their name has the row. */}
-                {canMessage || canModerate || canRemove ? (
+                {canMessage || canModerate || canRevokeEdit || canRemove ? (
                   <MenuRoot>
                     <MenuTrigger
                       aria-label={`More actions for ${p.userName || "participant"}`}
@@ -441,6 +447,12 @@ export function ParticipantsPanel({
                         <MenuItem onClick={() => onMessagePrivately?.({ id: p.identity, name: p.userName || "Participant" })}>
                           <MessageSquareLock size={14} aria-hidden="true" />
                           Message privately
+                        </MenuItem>
+                      ) : null}
+                      {canRevokeEdit ? (
+                        <MenuItem onClick={() => onRevokeBoardEdit?.(p.participantKey)}>
+                          <PencilOff size={14} aria-hidden="true" />
+                          Revoke board edit
                         </MenuItem>
                       ) : null}
                       {canModerate ? (

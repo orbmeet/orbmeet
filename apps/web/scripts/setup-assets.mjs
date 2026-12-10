@@ -7,7 +7,6 @@
  *   /wasm/mediapipe/<version>/  the MediaPipe WASM fileset, from the
  *                               @mediapipe/tasks-vision that @livekit/track-processors loads
  *   /wasm/models/<name>-<hash>  the selfie segmentation model, downloaded and hash-checked
- *   /wb-assets/<version>/       @tldraw/assets: the whiteboard's fonts, icons and translations
  *
  * Anything else under those roots is a previous version and is removed, since
  * everything under public/ is deployed.
@@ -29,8 +28,6 @@ import {
 const PUBLIC = resolve(import.meta.dirname, "../public");
 const SELFIE_SEGMENTER_URL =
   "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite";
-/** The @tldraw/assets directories the whiteboard's asset URLs point into. */
-const WHITEBOARD_ASSET_DIRS = ["fonts", "icons/icon/0_merged.svg", "embed-icons", "translations"];
 
 /**
  * A package's real directory (not pnpm's symlink, so its own dependencies
@@ -115,15 +112,5 @@ async function prepareMediaPipe() {
   prune(join(PUBLIC, "wasm"), [fileset, model]);
 }
 
-function prepareWhiteboardAssets() {
-  // The copy the whiteboard client builds its asset URLs from.
-  const whiteboardClient = new URL("../../../packages/whiteboard-client/package.json", import.meta.url);
-  const assets = packageDir("@tldraw/assets", whiteboardClient);
-  const destination = join(PUBLIC, "wb-assets", assets.version);
-  for (const path of WHITEBOARD_ASSET_DIRS) mirror(join(assets.dir, path), join(destination, path));
-  prune(join(PUBLIC, "wb-assets"), [destination]);
-}
-
 await prepareMediaPipe();
-prepareWhiteboardAssets();
 console.log("[assets] Runtime assets ready");

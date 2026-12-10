@@ -1,0 +1,154 @@
+import * as v from "valibot";
+
+/**
+ * Shared contract for Orb — the board's AI assistant.
+ *
+ * Orb operates directly on `BoardDocument` elements (reading structured text,
+ * KaTeX math, truth tables, and optional page renders; writing native `BoardOp`s)
+ * and renders seamlessly inside both the Meeting Timeline and standalone boards.
+ */
+
+export const WHITEBOARD_ORB_PATH = "/api/whiteboard/orb";
+export const MAX_ASSISTANT_PROMPT_LENGTH = 4_000;
+export const MAX_ASSISTANT_SAID_LENGTH = 24_000;
+export const MAX_ASSISTANT_SCREENSHOT_LENGTH = 480_000;
+
+export const assistantAudienceSchema = v.variant("kind", [
+  v.strictObject({ kind: v.literal("room") }),
+  v.strictObject({
+    kind: v.literal("private"),
+    members: v.pipe(v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(256))), v.minLength(1), v.maxLength(2)),
+  }),
+]);
+
+export type AssistantAudience = v.InferOutput<typeof assistantAudienceSchema>;
+
+export const assistantAudienceRequestSchema = v.variant("kind", [
+  v.strictObject({ kind: v.literal("room") }),
+  v.strictObject({
+    kind: v.literal("private"),
+    members: v.optional(v.pipe(v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(256))), v.minLength(1), v.maxLength(2))),
+    with: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(256))),
+    withUserId: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(256))),
+  }),
+]);
+
+export type AssistantAudienceRequest = v.InferOutput<typeof assistantAudienceRequestSchema>;
+
+export function privateAudience(members: readonly string[]): AssistantAudience {
+  return { kind: "private", members: [...new Set(members)].sort() };
+}
+
+/** Canonical audience key for grouping persisted conversation threads. */
+export function audienceKey(audience: AssistantAudience | undefined): string {
+  if (!audience || audience.kind === "room") return "room";
+  const sorted = [...new Set(audience.members)].sort();
+  return `private:${sorted.join(",")}`;
+}
+
+export interface AssistantLookedAt {
+  pageNumber?: number;
+  pageCount?: number;
+  pages?: number[];
+  following?: string | boolean;
+  selection?: boolean;
+  selectionCount?: number;
+  said?: boolean;
+  transcript?: boolean;
+}
+
+export type AssistantEntry =
+  | {
+    id: string;
+    kind: "prompt";
+    at: number;
+    author: string;
+    authorId: string;
+    text: string;
+    audience?: AssistantAudience;
+    lookedAt?: AssistantLookedAt;
+  }
+  | {
+    id: string;
+    kind: "reply";
+    at: number;
+    text: string;
+    done: boolean;
+    audience?: AssistantAudience;
+    error?: string;
+  }
+  | {
+    id: string;
+    kind: "tool";
+    at: number;
+    tool?: string;
+    label: string;
+    status: "running" | "done" | "failed";
+    pageId?: string;
+    created?: string[];
+    changed?: string[];
+    audience?: AssistantAudience;
+  }
+  | {
+    id: string;
+    kind: "notice";
+    at: number;
+    text: string;
+    audience?: AssistantAudience;
+  };
+
+export interface AssistantRun {
+  id: string;
+  requesterUserId: string;
+  requesterName?: string;
+  audience?: AssistantAudience;
+  status?: "thinking" | "drawing" | "done" | "error" | "cancelled";
+  startedAt?: number;
+}
+
+/** Human-readable provenance summary ("Looked at page 4 of 7 (Atiq’s page)."). */
+export function describeLookedAt(lookedAt: AssistantLookedAt): string {
+  const parts: string[] = [];
+  if (lookedAt.selection || (lookedAt.selectionCount && lookedAt.selectionCount > 0)) {
+    parts.push("selection");
+  }
+  const pageList = [
+    ...(lookedAt.pages ?? []),
+    ...(lookedAt.pageNumber !== undefined ? [lookedAt.pageNumber] : []),
+  ];
+  const uniquePages = [...new Set(pageList)].sort((a, b) => a - b);
+  if (uniquePages.length === 1) {
+    const pageStr = lookedAt.pageCount && lookedAt.pageCount > 1
+      ? `page ${uniquePages[0]} of ${lookedAt.pageCount}`
+      : `page ${uniquePages[0]}`;
+    const followStr = typeof lookedAt.following === "string" && lookedAt.following.trim()
+      ? ` (${lookedAt.following.trim()}’s page)`
+      : "";
+    parts.push(`${pageStr}${followStr}`);
+  } else if (uniquePages.length > 1) {
+    parts.push(`pages ${uniquePages.join(", ")}`);
+  }
+  if (lookedAt.said || lookedAt.transcript) {
+    parts.push("conversation");
+  }
+  return parts.length > 0 ? `Looked at ${parts.join(" and ")}.` : "";
+}
+
+export const assistantPromptRequestSchema = v.strictObject({
+  whiteboardId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+  text: v.pipe(v.string(), v.minLength(1), v.maxLength(MAX_ASSISTANT_PROMPT_LENGTH)),
+  pageId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+  selectedIds: v.optional(v.pipe(v.array(v.string()), v.maxLength(200))),
+  audience: v.optional(assistantAudienceRequestSchema),
+  said: v.optional(v.pipe(v.string(), v.maxLength(MAX_ASSISTANT_SAID_LENGTH))),
+  pageScreenshotDataUrl: v.optional(
+    v.pipe(
+      v.string(),
+      v.maxLength(MAX_ASSISTANT_SCREENSHOT_LENGTH),
+      v.check((s) => s.startsWith("data:image/jpeg;base64,") || s.startsWith("data:image/png;base64,"), "Invalid screenshot data URL"),
+    ),
+  ),
+  canDraw: v.optional(v.boolean(), false),
+});
+
+export type AssistantPromptRequest = v.InferOutput<typeof assistantPromptRequestSchema>;

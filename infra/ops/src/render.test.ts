@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ASSISTANT_MODEL, DOCKERFILES, NODE_DIR, ROOT, SERVICES } from "./catalog.ts";
+import { DOCKERFILES, NODE_DIR, ROOT, SERVICES } from "./catalog.ts";
 import { loadInventory } from "./inventory.ts";
 import { digest, firewallRules, imageSources, nodesSecret, prepare, productionFiles, renderNode } from "./render.ts";
 import { EGRESS_R2_KEYS, IMPORTED_KEYS, signingKey } from "./secrets.ts";
@@ -18,17 +18,16 @@ function render(data: unknown = INVENTORY) {
 const env = (file: string) => Object.fromEntries(file.trim().split("\n").map((line) => line.split(/=(.*)/s).slice(0, 2)));
 
 describe("rendering", () => {
-  it("turns the whiteboard assistant on only with its key", () => {
+  it("isolates whiteboard-pdf alongside whiteboard with its own build and config digests", () => {
     const inv = loadInventory(INVENTORY);
-    const without = Object.fromEntries(renderNode(inv, fakeSecrets(), "sg1"));
-    expect(env(without["compose.env"]).ASSISTANT_MODEL).toBe("");
-    expect(without.ai_api_key).toBe("\n");
-
-    const withKey = Object.fromEntries(renderNode(inv, { ...fakeSecrets(), AI_API_KEY: "provider-key" }, "sg1"));
-    expect(env(withKey["compose.env"]).ASSISTANT_MODEL).toBe(ASSISTANT_MODEL);
-    expect(withKey.ai_api_key).toBe("provider-key\n");
-    // A new key recreates the whiteboard container.
-    expect(env(withKey["compose.env"]).WHITEBOARD_CONFIG).not.toBe(env(without["compose.env"]).WHITEBOARD_CONFIG);
+    const sg1 = Object.fromEntries(renderNode(inv, fakeSecrets(), "sg1"));
+    const values = env(sg1["compose.env"]);
+    expect(values.WHITEBOARD_MEMORY).toBe("1g");
+    expect(values.WHITEBOARD_PDF_MEMORY).toBe("1g");
+    expect(values.WHITEBOARD_BUILD).toBeTruthy();
+    expect(values.WHITEBOARD_PDF_BUILD).toBeTruthy();
+    expect(values.WHITEBOARD_PDF_CONFIG).toBeTruthy();
+    expect(sg1.ai_api_key).toBeUndefined();
   });
 
   it("writes private files, the same each time", () => {
@@ -48,7 +47,7 @@ describe("rendering", () => {
     const media = ["Caddyfile", "livekit.json", "redis.conf", "redis.acl", "redis_password", "egress.json",
       "transcription_livekit_api_key", "transcription_livekit_api_secret", "transcription_internal_secret", "deepgram_api_key"];
     const whiteboard = ["whiteboard_command_keys", "whiteboard_callback_keys", "whiteboard_jwt_keys", "r2_access_key_id",
-      "r2_secret_access_key", "r2_account_id", "r2_bucket_name", "ai_api_key"];
+      "r2_secret_access_key", "r2_account_id", "r2_bucket_name"];
     const common = ["compose.env", "host.env", "firewall.v4", "firewall.v6"];
     expect(new Set(Object.keys(nodes.sg1))).toEqual(new Set([...common, ...media, ...whiteboard]));
     expect(new Set(Object.keys(nodes.my1))).toEqual(new Set([...common, ...media]));
@@ -99,7 +98,7 @@ describe("rendering", () => {
     expect(my1).toMatchObject({ CADDY_MEMORY: "256m", LIVEKIT_MEMORY: "2g", REDIS_MEMORY: "512m", EGRESS_MEMORY: "3g",
       TRANSCRIPTION_MEMORY: "1536m" });
     // Not run there, but defined: Compose reads every service's limit.
-    expect(my1).toMatchObject({ WHITEBOARD_MEMORY: "2g" });
+    expect(my1).toMatchObject({ WHITEBOARD_MEMORY: "1g", WHITEBOARD_PDF_MEMORY: "1g" });
     // Egress refuses work beyond a gigabyte under its limit.
     expect(JSON.parse(nodes.my1["egress.json"]).cpu_cost.max_memory).toBe(2);
     expect(JSON.parse(nodes.sg1["egress.json"]).cpu_cost.max_memory).toBe(3);
@@ -133,7 +132,9 @@ describe("rendering", () => {
       expect(caddy).toContain("reverse_proxy 172.30.22.1:7880");
       expect(caddy).not.toContain("$");
     }
-    expect(nodes.sg1.Caddyfile).toContain("sg1.whiteboard.app.example.com {\n    import site\n    reverse_proxy 172.30.22.3:8787\n}");
+    expect(nodes.sg1.Caddyfile).toContain(
+      "sg1.whiteboard.app.example.com {\n    import site\n    handle_path /pdf/* {\n        reverse_proxy 172.30.22.4:8788\n    }\n    reverse_proxy 172.30.22.3:8787\n}",
+    );
     expect(nodes.my1.Caddyfile).not.toContain("whiteboard.app.example.com");
   });
 
@@ -208,8 +209,8 @@ describe("rendering", () => {
     // deploy.sh enables one profile per container a node runs, so each must exist by that name.
     const compose = readFileSync(join(NODE_DIR, "compose.yaml"), "utf8");
     const services = compose.split("\nservices:\n")[1].split("\nnetworks:\n")[0];
-    const defined = [...services.matchAll(/^ {2}([a-z]+):\n/gm)].map((m) => m[1]);
-    const profiles = Object.fromEntries([...compose.matchAll(/^ {2}([a-z]+):\n(?: {4}.*\n)*? {4}profiles: \[([a-z]+)\]/gm)]
+    const defined = [...services.matchAll(/^ {2}([a-z-]+):\n/gm)].map((m) => m[1]);
+    const profiles = Object.fromEntries([...compose.matchAll(/^ {2}([a-z-]+):\n(?: {4}.*\n)*? {4}profiles: \[([a-z-]+)\]/gm)]
       .map((m) => [m[1], m[2]]));
     const containers = Object.values(SERVICES).flat();
     expect(new Set(defined)).toEqual(new Set(containers));

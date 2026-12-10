@@ -19,15 +19,6 @@ catalog:
   react-dom: "^19.3.1"
   "@stylexjs/stylex": "0.19.2"
   "@stylexjs/unplugin": "0.19.2"
-  tldraw: "5.7.0"
-  "@tldraw/assets": "5.7.0"
-  "@tldraw/state": "5.7.0"
-  "@tldraw/store": "5.7.0"
-  "@tldraw/sync": "5.7.0"
-  "@tldraw/sync-core": "5.7.0"
-  "@tldraw/tlschema": "5.7.0"
-  "@tldraw/utils": "5.7.0"
-  "@tldraw/validate": "5.7.0"
   "@types/node": "^26.6.11"
   "@types/react": "^19.3.3"
   "@types/react-dom": "^19.3.0"
@@ -58,19 +49,12 @@ allowBuilds:
   sharp: true
   workerd: true
 
-# GHSA-cp6q-959q-f8rh: @tiptap/core's mergeAttributes() turns an own __proto__
-# key into inherited executable DOM attributes. Our own pins are on the patched
-# line, but tldraw resolves its `^3.12.1` range to a vulnerable copy, so the
-# whole tree is held to the fix.
 overrides:
-  '@tiptap/core@<3.30.4': '>=3.30.4'
-  '@tiptap/pm@<3.30.4': '>=3.30.4'
   # @livekit/agents builds on the OpenTelemetry SDK 2.x, which takes the API
   # only below 1.10; a fresh resolve otherwise picks API 1.10 and leaves the
   # SDK outside its range. Lift this when agents moves to SDK 3.x.
   "@opentelemetry/api": "~1.9.1"
-  # One wrangler for the whole tree (code-runner's `cf dev` delegate and
-  # anything that pulls it in transitively), held to the release built on the
+  # One wrangler for the whole tree, held to the release built on the
   # same miniflare as @cloudflare/vite-plugin and @cloudflare/vitest-plugin.
   wrangler: "4.172.1"
 

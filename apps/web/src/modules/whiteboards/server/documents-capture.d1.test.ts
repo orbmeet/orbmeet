@@ -23,7 +23,7 @@ import { cleanupQueuedR2Objects } from "@/modules/assets/server/r2-cleanup.serve
 import {
   fakeSnapshotHash,
 } from "@/test/fake-sync-server";
-import { seedMeeting, fakeR2, syncEnv, rooms, inTime, captureMeetingWhiteboardRevision } from "@/test/documents-test-support";
+import { seedMeeting, fakeR2, syncEnv, rooms, inTime, captureMeetingWhiteboardRevision, testSnapshotJson } from "@/test/documents-test-support";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -35,7 +35,7 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
     // Each is a document in its own right and gets its own frozen record of
     // what the class saw; there is nothing to serialize between them.
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
+    const snapshot = testSnapshotJson("empty");
     const r2 = fakeR2({
       "internal/meetings/meeting_1/canvases/whiteboard_a/boundary.json": snapshot,
       "internal/meetings/meeting_1/canvases/whiteboard_b/boundary.json": snapshot,
@@ -84,7 +84,7 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("pins one immutable final revision when the Meeting ends", async () => {
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
+    const snapshot = testSnapshotJson("empty");
     const r2 = fakeR2({
       "internal/meetings/meeting_1/canvases/whiteboard_1/boundary.json": snapshot,
     });
@@ -122,8 +122,8 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("freezes the last shared state instead of later private edits", async () => {
     const { db, now } = await seedMeeting("open");
-    const sharedSnapshot = JSON.stringify({ documents: [{ id: "shared" }] });
-    const privateSnapshot = JSON.stringify({ documents: [{ id: "private" }] });
+    const sharedSnapshot = testSnapshotJson("shared");
+    const privateSnapshot = testSnapshotJson("private");
     const r2 = fakeR2();
     rooms(r2).set("whiteboard_1", sharedSnapshot);
     const seeded = await seedMeetingWhiteboard(db, {
@@ -165,7 +165,7 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
     // The room pins at each boundary and keeps retrying through an outage, so
     // a pin can land after the end, and after a later one.
     const { db, now } = await seedMeeting("ended");
-    const shared = JSON.stringify({ documents: [{ id: "shared" }] });
+    const shared = testSnapshotJson("shared");
     const r2 = fakeR2();
     rooms(r2).set("whiteboard_1", shared);
     const seeded = await seedMeetingWhiteboard(db, {
@@ -199,8 +199,8 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("advances the shared pin after board failover even when the replacement node has a lower documentClock", async () => {
     const { db, now } = await seedMeeting("open");
-    const beforeFailover = JSON.stringify({ documents: [{ id: "before-failover" }] });
-    const afterFailover = JSON.stringify({ documents: [{ id: "after-failover" }] });
+    const beforeFailover = testSnapshotJson("before-failover");
+    const afterFailover = testSnapshotJson("after-failover");
     const r2 = fakeR2();
     rooms(r2).set("whiteboard_1", beforeFailover);
     const seeded = await seedMeetingWhiteboard(db, {
@@ -254,7 +254,7 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
   it("never moves the slot to a capture the cleanup queue is deleting", async () => {
     const { db, now } = await seedMeeting("open");
     const r2 = fakeR2();
-    rooms(r2).set("whiteboard_1", JSON.stringify({ documents: [{ id: "shared" }] }));
+    rooms(r2).set("whiteboard_1", testSnapshotJson("shared"));
     const seeded = await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_1",
       meetingId: "meeting_1",
@@ -285,8 +285,8 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("never pins a boundary whose pin could not start in time (WB-04)", async () => {
     const { db, now } = await seedMeeting("open");
-    const shared = JSON.stringify({ documents: [{ id: "shared" }] });
-    const privateEdit = JSON.stringify({ documents: [{ id: "private" }] });
+    const shared = testSnapshotJson("shared");
+    const privateEdit = testSnapshotJson("private");
     const r2 = fakeR2();
     rooms(r2).set("whiteboard_1", shared);
     const seeded = await seedMeetingWhiteboard(db, {
@@ -324,8 +324,8 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("captures what was shared, not the board's latest revision (WB-05)", async () => {
     const { db, now } = await seedMeeting("open");
-    const oldLesson = JSON.stringify({ documents: [{ id: "old-lesson" }] });
-    const prepared = JSON.stringify({ documents: [{ id: "prepared-lesson" }] });
+    const oldLesson = testSnapshotJson("old-lesson");
+    const prepared = testSnapshotJson("prepared-lesson");
     const r2 = fakeR2({
       "whiteboards/whiteboard_1/revisions/rev_old.json": oldLesson,
     });
@@ -367,7 +367,7 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("reuses a revision that holds exactly the shared bytes", async () => {
     const { db, now } = await seedMeeting("open");
-    const lesson = JSON.stringify({ documents: [{ id: "lesson" }] });
+    const lesson = testSnapshotJson("lesson");
     const r2 = fakeR2({ "whiteboards/whiteboard_1/revisions/rev_same.json": lesson });
     rooms(r2).set("whiteboard_1", lesson);
     const seeded = await seedMeetingWhiteboard(db, {
@@ -416,8 +416,8 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
     // on (whiteboard_id, revision_number) is what enforces it. A restore point
     // that restarted numbering would collide with the next Meeting's capture.
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
+    const snapshot = testSnapshotJson("empty");
+    const live = testSnapshotJson("live");
     const r2 = fakeR2({
       "internal/meetings/meeting_1/canvases/whiteboard_1/boundary.json": snapshot,
     });
@@ -455,9 +455,9 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("allocates concurrent restore-point and capture revision numbers inside the write", async () => {
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
-    const live = JSON.stringify({ documents: [{ state: { id: "page:live" } }] });
-    const archived = JSON.stringify({ documents: [{ state: { id: "page:archived" } }] });
+    const snapshot = testSnapshotJson("empty");
+    const live = testSnapshotJson("live");
+    const archived = testSnapshotJson("archived");
     const r2 = fakeR2({
       "internal/meetings/meeting_1/canvases/whiteboard_1/boundary.json": snapshot,
       "whiteboards/whiteboard_1/revisions/rev_old.json": archived,
@@ -501,7 +501,7 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("converges concurrent Meeting captures on one committed revision", async () => {
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
+    const snapshot = testSnapshotJson("empty");
     const r2 = fakeR2({
       "internal/meetings/meeting_1/canvases/whiteboard_1/boundary.json": snapshot,
     });
@@ -544,7 +544,7 @@ describe("Meeting Whiteboard documents: capturing what a Meeting shared", () => 
 
   it("keeps the committed revision object when D1 loses the batch response", async () => {
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [] });
+    const snapshot = testSnapshotJson("empty");
     const boundaryKey =
       "internal/meetings/meeting_1/canvases/whiteboard_1/boundary.json";
     const r2 = fakeR2({

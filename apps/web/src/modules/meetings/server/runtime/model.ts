@@ -714,6 +714,7 @@ export function grantFor(
       [PARTICIPANT_ATTRIBUTE.screenShare]:
         role === "attendee" ? formatScreenShareAsk(admission.screenShare, admission.screenShareRevision) : "",
       [PARTICIPANT_ATTRIBUTE.board]: role === "attendee" && admission.boardRequested ? "requested" : "",
+      [PARTICIPANT_ATTRIBUTE.boardEdit]: role === "attendee" && admission.boardEdit ? "1" : "",
       [PARTICIPANT_ATTRIBUTE.transcriptionStop]:
         role === "attendee" && admission.transcriptionStopRequested ? "requested" : "",
       ...(captionLanguage !== undefined ? { [PARTICIPANT_ATTRIBUTE.captionLanguage]: captionLanguage } : {}),

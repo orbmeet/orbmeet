@@ -22,7 +22,7 @@ import {
   presentWhiteboardInMeeting,
 } from "./document-revisions";
 
-import { seedMeeting, fakeR2, syncEnv, rooms } from "@/test/documents-test-support";
+import { seedMeeting, fakeR2, syncEnv, rooms, testSnapshotJson } from "@/test/documents-test-support";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -275,7 +275,7 @@ describe("Meeting Whiteboard documents: opening and attaching", () => {
       members: [{ userId: "user_host", role: "owner" }],
       now,
     });
-    const snapshot = JSON.stringify({ documents: [{ state: { id: "source-shape" } }] });
+    const snapshot = testSnapshotJson("source-shape");
     await db.insert(whiteboards).values({
       id: "whiteboard_team",
       syncRoomId: "whiteboard_team",

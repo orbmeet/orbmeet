@@ -1,47 +1,49 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
-
-import { SyncedWhiteboard } from "@orbmeet/whiteboard-client/react";
-import { WHITEBOARD_ASSET_URLS } from "@/modules/whiteboards/client/surface/whiteboard-canvas";
+import {
+  resolveWhiteboardChrome,
+  SyncedWhiteboard,
+  type BoardPlugin,
+  type SyncedWhiteboardHandle,
+  type WhiteboardConnectAttempt,
+  type WhiteboardFollowState,
+} from "@orbmeet/whiteboard-client/react";
+import type { AssistantAudienceRequest, AssistantEntry, AssistantRun } from "@orbmeet/whiteboard-core/assistant";
+import { privateAudience, WHITEBOARD_ORB_PATH } from "@orbmeet/whiteboard-core/assistant";
+import { decodeUnverifiedWhiteboardJwtPayload } from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import * as stylex from "@stylexjs/stylex";
+import { useResponsive } from "@/lib/hooks/use-responsive";
+import type { MeetingAssistant } from "@/modules/meetings/client/orb";
 import { useWhiteboardDocumentAssets } from "@/modules/whiteboards/client/components/use-whiteboard-document-assets";
 import { WhiteboardUploadProgress } from "@/modules/whiteboards/client/components/whiteboard-upload-progress";
-import { PageManager } from "@orbmeet/whiteboard-client/react";
-import { WHITEBOARD_EVENTS } from "@orbmeet/whiteboard-core/protocol";
-import type { RoomMessage } from "@orbmeet/whiteboard-core/room-messages";
-import { requestWhiteboardEditAccess, grantWhiteboardEditAccess, recordWhiteboardPagePresented, addWhiteboardPage, setWhiteboardNavigationController, releaseWhiteboardNavigationController, recordWhiteboardPageEdit } from "@/modules/whiteboards/server/meeting-actions.functions";
-import { useResponsive } from "@/lib/hooks/use-responsive";
-import { useCommittedRef } from "@orbmeet/ui/react";
-import { useWhiteboardToastAdapter } from "@/modules/whiteboards/client/use-whiteboard-toast-adapter";
-import type { SyncedWhiteboardHandle } from "@orbmeet/whiteboard-client/react";
-import type { PendingEditorAccessRequest } from "@orbmeet/whiteboard-client/react";
-import type { WhiteboardFollowState } from "@orbmeet/whiteboard-client/react";
-import { resolveWhiteboardChrome } from "@orbmeet/whiteboard-client/react";
-import type { WhiteboardChromeConfig } from "@orbmeet/whiteboard-client/react";
-import type { WhiteboardConnectAttempt } from "@orbmeet/whiteboard-client/react";
-import type { AssistantHost } from "@orbmeet/whiteboard-client/react";
-import type { Editor } from "tldraw";
-import { getWhiteboardClientCapabilities } from "@/lib/browser-capabilities";
-import { changeTouchesPageFrames } from "@orbmeet/whiteboard-core/page-frame-model";
-import { getEditedPageIdsFromChanges } from "./edited-page-attribution";
+import { useMathaticPlugin } from "@/modules/whiteboards/plugins/mathatic";
+import { createMathInkPlugin } from "@/modules/whiteboards/plugins/mathink";
+import {
+  addWhiteboardPage,
+  recordWhiteboardPageEdit,
+  recordWhiteboardPagePresented,
+} from "@/modules/whiteboards/server/meeting-actions.functions";
 import { createPageEditBatcher } from "./page-edit-batcher";
-import { createMeetingMathaticSource } from "./whiteboard-mathatic-source";
-import * as stylex from "@stylexjs/stylex";
 
 const styles = stylex.create({
   fill: { position: "relative", width: "100%", height: "100%" },
 });
 
-// Trailing delay for batching page-edit marker writes after a local gesture.
 const EDITED_PAGE_SETTLE_MS = 500;
 
-/**
- * Handle the Meeting holds on the connected Whiteboard: the canvas
- * handle plus the pending-request bookkeeping this wrapper adds.
- */
-export interface MeetingWhiteboardHandle extends SyncedWhiteboardHandle {
-  clearPendingRequest: (principalKey: string) => void;
+export interface PendingEditorAccessRequest {
+  principalKey: string;
+  userId: string;
+  userName: string;
 }
 
-export type { PendingEditorAccessRequest };
+export interface AssistantHost {
+  onChange: (assistant: MeetingAssistant | null) => void;
+}
+
+export interface MeetingWhiteboardHandle {
+  clearPendingRequest: (principalKey: string) => void;
+  presentCurrentPage: () => void;
+}
 
 interface MeetingWhiteboardProps {
   ref?: Ref<MeetingWhiteboardHandle>;
@@ -55,11 +57,9 @@ interface MeetingWhiteboardProps {
   onConnectionStatusChange?: (status: "online" | "offline") => void;
   onContentStateChange?: (hasContent: boolean) => void;
   aiEnabled?: boolean;
-  /** The meeting shows Orb's conversation in its Timeline, not on the board. */
   assistantHost?: AssistantHost;
   onPendingEditorRequestsChange?: (requests: PendingEditorAccessRequest[]) => void;
   onFollowStateChange?: (state: WhiteboardFollowState | null) => void;
-  /** Guests have no Space to file a PDF in; theirs go straight onto the board. */
   isAuthenticated: boolean;
 }
 
@@ -74,16 +74,12 @@ export function MeetingWhiteboard({
   onStatusChange,
   onConnectionStatusChange,
   onContentStateChange,
-  aiEnabled,
+  aiEnabled = true,
   assistantHost,
-  onPendingEditorRequestsChange,
   onFollowStateChange,
-  isAuthenticated,
 }: MeetingWhiteboardProps) {
   const responsive = useResponsive();
-  // Phones keep the compact strip; every other board, an upright tablet's
-  // included, gets the palette — see `whiteboard-chrome-fit.ts`.
-  const whiteboardChrome = useMemo<WhiteboardChromeConfig>(
+  const chrome = useMemo(
     () =>
       resolveWhiteboardChrome({
         isPhone: responsive.isPhone,
@@ -91,229 +87,256 @@ export function MeetingWhiteboard({
       }),
     [responsive.isLandscape, responsive.isPhone],
   );
-  const handleWhiteboardToast = useWhiteboardToastAdapter();
-  const [pendingEditorRequests, setPendingEditorRequests] = useState<PendingEditorAccessRequest[]>([]);
-  const {
-    pdfLibrary,
-    resolveAssetUrl,
-    uploadFile,
-    uploads,
-  } = useWhiteboardDocumentAssets({
+
+  const boardRef = useRef<SyncedWhiteboardHandle | null>(null);
+  const getToken = useCallback(() => token, [token]);
+
+  const [entries, setEntries] = useState<AssistantEntry[]>([]);
+  const [runs, setRuns] = useState<AssistantRun[]>([]);
+  const [live, setLive] = useState(false);
+
+  const { uploadImage, uploads } = useWhiteboardDocumentAssets({
     whiteboardId,
     meeting: { meetingId, connectionId },
   });
-  const whiteboardRef = useRef<SyncedWhiteboardHandle | null>(null);
-  const tokenRef = useCommittedRef(token);
-  const mathaticSource = useMemo(() => createMeetingMathaticSource(tokenRef), [tokenRef]);
-  const editorActivityCleanupRef = useRef<(() => void) | null>(null);
-  const recordedEditedPageIdsRef = useRef(new Set<string>());
-  // The same for pages presented: the first time is what is recorded.
-  const recordedPresentedPageIdsRef = useRef(new Set<string>());
 
-  // Deliberately not keyed on connectionId as well. This is a dedup cache for a
-  // write that carries no connection dimension — `meeting_whiteboard_pages` is
-  // keyed by (whiteboard, page) and coalesces the first timestamp — so a page
-  // already recorded stays recorded across a connection rotation, and clearing
-  // would only replay no-op writes. A write *rejected* against a retired
-  // connection rejects the server fn, and the catch below evicts the page id, so
-  // that case already retries on the next edit.
+  const editBatcher = useMemo(
+    () =>
+      createPageEditBatcher(
+        (pageIds) => {
+          for (const pageId of pageIds) {
+            void recordWhiteboardPageEdit({
+              data: { meetingId, whiteboardId, connectionId, pageId },
+            }).catch(() => undefined);
+          }
+        },
+        EDITED_PAGE_SETTLE_MS,
+      ),
+    [meetingId, whiteboardId, connectionId],
+  );
+
+  // Build Orb AI MeetingAssistant bridge backed by Worker `/api/whiteboard/orb`
+  const identity = useMemo(() => {
+    const claims = decodeUnverifiedWhiteboardJwtPayload(token);
+    return {
+      userId: typeof claims?.sub === "string" ? claims.sub : "anon",
+      userName: typeof claims?.name === "string" ? claims.name : "You",
+      canEdit: Boolean((claims?.capabilities as { canEditWhiteboard?: boolean } | undefined)?.canEditWhiteboard),
+    };
+  }, [token]);
+
+  const askOrb = useCallback(
+    async (
+      text: string,
+      options?: { audience?: AssistantAudienceRequest; said?: string },
+    ): Promise<string | null> => {
+      const handle = boardRef.current;
+      if (!handle) return "Whiteboard is not ready yet.";
+      const pageId = handle.controller.ui.activePageId;
+      const canDraw = handle.controller.canMutate;
+      const runId = `run_${crypto.randomUUID().slice(0, 10)}`;
+      const audience =
+        options?.audience?.kind === "private"
+          ? privateAudience(
+              options.audience.members ?? [
+                identity.userId,
+                ...(options.audience.withUserId ? [options.audience.withUserId] : []),
+              ],
+            )
+          : ({ kind: "room" } as const);
+
+      const promptEntry: AssistantEntry = {
+        id: `p_${runId}`,
+        kind: "prompt",
+        at: Date.now(),
+        author: identity.userName,
+        authorId: identity.userId,
+        text,
+        audience,
+      };
+      const run: AssistantRun = {
+        id: runId,
+        requesterUserId: identity.userId,
+        requesterName: identity.userName,
+        audience,
+        status: "thinking",
+        startedAt: Date.now(),
+      };
+      setEntries((prev) => [...prev, promptEntry]);
+      setRuns((prev) => [...prev, run]);
+
+      try {
+        const screenshot = await handle.capturePagePng(pageId).catch(() => null);
+        const res = await fetch(WHITEBOARD_ORB_PATH, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${getToken()}`,
+          },
+          body: JSON.stringify({
+            whiteboardId,
+            text,
+            pageId,
+            selectedIds: [...handle.controller.ui.selectedIds],
+            audience: options?.audience,
+            said: options?.said,
+            ...(screenshot ? { pageScreenshotDataUrl: screenshot } : {}),
+            canDraw,
+          }),
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error ?? `Orb failed (${res.status})`);
+        }
+        const data = await res.json<{
+          reply: string;
+          pageId: string;
+          createdIds: string[];
+        }>();
+        const nextEntries: AssistantEntry[] = [];
+        if (data.createdIds.length > 0) {
+          nextEntries.push({
+            id: `t_${runId}`,
+            kind: "tool",
+            at: Date.now(),
+            label: `Added ${data.createdIds.length} item${data.createdIds.length === 1 ? "" : "s"} to board`,
+            status: "done",
+            pageId: data.pageId,
+            created: data.createdIds,
+            audience,
+          });
+        }
+        nextEntries.push({
+          id: `r_${runId}`,
+          kind: "reply",
+          at: Date.now(),
+          text: data.reply,
+          done: true,
+          audience,
+        });
+        setEntries((prev) => [...prev, ...nextEntries]);
+        return null;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Orb request failed";
+        setEntries((prev) => [
+          ...prev,
+          { id: `e_${runId}`, kind: "notice", at: Date.now(), text: message, audience },
+        ]);
+        return message;
+      } finally {
+        setRuns((prev) => prev.filter((r) => r.id !== runId));
+      }
+    },
+    [getToken, identity.userId, identity.userName, whiteboardId],
+  );
+
+  // Publish Orb MeetingAssistant interface to Meeting Timeline host
+  const assistantValue = useMemo<MeetingAssistant>(
+    () => ({
+      available: aiEnabled,
+      live,
+      canDraw: live && identity.canEdit,
+      entries,
+      runs,
+      prompt: askOrb,
+      cancel: (runId) => setRuns((prev) => prev.filter((r) => r.id !== runId)),
+      mayCancel: (run) => run.requesterUserId === identity.userId,
+      showShapes: (pageId, ids) => boardRef.current?.focusElements(pageId, ids),
+      removeShapes: (ids) => {
+        const ok = boardRef.current?.controller.dispatchOp({
+          op: "element.delete",
+          elementIds: [...ids],
+        });
+        return ok ? null : "Could not remove items from board";
+      },
+    }),
+    [aiEnabled, live, identity.canEdit, entries, runs, askOrb, identity.userId],
+  );
+
+  // Sync assistant bridge to host whenever it updates
   useEffect(() => {
-    recordedEditedPageIdsRef.current.clear();
-    recordedPresentedPageIdsRef.current.clear();
-  }, [meetingId, whiteboardId]);
+    assistantHost?.onChange(assistantValue);
+  }, [assistantHost, assistantValue]);
 
-  useEffect(() => () => editorActivityCleanupRef.current?.(), []);
+  useEffect(() => () => {
+    assistantHost?.onChange(null);
+  }, [assistantHost]);
+
+  const mathaticPlugin = useMathaticPlugin(getToken, true);
+  const mathInkPlugin = useMemo(() => createMathInkPlugin(getToken), [getToken]);
+  const plugins = useMemo<BoardPlugin[]>(
+    () => [mathInkPlugin, ...(mathaticPlugin ? [mathaticPlugin] : [])],
+    [mathInkPlugin, mathaticPlugin],
+  );
 
   useImperativeHandle(
     ref,
     () => ({
-      clearPendingRequest: (principalKey: string) => {
-        setPendingEditorRequests((prev) => prev.filter((r) => r.principalKey !== principalKey));
+      clearPendingRequest: () => undefined,
+      presentCurrentPage: () => {
+        const ctrl = boardRef.current?.controller;
+        if (!ctrl) return;
+        const pageId = ctrl.ui.activePageId;
+        void recordWhiteboardPagePresented({
+          data: { meetingId, whiteboardId, connectionId, pageId },
+        }).catch(() => undefined);
       },
-      presentCurrentPage: () => whiteboardRef.current?.presentCurrentPage() ?? false,
     }),
-    [],
+    [meetingId, whiteboardId, connectionId],
   );
 
-  // Pending requests are received in real-time via WebSocket access messages.
-  // No polling needed — see handleCustomMessage below
+  const handleAddPage = useCallback(
+    async (afterPageNumber?: number) => {
+      const res = await addWhiteboardPage({
+        data: { meetingId, whiteboardId, connectionId, afterPageNumber },
+      });
+      return res.page ? { pageId: res.page.pageId } : null;
+    },
+    [meetingId, whiteboardId, connectionId],
+  );
 
-  const handleRequestEditAccess = useCallback(async (): Promise<{ status?: string } | void> => {
-    const result = await requestWhiteboardEditAccess({
-      data: {
-        meetingId,
-        whiteboardId,
-        connectionId,
-      },
-    });
-    if (!result || typeof result !== "object") return;
-
-    const status = (result as { status?: unknown }).status;
-    if (typeof status === "string") {
-      return { status };
-    }
-  }, [meetingId, whiteboardId, connectionId]);
-
-  const handlePagePresented = useCallback((pageId: string) => {
-    if (recordedPresentedPageIdsRef.current.has(pageId)) return;
-    recordedPresentedPageIdsRef.current.add(pageId);
-    void recordWhiteboardPagePresented({
-      data: { meetingId, whiteboardId, pageId, connectionId },
-    }).catch((error: unknown) => {
-      recordedPresentedPageIdsRef.current.delete(pageId);
-      console.warn("[WB] Failed to record presented page:", { meetingId, whiteboardId, pageId, error });
-    });
-  }, [meetingId, whiteboardId, connectionId]);
-
-  // The editor's lifetime is owned by tldraw's onMount/unmount, so this callback
-  // runs exactly twice per canvas and must never close over a changing value: a
-  // connection rotation would otherwise leave the listener below recording under
-  // a retired connectionId, where every write is rejected and silently dropped.
-  const editorActivityScopeRef = useCommittedRef({ meetingId, whiteboardId, connectionId });
-
-  const handleEditorReady = useCallback((editor: Editor | null) => {
-    editorActivityCleanupRef.current?.();
-    editorActivityCleanupRef.current = null;
-    if (!editor) return;
-
-    const pageManager = new PageManager(editor);
-    let pages = pageManager.getPages();
-
-    // Attribution happens synchronously from each document diff, while its old
-    // and new records still identify the page that changed. Only the network
-    // writes are delayed; camera navigation during that delay cannot reassign
-    // an edit to whichever page happens to be visible later.
-    const editBatcher = createPageEditBatcher((pageIds) => {
-      const { meetingId, whiteboardId, connectionId } = editorActivityScopeRef.current;
-      for (const pageId of pageIds) {
-        if (recordedEditedPageIdsRef.current.has(pageId)) continue;
-        recordedEditedPageIdsRef.current.add(pageId);
-        void recordWhiteboardPageEdit({
-          data: { meetingId, whiteboardId, pageId, connectionId },
-        }).catch((error: unknown) => {
-          recordedEditedPageIdsRef.current.delete(pageId);
-          console.warn("[WB] Failed to record edited page:", {
-            meetingId,
-            whiteboardId,
-            pageId,
-            error,
-          });
-        });
-      }
-    }, EDITED_PAGE_SETTLE_MS);
-
-    const scheduleRecord = (entry: {
-      source: "user" | "remote";
-      changes: Parameters<typeof getEditedPageIdsFromChanges>[2];
-    }) => {
-      // Page frames change only through infrequent manager/server operations.
-      // Keep their sorted geometry cached instead of walking every canvas shape
-      // on each pointer move of a freehand stroke.
-      if (changeTouchesPageFrames(entry.changes)) pages = pageManager.getPages();
-      if (entry.source !== "user") return;
-      const pageIds = getEditedPageIdsFromChanges(editor, pages, entry.changes);
-      if (pageIds.length === 0) return;
-      editBatcher.schedule(pageIds);
-    };
-
-    const unsubscribe = editor.store.listen(scheduleRecord, {
-      source: "all",
-      scope: "document",
-    });
-
-    editorActivityCleanupRef.current = () => {
-      unsubscribe();
-      editBatcher.dispose();
-    };
-  }, [editorActivityScopeRef]);
-
-  const handleAddPage = useCallback(async (target?: { afterPageNumber?: number }) => {
-    return addWhiteboardPage({
-      data: {
-        meetingId,
-        whiteboardId,
-        connectionId,
-        afterPageNumber: target?.afterPageNumber,
-      },
-    });
-  }, [meetingId, whiteboardId, connectionId]);
-
-  const handleSetNavigationController = useCallback(async (targetUserId: string) => {
-    await setWhiteboardNavigationController({ data: { meetingId, whiteboardId, targetUserId, connectionId } });
-  }, [meetingId, whiteboardId, connectionId]);
-
-  // Handing the board to someone who cannot write yet gives them edit access first.
-  const handleGrantEditAccess = useCallback(async (targetPrincipalKey: string) => {
-    await grantWhiteboardEditAccess({ data: { meetingId, whiteboardId, targetPrincipalKey, connectionId } });
-  }, [meetingId, whiteboardId, connectionId]);
-
-  const handleReleaseNavigationController = useCallback(async () => {
-    await releaseWhiteboardNavigationController({ data: { meetingId, whiteboardId, connectionId } });
-  }, [meetingId, whiteboardId, connectionId]);
-
-  // Typed by the union, but off the wire: each request is checked before it is shown.
-  const handleCustomMessage = useCallback((message: RoomMessage) => {
-    if (message.type === WHITEBOARD_EVENTS.ACCESS_REQUESTED) {
-      if (typeof message.userId !== "string" || typeof message.userName !== "string") return;
-      const request: PendingEditorAccessRequest = {
-        principalKey: typeof message.principalKey === "string" ? message.principalKey : message.userId,
-        userId: message.userId,
-        userName: message.userName,
-      };
-      setPendingEditorRequests((prev) =>
-        prev.some((r) => r.principalKey === request.principalKey) ? prev : [...prev, request],
-      );
-      return;
-    }
-    if (message.type === WHITEBOARD_EVENTS.STATE) {
-      const payload: unknown[] = Array.isArray(message.pendingEditorRequests) ? message.pendingEditorRequests : [];
-      setPendingEditorRequests(payload.filter(isPendingEditorAccessRequest));
-    }
-  }, []);
-
-  useEffect(() => {
-    onPendingEditorRequestsChange?.(pendingEditorRequests);
-  }, [onPendingEditorRequestsChange, pendingEditorRequests]);
+  const handleConnectionStatus = useCallback(
+    (status: "online" | "offline") => {
+      setLive(status === "online");
+      onConnectionStatusChange?.(status);
+    },
+    [onConnectionStatusChange],
+  );
 
   return (
     <div {...stylex.props(styles.fill)}>
       <SyncedWhiteboard
-        capabilities={getWhiteboardClientCapabilities()}
-        licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
-        ref={whiteboardRef}
+        ref={boardRef}
+        whiteboardId={whiteboardId}
         whiteboardUrl={whiteboardUrl}
         token={token}
         getWebSocketUri={getWebSocketUri}
-        assetUrls={WHITEBOARD_ASSET_URLS}
-        uploadFile={uploadFile}
-        pdfLibrary={isAuthenticated ? pdfLibrary : undefined}
-        mathaticSource={mathaticSource}
-        resolveAssetUrl={resolveAssetUrl}
-        onEditorReady={handleEditorReady}
-        onRequestEditAccess={handleRequestEditAccess}
-        chrome={whiteboardChrome}
-        onStatusChange={onStatusChange}
-        onConnectionStatusChange={onConnectionStatusChange}
-        onContentStateChange={onContentStateChange}
-        aiEnabled={aiEnabled}
-        assistantHost={assistantHost}
         presents
-        onPagePresented={handlePagePresented}
-        onFollowStateChange={onFollowStateChange}
+        chrome={chrome}
+        plugins={plugins}
+        uploadImage={uploadImage}
         onAddPage={handleAddPage}
-        onSetNavigationController={handleSetNavigationController}
-        onGrantEditAccess={handleGrantEditAccess}
-        onReleaseNavigationController={handleReleaseNavigationController}
-        onCustomMessage={handleCustomMessage}
-        onToast={handleWhiteboardToast}
+        onAskOrb={
+          aiEnabled
+            ? () => {
+                void askOrb("Explain or help with what I selected on the board.");
+              }
+            : undefined
+        }
+        onStatusChange={onStatusChange}
+        onConnectionStatusChange={handleConnectionStatus}
+        onContentStateChange={onContentStateChange}
+        onLocalPageEdited={(pageIds) => {
+          editBatcher.schedule(pageIds);
+        }}
+        onPagePresented={(pageId) => {
+          void recordWhiteboardPagePresented({
+            data: { meetingId, whiteboardId, connectionId, pageId },
+          }).catch(() => undefined);
+        }}
+        onFollowStateChange={onFollowStateChange}
         surfaceOverlay={<WhiteboardUploadProgress uploads={uploads} />}
       />
     </div>
   );
-}
-
-function isPendingEditorAccessRequest(value: unknown): value is PendingEditorAccessRequest {
-  if (!value || typeof value !== "object") return false;
-  const { principalKey, userId, userName } = value as Record<string, unknown>;
-  return typeof principalKey === "string" && typeof userId === "string" && typeof userName === "string";
 }

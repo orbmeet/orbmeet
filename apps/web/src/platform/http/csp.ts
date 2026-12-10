@@ -48,7 +48,7 @@ export function whiteboardCspDomains(appUrl: string | undefined): string[] {
 const CLOUDFLARE_INSIGHTS_SCRIPT = "https://static.cloudflareinsights.com";
 const CLOUDFLARE_INSIGHTS_CONNECT = "https://cloudflareinsights.com";
 const IMG_SRC =
-  "img-src 'self' data: blob: https://*.r2.cloudflarestorage.com https://*.googleusercontent.com https://cdn.tldraw.com";
+  "img-src 'self' data: blob: https://*.r2.cloudflarestorage.com https://*.googleusercontent.com";
 
 const PERMISSIONS_POLICY_MEET =
   "camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=()";
@@ -71,23 +71,14 @@ export function buildProductionCsp(config?: {
     // Private app documents receive a per-response nonce. Prerendered public
     // assets cannot be rewritten per request, so their static policy retains
     // unsafe-inline until build-time script hashes are emitted.
-    // The authenticated app is an SPA: a document opened on /meetings can
-    // client-navigate into a Whiteboard without receiving a new response policy.
-    // tldraw's validation/runtime dependencies compile hot paths with eval, so
-    // every app shell that can navigate there must permit it.
-    `script-src 'self' ${config?.cspNonce ? `'nonce-${config.cspNonce}'` : "'unsafe-inline'"} 'unsafe-eval' ${CLOUDFLARE_INSIGHTS_SCRIPT}`,
+    `script-src 'self' ${config?.cspNonce ? `'nonce-${config.cspNonce}'` : "'unsafe-inline'"} ${CLOUDFLARE_INSIGHTS_SCRIPT}`,
     // Block inline event handler attributes (onclick="", onerror="", etc.)
     "script-src-attr 'none'",
-    // Base UI's injected <style> elements now carry the document nonce (see
-    // `CSPProvider` in __root.tsx), but 'unsafe-inline' cannot come off yet:
-    // tldraw's `usePrint` appends a plain <style> to document.head that no
-    // provider can reach. Nonce-only style-src has to wait on that.
     "style-src 'self' 'unsafe-inline'",
     // Explicit allowance for inline style attributes (style="…") — the landing
     // page's animated elements, and every StyleX dynamic style, which passes
     // its values as custom properties on the style attribute.
     "style-src-attr 'unsafe-inline'",
-    // tldraw embeds some font faces as data URLs.
     "font-src 'self' data:",
     IMG_SRC,
     // blob: for media recorded/captured in browser; R2 hosts signed Meeting recordings.
@@ -96,8 +87,6 @@ export function buildProductionCsp(config?: {
     [
       "connect-src 'self'",
       "https://*.r2.cloudflarestorage.com",
-      // cdn.tldraw.com: tldraw license telemetry/watermark when no license key is configured.
-      "https://cdn.tldraw.com",
       ...addonDomains.flatMap((d) => [`https://${d}`, `wss://${d}`]),
       CLOUDFLARE_INSIGHTS_CONNECT,
     ].filter(Boolean).join(" "),
@@ -180,8 +169,6 @@ export function buildMeetRouteCsp(config?: {
       "connect-src 'self'",
       "https://*.r2.cloudflarestorage.com",
       ...(config?.mediaNodeHosts ?? []).flatMap((host) => [`https://${host}`, `wss://${host}`]),
-      // cdn.tldraw.com: tldraw license telemetry/watermark when no license key is configured.
-      "https://cdn.tldraw.com",
       ...addonDomains.flatMap((d) => [`https://${d}`, `wss://${d}`]),
       CLOUDFLARE_INSIGHTS_CONNECT,
     ].filter(Boolean).join(" "),

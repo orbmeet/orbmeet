@@ -5,16 +5,11 @@ import {
   meetings,
   users,
 } from "@orbmeet/db/schema";
+import { createEmptyBoardDocument } from "@orbmeet/whiteboard-core/document";
 import { eq } from "drizzle-orm";
 import { createTestDb } from "@/test/db";
 import { seedMeetingWhiteboard, seedPersonalSpace } from "@/test/fixtures";
-
-import {
-  snapshotMeta,
-  fakeSnapshotHash,
-  installFakeSyncServer,
-  type ReceivedCommand,
-} from "@/test/fake-sync-server";
+import { installFakeSyncServer } from "@/test/fake-sync-server";
 import { TEST_WHITEBOARD_D1_ENV } from "@/test/whiteboard-d1-env";
 import { finalizeMeetingEnd } from "@/modules/meetings/server/lifecycle/finalize";
 import { immediateJobStep } from "@/test/jobs";
@@ -38,43 +33,30 @@ const whiteboardEnv = TEST_WHITEBOARD_D1_ENV as unknown as Env;
 
 function memoryR2() {
   const objects = new Map<string, Uint8Array>();
+  const metadata = new Map<string, Record<string, string>>();
   return {
     objects,
     bucket: {
       async get(key: string) {
         const bytes = objects.get(key);
         if (!bytes) return null;
-        return { size: bytes.byteLength, arrayBuffer: async () => bytes.buffer };
+        return {
+          size: bytes.byteLength,
+          customMetadata: metadata.get(key),
+          arrayBuffer: async () => bytes.slice().buffer,
+        };
       },
-      async put(key: string, value: ArrayBuffer) {
-        objects.set(key, new Uint8Array(value));
+      async put(key: string, value: ArrayBuffer | Uint8Array, options?: R2PutOptions) {
+        const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
+        objects.set(key, bytes);
+        if (options?.customMetadata) metadata.set(key, options.customMetadata);
       },
       async delete(key: string) {
         objects.delete(key);
+        metadata.delete(key);
       },
     } as unknown as R2Bucket,
   };
-}
-
-/**
- * The sync server's side of capture: `copySnapshot` over the test bucket. A
- * missing source answers `not_found`, as the real server does.
- */
-function installCopyingSyncServer(r2: ReturnType<typeof memoryR2>): ReceivedCommand[] {
-  return installFakeSyncServer({
-    copySnapshot: ({ sourceKey, destinationKey }) => {
-      const bytes = r2.objects.get(sourceKey);
-      if (!bytes) return { ok: false, reason: "not_found", message: "No snapshot stored" };
-      r2.objects.set(destinationKey, bytes);
-      return {
-        ok: true,
-        copy: snapshotMeta(destinationKey, {
-          hash: fakeSnapshotHash(sourceKey),
-          size: bytes.byteLength,
-        }),
-      };
-    },
-  }).commands;
 }
 
 afterEach(() => {
@@ -158,8 +140,6 @@ describe("Whiteboard capture", () => {
     const now = new Date("2026-06-30T10:00:00.000Z");
     await seedMeetings(db, now, ["0"]);
 
-    // The room starts the capture only once its pins landed; until then the
-    // usage is still live, and live counts as unsettled.
     await expect(finalizeMeetingEnd(db, { meetingId: "meeting_0", reason: "host", now, summaryOwed: false })).resolves.toBe(true);
     await expect(db.query.meetingWhiteboards.findFirst({
       where: { meetingId: "meeting_0" },
@@ -181,15 +161,12 @@ describe("Whiteboard capture", () => {
     await expect(whiteboardCapturesSettled(db, "meeting_0")).resolves.toBe(true);
   });
 
-  it("captures only the pre-end boundary and never re-checkpoints the live document", async () => {
-    // A Whiteboard is a Space document whose sync room remains live after a
-    // Meeting ends.
+  it("captures only the pre-end boundary natively in R2 and never touches the live sync room", async () => {
     const db = await createTestDb();
     const now = new Date("2026-06-30T10:00:00.000Z");
     const r2 = memoryR2();
-    const snapshot = new TextEncoder().encode(JSON.stringify({ documents: [] }));
-    const key =
-      "internal/meetings/meeting_0/canvases/whiteboard_0/boundary.json";
+    const snapshot = new TextEncoder().encode(JSON.stringify(createEmptyBoardDocument()));
+    const key = "internal/meetings/meeting_0/canvases/whiteboard_0/boundary.json";
     r2.objects.set(key, snapshot);
 
     await seedMeetings(db, now, ["0"]);
@@ -200,21 +177,14 @@ describe("Whiteboard capture", () => {
       lastSharedAt: now,
     }).where(eq(meetingWhiteboards.meetingId, "meeting_0"));
     await finalizeMeetingEnd(db, { meetingId: "meeting_0", reason: "host", now, summaryOwed: false });
-    const commands = installCopyingSyncServer(r2);
+    const { commands } = installFakeSyncServer();
 
     await captureMeetingWhiteboards(immediateJobStep(), db, { ...whiteboardEnv, R2_BUCKET: r2.bucket }, "meeting_0");
 
-    // Delayed capture consumes the immutable pre-end boundary. Touching the
-    // live document here would include edits made privately after the Meeting.
-    expect(commands).toEqual([
-      {
-        name: "copySnapshot",
-        request: {
-          sourceKey: key,
-          destinationKey: expect.stringMatching(/^whiteboards\/whiteboard_0\/revisions\//),
-        },
-      },
-    ]);
+    // Delayed capture consumes the immutable pre-end boundary directly in R2
+    // without touching the live sync room (zero sync commands issued).
+    expect(commands).toEqual([]);
+    expect([...r2.objects.keys()].some((k) => k.startsWith("whiteboards/whiteboard_0/revisions/"))).toBe(true);
     await expect(db.query.meetingWhiteboards.findFirst({ where: { meetingId: "meeting_0" } }))
       .resolves.toMatchObject({ captureStatus: "captured", capturedRevisionId: expect.any(String) });
   });
@@ -223,7 +193,7 @@ describe("Whiteboard capture", () => {
     const db = await createTestDb();
     const now = new Date("2026-06-30T10:00:00.000Z");
     const r2 = memoryR2();
-    const snapshot = new TextEncoder().encode(JSON.stringify({ documents: [] }));
+    const snapshot = new TextEncoder().encode(JSON.stringify(createEmptyBoardDocument()));
     await seedMeetings(db, now, ["0"]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_second",
@@ -249,8 +219,7 @@ describe("Whiteboard capture", () => {
     }).where(eq(meetingWhiteboards.id, "usage_second"));
     await finalizeMeetingEnd(db, { meetingId: "meeting_0", reason: "host", now, summaryOwed: false });
 
-    // The first board's boundary snapshot was never stored, so its copy fails.
-    installCopyingSyncServer(r2);
+    installFakeSyncServer();
     const step = immediateJobStep();
     await captureMeetingWhiteboards(step, db, { ...whiteboardEnv, R2_BUCKET: r2.bucket }, "meeting_0");
 

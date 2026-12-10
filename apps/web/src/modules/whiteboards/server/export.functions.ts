@@ -3,7 +3,7 @@ import { serverInput } from "@/lib/validation";
 import * as v from "valibot";
 import { idSchema } from "@orbmeet/public-api-contract/fields";
 import { authMiddleware } from "@/app/bootstrap/middleware";
-import { saveMeetingWhiteboardCopyImpl, getWhiteboardSnapshotImpl, getMeetingWhiteboardSnapshotsImpl, getMeetingWhiteboardHistoryImpl } from "./export.server";
+import { saveMeetingWhiteboardCopyImpl, getWhiteboardSnapshotImpl, getMeetingWhiteboardHistoryImpl } from "./export.server";
 
 const historyRequestSchema = v.object({
   meetingId: idSchema,
@@ -14,8 +14,6 @@ const saveMeetingCopySchema = v.object({
   meetingId: idSchema,
   whiteboardId: idSchema,
 });
-
-const getMeetingWhiteboardSnapshotsValidator = v.pick(historyRequestSchema, ["meetingId"]);
 
 export const saveMeetingWhiteboardCopy = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
@@ -31,13 +29,6 @@ export const getWhiteboardSnapshot = createServerFn({ method: "POST" })
     return getWhiteboardSnapshotImpl({ data, context });
   });
 
-export const getMeetingWhiteboardSnapshots = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
-  .validator(serverInput(getMeetingWhiteboardSnapshotsValidator))
-  .handler(async ({ data, context }) => {
-    return getMeetingWhiteboardSnapshotsImpl({ data, context });
-  });
-
 export const getMeetingWhiteboardHistory = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(serverInput(historyRequestSchema))
@@ -47,4 +38,3 @@ export const getMeetingWhiteboardHistory = createServerFn({ method: "POST" })
 
 export type HistoryRequestInput = v.InferOutput<typeof historyRequestSchema>;
 export type SaveMeetingCopyInput = v.InferOutput<typeof saveMeetingCopySchema>;
-export type GetMeetingWhiteboardSnapshotsInput = v.InferOutput<typeof getMeetingWhiteboardSnapshotsValidator>;

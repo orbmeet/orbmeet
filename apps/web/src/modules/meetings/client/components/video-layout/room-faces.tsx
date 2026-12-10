@@ -112,8 +112,38 @@ const styles = stylex.create({
    * into a letterbox, so a phone's faces showed foreheads and ceiling fans.
    */
   frameRow: { aspectRatio: "4 / 3", maxHeight: 104 },
-  /** Compact 16:10 thumbnail inside the top-right header strip. */
+  /** Compact 16:10 thumbnail inside the top-right header strip (when camera is on). */
   frameStrip: { width: 58, height: 36, flexShrink: 0 },
+  /** Compact inline pill inside the top-right header strip when camera is off (no badge-over-initials overlap). */
+  frameStripAudio: {
+    display: "inline-flex",
+    height: 36,
+    maxWidth: 112,
+    flexShrink: 0,
+    alignItems: "center",
+    gap: 5,
+    paddingInline: 6,
+  },
+  stripHandInline: {
+    display: "grid",
+    width: 20,
+    height: 20,
+    flexShrink: 0,
+    placeItems: "center",
+    borderRadius: radii.pill,
+    backgroundColor: warning.w100,
+    color: warning.w800,
+  },
+  stripNameInline: {
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    fontSize: text.xs2,
+    lineHeight: "14px",
+    fontWeight: weight.semibold,
+    color: ink.strong,
+  },
   /** The ring over the picture, not under it: an inset shadow is painted beneath a child <video>. */
   ring: {
     position: "absolute",
@@ -468,6 +498,28 @@ function Face({
   // Three across leaves room for a first name; the roomy column, a full one.
   const shownName = self ? "You" : variant === "column" && roomy ? name : firstName(name);
   const isStrip = variant === "strip";
+  if (isStrip && !track) {
+    return (
+      <div
+        role="img"
+        aria-label={`${self ? "You" : name}${speaking ? ", talking" : ""}${handUp ? ", hand raised" : ""}${muted ? ", muted" : ""}`}
+        {...stylex.props(styles.face)}
+      >
+        <div {...stylex.props(styles.frame, styles.frameStripAudio)}>
+          {handUp ? (
+            <span aria-hidden="true" {...stylex.props(styles.stripHandInline)}>
+              <Hand size={11} strokeWidth={2.4} />
+            </span>
+          ) : (
+            <Avatar name={name} sizePx={22} />
+          )}
+          <span aria-hidden="true" {...stylex.props(styles.stripNameInline)}>{shownName}</span>
+          {muted && <MicOff size={11} strokeWidth={2.2} aria-hidden="true" {...stylex.props(styles.muted)} />}
+          <span aria-hidden="true" {...stylex.props(styles.ring, handUp && styles.ringWaiting, speaking && styles.ringSpeaking)} />
+        </div>
+      </div>
+    );
+  }
   const frame = isStrip
     ? styles.frameStrip
     : variant === "row"

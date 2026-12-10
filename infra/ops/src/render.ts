@@ -3,14 +3,14 @@ import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync 
 import { dirname, join, relative, sep } from "node:path";
 import { nodeHostnames, parseNodes, type NodesInput } from "@orbmeet/nodes";
 import {
-  ASSISTANT_MODEL, AXIOM_DATASET, BRIDGE_SUBNET, BUILD_FILES, DOCKERFILES, EGRESS, EGRESS_SECCOMP_SHA256, GATEWAY,
-  MEMORY_LIMITS, NODE_DIR, PRIVATE_DESTINATIONS, PUBLIC_PORTS, REDIS, ROOT, TRANSCRIPTION, WHITEBOARD,
+  AXIOM_DATASET, BRIDGE_SUBNET, BUILD_FILES, DOCKERFILES, EGRESS, EGRESS_SECCOMP_SHA256, GATEWAY,
+  MEMORY_LIMITS, NODE_DIR, PRIVATE_DESTINATIONS, PUBLIC_PORTS, REDIS, ROOT, TRANSCRIPTION, WHITEBOARD, WHITEBOARD_PDF,
   type Container,
 } from "./catalog.ts";
 import { mebibytes, type Inventory } from "./inventory.ts";
 import { lockfileSlice } from "./lockfile.ts";
 import {
-  AI_KEY, DEEPGRAM_KEY, R2_KEYS, signingKey, WHITEBOARD_KEYRINGS, type Secrets,
+  DEEPGRAM_KEY, R2_KEYS, signingKey, WHITEBOARD_KEYRINGS, type Secrets,
 } from "./secrets.ts";
 import { OpsError } from "./shell.ts";
 
@@ -172,9 +172,12 @@ export function firewallRules(inv: Inventory, name: string): { v4: string; v6: s
 function caddyfile(inv: Inventory, name: string): string {
   const hosts = nodeHostnames(inv.domain, name);
   const whiteboardSite = [
-    "# The whiteboard sync server, for the boards the Worker places on this node.",
+    "# The whiteboard sync server and isolated PDF worker for boards on this node.",
     `${hosts.whiteboard} {`,
     "    import site",
+    "    handle_path /pdf/* {",
+    `        reverse_proxy ${WHITEBOARD_PDF}:8788`,
+    "    }",
     `    reverse_proxy ${WHITEBOARD}:8787`,
     "}",
     "",
@@ -217,7 +220,10 @@ export function renderNode(inv: Inventory, c: Secrets, name: string): Map<string
     // compose.yaml before it picks the services a node runs, and an unset
     // limit fails it all. One the node does not run is never applied.
     ...Object.fromEntries((Object.keys(MEMORY_LIMITS) as Container[])
-      .map((container) => [`${container.toUpperCase()}_MEMORY`, node.memoryLimits[container] ?? MEMORY_LIMITS[container]])),
+      .map((container) => [
+        `${container.replace(/-/g, "_").toUpperCase()}_MEMORY`,
+        node.memoryLimits[container] ?? MEMORY_LIMITS[container],
+      ])),
   };
   if (containers.includes("caddy")) {
     files.set("Caddyfile", caddyfile(inv, name));
@@ -284,12 +290,13 @@ export function renderNode(inv: Inventory, c: Secrets, name: string): Map<string
     for (const key of WHITEBOARD_KEYRINGS) files.set(key.toLowerCase(), `${JSON.stringify(s[key])}\n`);
     for (const key of R2_KEYS) files.set(key.toLowerCase(), `${c[key]}\n`);
     const keys = [...WHITEBOARD_KEYRINGS, ...R2_KEYS];
-    // Empty when unset: the server then runs without the assistant.
-    const aiKey = c[AI_KEY] ?? "";
-    files.set("ai_api_key", `${aiKey}\n`);
-    values.ASSISTANT_MODEL = aiKey ? ASSISTANT_MODEL : "";
-    values.WHITEBOARD_CONFIG = fileDigest([...keys.map((key) => key.toLowerCase()), "ai_api_key"]);
+    values.WHITEBOARD_CONFIG = fileDigest(keys.map((key) => key.toLowerCase()));
     values.WHITEBOARD_BUILD = imageBuild("whiteboard");
+  }
+  if (containers.includes("whiteboard-pdf")) {
+    const pdfKeys = ["whiteboard_command_keys", ...R2_KEYS.map((key) => key.toLowerCase())];
+    values.WHITEBOARD_PDF_CONFIG = fileDigest(pdfKeys);
+    values.WHITEBOARD_PDF_BUILD = imageBuild("whiteboard-pdf");
   }
   if (containers.includes("transcription")) {
     const secretFiles: Record<string, string> = {

@@ -1,5 +1,6 @@
 import { getRouteApi, Link, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
+import { firstName as getFirstName } from "@/modules/meetings/client/components/meeting-format";
 import { useInfiniteQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { Check, Copy, Plus, Presentation, Settings2, Video } from "lucide-react";
 import {
@@ -418,7 +419,7 @@ export function HomePage() {
   const { left } = routeApi.useSearch();
   const navigate = routeApi.useNavigate();
   const name = session.user.name ?? "";
-  const firstName = name.split(" ")[0] || "there";
+  const firstName = (getFirstName(name) || "there").replace(/\.+$/, "");
   const [greeting] = useState(() => (typeof window === "undefined" ? "Welcome" : getGreeting(new Date().getHours())));
 
   const { data: threadsData } = useSuspenseQuery(myThreadsQueryOptions());

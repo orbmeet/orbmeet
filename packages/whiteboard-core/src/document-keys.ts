@@ -1,12 +1,8 @@
-// R2 keys for stored whiteboard snapshots, shared by the two services that
-// touch them: the sync server writes captures, revisions and restore points,
-// and the app Worker names them. A board's live state is the room's SQLite
-// file on the node that holds it, saved to R2 as it changes
-// (`whiteboardRoomCopyKey`), so any node can take it over. The web's `platform/storage`
-// layer re-exports these so the D1 CHECK constraints and bucket lifecycle
-// rules keep one source.
+/**
+ * Canonical R2 keys for whiteboard snapshots, room checkpoints, and incremental
+ * op-log segments. Shared by the app Worker, sync server, and PDF worker.
+ */
 
-/** Ids must not introduce path structure or wildcards into a key. */
 const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 function segment(value: string, label: string): string {
@@ -33,30 +29,75 @@ export function whiteboardRevisionKey(whiteboardId: string, revisionId: string):
   return `${whiteboardRevisionsPrefix(whiteboardId)}${segment(revisionId, "revisionId")}.json`;
 }
 
-/** Every saved copy of one room's database. */
+/** All persisted sync state (checkpoints + op segments) for one room. */
 export function whiteboardRoomCopiesPrefix(whiteboardRoomId: string): string {
   return `internal/whiteboard-rooms/${segment(whiteboardRoomId, "whiteboardRoomId")}/`;
 }
 
-/**
- * The room's database as the node holding `generation` last saved it,
- * gzipped. Each generation writes only its own key, so a node the board has
- * moved on from can never overwrite a newer copy.
- */
-export function whiteboardRoomCopyKey(whiteboardRoomId: string, generation: number): string {
+/** Prefix for one generation's checkpoint & op-log segments. */
+export function whiteboardRoomGenerationPrefix(whiteboardRoomId: string, generation: number): string {
   if (!Number.isSafeInteger(generation) || generation < 0) {
-    throw new Error(`invalid room copy generation: ${generation}`);
+    throw new Error(`invalid room generation: ${generation}`);
   }
-  return `${whiteboardRoomCopiesPrefix(whiteboardRoomId)}${generation}.db.gz`;
+  return `${whiteboardRoomCopiesPrefix(whiteboardRoomId)}g${generation}/`;
 }
 
-/** The generation a room copy key was saved under, or null for any other key. */
-export function generationOfRoomCopyKey(whiteboardRoomId: string, key: string): number | null {
+/** Compacted gzipped JSON checkpoint (`{ seq, document }`) for `generation`. */
+export function whiteboardRoomCheckpointKey(whiteboardRoomId: string, generation: number): string {
+  return `${whiteboardRoomGenerationPrefix(whiteboardRoomId, generation)}checkpoint.json.gz`;
+}
+
+/** Incremental gzipped NDJSON op-log segment covering `[fromSeq, toSeq]` inclusive. */
+export function whiteboardRoomOpSegmentKey(
+  whiteboardRoomId: string,
+  generation: number,
+  fromSeq: number,
+  toSeq: number,
+): string {
+  if (!Number.isSafeInteger(fromSeq) || fromSeq < 1 || !Number.isSafeInteger(toSeq) || toSeq < fromSeq) {
+    throw new Error(`invalid op segment range: ${fromSeq}-${toSeq}`);
+  }
+  const fromPad = String(fromSeq).padStart(12, "0");
+  const toPad = String(toSeq).padStart(12, "0");
+  return `${whiteboardRoomGenerationPrefix(whiteboardRoomId, generation)}ops/${fromPad}-${toPad}.ndjson.gz`;
+}
+
+export interface ParsedRoomStorageKey {
+  generation: number;
+  kind: "checkpoint" | "op_segment";
+  fromSeq?: number;
+  toSeq?: number;
+}
+
+/** Parse a room storage key under `whiteboardRoomCopiesPrefix(whiteboardRoomId)`. */
+export function parseWhiteboardRoomStorageKey(
+  whiteboardRoomId: string,
+  key: string,
+): ParsedRoomStorageKey | null {
   const prefix = whiteboardRoomCopiesPrefix(whiteboardRoomId);
   if (!key.startsWith(prefix)) return null;
-  const match = /^(0|[1-9][0-9]{0,15})\.db\.gz$/.exec(key.slice(prefix.length));
-  const generation = match ? Number(match[1]) : Number.NaN;
-  return Number.isSafeInteger(generation) ? generation : null;
+  const rest = key.slice(prefix.length);
+
+  const checkpointMatch = /^g(0|[1-9][0-9]{0,15})\/checkpoint\.json\.gz$/.exec(rest);
+  if (checkpointMatch) {
+    const generation = Number(checkpointMatch[1]);
+    return Number.isSafeInteger(generation) ? { generation, kind: "checkpoint" } : null;
+  }
+
+  const segmentMatch = /^g(0|[1-9][0-9]{0,15})\/ops\/([0-9]{12})-([0-9]{12})\.ndjson\.gz$/.exec(rest);
+  if (segmentMatch) {
+    const generation = Number(segmentMatch[1]);
+    const fromSeq = Number(segmentMatch[2]);
+    const toSeq = Number(segmentMatch[3]);
+    if (
+      Number.isSafeInteger(generation)
+      && Number.isSafeInteger(fromSeq) && fromSeq >= 1
+      && Number.isSafeInteger(toSeq) && toSeq >= fromSeq
+    ) {
+      return { generation, kind: "op_segment", fromSeq, toSeq };
+    }
+  }
+  return null;
 }
 
 /** A Whiteboard's last shared state, pinned while a Meeting shows it. */
@@ -76,10 +117,7 @@ export function isWhiteboardRevisionKey(whiteboardId: string, key: string): bool
   return isSafeKeySegment(key.slice(prefix.length, -".json".length));
 }
 
-/**
- * The whiteboard a stored snapshot key belongs to: a revision, or a Meeting's
- * pinned capture.
- */
+/** The whiteboard a stored snapshot key belongs to: a revision, or a Meeting's pinned capture. */
 export function whiteboardIdOfDocumentKey(key: string): string | null {
   const revision = /^whiteboards\/([A-Za-z0-9._-]+)\/revisions\/([A-Za-z0-9._-]+)\.json$/.exec(key);
   if (revision && isSafeKeySegment(revision[1]) && isSafeKeySegment(revision[2])) return revision[1];
@@ -88,12 +126,6 @@ export function whiteboardIdOfDocumentKey(key: string): string | null {
   return null;
 }
 
-/**
- * Custom metadata on a stored snapshot object. Lowercase because the S3 API
- * (which the sync server writes through) lowercases `x-amz-meta-*` names.
- * Metadata is advisory — the body carries its own clock and its hash can be
- * recomputed.
- */
 export const SNAPSHOT_METADATA = {
   hash: "snapshot-hash",
   documentClock: "document-clock",
@@ -103,7 +135,6 @@ export function readSnapshotMetadata(
   metadata: Record<string, string> | undefined,
 ): { hash: string | null; documentClock: number | null } {
   if (!metadata) return { hash: null, documentClock: null };
-  // Case-folded: the R2 binding returns names verbatim, the S3 API lowercased.
   const folded = new Map(Object.entries(metadata).map(([key, value]) => [key.toLowerCase(), value]));
   const hash = folded.get(SNAPSHOT_METADATA.hash) ?? null;
   const clockText = folded.get(SNAPSHOT_METADATA.documentClock);

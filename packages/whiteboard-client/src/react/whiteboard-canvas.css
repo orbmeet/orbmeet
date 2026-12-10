@@ -1,0 +1,54 @@
+@import "katex/dist/katex.min.css";
+
+.om-wb-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  background-color: var(--wb-document-bg, #e8e8ec);
+  color-scheme: light;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.om-wb-page-shell {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  box-shadow: 0 2px 14px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.om-wb-text-content p {
+  margin: 0 0 0.3em 0;
+}
+
+.om-wb-text-content p:last-child {
+  margin-bottom: 0;
+}
+
+.om-wb-text-content .katex-display {
+  margin: 0.35em 0;
+}
+
+.om-wb-text-editor {
+  width: 100%;
+  height: 100%;
+  min-height: 1.5em;
+  resize: none;
+  border: none;
+  outline: none;
+  background: rgba(255, 255, 255, 0.94);
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  padding: 4px 6px;
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px #2563eb;
+  user-select: text;
+  -webkit-user-select: text;
+}

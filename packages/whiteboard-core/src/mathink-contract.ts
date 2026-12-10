@@ -1,11 +1,15 @@
 import * as v from "valibot";
-import {
-  MATHINK_MAX_COORDINATE,
-  MATHINK_MAX_RAW_POINTS,
-  MATHINK_MAX_STROKES,
-} from "./mathink-constants.ts";
+import { MAX_MATH_LATEX_LENGTH } from "./math/asciimath.ts";
 
-export * from "./mathink-constants.ts";
+/**
+ * Contract for MathInk — handwriting recognition for both math equations and
+ * general messy handwriting cleanup into rich text + LaTeX.
+ */
+
+export const MATHINK_RECOGNIZE_PATH = "/api/mathink/v1/recognize";
+export const MATHINK_MAX_STROKES = 512;
+export const MATHINK_MAX_RAW_POINTS = 20_000;
+export const MATHINK_MAX_COORDINATE = 1_000_000;
 
 const coordinateSchema = v.pipe(
   v.number(),
@@ -29,7 +33,12 @@ export const mathInkRequestSchema = v.strictObject({
 });
 
 export const mathInkRecognitionResponseSchema = v.object({
-  latex: v.pipe(v.string(), v.nonEmpty(), v.maxLength(20_000)),
+  latex: v.pipe(v.string(), v.nonEmpty(), v.maxLength(MAX_MATH_LATEX_LENGTH)),
+  /** Optional plain/mixed text output when recognizing general handwriting. */
+  text: v.optional(v.pipe(v.string(), v.maxLength(MAX_MATH_LATEX_LENGTH))),
   model_step: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
   latency_ms: v.pipe(v.number(), v.finite(), v.minValue(0)),
 });
+
+export type MathInkRequest = v.InferOutput<typeof mathInkRequestSchema>;
+export type MathInkRecognitionResponse = v.InferOutput<typeof mathInkRecognitionResponseSchema>;

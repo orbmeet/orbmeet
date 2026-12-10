@@ -5,6 +5,7 @@ import {
   meetings,
   users,
 } from "@orbmeet/db/schema";
+import { createEmptyBoardDocument, type BoardDocument } from "@orbmeet/whiteboard-core/document";
 
 import { createTestDb } from "@/test/db";
 
@@ -73,7 +74,7 @@ export function fakeR2(initial: Record<string, string> = {}) {
         return {
           size: bytes.byteLength,
           customMetadata: customMetadata.get(key),
-          arrayBuffer: async () => bytes.buffer,
+          arrayBuffer: async () => bytes.slice().buffer,
           text: async () => value,
         };
       },
@@ -81,8 +82,9 @@ export function fakeR2(initial: Record<string, string> = {}) {
         const value = objects.get(key);
         return value === undefined ? null : { size: new TextEncoder().encode(value).byteLength };
       },
-      async put(key: string, value: ArrayBuffer, options?: R2PutOptions) {
-        objects.set(key, new TextDecoder().decode(value));
+      async put(key: string, value: ArrayBuffer | Uint8Array, options?: R2PutOptions) {
+        const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+        objects.set(key, new TextDecoder().decode(bytes));
         if (options?.customMetadata) customMetadata.set(key, options.customMetadata);
       },
       async delete(key: string) {
@@ -126,6 +128,45 @@ export function rooms(r2: FakeR2): Map<string, string> {
 
 /** A pin deadline that has not passed. */
 export const inTime = () => Date.now() + 60_000;
+
+/** A valid `BoardDocument` JSON string with an optional distinguishing label. */
+export function testSnapshotJson(label = "Page 1"): string {
+  const doc = createEmptyBoardDocument();
+  doc.pages[0].name = label;
+  return JSON.stringify(doc);
+}
+
+/** A valid `BoardDocument` JSON string referencing the given asset `src` paths. */
+export function testSnapshotWithAssetsJson(assetSrcs: readonly string[]): string {
+  const doc: BoardDocument = createEmptyBoardDocument();
+  const pageId = doc.pages[0].id;
+  for (let i = 0; i < assetSrcs.length; i++) {
+    const assetId = `asset_${i}`;
+    doc.assets[assetId] = {
+      id: assetId,
+      src: assetSrcs[i],
+      mimeType: "image/png",
+      width: 100,
+      height: 100,
+    };
+    doc.elements[`img_${i}`] = {
+      id: `img_${i}`,
+      type: "image",
+      pageId,
+      zIndex: `a${i}`,
+      x: 0,
+      y: 0,
+      w: 100,
+      h: 100,
+      rotation: 0,
+      locked: false,
+      assetId,
+      opacity: 1,
+      isPageBackground: false,
+    };
+  }
+  return JSON.stringify(doc);
+}
 
 export async function captureMeetingWhiteboardRevision(
   db: Awaited<ReturnType<typeof createTestDb>>,

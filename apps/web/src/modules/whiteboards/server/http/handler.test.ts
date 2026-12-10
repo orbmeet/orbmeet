@@ -1,21 +1,18 @@
-import { CODE_RUN_PATH } from "@orbmeet/whiteboard-core/code-run-contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Errors } from "@/lib/app-errors";
+import { WHITEBOARD_ORB_PATH } from "@orbmeet/whiteboard-core/assistant";
 
 const handlePdfUploadMock = vi.fn();
 const handleRecorderAuthMock = vi.fn();
 const handleWbAssetsMock = vi.fn();
-const handleRunCodeMock = vi.fn();
+const handleOrbPromptMock = vi.fn();
 const handleRoomAuthorityMock = vi.fn();
 
 vi.mock("@/modules/whiteboards/server/http/whiteboard-pdf-upload", () => ({ handlePdfUpload: handlePdfUploadMock }));
 vi.mock("@/modules/whiteboards/server/http/recorder-auth", () => ({ handleRecorderAuth: handleRecorderAuthMock }));
 vi.mock("@/modules/whiteboards/server/http/wb-assets", () => ({ handleWbAssets: handleWbAssetsMock }));
 vi.mock("@/modules/whiteboards/server/http/room-authority", () => ({ handleRoomAuthority: handleRoomAuthorityMock }));
-vi.mock("@/modules/whiteboards/server/http/run-code", () => ({
-  handleRunCode: handleRunCodeMock,
-  handleCancelCodeRun: vi.fn(),
-}));
+vi.mock("@/modules/whiteboards/server/http/orb", () => ({ handleOrbPrompt: handleOrbPromptMock }));
 
 const { whiteboardFetchHandler } = await import("./handler");
 
@@ -30,7 +27,7 @@ function request(path: string, method: string, origin?: string) {
 
 describe("whiteboardFetchHandler", () => {
   beforeEach(() => {
-    for (const mock of [handlePdfUploadMock, handleRecorderAuthMock, handleWbAssetsMock, handleRunCodeMock, handleRoomAuthorityMock]) {
+    for (const mock of [handlePdfUploadMock, handleRecorderAuthMock, handleWbAssetsMock, handleOrbPromptMock, handleRoomAuthorityMock]) {
       mock.mockReset().mockResolvedValue(new Response("ok"));
     }
   });
@@ -40,7 +37,6 @@ describe("whiteboardFetchHandler", () => {
     ["/api/whiteboard/recorder-auth", handleRecorderAuthMock],
   ])("refuses a browser POST to %s from another site", async (path, handle) => {
     const response = await whiteboardFetchHandler(request(path, "POST", "https://evil.example"), env, path);
-
     expect(response?.status).toBe(403);
     expect(handle).not.toHaveBeenCalled();
   });
@@ -48,7 +44,6 @@ describe("whiteboardFetchHandler", () => {
   it("passes a browser POST from the app's own origin", async () => {
     const path = "/api/whiteboard/pdf-upload";
     const response = await whiteboardFetchHandler(request(path, "POST", "https://app.example"), env, path);
-
     expect(response?.status).toBe(200);
     expect(handlePdfUploadMock).toHaveBeenCalledOnce();
   });
@@ -56,15 +51,13 @@ describe("whiteboardFetchHandler", () => {
   it("serves a browser GET without an origin, handing the asset path on", async () => {
     const path = "/api/wb-assets/board/image.png";
     const response = await whiteboardFetchHandler(request(path, "GET"), env, path);
-
     expect(response?.status).toBe(200);
     expect(handleWbAssetsMock).toHaveBeenCalledWith(expect.any(Request), env, "board/image.png");
   });
 
   it("leaves bearer routes to their own authentication", async () => {
-    await whiteboardFetchHandler(request(CODE_RUN_PATH, "POST", "https://elsewhere.example"), env, CODE_RUN_PATH);
-
-    expect(handleRunCodeMock).toHaveBeenCalledOnce();
+    await whiteboardFetchHandler(request(WHITEBOARD_ORB_PATH, "POST", "https://elsewhere.example"), env, WHITEBOARD_ORB_PATH);
+    expect(handleOrbPromptMock).toHaveBeenCalledOnce();
   });
 
   it("answers null for a path it does not own, or a method its route does not take", async () => {
@@ -75,8 +68,8 @@ describe("whiteboardFetchHandler", () => {
   });
 
   it("preserves AppError code and statusCode on error responses", async () => {
-    handleRunCodeMock.mockRejectedValueOnce(Errors.RATE_LIMITED());
-    const response = await whiteboardFetchHandler(request(CODE_RUN_PATH, "POST"), env, CODE_RUN_PATH);
+    handleOrbPromptMock.mockRejectedValueOnce(Errors.RATE_LIMITED());
+    const response = await whiteboardFetchHandler(request(WHITEBOARD_ORB_PATH, "POST"), env, WHITEBOARD_ORB_PATH);
     expect(response?.status).toBe(429);
     expect(await response?.json()).toEqual({
       error: "Too many requests. Please try again later.",

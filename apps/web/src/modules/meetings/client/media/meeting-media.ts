@@ -186,6 +186,18 @@ export class MeetingMedia {
 
   /** Call synchronously inside the Join button click handler to unlock WebKit audio. */
   prepareForJoin(): void {
+    // Stop any still-pending pre-join probe so it cannot resolve into an
+    // active call later and flip camera/mic state behind the user's back.
+    this.probeAbort?.abort();
+    this.probeAbort = null;
+    if (this.initialProbeStarted) {
+      if (this.cameraStatus.state !== "ready") {
+        void this.camera.setEnabled(false).catch(() => undefined);
+      }
+      if (this.microphoneStatus.state !== "ready") {
+        void this.mic.setEnabled(false).catch(() => undefined);
+      }
+    }
     this.audioSession.prepareForJoin(buildInteractiveRoomOptions(this.audioOutputDeviceId));
   }
 
@@ -201,6 +213,8 @@ export class MeetingMedia {
   attachRoom(room: Room): void {
     if (this.disposed) return;
     if (this.room === room) return;
+    this.probeAbort?.abort();
+    this.probeAbort = null;
     this.detachRoom(this.room);
     this.room = room;
     this.inventory.startListening();
@@ -477,6 +491,7 @@ export class MeetingMedia {
       this.notify();
 
       // Open previews for granted & desired kinds (keeping user's off choices respected!).
+      if (this.room) return;
       if (videoGranted && this.camera.getSnapshot().desiredEnabled) {
         void this.camera.setEnabled(true).catch(() => undefined);
       }

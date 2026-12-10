@@ -238,4 +238,50 @@ describe("MeetingMedia", () => {
     expect(order.indexOf("cam-stop")).toBeLessThan(disconnectIdx);
     media.dispose();
   });
+
+  it("joining while pre-join probe is still pending aborts the probe and keeps camera/mic off", async () => {
+    const camTrack = makeTrack("video", "cam-1");
+    const micTrack = makeTrack("audio", "mic-1");
+    let resolveProbe!: (stream: unknown) => void;
+    const getUserMedia = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia,
+        enumerateDevices: vi.fn(async () => []),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    media.startPreJoin();
+    expect(media.getSnapshot().cameraStatus.state).toBe("pending");
+
+    // User clicks Join while devices are still checking ("join with audio and video off").
+    media.prepareForJoin();
+    const room = makeRoom();
+    media.attachRoom(room);
+
+    // The stale pre-join probe resolves after the user is already in the room.
+    resolveProbe({
+      getVideoTracks: () => [camTrack],
+      getAudioTracks: () => [micTrack],
+      getTracks: () => [camTrack, micTrack],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(room.localParticipant.publishTrack).not.toHaveBeenCalled();
+    expect(media.getSnapshot().isCameraOn).toBe(false);
+    expect(media.getSnapshot().isMicOn).toBe(false);
+    expect(camTrack.stop).toHaveBeenCalled();
+    expect(micTrack.stop).toHaveBeenCalled();
+    media.dispose();
+  });
 });

@@ -48,10 +48,6 @@ MATHINK_ORIGIN_SECRET=development-only-mathink-secret
 MATHATIC_ORIGIN_URL=http://localhost:5173
 MATHATIC_API_SECRET=development-only-mathatic-api-secret
 
-# tldraw license — leave blank for localhost development.
-# A real key is required for production deployments; obtain one from tldraw.dev.
-VITE_TLDRAW_LICENSE_KEY=
-
 # Monitoring (optional)
 BETTERSTACK_API_KEY=
 UPTIMEROBOT_API_KEY=

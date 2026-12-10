@@ -37,7 +37,6 @@ import {
 import { useLiveKitConnections } from "@/modules/meetings/client/use-livekit-connections";
 import { useResponsive } from "@/lib/hooks/use-responsive";
 import { RECORDER_ROOM_MEDIA_OPTIONS } from "@/modules/meetings/client/media/constraints";
-import { getWhiteboardClientCapabilities } from "@/lib/browser-capabilities";
 import { ToastProvider, TooltipProvider } from "@orbmeet/ui/react";
 
 configureLiveKitLogging();
@@ -431,13 +430,10 @@ function RecorderMeetingContent({
           <React.Suspense fallback={<div {...stylex.props(styles.stage)} />}>
             <div {...stylex.props(styles.stage)}>
               <LazyRecorderWhiteboard
-                capabilities={getWhiteboardClientCapabilities()}
-                licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
-                whiteboardUrl={whiteboardUrl}
                 recorderToken={recorderToken}
                 whiteboardId={presentedWhiteboardId}
-                recorderAuthUrl={RECORDER_WHITEBOARD_AUTH_URL}
-                onStatusChange={setWbStatus}
+                authUrl={RECORDER_WHITEBOARD_AUTH_URL}
+                onStatusChange={(s) => setWbStatus(s === "fatal" ? "error" : s)}
                 onContentStateChange={setWbHasContent}
               />
             </div>
@@ -445,7 +441,7 @@ function RecorderMeetingContent({
         </RecorderWhiteboardErrorBoundary>
       ),
     }),
-    [handleWhiteboardError, hasWhiteboard, presentedWhiteboardId, recorderToken, showWhiteboard, wbStatus, whiteboardUrl],
+    [handleWhiteboardError, hasWhiteboard, presentedWhiteboardId, recorderToken, showWhiteboard, wbStatus],
   );
 
   return (

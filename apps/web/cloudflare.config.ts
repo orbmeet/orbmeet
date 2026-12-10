@@ -134,12 +134,6 @@ export default defineConfig({
 			// the dashboard; the domain must use Cloudflare DNS. Local dev
 			// simulates sends (logged, not delivered).
 			EMAIL: bindings.sendEmail(),
-			// Whiteboard code execution. The container, its toolchain image and
-			// the Sandbox Durable Object all live in the separate
-			// orbmeet-code-runner Worker (apps/code-runner), so deploying this
-			// Worker never needs Docker. Authorization stays here: the runner
-			// holds no user identity.
-			CODE_RUNNER: bindings.worker({ worker: "orbmeet-code-runner" }),
 			MEETING_ROOM: bindings.durableObject({
 				worker: workerName,
 				exportName: "MeetingRoom",
@@ -238,7 +232,7 @@ export default defineConfig({
 			R2_ACCOUNT_ID: bindings.secret(),
 			// Optional secrets (AI_API_KEY, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
 			// UPTIMEROBOT_API_KEY, POLAR_ACCESS_TOKEN, POLAR_WEBHOOK_SECRET,
-			// MATHINK_ORIGIN_SECRET, CODE_RUNNER_SECRET) are intentionally not
+			// MATHINK_ORIGIN_SECRET) are intentionally not
 			// declared: a fresh clone must deploy without them. They are typed in
 			// src/env.d.ts instead.
 		},

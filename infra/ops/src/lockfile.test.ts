@@ -99,10 +99,9 @@ describe("lockfileSlice", () => {
       .map(([key]) => key);
     expect(found).toContain("importer apps/whiteboard-server");
     expect(found).toContain("importer packages/whiteboard-core");
-    expect(found.some((key) => key.startsWith("@tldraw/sync-core@"))).toBe(true);
-    // sync-core's own dependency, so purely transitive. (It used to be
-    // react-dom, until 5.7.0 dropped that peer and it left the slice.)
-    expect(found.some((key) => key.startsWith("@tldraw/state@"))).toBe(true);
+    expect(found.some((key) => key.startsWith("ws@"))).toBe(true);
+    expect(found.some((key) => key.startsWith("valibot@"))).toBe(true);
+    expect(found.some((key) => key.startsWith("@tldraw/"))).toBe(false);
     expect(found.some((key) => key.startsWith("@tanstack/react-start@"))).toBe(false);
   });
 });

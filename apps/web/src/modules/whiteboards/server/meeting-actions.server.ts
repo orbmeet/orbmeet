@@ -10,7 +10,7 @@ import { meetingWhiteboardPages } from "@orbmeet/db/schema";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { and, count, eq, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
-import { parseWhiteboardGrantPrincipalKey, whiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
+import { parseWhiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
 import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { setWhiteboardAssetCookies } from "@/platform/http/whiteboard-cookies.server";
@@ -26,7 +26,7 @@ import { resolveActiveWhiteboardCallerIdentity } from "@/modules/whiteboards/ser
 import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
 import { isWhiteboardConfigured } from "./config.server";
 import { setMeetingSurface } from "@/modules/whiteboards/server/surface-state.server";
-import type { AddWhiteboardPageInput, DenyWhiteboardEditAccessInput, GetWhiteboardTokenInput, GrantWhiteboardEditAccessInput, RecordWhiteboardPageEditInput, ReleaseWhiteboardNavigationControllerInput, RequestWhiteboardEditAccessInput, RetryWhiteboardCaptureInput, SetWhiteboardNavigationControllerInput, SetWhiteboardSurfaceStateInput, RecordWhiteboardPagePresentedInput } from "./meeting-actions.functions";
+import type { AddWhiteboardPageInput, DenyWhiteboardEditAccessInput, GetWhiteboardTokenInput, GrantWhiteboardEditAccessInput, RecordWhiteboardPageEditInput, RetryWhiteboardCaptureInput, RevokeWhiteboardEditAccessInput, SetWhiteboardSurfaceStateInput, RecordWhiteboardPagePresentedInput } from "./meeting-actions.functions";
 
 type WhiteboardCallerInput = { meetingId: string; connectionId?: string };
 type WhiteboardBoardCallerInput = WhiteboardCallerInput & { whiteboardId?: string };
@@ -85,19 +85,20 @@ async function resolveWhiteboardDocumentCaller(
 /** Generous ceiling on tracked page markers per meeting whiteboard to bound table growth. */
 const MAX_TRACKED_MEETING_WHITEBOARD_PAGES = WHITEBOARD_CONFIG.MAX_PAGES * 2;
 
-async function recordMeetingWhiteboardPage(
+export async function recordMeetingWhiteboardPage(
   db: Database,
   meetingWhiteboardId: string,
   pageId: string,
   kind: "presented" | "edited",
 ): Promise<void> {
   const now = new Date();
+  const nowSeconds = Math.floor(now.getTime() / 1000);
   const updated = await db
     .update(meetingWhiteboardPages)
     .set(
       kind === "presented"
-        ? { firstPresentedAt: sql`coalesce(${meetingWhiteboardPages.firstPresentedAt}, ${now})` }
-        : { firstEditedAt: sql`coalesce(${meetingWhiteboardPages.firstEditedAt}, ${now})` },
+        ? { firstPresentedAt: sql`coalesce(${meetingWhiteboardPages.firstPresentedAt}, ${nowSeconds})` }
+        : { firstEditedAt: sql`coalesce(${meetingWhiteboardPages.firstEditedAt}, ${nowSeconds})` },
     )
     .where(and(
       eq(meetingWhiteboardPages.meetingWhiteboardId, meetingWhiteboardId),
@@ -208,7 +209,7 @@ async function mintMeetingWhiteboardAccess(
     generation: placement.generation,
   });
 
-  setWhiteboardAssetCookies([meeting.id, document.syncRoomId, document.whiteboardId], token, {
+  setWhiteboardAssetCookies([document.syncRoomId, document.whiteboardId], token, {
     appUrl: env.APP_URL,
     environment: env.ENVIRONMENT,
   });
@@ -219,28 +220,6 @@ async function mintMeetingWhiteboardAccess(
     documentId: document.whiteboardId,
     documentTitle: document.title,
   };
-}
-
-export async function requestWhiteboardEditAccessImpl({
-  data,
-  context,
-}: {
-  data: RequestWhiteboardEditAccessInput;
-  context: RequestFnContext;
-}) {
-  const { env, whiteboardRoomId, callerIdentity } = await resolveWhiteboardDocumentCaller(
-    "whiteboard:edit-access-request",
-    data,
-    context,
-  );
-  const { user } = context;
-  const { status } = await runSyncCommand(env, "editRequest", {
-    whiteboardRoomId,
-    principalKey: whiteboardGrantPrincipalKey(callerIdentity.grantPrincipal),
-    userId: callerIdentity.identity,
-    userName: callerIdentity.displayName || (user ? user.name || user.email : null),
-  });
-  return { success: true, status };
 }
 
 export async function grantWhiteboardEditAccessImpl({
@@ -256,23 +235,23 @@ export async function grantWhiteboardEditAccessImpl({
   if (!principal) {
     throw Errors.VALIDATION("Invalid whiteboard grant principal");
   }
-  // The Meeting's coordinator decides: it checks the caller may moderate and
-  // the target is admitted, records the grant on the admission, and tells the
-  // presented board's room, which moves the grantee onto an editing token.
   const subject = await requestSubject(db, meeting.id, context.user, { attemptId: callerIdentity.connectionId });
   await callCoordinator(env, {
     kind: "command",
     meetingId: meeting.id,
     command: { kind: "grantBoardEdit", subject, principal },
   });
-  // The room clears the pending request it showed the moderators.
-  const { status } = await runSyncCommand(env, "editResolve", {
+  // Push in-place permission update over the grantee's live WebSocket (zero reconnect!)
+  await runSyncCommand(env, "updatePermissions", {
     whiteboardRoomId,
-    targetPrincipalKey: data.targetPrincipalKey,
-    approverId: callerIdentity.identity,
-    outcome: "approved",
-  });
-  return { success: true, status };
+    principalKey: data.targetPrincipalKey,
+    capabilities: {
+      canEditWhiteboard: true,
+      canControlSurface: false,
+      canManageWhiteboard: false,
+    },
+  }).catch(() => undefined);
+  return { success: true, status: "approved" as const };
 }
 
 export async function denyWhiteboardEditAccessImpl({
@@ -282,7 +261,7 @@ export async function denyWhiteboardEditAccessImpl({
   data: DenyWhiteboardEditAccessInput;
   context: RequestFnContext;
 }) {
-  const { env, whiteboardRoomId, callerIdentity } = await resolveWhiteboardDocumentCaller(
+  const { callerIdentity } = await resolveWhiteboardDocumentCaller(
     "whiteboard:edit-access-deny",
     data,
     context,
@@ -293,13 +272,34 @@ export async function denyWhiteboardEditAccessImpl({
   if (!parseWhiteboardGrantPrincipalKey(data.targetPrincipalKey)) {
     throw Errors.VALIDATION("Invalid whiteboard grant principal");
   }
-  const { status } = await runSyncCommand(env, "editResolve", {
-    whiteboardRoomId,
-    targetPrincipalKey: data.targetPrincipalKey,
-    approverId: callerIdentity.identity,
-    outcome: "denied",
+  return { success: true, status: "denied" as const };
+}
+
+export async function revokeWhiteboardEditAccessImpl({
+  data,
+  context,
+}: {
+  data: RevokeWhiteboardEditAccessInput;
+  context: RequestFnContext;
+}) {
+  const { db, env, meeting, callerIdentity } = await resolveWhiteboardCaller(
+    "whiteboard:edit-access-revoke",
+    data,
+    context,
+  );
+  const principal = parseWhiteboardGrantPrincipalKey(data.targetPrincipalKey);
+  if (!principal) {
+    throw Errors.VALIDATION("Invalid whiteboard grant principal");
+  }
+  const subject = await requestSubject(db, meeting.id, context.user, {
+    attemptId: callerIdentity.connectionId,
   });
-  return { success: true, status };
+  await callCoordinator(env, {
+    kind: "command",
+    meetingId: meeting.id,
+    command: { kind: "revokeBoardEdit", subject, principal },
+  });
+  return { success: true };
 }
 
 /**
@@ -350,48 +350,6 @@ export async function setWhiteboardSurfaceStateImpl({
     }),
   ]);
   return { ...surface, access };
-}
-
-export async function setWhiteboardNavigationControllerImpl({
-  data,
-  context,
-}: {
-  data: SetWhiteboardNavigationControllerInput;
-  context: RequestFnContext;
-}) {
-  const { env, whiteboardRoomId, callerIdentity } = await resolveWhiteboardDocumentCaller(
-    "whiteboard:navigation-controller-set",
-    data,
-    context,
-  );
-  if (!callerIdentity.capabilities.canManageWhiteboard) {
-    throw Errors.FORBIDDEN();
-  }
-  const { status, navigationControllerUserId } = await runSyncCommand(
-    env,
-    "navigationControllerSet",
-    { whiteboardRoomId, targetUserId: data.targetUserId, approverId: callerIdentity.identity },
-  );
-  return { success: true, status, navigationControllerUserId };
-}
-
-export async function releaseWhiteboardNavigationControllerImpl({
-  data,
-  context,
-}: {
-  data: ReleaseWhiteboardNavigationControllerInput;
-  context: RequestFnContext;
-}) {
-  const { env, whiteboardRoomId, callerIdentity } = await resolveWhiteboardDocumentCaller(
-    "whiteboard:navigation-controller-release",
-    data,
-    context,
-  );
-  const { status } = await runSyncCommand(env, "navigationControllerRelease", {
-    whiteboardRoomId,
-    requesterId: callerIdentity.identity,
-  });
-  return { success: true, status };
 }
 
 /**

@@ -16,7 +16,7 @@ import {
 } from "./document-revisions";
 
 
-import { seedMeeting, fakeR2, syncEnv, rooms } from "@/test/documents-test-support";
+import { seedMeeting, fakeR2, syncEnv, rooms, testSnapshotJson, testSnapshotWithAssetsJson } from "@/test/documents-test-support";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -25,9 +25,7 @@ afterEach(() => {
 describe("Meeting Whiteboard documents: duplicating", () => {
   it("duplicates a Whiteboard from its current state, with no Meeting involved", async () => {
     const { db, now } = await seedMeeting("ended");
-    const snapshot = JSON.stringify({ documents: [
-      { state: { id: "shape:page", typeName: "shape", type: "whiteboard-page" } },
-    ] });
+    const snapshot = testSnapshotJson("Yesterday");
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",
@@ -53,15 +51,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("duplicates embedded assets by reference instead of copying R2 bytes", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/page-1.png";
-    const snapshot = JSON.stringify({
-      documents: [{
-        state: {
-          id: "asset:pdf-page",
-          typeName: "asset",
-          props: { src: `/api/wb-assets/${assetKey}` },
-        },
-      }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",
@@ -114,9 +104,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("duplicates a copy after the board it was copied from is deleted", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/page-1.png";
-    const snapshot = JSON.stringify({
-      documents: [{ state: { id: "asset:pdf-page", typeName: "asset", props: { src: `/api/wb-assets/${assetKey}` } } }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, { whiteboardId: "whiteboard_source", meetingId: "meeting_1", spaceId: "user_host_space", now });
     await db.insert(whiteboardAssets).values({
       id: "asset_page_1", whiteboardId: "whiteboard_source", spaceId: "user_host_space", r2Key: assetKey,
@@ -142,15 +130,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("never leaves a copy without the references that authorize its assets", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/page-1.png";
-    const snapshot = JSON.stringify({
-      documents: [{
-        state: {
-          id: "asset:pdf-page",
-          typeName: "asset",
-          props: { src: `/api/wb-assets/${assetKey}` },
-        },
-      }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",
@@ -217,15 +197,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("copies a board one of whose images is gone for good, referencing only what exists", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/missing.png";
-    const snapshot = JSON.stringify({
-      documents: [{
-        state: {
-          id: "asset:image",
-          typeName: "asset",
-          props: { src: `/api/wb-assets/${assetKey}` },
-        },
-      }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",
@@ -248,11 +220,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("asks to try again while an image on the board is still uploading", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/uploading.png";
-    const snapshot = JSON.stringify({
-      documents: [{
-        state: { id: "asset:image", typeName: "asset", props: { src: `/api/wb-assets/${assetKey}` } },
-      }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",
@@ -285,11 +253,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("cleans up the seeded destination room when an R2 HEAD check throws", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/flaky.png";
-    const snapshot = JSON.stringify({
-      documents: [{
-        state: { id: "asset:image", typeName: "asset", props: { src: `/api/wb-assets/${assetKey}` } },
-      }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",
@@ -323,11 +287,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("retains an asset reference when an upload commits between the initial R2 HEAD and DB check", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/just-finished.png";
-    const snapshot = JSON.stringify({
-      documents: [{
-        state: { id: "asset:image", typeName: "asset", props: { src: `/api/wb-assets/${assetKey}` } },
-      }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",
@@ -381,15 +341,7 @@ describe("Meeting Whiteboard documents: duplicating", () => {
   it("refuses to reference an asset the cleanup queue is deleting", async () => {
     const { db, now } = await seedMeeting("ended");
     const assetKey = "whiteboards/whiteboard_source/assets/image.png";
-    const snapshot = JSON.stringify({
-      documents: [{
-        state: {
-          id: "asset:image",
-          typeName: "asset",
-          props: { src: `/api/wb-assets/${assetKey}` },
-        },
-      }],
-    });
+    const snapshot = testSnapshotWithAssetsJson([`/api/wb-assets/${assetKey}`]);
     await seedMeetingWhiteboard(db, {
       whiteboardId: "whiteboard_source",
       meetingId: "meeting_1",

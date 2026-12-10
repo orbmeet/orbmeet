@@ -548,6 +548,20 @@ function command(
       }
       return { kind: "ok" };
     }
+    case "revokeBoardEdit": {
+      requireModerator(state, input.subject);
+      const target = input.principal.type === "user"
+        ? liveAdmissionOf(state, input.principal.id)
+        : state.admissions[input.principal.id];
+      if (!target || target.status !== "approved" || (input.principal.type === "guest_admission" && target.userId !== null)) {
+        throw Errors.VALIDATION("The revoke target is not an admitted participant of this Meeting");
+      }
+      if (target.boardEdit) {
+        target.boardEdit = false;
+        touch(target, now);
+      }
+      return { kind: "ok" };
+    }
     case "requestBoard": {
       const admission = ownApprovedAdmission(state, input.subject, input.attemptId);
       // A moderator opens it; an open board has nothing to ask for.

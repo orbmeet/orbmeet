@@ -1,5 +1,4 @@
-import { STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
 /**
  * What a route answers: a status and a JSON or text body. Handlers and the
@@ -33,10 +32,6 @@ export const Reply = {
     return { status, ...(headers ? { headers } : {}) };
   },
 };
-
-export function isSuccess(reply: Reply): boolean {
-  return reply.status >= 200 && reply.status < 300;
-}
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
@@ -79,16 +74,4 @@ export function sendReply(req: IncomingMessage, res: ServerResponse, reply: Repl
   if (!req.complete) headers.Connection = "close";
   res.writeHead(reply.status, headers);
   res.end(req.method === "HEAD" ? undefined : body);
-}
-
-/** Answer an upgrade request over HTTP, without a handshake, and close the socket. */
-export function refuseUpgrade(socket: Duplex, reply: Reply): void {
-  if (socket.destroyed) return;
-  const { body, headers } = serialize(reply);
-  headers.Connection = "close";
-  const head = [
-    `HTTP/1.1 ${reply.status} ${STATUS_CODES[reply.status] ?? ""}`,
-    ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
-  ].join("\r\n");
-  socket.end(`${head}\r\n\r\n${body ?? ""}`);
 }

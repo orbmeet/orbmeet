@@ -1,7 +1,15 @@
 import "@tanstack/react-start/server-only";
 import { createDb } from "@orbmeet/db";
+import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
+import { readSnapshotMetadata, SNAPSHOT_METADATA } from "@orbmeet/whiteboard-core/document-keys";
+import {
+  computeBoardSnapshotHash,
+  extractBoardAssetKeys,
+  validateBoardDocument,
+} from "@orbmeet/whiteboard-core/snapshot";
 import {
   syncCommandFailure,
+  type SnapshotMeta,
   type SyncCommandName,
   type SyncCommandRequest,
   type SyncCommandResult,
@@ -14,21 +22,10 @@ import { nodeForNewBoard, placeBoard, type BoardPlacement } from "./board-placem
 import { isWhiteboardConfigured, whiteboardNodes, type WhiteboardNode } from "./config.server";
 import { postSyncCommand } from "./sync-command-transport.server";
 
-/**
- * The Worker's command channel to the whiteboard sync servers.
- *
- * Each board lives on one node (`board-placement.server.ts`), which owns its
- * room database and writes every stored snapshot of it; the Worker owns
- * authority (D1) and asks that node to act. Each call is one signed POST
- * answered with a typed result; see `@orbmeet/whiteboard-core/sync-commands`.
- */
-
-/** A fresh idempotency key for one document command (and its retries). */
 export function newCommandId(): string {
   return generateId("SYNC_COMMAND");
 }
 
-/** Where a command goes: the node holding its board, at the board's generation, or any node for one touching no board. */
 export type SyncCommandTarget = { node: WhiteboardNode; generation?: number } | BoardPlacement;
 
 async function commandTarget(env: Env, request: object): Promise<SyncCommandTarget> {
@@ -39,7 +36,6 @@ async function commandTarget(env: Env, request: object): Promise<SyncCommandTarg
     const placement = syncRoomId ? await placeBoard(db, env, syncRoomId, { kind: "service" }) : null;
     if (placement) return placement;
   }
-  // A command for no board (a snapshot copy, say) runs on any node that answers.
   return { node: await nodeForNewBoard(db, env, {}, crypto.randomUUID()) };
 }
 
@@ -51,11 +47,6 @@ export async function sendSyncCommand<C extends SyncCommandName>(
 ): Promise<SyncCommandResult<C>> {
   if (!isWhiteboardConfigured(env)) throw Errors.CONFIG_ERROR("Whiteboard not configured");
   if (name === "purge" && !options.target) {
-    // A deleted board's row is gone, and with it where the board was: every
-    // node deletes whatever it holds of it. Every configured node, not only
-    // those answering now: one skipped while down would keep its copy, and
-    // save it back to R2 when it restarts. One that cannot be reached fails
-    // the purge, which its job retries until that node answers.
     const nodes = whiteboardNodes(env);
     const results = await Promise.all(nodes.map((node) => postSyncCommand(node, name, request, options.timeoutMs)));
     return results.find((result) => !result.ok)
@@ -67,7 +58,6 @@ export async function sendSyncCommand<C extends SyncCommandName>(
   return postSyncCommand(target.node, name, body, options.timeoutMs);
 }
 
-/** The success payload, or the failure as the matching application error. */
 export function expectSyncCommand<C extends SyncCommandName>(
   result: SyncCommandResult<C>,
 ): SyncCommandSuccess<C> {
@@ -102,11 +92,83 @@ export async function runSyncCommand<C extends SyncCommandName>(
 }
 
 /**
- * A stored whiteboard snapshot's contents, or null when nothing is stored at
- * `key`. The sync server owns these bytes; the Worker never reads them from R2.
+ * Read a stored `BoardDocument` snapshot natively from Cloudflare R2 — zero
+ * round-trip through a Docker sync node.
  */
-export async function readStoredSnapshot<T = unknown>(env: Env, key: string): Promise<T | null> {
-  const result = await sendSyncCommand(env, "readSnapshot", { key });
-  if (!result.ok && result.reason === "not_found") return null;
-  return expectSyncCommand(result).snapshot as T;
+export async function readStoredSnapshot<T = BoardDocument>(env: Env, key: string): Promise<T | null> {
+  const object = await env.R2_BUCKET.get(key);
+  if (!object) return null;
+  const raw = new Uint8Array(await object.arrayBuffer());
+  const validated = validateBoardDocument(raw);
+  if (!validated.ok) {
+    throw Errors.VALIDATION(`Corrupted whiteboard snapshot: ${validated.message}`);
+  }
+  return validated.document as T;
+}
+
+/**
+ * Read a stored snapshot together with its verified `SnapshotMeta` natively from R2.
+ */
+export async function readStoredSnapshotWithMeta(
+  env: Env,
+  key: string,
+): Promise<{ document: BoardDocument; meta: SnapshotMeta } | null> {
+  const object = await env.R2_BUCKET.get(key);
+  if (!object) return null;
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  const validated = validateBoardDocument(bytes);
+  if (!validated.ok) {
+    throw Errors.VALIDATION(`Corrupted whiteboard snapshot: ${validated.message}`);
+  }
+  const hash = await computeBoardSnapshotHash(bytes);
+  const custom = readSnapshotMetadata(object.customMetadata);
+  return {
+    document: validated.document,
+    meta: {
+      key,
+      hash,
+      documentClock: custom.documentClock ?? 0,
+      size: bytes.byteLength,
+      assetKeys: extractBoardAssetKeys(validated.document),
+    },
+  };
+}
+
+/**
+ * Validate and copy a stored snapshot natively inside Cloudflare R2 (used when
+ * settling a meeting's pinned capture into an immutable revision).
+ */
+export async function copyStoredSnapshot(
+  env: Env,
+  sourceKey: string,
+  destinationKey: string,
+): Promise<{ copy: SnapshotMeta }> {
+  const source = await env.R2_BUCKET.get(sourceKey);
+  if (!source) throw Errors.NOT_FOUND("Whiteboard snapshot");
+  const bytes = new Uint8Array(await source.arrayBuffer());
+  const validated = validateBoardDocument(bytes);
+  if (!validated.ok) throw Errors.VALIDATION(validated.message);
+
+  const hash = await computeBoardSnapshotHash(bytes);
+  const meta = readSnapshotMetadata(source.customMetadata);
+  const documentClock = meta.documentClock ?? 0;
+  const assetKeys = extractBoardAssetKeys(validated.document);
+
+  await env.R2_BUCKET.put(destinationKey, bytes, {
+    httpMetadata: { contentType: "application/json" },
+    customMetadata: {
+      [SNAPSHOT_METADATA.hash]: hash,
+      [SNAPSHOT_METADATA.documentClock]: String(documentClock),
+    },
+  });
+
+  return {
+    copy: {
+      key: destinationKey,
+      hash,
+      documentClock,
+      size: bytes.byteLength,
+      assetKeys,
+    },
+  };
 }

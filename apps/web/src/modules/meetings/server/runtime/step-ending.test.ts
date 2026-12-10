@@ -574,6 +574,9 @@ describe("every command, repeated", () => {
     grantBoardEdit: {
       "a grant": () => ({ kind: "grantBoardEdit", subject: host, principal: { type: "user", id: "ada" } }),
     },
+    revokeBoardEdit: {
+      "a revoke": () => ({ kind: "revokeBoardEdit", subject: host, principal: { type: "user", id: "ada" } }),
+    },
     stopScreenShare: { "a stop": ({ a }) => ({ kind: "stopScreenShare", subject: ada, attemptId: a.attemptId }) },
     requestBoard: {
       "an ask": ({ a }) => ({ kind: "requestBoard", subject: ada, attemptId: a.attemptId, requested: true }),

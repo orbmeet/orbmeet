@@ -27,12 +27,11 @@ everything that runs it is in this repository, under the MIT license.
   Cloudflare Worker        self-hosted nodes (Docker)
   apps/web                 ├─ LiveKit + Egress   video, recordings
   ├─ D1    accounts,       ├─ transcription      speech to text (Deepgram)
-  │        meetings        ├─ whiteboard         board sync (tldraw), saved to R2
-  ├─ R2    files, boards   └─ Caddy              TLS in front of all of them
-  ├─ Durable Objects  one per live meeting
+  │        meetings        ├─ whiteboard         board sync (v2), saved to R2
+  ├─ R2    files, boards   ├─ whiteboard-pdf     isolated PDF raster/export
+  ├─ Durable Objects       └─ Caddy              TLS in front of all of them
+  │        one per live meeting
   └─ Workflows        summaries, cleanup
-        │
-        └─ Cloudflare Container  apps/code-runner  runs board code, no network
 ```
 
 The Worker owns accounts, meetings, and where each one runs. Media and
@@ -43,8 +42,8 @@ the closest healthy node and moves it if that node goes down.
 |---|---|
 | `apps/web` | The app and its API: TanStack Start on Cloudflare Workers, with D1 (Drizzle), R2, Durable Objects and Workflows |
 | `apps/whiteboard-server` | The whiteboard sync server that runs on each node |
+| `apps/whiteboard-pdf` | Isolated stateless PDF rasterizer and board PDF/SVG exporter |
 | `apps/transcription-agent` | The LiveKit agent that transcribes each participant |
-| `apps/code-runner` | The sandbox for code on the board (a Durable Object and its container) |
 | `apps/cli` | `@orbmeet/cli`, the command line client |
 | `packages/*` | Code the apps share: the database schema and migrations (`db`), the whiteboard (`whiteboard-core`, `whiteboard-client`), UI components (`ui`), node placement (`nodes`), protocols and contracts |
 | `infra/ops` | `pnpm ops`: sets up, deploys and checks the self-hosted nodes |
