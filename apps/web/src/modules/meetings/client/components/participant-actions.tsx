@@ -1,11 +1,10 @@
 import * as React from "react";
-import { MessageSquareLock, ShieldCheck, ShieldPlus, UserMinus } from "lucide-react";
+import { MessageSquareLock, Pin, ShieldCheck, ShieldPlus, UserMinus } from "lucide-react";
 import { focus, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { danger, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, danger, ink, neutral } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
-import { scrim } from "@orbmeet/ui/tokens/wash.stylex";
 import * as stylex from "@stylexjs/stylex";
 import {
   Button,
@@ -36,6 +35,9 @@ export interface ParticipantManagement {
   onRemoveParticipant?: (participantIdentity: string) => void;
   /** Anyone: opens a private thread with this person in the Timeline. */
   onMessagePrivately?: (participant: { id: string; name: string }) => void;
+  /** Pin / unpin this person into Spotlight mode. */
+  spotlightIdentity?: string | null;
+  onToggleSpotlight?: (participantIdentity: string) => void;
 }
 
 export function canMessagePrivately(participant: ManagedParticipant, management: ParticipantManagement): boolean {
@@ -110,28 +112,40 @@ function RemoveParticipantDialog({
  */
 const styles = stylex.create({
   group: {
-    display: "flex",
-    gap: 2,
-    borderRadius: radii.control,
-    padding: 2,
-    backgroundColor: { default: scrim.backdrop, [env.hoverable]: surface.raised },
-    boxShadow: { default: "none", [env.hoverable]: shadows.chip },
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 3,
+    borderRadius: radii.pill,
+    padding: 4,
+    backgroundColor: `color-mix(in oklab, ${neutral.n950} 82%, transparent)`,
+    backdropFilter: "blur(14px)",
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${ink.onDark} 14%, transparent), ${shadows.float}`,
   },
   action: {
     display: "grid",
-    height: 26,
-    width: 26,
+    height: 30,
+    width: 30,
     placeItems: "center",
     borderWidth: 0,
-    borderRadius: radii.field,
+    borderRadius: radii.pill,
     cursor: { default: "pointer", ":disabled": "wait" },
     opacity: { default: 1, ":disabled": 0.5 },
-    color: { default: ink.onDark, [env.hoverable]: { default: neutral.n600, ":hover": neutral.n900 } },
-    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n100 } },
+    color: ink.onDark,
+    backgroundColor: {
+      default: "transparent",
+      [env.hoverable]: { default: "transparent", ":hover": `color-mix(in oklab, ${ink.onDark} 16%, transparent)` },
+    },
+  },
+  actionActive: {
+    backgroundColor: accent.a600,
+    color: ink.onDark,
   },
   remove: {
-    color: { default: ink.onDark, [env.hoverable]: { default: neutral.n600, ":hover": danger.d600 } },
-    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": danger.d50 } },
+    color: { default: ink.onDark, [env.hoverable]: { default: ink.onDark, ":hover": danger.d300 } },
+    backgroundColor: {
+      default: "transparent",
+      [env.hoverable]: { default: "transparent", ":hover": `color-mix(in oklab, ${danger.d500} 26%, transparent)` },
+    },
   },
 });
 
@@ -153,14 +167,30 @@ function ParticipantTileActions({
   onRequestRemoval: (participant: ManagedParticipant) => void;
 }) {
   const name = participant.userName || "participant";
+  const showSpotlight =
+    Boolean(management.onToggleSpotlight) && participant.identity !== management.currentIdentity;
+  const isSpotlighted = management.spotlightIdentity === participant.identity;
   const showMessage = canMessagePrivately(participant, management);
   const showModerator = canChangeModerator(participant, management);
   const showRemove = canRemoveParticipant(participant, management);
-  if (!showMessage && !showModerator && !showRemove) return null;
+  if (!showSpotlight && !showMessage && !showModerator && !showRemove) return null;
   const isModerator = participant.role === "moderator";
   const moderatorLabel = isModerator ? `Remove ${name} as moderator` : `Make ${name} a moderator`;
   return (
     <div {...stylex.props(styles.group)}>
+      {showSpotlight && (
+        <Tooltip content={isSpotlighted ? "Unpin spotlight" : "Pin to spotlight"} side="top">
+          <button
+            type="button"
+            aria-label={isSpotlighted ? `Unpin ${name} from spotlight` : `Pin ${name} to spotlight`}
+            aria-pressed={isSpotlighted}
+            onClick={() => management.onToggleSpotlight?.(participant.identity)}
+            {...stylex.props(pressable.base, motion.tint, focus.ring, styles.action, isSpotlighted && styles.actionActive)}
+          >
+            <Pin size={14} />
+          </button>
+        </Tooltip>
+      )}
       {showMessage && (
         <Tooltip content="Message privately" side="bottom">
           <button

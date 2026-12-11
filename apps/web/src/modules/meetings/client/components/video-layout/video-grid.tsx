@@ -14,9 +14,10 @@ import {
   trackLabel,
 } from "../participant-order";
 import { type Participant } from "livekit-client";
-import { Users } from "lucide-react";
+import { Check, Link2, Minus, Users, X } from "lucide-react";
 import { blur, glow } from "@orbmeet/ui/styles/surfaces";
-import { accent, decor, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { focus, motion, pressable } from "@orbmeet/ui/styles/atoms";
+import { accent, decor, ink, live, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { duration } from "@orbmeet/ui/tokens/motion.stylex";
@@ -27,12 +28,8 @@ import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import { type ParticipantConnection } from "@/modules/meetings/client";
 import { fitGallery, getPhoneGridLayout } from "@/modules/meetings/client/gallery-fit";
+import { useCopyToClipboard } from "@/lib/hooks/use-copy-to-clipboard";
 import { useResponsive } from "@/lib/hooks/use-responsive";
-import {
-  ALONE_STRIP_GAP_PX,
-  ALONE_STRIP_HEIGHT_PX,
-  MeetingAloneStrip,
-} from "@/modules/meetings/client/components/meeting-alone-strip";
 import { glass, scrim } from "@orbmeet/ui/tokens/wash.stylex";
 import { getTrackRenderKey, useActiveVideoTracks } from "./tracks";
 import { GridAvatarTile, ParticipantVideoTile } from "./tiles";
@@ -51,21 +48,18 @@ const styles = stylex.create({
     paddingLeft: `calc(${stage.left} + 0.25rem)`,
     paddingRight: `calc(${stage.right} + 0.25rem)`,
   },
-  /** Desktop tiles clear the identity band and the control dock the same way. */
+  /** Desktop tiles clear the top rail and breathe cleanly to the bottom edge. */
   desktopStage: {
+    position: "relative",
     alignItems: "center",
     justifyContent: "center",
-    paddingInline: space.s6,
-    paddingTop: `calc(${stage.top} + 0.75rem)`,
-    paddingBottom: `calc(${stage.bottom} + 0.75rem)`,
+    paddingInline: space.s4,
+    paddingTop: `calc(${stage.top} + 0.5rem)`,
+    paddingBottom: `calc(${stage.bottom} + 0.875rem)`,
   },
   /** Under an upright board: the box is already clear of the room's chrome. */
   embeddedStage: { alignItems: "center", justifyContent: "center", padding: space.s3 },
   stageHolder: { display: "flex", height: "100%" },
-  /** Alone: your tile and the line under it, centred as one group. */
-  // 12 is ALONE_STRIP_GAP_PX; StyleX compiles this statically, so it is
-  // spelled out here, and the fit below subtracts the same constant.
-  aloneColumn: { display: "flex", flexDirection: "column", alignItems: "center", gap: 12 },
   /** The measured box: no padding of its own, so the fit divides real space. */
   measureBox: {
     display: "flex",
@@ -105,11 +99,12 @@ const styles = stylex.create({
   tileSize: (width: number, height: number) => ({ width, height }),
   tileSlotWide: { gridColumn: "span 2" },
   /**
-   * Your own picture over the other person's, in the corner a calling app puts
-   * it: two people on an upright phone used to be two equal halves, half the
-   * screen spent on your own face.
+   * Floating self-view PiP: upright phone puts a compact 3:4 card in the
+   * corner; desktop/tablet 2–3p calls get a sleek 16:10 floating PiP that can
+   * snap between corners or collapse to a tiny pill, letting remote faces own
+   * the full stage.
    */
-  selfPip: {
+  selfPipPhone: {
     position: "absolute",
     right: `calc(${stage.right} + 0.75rem)`,
     bottom: `calc(${stage.bottom} + 0.75rem)`,
@@ -119,6 +114,133 @@ const styles = stylex.create({
     aspectRatio: "3 / 4",
     borderRadius: radii.card,
     boxShadow: shadows.lift3,
+  },
+  selfPipDesktop: {
+    position: "absolute",
+    zIndex: zIndex.meetingPanel,
+    width: 216,
+    aspectRatio: "16 / 10",
+    borderRadius: radii.card,
+    boxShadow: `0 14px 36px color-mix(in oklab, ${neutral.n950} 30%, transparent), 0 0 0 2px ${surface.raised}`,
+    cursor: "grab",
+    transitionProperty: "left, right, top, bottom",
+    transitionDuration: { default: "240ms", [env.reducedMotion]: "0s" },
+  },
+  selfPipCornerBR: { right: 20, bottom: 20 },
+  selfPipCornerBL: { left: 20, bottom: 20 },
+  selfPipCornerTR: { right: 20, top: `calc(${stage.top} + 16px)` },
+  selfPipCornerTL: { left: 20, top: `calc(${stage.top} + 16px)` },
+  selfPipCollapsed: {
+    position: "absolute",
+    right: 20,
+    bottom: 20,
+    zIndex: zIndex.meetingPanel,
+    display: "inline-flex",
+    height: 34,
+    alignItems: "center",
+    gap: space.s2,
+    borderWidth: 0,
+    borderRadius: radii.pill,
+    backgroundColor: `color-mix(in oklab, ${neutral.n950} 84%, transparent)`,
+    backdropFilter: "blur(12px)",
+    paddingInline: space.s3,
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    fontWeight: weight.semibold,
+    color: ink.onDark,
+    boxShadow: shadows.float,
+    cursor: "pointer",
+  },
+  pipCollapseBtn: {
+    position: "absolute",
+    top: 8,
+    left: 8,
+    zIndex: 5,
+    display: "grid",
+    height: 22,
+    width: 22,
+    placeItems: "center",
+    borderWidth: 0,
+    borderRadius: radii.pill,
+    backgroundColor: `color-mix(in oklab, ${neutral.n950} 68%, transparent)`,
+    color: ink.onDark,
+    cursor: "pointer",
+    opacity: {
+      default: 1,
+      [env.hoverable]: { default: 0, ":focus-visible": 1, [stylex.when.ancestor(":hover")]: 1 },
+    },
+    transitionProperty: "opacity",
+    transitionDuration: { default: "150ms", [env.reducedMotion]: "0s" },
+  },
+  pipLiveDot: { width: 6, height: 6, borderRadius: radii.pill, backgroundColor: live.l500 },
+  pipExpandLabel: { opacity: 0.7, fontWeight: weight.normal },
+  /** Dismissible floating invite card in top-left while solo — never shrinks the video or touches the palm zone. */
+  inviteFloat: {
+    position: "absolute",
+    top: `calc(${stage.top} + 16px)`,
+    left: 20,
+    zIndex: zIndex.meetingPanel,
+    width: "min(308px, calc(100% - 40px))",
+    borderRadius: radii.card,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n150,
+    backgroundColor: `color-mix(in oklab, ${surface.raised} 94%, transparent)`,
+    backdropFilter: "blur(18px)",
+    padding: space.s4,
+    boxShadow: shadows.elevated,
+  },
+  inviteFloatHead: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.s2,
+    marginBottom: space.s1_5,
+  },
+  inviteFloatTitle: { margin: 0, fontSize: text.sm, fontWeight: weight.semibold, color: ink.strong },
+  inviteFloatClose: {
+    display: "grid",
+    height: 26,
+    width: 26,
+    placeItems: "center",
+    borderWidth: 0,
+    borderRadius: radii.pill,
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n100 } },
+    color: neutral.n500,
+    cursor: "pointer",
+  },
+  inviteFloatDesc: { margin: 0, marginBottom: space.s3, fontSize: text.xs, color: neutral.n600, lineHeight: 1.45 },
+  inviteFloatRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.s2,
+    borderRadius: radii.control,
+    backgroundColor: neutral.n50,
+    paddingInlineStart: space.s3,
+    paddingInlineEnd: space.s1_5,
+    paddingBlock: space.s1_5,
+    fontSize: text.xs,
+    color: neutral.n700,
+  },
+  inviteFloatCopy: {
+    display: "inline-flex",
+    height: 28,
+    alignItems: "center",
+    gap: space.s1,
+    borderWidth: 0,
+    borderRadius: radii.field,
+    backgroundColor: accent.a600,
+    paddingInline: space.s2_5,
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    fontWeight: weight.semibold,
+    color: ink.onDark,
+    cursor: "pointer",
+  },
+  inviteFloatCopied: {
+    backgroundColor: accent.a50,
+    color: accent.a700,
   },
   emptyCard: {
     position: "relative",
@@ -345,27 +467,44 @@ export function VideoGrid({
   // stage instead of leaving every tile hidden awaiting a measurement.
   }, [hasGridTiles, isPhone]);
 
-  // Two people on an upright phone: the other person fills the stage, and you
-  // are a picture in its corner. Never shrink a screen share into the 3:4 PiP.
-  const selfInCorner =
+  const [inviteDismissed, setInviteDismissed] = useState(false);
+  const [pipCollapsed, setPipCollapsed] = useState(false);
+  const [pipCorner, setPipCorner] = useState<"br" | "bl" | "tr" | "tl">("br");
+  const { copied: inviteCopied, copy: copyInvite } = useCopyToClipboard();
+  const holderRef = useRef<HTMLDivElement | null>(null);
+
+  // Two people on an upright phone OR 2–3 people on desktop/tablet: remote
+  // participants get the full stage, and your own tile floats in a corner PiP
+  // so your face never steals 33–50% of the stage. Never shrink a screen share.
+  const selfInCornerPhone =
     isPhone && !isLandscape && !embedded && !excludeLocalParticipant &&
     gridTileCount === 2 &&
     allParticipants.length === 2 &&
     !gridTracks.some(isScreenShareTrack) &&
     allParticipants.some((participant) => participant.isLocal);
+  const selfInCornerDesktop =
+    !isPhone && !embedded && !excludeLocalParticipant &&
+    gridTileCount >= 2 &&
+    gridTileCount <= 3 &&
+    allParticipants.length >= 2 &&
+    allParticipants.length <= 3 &&
+    !gridTracks.some(isScreenShareTrack) &&
+    allParticipants.some((participant) => participant.isLocal);
+  const selfInCorner = selfInCornerPhone || selfInCornerDesktop;
   const stageTracks = selfInCorner ? gridTracks.filter((track) => !track.participant.isLocal) : gridTracks;
   const stageAvatars = selfInCorner ? gridAvatars.filter((participant) => !participant.isLocal) : gridAvatars;
   const cornerTrack = selfInCorner ? gridTracks.find((track) => track.participant.isLocal) : undefined;
   const cornerAvatar = selfInCorner && !cornerTrack ? gridAvatars.find((participant) => participant.isLocal) : undefined;
 
-  const galleryGap = gridTileCount > 9 ? 12 : 16;
+  const visibleStageCount = stageTracks.length + stageAvatars.length;
+  const galleryGap = visibleStageCount > 9 ? 12 : 14;
   const galleryFit =
     isPhone || stageSize.width === 0
       ? null
       : alone
-        ? fitAloneTile(stageSize.width, stageSize.height - ALONE_STRIP_HEIGHT_PX - ALONE_STRIP_GAP_PX)
+        ? fitAloneTile(stageSize.width, stageSize.height)
         : fitGallery({
-            count: gridTileCount,
+            count: visibleStageCount,
             width: stageSize.width,
             height: stageSize.height,
             gap: galleryGap,
@@ -481,36 +620,118 @@ export function VideoGrid({
     </div>
   );
 
+  const pipCornerStyle =
+    pipCorner === "br"
+      ? styles.selfPipCornerBR
+      : pipCorner === "bl"
+        ? styles.selfPipCornerBL
+        : pipCorner === "tr"
+          ? styles.selfPipCornerTR
+          : styles.selfPipCornerTL;
+
+  const cyclePipCorner = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!selfInCornerDesktop || (event.target instanceof Element && event.target.closest("button"))) return;
+    const holder = holderRef.current;
+    if (!holder) return;
+    const rect = holder.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const onUp = (up: PointerEvent) => {
+      window.removeEventListener("pointerup", onUp);
+      if (Math.hypot(up.clientX - startX, up.clientY - startY) < 12) return;
+      const isLeft = up.clientX - rect.left < rect.width / 2;
+      const isTop = up.clientY - rect.top < rect.height / 2;
+      setPipCorner(isTop ? (isLeft ? "tl" : "tr") : isLeft ? "bl" : "br");
+    };
+    window.addEventListener("pointerup", onUp);
+  };
+
   return (
-    // The phone grid lives inside the shell's stage rect rather than bleeding
-    // to the display edge. Full-bleed video reads well until a tile's name
-    // badge lands under the Dynamic Island or its mute badge runs off the
-    // side — which is exactly what happened. Inset tiles are also what every
-    // native calling app does, so the result looks deliberate rather than
-    // clipped. The extra 0.25rem keeps tiles off the safe boundary itself.
     <div
+      ref={holderRef}
       {...stylex.props(
         styles.stageHolder,
         embedded ? styles.embeddedStage : isPhone ? styles.phoneStage : styles.desktopStage,
       )}
     >
-      {/* The measured box, deliberately without padding of its own: the fit
-          divides up the space the tiles actually get, and measuring the padded
-          parent instead would hand it 48px it is not allowed to use. */}
       <div ref={stageRef} {...stylex.props(styles.measureBox)}>
-        {alone ? (
-          <div {...stylex.props(styles.aloneColumn)}>
-            {grid}
-            <MeetingAloneStrip widthPx={galleryFit ? galleryFit.tileWidth : undefined} />
-          </div>
-        ) : (
-          grid
-        )}
+        {grid}
       </div>
+
+      {alone && !inviteDismissed && !isPhone && (
+        <aside aria-label="Invite others" {...stylex.props(styles.inviteFloat)}>
+          <div {...stylex.props(styles.inviteFloatHead)}>
+            <h2 {...stylex.props(styles.inviteFloatTitle)}>Your meeting&rsquo;s ready</h2>
+            <button
+              type="button"
+              aria-label="Dismiss invite card"
+              onClick={() => setInviteDismissed(true)}
+              {...stylex.props(pressable.base, motion.tint, focus.ring, styles.inviteFloatClose)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <p {...stylex.props(styles.inviteFloatDesc)}>
+            Share this link to bring people in — guests join with no account needed.
+          </p>
+          <div {...stylex.props(styles.inviteFloatRow)}>
+            <span>{meetingCode}</span>
+            <button
+              type="button"
+              onClick={() => void copyInvite(window.location.href)}
+              {...stylex.props(
+                pressable.base,
+                motion.tint,
+                focus.ring,
+                styles.inviteFloatCopy,
+                inviteCopied && styles.inviteFloatCopied,
+              )}
+            >
+              {inviteCopied ? <Check size={13} strokeWidth={2.25} /> : <Link2 size={13} strokeWidth={2} />}
+              {inviteCopied ? "Copied" : "Copy link"}
+            </button>
+          </div>
+        </aside>
+      )}
+
       {(cornerTrack || cornerAvatar) && (
-        <div {...stylex.props(styles.selfPip)}>
-          {cornerTrack ? trackTile(cornerTrack) : cornerAvatar && avatarTile(cornerAvatar)}
-        </div>
+        selfInCornerDesktop && pipCollapsed ? (
+          <button
+            type="button"
+            onClick={() => setPipCollapsed(false)}
+            aria-label="Expand self-view"
+            {...stylex.props(pressable.base, motion.tint, focus.ring, styles.selfPipCollapsed)}
+          >
+            <span aria-hidden="true" {...stylex.props(styles.pipLiveDot)} />
+            <span>You</span>
+            <span {...stylex.props(styles.pipExpandLabel)}>Expand</span>
+          </button>
+        ) : (
+          <div
+            onPointerDown={cyclePipCorner}
+            {...stylex.props(
+              selfInCornerDesktop ? styles.selfPipDesktop : styles.selfPipPhone,
+              selfInCornerDesktop && pipCornerStyle,
+              selfInCornerDesktop && stylex.defaultMarker(),
+            )}
+          >
+            {cornerTrack ? trackTile(cornerTrack) : cornerAvatar && avatarTile(cornerAvatar)}
+            {selfInCornerDesktop && (
+              <button
+                type="button"
+                aria-label="Minimize self-view"
+                title="Minimize self-view"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPipCollapsed(true);
+                }}
+                {...stylex.props(pressable.base, focus.ring, styles.pipCollapseBtn)}
+              >
+                <Minus size={12} strokeWidth={2.4} />
+              </button>
+            )}
+          </div>
+        )
       )}
     </div>
   );

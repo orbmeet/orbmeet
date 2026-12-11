@@ -261,7 +261,7 @@ export const surface = stylex.defineVars({
   /** Cards, dialogs, inputs: white, or the dark theme's lifted grey. */
   raised: "light-dark(#ffffff, #121217)",
   /** The app's page ground (pre-join, loading, meeting backdrop). */
-  canvas: "light-dark(#eeeef1, #08080b)",
+  canvas: "light-dark(#f3f2ee, #0e0e11)",
   /**
    * The desk a whiteboard page lies on, and every band of meeting chrome that
    * touches it. One colour, so a room with a board open reads as two surfaces

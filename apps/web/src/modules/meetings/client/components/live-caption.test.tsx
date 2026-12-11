@@ -6,6 +6,7 @@ import { LiveCaption } from "./live-caption";
 
 const refStyles = stylex.create({
   pointerAuto: { pointerEvents: "auto" },
+  pointerNone: { pointerEvents: "none" },
 });
 
 const NOW = 1_000_000;
@@ -38,14 +39,20 @@ describe("LiveCaption", () => {
     ).toBe("");
   });
 
-  it("explicitly enables pointer-events: auto on its button across stage, board, and card variants (N3-6)", () => {
+  it("renders pass-through pointer-events: none subtitles on stage/board and interactive pointer-events: auto on phone card", () => {
     const pointerAutoClass = stylex.props(refStyles.pointerAuto).className;
+    const pointerNoneClass = stylex.props(refStyles.pointerNone).className;
     expect(pointerAutoClass).toBeTruthy();
-    for (const variant of ["stage", "board", "card"] as const) {
+    expect(pointerNoneClass).toBeTruthy();
+    for (const variant of ["stage", "board"] as const) {
       const markup = renderToStaticMarkup(
         <LiveCaption variant={variant} entries={[said("can everyone hear me?")]} newCount={1} onOpen={() => {}} />,
       );
-      expect(markup).toContain(pointerAutoClass);
+      expect(markup).toContain(pointerNoneClass);
     }
+    const cardMarkup = renderToStaticMarkup(
+      <LiveCaption variant="card" entries={[said("can everyone hear me?")]} newCount={1} onOpen={() => {}} />,
+    );
+    expect(cardMarkup).toContain(pointerAutoClass);
   });
 });

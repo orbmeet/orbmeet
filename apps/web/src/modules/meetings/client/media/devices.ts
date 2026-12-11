@@ -76,6 +76,13 @@ function hasUnexposedMediaDevices(
   return devices.some((device) => device.kind === kind && device.deviceId === "");
 }
 
+const TRAILING_HARDWARE_ID_RE = /\s*\([0-9a-fA-F]{4}:[0-9a-fA-F]{4}\)\s*$/;
+
+/** Strips raw USB/PCI VID:PID hex suffixes (e.g. `(1C1C:B782)`) from browser device labels. */
+export function cleanMediaDeviceLabel(label: string): string {
+  return label.replace(TRAILING_HARDWARE_ID_RE, "").trim();
+}
+
 export function selectedDeviceLabel(
   devices: readonly Pick<MediaDeviceInfo, "deviceId" | "label">[],
   deviceId: string | undefined,
@@ -83,7 +90,8 @@ export function selectedDeviceLabel(
 ): string {
   if (!deviceId) return `Default ${kind}`;
   const selected = devices.find((device) => device.deviceId === deviceId);
-  return selected?.label || (kind === "microphone" ? "Microphone" : "Camera");
+  const cleaned = selected?.label ? cleanMediaDeviceLabel(selected.label) : "";
+  return cleaned || (kind === "microphone" ? "Microphone" : "Camera");
 }
 
 export async function queryMediaPermission(

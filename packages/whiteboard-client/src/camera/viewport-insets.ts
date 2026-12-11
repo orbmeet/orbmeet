@@ -1,11 +1,12 @@
 // The permanent tool dock occupies a stable band above the canvas document.
 
 /**
- * The band a regular board keeps clear down the left of the page while it
- * has a tool palette: the palette is 44px wide and 8px in, and the page
- * stands 6px clear of it so writing space reaches close to the rail.
+ * Height reserved below the top controls band for the palm-safe horizontal
+ * studio ribbon (`44px` ribbon + `8px` breathing room). Keeping tools at the
+ * top gives full horizontal page width and keeps the bottom edge 100% clear
+ * for a resting wrist on iPad.
  */
-export const WHITEBOARD_PALETTE_BAND_PX = 58;
+export const WHITEBOARD_RIBBON_BAND_PX = 52;
 
 /** The least a regular board keeps between the page and an edge with nothing on it. */
 export const WHITEBOARD_EDGE_INSET_PX = 10;

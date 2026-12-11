@@ -6,7 +6,7 @@ import { MicOff, Monitor } from "lucide-react";
 import { eqByIndex, stagger } from "@orbmeet/ui/styles/animations";
 import { layout } from "@orbmeet/ui/styles/atoms";
 import { blur } from "@orbmeet/ui/styles/surfaces";
-import { accent, danger, ink, live, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, ink, live, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
@@ -32,7 +32,7 @@ const styles = stylex.create({
     color: accent.a600,
   },
   /** On a dark plate the accent steps up to stay legible. */
-  barsOnDark: { color: accent.a300 },
+  barsOnDark: { color: ink.onDark },
   bar: { width: 2, borderRadius: radii.pill, backgroundColor: "currentColor" },
   barHeight: (height: string) => ({ height }),
   scaledFont: (fontSize: number) => ({ fontSize }),
@@ -86,61 +86,60 @@ const styles = stylex.create({
     borderColor: live.l400,
     boxShadow: `0 0 0 1px color-mix(in oklab, ${live.l400} 40%, transparent)`,
   },
-  /**
-   * The nameplate is a light chip, not white text on a scrim: the room's
-   * chrome is light everywhere else, and a translucent white pill stays
-   * legible over a camera feed of any brightness without darkening the
-   * bottom third of every tile to make room for it.
-   */
+  /** Subtle bottom gradient vignette so borderless white nameplates stay legible over any video. */
+  vignette: {
+    pointerEvents: "none",
+    position: "absolute",
+    insetInline: 0,
+    bottom: 0,
+    height: 76,
+    backgroundImage: `linear-gradient(to top, color-mix(in oklab, ${scrimBase.black} 62%, transparent), transparent)`,
+  },
+  /** Borderless crisp nameplate over the bottom vignette — clean, unobtrusive, never covers the lower third. */
   nameRow: {
     pointerEvents: "none",
     position: "absolute",
-    insetInline: space.s2_5,
-    bottom: space.s2_5,
+    insetInline: space.s3_5,
+    bottom: space.s3,
     display: "flex",
     minWidth: 0,
     alignItems: "center",
-    justifyContent: "space-between",
     gap: space.s1_5,
   },
   /**
-   * Beside your own picture in the corner (`selfPip` in video-grid: 30% wide,
-   * at most 132px, 0.75rem in). A long name used to run on under it.
+   * Beside your own picture in the corner on upright phone (`selfPip`: 30% wide,
+   * at most 132px, 0.75rem in). A long name stops short of it.
    */
-  nameRowClearsCorner: { insetInlineEnd: `calc(min(30%, 132px) + 0.75rem + ${space.s2_5})` },
-  /**
-   * The nameplate on video: a small dark glass chip. A camera feed is
-   * anything from a window to a black hoodie, and dark glass with white type
-   * reads over all of it without the scrim that would darken the bottom third
-   * of every face. It is small and square-ish on purpose — a label, not a
-   * button.
-   */
-  nameChip: {
-    pointerEvents: "auto",
-    display: "flex",
-    minWidth: 0,
-    height: 26,
-    alignItems: "center",
-    gap: space.s1_5,
-    borderRadius: radii.field,
-    backgroundColor: `color-mix(in oklab, ${neutral.n950} 52%, transparent)`,
-    paddingInline: space.s2,
-    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${ink.onDark} 10%, transparent)`,
+  nameRowClearsCorner: { insetInlineEnd: `calc(min(30%, 132px) + 0.75rem + ${space.s3})` },
+  name: {
+    fontSize: text.sm,
+    fontWeight: weight.medium,
+    color: ink.onDark,
+    textShadow: `0 1px 6px color-mix(in oklab, ${scrimBase.black} 78%, transparent)`,
   },
-  name: { fontSize: text.xs, fontWeight: weight.medium, color: ink.onDark },
-  you: { marginLeft: space.s1, fontWeight: weight.normal, color: `color-mix(in oklab, ${ink.onDark} 65%, transparent)` },
-  /** The speaking bars ride in their own chip so a long name cannot crowd them. */
-  barsChip: {
-    pointerEvents: "auto",
-    display: "flex",
-    height: 26,
-    width: 26,
-    flexShrink: 0,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: radii.field,
-    backgroundColor: `color-mix(in oklab, ${neutral.n950} 52%, transparent)`,
-    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${ink.onDark} 10%, transparent)`,
+  you: {
+    marginLeft: space.s1,
+    fontWeight: weight.normal,
+    color: `color-mix(in oklab, ${ink.onDark} 72%, transparent)`,
+  },
+  /** Quiet circular status badge pinned top-right (muted mic or active speaking bars). */
+  statusBadge: {
+    pointerEvents: "none",
+    position: "absolute",
+    top: space.s3,
+    right: space.s3,
+    zIndex: 2,
+    display: "grid",
+    height: 28,
+    width: 28,
+    placeItems: "center",
+    borderRadius: radii.pill,
+    backgroundColor: `color-mix(in oklab, ${neutral.n950} 60%, transparent)`,
+    color: ink.onDark,
+  },
+  statusBadgeSpeaking: {
+    backgroundColor: accent.a600,
+    color: ink.onDark,
   },
   /** A shared screen: whole, on dark, as the screen stage shows it — never cropped to fill. */
   tileScreen: { backgroundColor: neutral.n900 },
@@ -154,19 +153,19 @@ const styles = stylex.create({
     alignItems: "center",
     gap: space.s1_5,
     borderRadius: radii.field,
-    backgroundColor: `color-mix(in oklab, ${neutral.n950} 52%, transparent)`,
+    backgroundColor: `color-mix(in oklab, ${neutral.n950} 56%, transparent)`,
     paddingInline: space.s2,
     boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${ink.onDark} 10%, transparent)`,
   },
   /**
-   * A moderator's actions on someone's tile, in the corner a camera switch
-   * takes on your own. They wait for a pointer or focus where there is one,
-   * and stay put on a touch screen, which has no hover to reveal them.
+   * Centered floating action pill above the nameplate: never collides with
+   * top-left badges, top-right mute/speaking circles, or bottom-left names.
    */
   railActions: {
     position: "absolute",
-    right: space.s1_5,
-    top: space.s1_5,
+    left: "50%",
+    bottom: 44,
+    transform: "translateX(-50%)",
     zIndex: zIndex.meetingPanel,
     opacity: {
       default: 1,
@@ -314,30 +313,32 @@ export const ParticipantVideoTile = memo(function ParticipantVideoTile({
         )}
       />
 
-      {/* The nameplate is a light chip, not white text on a scrim (see
-          styles.nameChip). `minWidth: 0` on the row and the chip is what lets
-          the ellipsis engage: without it the chip's min-content width wins and
-          a long name pushes the mute badge out of the tile. A shared screen
-          has no nameplate: its chip says whose it is, and their microphone
-          is on their own tile beside it. */}
       {!isScreen && (
-        <div {...stylex.props(styles.nameRow, clearsCorner && styles.nameRowClearsCorner)}>
-          <div {...stylex.props(layout.minZero, styles.nameChip, blur.md)}>
-            {!isMicrophoneEnabled && (
-              <MicOff size={12} strokeWidth={2} color={danger.d400} />
-            )}
+        <>
+          <div aria-hidden="true" {...stylex.props(styles.vignette)} />
+          {(!isMicrophoneEnabled || showSpeaking) && (
+            <div
+              aria-hidden="true"
+              {...stylex.props(
+                styles.statusBadge,
+                blur.md,
+                showSpeaking && styles.statusBadgeSpeaking,
+              )}
+            >
+              {showSpeaking ? (
+                <SpeakingBars sx={styles.barsOnDark} />
+              ) : (
+                <MicOff size={13} strokeWidth={2} />
+              )}
+            </div>
+          )}
+          <div {...stylex.props(styles.nameRow, clearsCorner && styles.nameRowClearsCorner)}>
             <span {...stylex.props(layout.minZero, styles.name, layout.truncate)}>
               {participantName}
               {isLocal && <span {...stylex.props(styles.you)}>(You)</span>}
             </span>
           </div>
-
-          {isSpeaking && isMicrophoneEnabled && (
-            <div {...stylex.props(styles.barsChip, blur.md)}>
-              <SpeakingBars sx={styles.barsOnDark} />
-            </div>
-          )}
-        </div>
+        </>
       )}
 
       {isScreen && (

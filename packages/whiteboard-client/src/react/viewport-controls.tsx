@@ -78,8 +78,8 @@ const styles = stylex.create({
     height: 26,
   },
   btnActive: {
-    backgroundColor: "#eff6ff",
-    color: "#1d4ed8",
+    backgroundColor: "#efeaff",
+    color: "#5630eb",
   },
   pillBtn: {
     display: "inline-flex",
@@ -89,8 +89,8 @@ const styles = stylex.create({
     paddingInline: 10,
     borderRadius: 999,
     borderWidth: 0,
-    backgroundColor: "#eff6ff",
-    color: "#1d4ed8",
+    backgroundColor: "#efeaff",
+    color: "#5630eb",
     fontSize: 12,
     fontWeight: 600,
     cursor: "pointer",

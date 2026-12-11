@@ -75,10 +75,10 @@ const styles = stylex.create({
     justifyContent: "center",
     pointerEvents: "none",
   },
-  /** On the board: centred under its top band (`WHITEBOARD_CONTROLS_BAND_PX`). */
+  /** On the board: pass-through subtitle centered at the bottom — zero overlap with top tools or faces. */
   boardCaption: {
     position: "absolute",
-    top: 60,
+    bottom: space.s5,
     insetInline: 0,
     zIndex: zIndex.meetingPanel,
     display: "flex",
@@ -206,6 +206,10 @@ export interface MeetingStageLayoutProps {
   onSelectVideoDevice?: (deviceId: string | undefined) => void;
   onRefreshVideoDevices?: () => void;
   renderTileActions?: (identity: string) => React.ReactNode;
+  /** User-selected Spotlight override in Talk mode (docks self-view into sidebar with zero overlap). */
+  forceSpotlight?: boolean;
+  spotlightIdentity?: string | null;
+  onClearSpotlight?: () => void;
   /** Extra overlays/dialogs/banners rendered inside MeetingShell. */
   children?: React.ReactNode;
 }
@@ -260,6 +264,9 @@ export function MeetingStageLayout({
   onSelectVideoDevice,
   onRefreshVideoDevices,
   renderTileActions,
+  forceSpotlight = false,
+  spotlightIdentity = null,
+  onClearSpotlight,
   children,
 }: MeetingStageLayoutProps) {
   // Only a reconnect that lasts is worth an overlay; a blip shows nothing.
@@ -354,12 +361,18 @@ export function MeetingStageLayout({
     />
   );
 
+  const useSpotlight =
+    composition === "spotlight" ||
+    (!hasContent && !readOnly && connectedParticipants.length >= 2 && (forceSpotlight || spotlightIdentity !== null));
+
   const mainVideoArea =
-    composition === "spotlight" ? (
+    useSpotlight ? (
       <SpeakerStage
         connections={connectedParticipants}
         excludeLocalParticipant={readOnly}
         railOrientation={railOrientation}
+        forcedPinnedId={spotlightIdentity}
+        onClearForcedPin={onClearSpotlight}
         videoDevices={videoDevices}
         currentVideoDeviceId={currentVideoDeviceId}
         onSelectVideoDevice={onSelectVideoDevice}

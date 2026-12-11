@@ -347,7 +347,19 @@ const styles = stylex.create({
   devicesText: { minWidth: 0, flexGrow: 1, fontSize: text.xs, lineHeight: 1.5, color: neutral.n600 },
   devicesAction: { flexShrink: 0, fontSize: text.xs, fontWeight: weight.semibold, color: accent.a700 },
   devicesIcon: { flexShrink: 0, color: neutral.n400 },
-  inlineDevices: { marginTop: space.s4, display: { default: "none", [bp.sm]: "block" } },
+  inlineDevices: {
+    marginTop: space.s3,
+    display: { default: "none", [bp.sm]: "block" },
+    maxHeight: "min(220px, 32dvh)",
+    overflowY: "auto",
+    overscrollBehavior: "contain",
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n150,
+    backgroundColor: neutral.n50,
+    padding: space.s3,
+  },
   notice: { marginTop: space.s3 },
 
   /** Amber, not red: waiting is expected, not broken. */
@@ -387,15 +399,17 @@ const styles = stylex.create({
    */
   fine: {
     display: "flex",
-    gap: space.s3,
-    marginTop: space.s4,
-    padding: space.s4,
-    borderRadius: 14,
+    alignItems: "flex-start",
+    gap: space.s2_5,
+    marginTop: space.s3,
+    paddingInline: space.s3_5,
+    paddingBlock: space.s3,
+    borderRadius: 12,
     backgroundColor: accent.a50,
   },
-  fineBody: { display: "flex", flexDirection: "column", gap: space.s1, minWidth: 0 },
-  fineTitle: { margin: 0, fontSize: text.sm, fontWeight: weight.semibold, color: ink.strong },
-  fineText: { margin: 0, fontSize: "0.8125rem", lineHeight: 1.5, color: ink.muted },
+  fineBody: { display: "flex", flexDirection: "column", gap: 2, minWidth: 0 },
+  fineTitle: { margin: 0, fontSize: text.xs, fontWeight: weight.semibold, color: ink.strong },
+  fineText: { margin: 0, fontSize: text.xs, lineHeight: 1.45, color: ink.muted },
 
   sheetBody: {
     height: "100%",
@@ -428,15 +442,14 @@ const styles = stylex.create({
       [env.hoverable]: { default: "transparent", ":hover": `color-mix(in oklab, ${ink.onDark} 14%, transparent)` },
     },
   },
-  // White on a strong red tint: legible over a live feed and the light
-  // camera-off ground alike, and still a tint rather than Leave's solid fill.
+  // Unmistakable crimson squircle when muted/off — matching the live top rail.
   previewOff: {
     color: ink.onDark,
     backgroundColor: {
-      default: `color-mix(in oklab, ${danger.d500} 60%, transparent)`,
+      default: danger.d600,
       [env.hoverable]: {
-        default: `color-mix(in oklab, ${danger.d500} 60%, transparent)`,
-        ":hover": `color-mix(in oklab, ${danger.d500} 72%, transparent)`,
+        default: danger.d600,
+        ":hover": danger.d700,
       },
     },
   },
@@ -980,13 +993,12 @@ export function PreJoinScreen({
             </p>
           )}
           <div {...stylex.props(styles.fine)}>
-            <BrandMark size={20} />
+            <BrandMark size={18} />
             <div {...stylex.props(styles.fineBody)}>
-              <p {...stylex.props(styles.fineTitle)}>Orb only listens while transcription is on</p>
+              <p {...stylex.props(styles.fineTitle)}>Orb only listens when transcription is on</p>
               <p {...stylex.props(styles.fineText)}>
-                When it is, the top of the meeting says &ldquo;Transcribing&rdquo; and your mic&rsquo;s audio
-                goes to Deepgram for live captions, the transcript and the summary. A host can turn it off, and anyone
-                can ask them to.
+                Audio streams to Deepgram for live captions and recaps while &ldquo;Transcribing&rdquo; is active. Any
+                host can turn it off.
               </p>
             </div>
           </div>

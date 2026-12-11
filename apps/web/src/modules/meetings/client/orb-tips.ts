@@ -73,28 +73,35 @@ export function orbTips(context: OrbTipContext): OrbTip[] {
 }
 
 /** Questions for your own thread with Orb, all answered in words: it never draws there. */
-const ORB_QUESTIONS: readonly { text: string; needsSpeech?: boolean }[] = [
+const ORB_QUESTIONS: readonly { text: string; needsSpeech?: boolean; needsBoard?: boolean }[] = [
   { text: "What did I miss?", needsSpeech: true },
-  { text: "Explain this page in simple words" },
-  { text: "Is the step I selected right?" },
-  { text: "Quiz me on this page" },
-  { text: "Give me a hint, not the answer" },
+  { text: "Explain this page in simple words", needsBoard: true },
+  { text: "Is the step I selected right?", needsBoard: true },
+  { text: "Quiz me on this page", needsBoard: true },
+  { text: "Give me a hint, not the answer", needsBoard: true },
   { text: "Summarize what we've covered so far", needsSpeech: true },
-  { text: "What do the words on this page mean?" },
-  { text: "Check my working on this page" },
-  { text: "Give me a similar problem to try" },
+  { text: "What do the words on this page mean?", needsBoard: true },
+  { text: "Check my working on this page", needsBoard: true },
+  { text: "Give me a similar problem to try", needsBoard: true },
   { text: "What's a good question to ask next?" },
+  { text: "List the key decisions so far", needsSpeech: true },
+  { text: "What action items came up?", needsSpeech: true },
+  { text: "Draft a quick follow-up note" },
 ];
 
 /** How many questions the Orb tab offers at once. */
 const ORB_QUESTIONS_SHOWN = 4;
 
-/** The `set`th handful of questions; those about what was said only while there is something said. */
-export function orbQuestionIdeas(set: number, transcribing: boolean): string[] {
-  const questions = ORB_QUESTIONS.filter((question) => transcribing || !question.needsSpeech);
+/** The `set`th handful of questions; board-specific prompts appear only when the board is open. */
+export function orbQuestionIdeas(set: number, transcribing: boolean, boardOpen = true): string[] {
+  const questions = ORB_QUESTIONS.filter(
+    (question) => (transcribing || !question.needsSpeech) && (boardOpen || !question.needsBoard),
+  );
+  const pool = questions.length > 0 ? questions : ORB_QUESTIONS;
+  const count = Math.min(ORB_QUESTIONS_SHOWN, pool.length);
   return Array.from(
-    { length: ORB_QUESTIONS_SHOWN },
-    (_, offset) => questions[(set * ORB_QUESTIONS_SHOWN + offset) % questions.length].text,
+    { length: count },
+    (_, offset) => pool[(set * count + offset) % pool.length].text,
   );
 }
 

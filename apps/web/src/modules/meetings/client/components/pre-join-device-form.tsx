@@ -22,6 +22,7 @@ import {
   playSpeakerTestTone,
 } from "@/modules/meetings/client/speaker-test";
 import { getDevicePickerPlaceholder } from "@/modules/meetings/client/pre-join-device-status";
+import { cleanMediaDeviceLabel } from "@/modules/meetings/client/media/devices";
 
 const SYSTEM_DEFAULT_AUDIO_DEVICE = "__orbmeet_system_default_audio__";
 const SYSTEM_DEFAULT_AUDIO_OUTPUT = "__orbmeet_system_default_audio_output__";
@@ -269,7 +270,7 @@ export function PreJoinDeviceForm({
               : [
                   { label: "System default", value: SYSTEM_DEFAULT_VIDEO_DEVICE },
                   ...concreteVideoDevices.map((d) => ({
-                    label: d.label || `Camera ${d.deviceId.slice(0, 8)}`,
+                    label: cleanMediaDeviceLabel(d.label) || `Camera ${d.deviceId.slice(0, 8)}`,
                     value: d.deviceId,
                   })),
                 ]
@@ -298,7 +299,7 @@ export function PreJoinDeviceForm({
               : [
                   { label: "System default", value: SYSTEM_DEFAULT_AUDIO_DEVICE },
                   ...concreteAudioDevices.map((d) => ({
-                    label: d.label || `Mic ${d.deviceId.slice(0, 8)}`,
+                    label: cleanMediaDeviceLabel(d.label) || `Mic ${d.deviceId.slice(0, 8)}`,
                     value: d.deviceId,
                   })),
                 ]
@@ -325,7 +326,7 @@ export function PreJoinDeviceForm({
                 options={[
                   { label: "System default", value: SYSTEM_DEFAULT_AUDIO_OUTPUT },
                   ...concreteAudioOutputDevices.map((device) => ({
-                    label: device.label || `Speaker ${device.deviceId.slice(0, 8)}`,
+                    label: cleanMediaDeviceLabel(device.label) || `Speaker ${device.deviceId.slice(0, 8)}`,
                     value: device.deviceId,
                   })),
                 ]}

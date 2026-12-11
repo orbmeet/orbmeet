@@ -1,7 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
 import type { StyleXStyles } from "@stylexjs/stylex";
 import { describe, expect, it } from "vitest";
-import { accent, danger, neutral } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, danger, ink, neutral } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { classesOf } from "@/test/stylex-markup";
 import {
@@ -22,13 +22,13 @@ const marks = stylex.create({
   },
   dangerHoverTint: {
     backgroundColor: {
-      default: danger.d50,
-      [env.hoverable]: { default: danger.d50, ":hover": danger.d100 },
+      default: danger.d600,
+      [env.hoverable]: { default: danger.d600, ":hover": danger.d700 },
     },
   },
   press: { transform: { default: "none", ":active": "scale(0.96)" } },
-  offFill: { backgroundColor: danger.d50, color: danger.d600 },
-  activeFill: { backgroundColor: accent.a50, color: accent.a700 },
+  offFill: { borderRadius: 11, backgroundColor: danger.d600, color: ink.onDark },
+  activeFill: { borderRadius: 11, backgroundColor: accent.a50, color: accent.a700 },
   inert: { cursor: "not-allowed", opacity: 0.4 },
   transparent: { backgroundColor: "transparent" },
 });

@@ -2,7 +2,7 @@ import * as React from "react";
 import { ChevronDown } from "lucide-react";
 import { Toolbar } from "@base-ui/react/toolbar";
 import { layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { accent, danger, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, danger, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { bp, env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
@@ -82,16 +82,15 @@ const dockItem = stylex.create({
     },
     color: { default: neutral.n600, [env.hoverable]: { default: neutral.n600, ":hover": neutral.n900 } },
   },
-  /** `active` is the accent — the one thing you have turned on. */
-  active: { backgroundColor: accent.a50, color: accent.a700 },
+  /** `active` is the accent — squircle shape + violet tint so toggled state reads in peripheral vision. */
+  active: { borderRadius: 11, backgroundColor: accent.a50, color: accent.a700 },
   /**
-   * `off` is a red *tint*, never a filled red block: filled red belongs to
-   * leaving alone, so "my mic is off" can't be mistaken at a glance for "end
-   * the meeting".
+   * `off` is an unmistakable solid crimson squircle: high-contrast peripheral
+   * cue so you never speak into a muted mic thinking it is live.
    */
-  off: { backgroundColor: danger.d50, color: danger.d600 },
+  off: { borderRadius: 11, backgroundColor: danger.d600, color: ink.onDark },
   offHover: {
-    backgroundColor: { default: danger.d50, [env.hoverable]: { default: danger.d50, ":hover": danger.d100 } },
+    backgroundColor: { default: danger.d600, [env.hoverable]: { default: danger.d600, ":hover": danger.d700 } },
   },
   /**
    * Pointer feedback is gated here rather than in a selector: Base UI keeps a
@@ -293,7 +292,7 @@ export const dockStyles = stylex.create({
   },
 });
 
-export function DockLabel({ children, wide = false }: { children: React.ReactNode; wide?: boolean }) {
+function DockLabel({ children, wide = false }: { children: React.ReactNode; wide?: boolean }) {
   return <span {...stylex.props(wide ? dockStyles.labelWide : dockStyles.label, layout.truncate)}>{children}</span>;
 }
 
@@ -386,12 +385,15 @@ export function SpeechWave() {
 export function DockSplitMenu({
   label,
   off = false,
+  trigger,
   panelSx,
   onOpenChange,
   children,
 }: {
   label: string;
   off?: boolean;
+  /** Custom glyph inside the trailing settings trigger (e.g. a live mic waveform). */
+  trigger?: React.ReactNode;
   panelSx?: StyleXStyles;
   /** For a menu with a view of its own to reset when it closes. */
   onOpenChange?: (open: boolean) => void;
@@ -418,7 +420,7 @@ export function DockSplitMenu({
           off && dockStyles.splitChevronOff,
         )}
       >
-        <ChevronDown size={14} />
+        {trigger ?? <ChevronDown size={14} />}
       </Toolbar.Button>
       <PopoverContent
         title={label}

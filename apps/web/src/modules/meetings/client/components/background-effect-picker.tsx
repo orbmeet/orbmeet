@@ -100,6 +100,8 @@ interface BackgroundEffectPickerProps {
   imagePath: string | null;
   isProcessing: boolean;
   variant?: PickerVariant;
+  /** Hide the internal "Background" heading when the parent popover already renders one. */
+  hideHeading?: boolean;
   /** Overrides the picker's fixed width — sheets want the full sheet width. */
   sx?: StyleXStyles;
   onSelectNone: () => void;
@@ -112,6 +114,7 @@ export function BackgroundEffectPicker({
   imagePath,
   isProcessing,
   variant = "dark",
+  hideHeading = false,
   sx,
   onSelectNone,
   onSelectBlur,
@@ -121,9 +124,11 @@ export function BackgroundEffectPicker({
 
   return (
     <div {...stylex.props(styles.root, sx)}>
-      <p {...stylex.props(styles.heading, isLight ? styles.headingLight : styles.headingDark)}>
-        Background
-      </p>
+      {!hideHeading && (
+        <p {...stylex.props(styles.heading, isLight ? styles.headingLight : styles.headingDark)}>
+          Background
+        </p>
+      )}
 
       <div {...stylex.props(styles.grid)}>
         <OptionTile

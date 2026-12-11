@@ -481,4 +481,48 @@ describe("teaching Orb", () => {
     expect(input().value).toBe(pick?.textContent);
     expect(container.textContent).toContain("To have it draw, ask with @Orb in Everyone");
   });
+
+  it("isolates drafts and Orb errors across threads and offers inline Retry", async () => {
+    const prompt = vi.fn<MeetingAssistant["prompt"]>()
+      .mockResolvedValueOnce("Orb couldn't reach the model.")
+      .mockResolvedValueOnce(null);
+    const assistant = orb({ prompt });
+    const roomThreads: TimelineThreadsProps = {
+      ...privateWithFayaz(),
+      active: { kind: "room" },
+      orb: { unread: 0 },
+    };
+    const props = await mount({ orb: assistant, threads: roomThreads });
+
+    await type("@Orb summarize this");
+    await send();
+    expect(container.textContent).toContain("Orb couldn't reach the model.");
+    expect(container.textContent).toContain("Retry");
+
+    // Switching to Private with Orb must not carry over the room draft or error.
+    await act(async () =>
+      root.render(
+        <MeetingTimeline
+          {...props}
+          orb={assistant}
+          threads={{ ...roomThreads, active: { kind: "orb" } }}
+        />,
+      ),
+    );
+    expect(input().value).toBe("");
+    expect(container.textContent).not.toContain("Orb couldn't reach the model.");
+
+    // Switching back restores the room draft and lets Retry succeed.
+    await act(async () =>
+      root.render(<MeetingTimeline {...props} orb={assistant} threads={roomThreads} />),
+    );
+    expect(input().value).toBe("@Orb summarize this");
+    const retryButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Retry"),
+    );
+    expect(retryButton).toBeDefined();
+    await act(async () => retryButton?.click());
+    expect(prompt).toHaveBeenCalledTimes(2);
+    expect(input().value).toBe("");
+  });
 });

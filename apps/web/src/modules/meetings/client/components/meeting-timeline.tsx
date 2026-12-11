@@ -95,10 +95,10 @@ const styles = stylex.create({
     flexGrow: 1,
     flexDirection: "column",
     alignItems: "center",
-    justifyContent: "center",
+    marginBlock: "auto",
     gap: space.s1,
-    paddingInline: space.s6,
-    paddingBlock: space.s10,
+    paddingInline: space.s5,
+    paddingBlock: space.s6,
     textAlign: "center",
   },
   emptyGlyph: { marginBottom: space.s2, color: neutral.n300 },
@@ -285,7 +285,32 @@ const styles = stylex.create({
       ":disabled": neutral.n200,
     },
   },
-  sendError: { margin: 0, marginTop: space.s2, fontSize: text.xs, color: danger.d700 },
+  sendErrorRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.s2,
+    marginTop: space.s2,
+  },
+  sendError: { margin: 0, fontSize: text.xs, color: danger.d700 },
+  retryBtn: {
+    flexShrink: 0,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: space.s1,
+    height: 24,
+    paddingInline: space.s2,
+    borderRadius: radii.field,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: danger.d200,
+    backgroundColor: { default: danger.d50, [env.hoverable]: { default: danger.d50, ":hover": danger.d100 } },
+    fontFamily: "inherit",
+    fontSize: text.xs2,
+    fontWeight: weight.semibold,
+    color: danger.d700,
+    cursor: "pointer",
+  },
   boardAsk: { display: "flex", flexDirection: "column", alignItems: "flex-start", gap: space.s2, marginTop: space.s2 },
   boardAskText: { margin: 0, fontSize: text.xs, color: ink.muted },
 
@@ -458,8 +483,15 @@ export interface MeetingTimelineProps {
   sx?: StyleXStyles;
 }
 
+function timelineThreadKey(thread: TimelineThread): string {
+  if (thread.kind === "room") return "room";
+  if (thread.kind === "orb") return "orb";
+  return `private:${thread.withId}`;
+}
+
 interface TimelineComposerProps {
   thread: TimelineThread;
+  threadKey: string;
   inRoom: boolean;
   withOrb: boolean;
   partnerName: string;
@@ -482,6 +514,7 @@ interface TimelineComposerProps {
 
 function TimelineComposer({
   thread,
+  threadKey,
   inRoom,
   withOrb,
   partnerName,
@@ -501,11 +534,36 @@ function TimelineComposer({
   onOpenBoard,
   fillBoxRef,
 }: TimelineComposerProps) {
-  const [inputValue, setInputValue] = React.useState("");
+  // Isolate drafts and errors per thread so switching between Everyone, Private
+  // with Orb, and DMs never leaks typed text or a failed request across tabs.
+  const [draftsByThread, setDraftsByThread] = React.useState<Record<string, string>>({});
+  const [errorsByThread, setErrorsByThread] = React.useState<Record<string, string | null>>({});
+  const [retryableByThread, setRetryableByThread] = React.useState<Record<string, boolean>>({});
+  const inputValue = draftsByThread[threadKey] ?? "";
+  const sendError = errorsByThread[threadKey] ?? null;
+  const canRetry = retryableByThread[threadKey] ?? false;
+
+  const setInputValue = React.useCallback(
+    (next: string | ((current: string) => string)) => {
+      setDraftsByThread((prev) => {
+        const current = prev[threadKey] ?? "";
+        const value = typeof next === "function" ? next(current) : next;
+        if (value === current) return prev;
+        return { ...prev, [threadKey]: value };
+      });
+    },
+    [threadKey],
+  );
+  const setSendError = React.useCallback(
+    (next: string | null, retryable = false) => {
+      setErrorsByThread((prev) => (prev[threadKey] === next ? prev : { ...prev, [threadKey]: next }));
+      setRetryableByThread((prev) => (prev[threadKey] === retryable ? prev : { ...prev, [threadKey]: retryable }));
+    },
+    [threadKey],
+  );
   const composerId = React.useId();
   const mentionId = React.useId();
   const hintId = React.useId();
-  const [sendError, setSendError] = React.useState<string | null>(null);
   /**
    * A send in flight. One message is one send: a second Enter before the first
    * returns must not post it again (to everyone, or as a second Orb run).
@@ -580,7 +638,7 @@ function TimelineComposer({
         const result = await onAskOrb(question, thread);
         if (result.offerBoard) setBoardAsk("offered");
         if (result.error) {
-          setSendError(result.error);
+          setSendError(result.error, !result.offerBoard);
           inputRef.current?.focus();
           return;
         }
@@ -588,13 +646,13 @@ function TimelineComposer({
         const to = thread.kind === "private" ? { id: thread.withId, name: partnerName } : undefined;
         const sent = await onSendMessage(trimmed, to);
         if (!sent) {
-          setSendError("Message not sent. Wait a moment and try again.");
+          setSendError("Message not sent. Wait a moment and try again.", true);
           inputRef.current?.focus();
           return;
         }
       }
     } catch {
-      setSendError("Message not sent. Wait a moment and try again.");
+      setSendError("Message not sent. Wait a moment and try again.", true);
       inputRef.current?.focus();
       return;
     } finally {
@@ -770,9 +828,19 @@ function TimelineComposer({
           </Button>
         </div>
       ) : activeError ? (
-        <p role="status" {...stylex.props(styles.sendError)}>
-          {activeError}
-        </p>
+        <div role="status" {...stylex.props(styles.sendErrorRow)}>
+          <p {...stylex.props(styles.sendError)}>{activeError}</p>
+          {canRetry && inputValue.trim() && !sending && (
+            <button
+              type="button"
+              onClick={() => void submit()}
+              {...stylex.props(pressable.base, motion.tint, focus.ring, styles.retryBtn)}
+            >
+              <RefreshCw size={11} aria-hidden="true" />
+              Retry
+            </button>
+          )}
+        </div>
       ) : hint ? (
         <p id={hintId} {...stylex.props(styles.hint, withOrb && styles.hintOrb)}>
           {withOrb && <Lock size={11} strokeWidth={2.5} aria-hidden="true" />}
@@ -850,7 +918,7 @@ export function MeetingTimeline({
 }: MeetingTimelineProps) {
   const [sharedIds, setSharedIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [sharingIds, setSharingIds] = React.useState<ReadonlySet<string>>(() => new Set());
-  const [externalError, setExternalError] = React.useState<string | null>(null);
+  const [externalErrorsByThread, setExternalErrorsByThread] = React.useState<Record<string, string | null>>({});
   const streamRef = React.useRef<HTMLDivElement>(null);
   const fillBoxRef = React.useRef<((text: string) => void) | null>(null);
   // Follow new entries only while the reader is at the bottom, so scrolling
@@ -858,6 +926,14 @@ export function MeetingTimeline({
   const pinnedToBottomRef = React.useRef(true);
 
   const thread = threads?.active ?? ROOM_THREAD;
+  const threadKey = timelineThreadKey(thread);
+  const externalError = externalErrorsByThread[threadKey] ?? null;
+  const setExternalError = React.useCallback(
+    (error: string | null) => {
+      setExternalErrorsByThread((prev) => (prev[threadKey] === error ? prev : { ...prev, [threadKey]: error }));
+    },
+    [threadKey],
+  );
   const inRoom = thread.kind === "room";
   const withOrb = thread.kind === "orb";
   const partner =
@@ -897,6 +973,15 @@ export function MeetingTimeline({
 
   React.useEffect(() => {
     const container = streamRef.current;
+    pinnedToBottomRef.current = true;
+    if (!container) return;
+    // Start from the top on thread change so empty headers/prompts aren't clipped;
+    // the items effect immediately scrolls to the bottom when entries exist.
+    container.scrollTop = 0;
+  }, [threadKey]);
+
+  React.useEffect(() => {
+    const container = streamRef.current;
     // Nothing yet, nothing to follow: an empty thread is read from its top,
     // where Orb's thread puts its title over the questions to try.
     if (!container || !pinnedToBottomRef.current || items.length === 0) return;
@@ -913,7 +998,7 @@ export function MeetingTimeline({
   // Questions to try in your own thread with Orb: a different handful each
   // time, and another on asking for one.
   const [ideaShift, setIdeaShift] = React.useState(0);
-  const ideas = orbQuestionIdeas(tipTurn + ideaShift, orbTeaching?.transcribing ?? false);
+  const ideas = orbQuestionIdeas(tipTurn + ideaShift, orbTeaching?.transcribing ?? false, Boolean(orb));
 
   // What was said and written to the room lately: "what did I miss?" is as
   // much about the chat as about the call.
@@ -1184,6 +1269,7 @@ export function MeetingTimeline({
 
       <TimelineComposer
         thread={thread}
+        threadKey={threadKey}
         inRoom={inRoom}
         withOrb={withOrb}
         partnerName={partnerName}

@@ -21,7 +21,6 @@ import {
   Plus,
   Redo2,
   Shapes,
-  Sparkles,
   Square,
   StickyNote,
   Table,
@@ -40,33 +39,38 @@ import {
 import type { WhiteboardChromeConfig } from "./chrome.ts";
 
 const styles = stylex.create({
-  railWrap: (left: number, top: number) => ({
+  /**
+   * Palm-safe horizontal top-left studio ribbon on desktop & iPad.
+   * Stays completely clear of the bottom wrist rest zone and never clips
+   * Undo/Redo off the bottom edge of short laptop viewports.
+   */
+  ribbonWrap: (left: number, top: number) => ({
     position: "absolute",
     left,
     top,
-    bottom: 10,
+    right: "calc(12px + var(--wb-top-right-inset, 0px))",
     display: "flex",
-    alignItems: "center",
+    alignItems: "flex-start",
     pointerEvents: "none",
     zIndex: 20,
   }),
-  rail: {
+  ribbon: {
     pointerEvents: "auto",
-    display: "flex",
-    flexDirection: "column",
+    display: "inline-flex",
+    flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
-    gap: 4,
-    maxHeight: "100%",
-    overflowY: "auto",
-    scrollbarWidth: "none",
-    paddingBlock: 6,
-    paddingInline: 5,
-    borderRadius: 12,
+    gap: 3,
+    maxWidth: "100%",
+    paddingBlock: 5,
+    paddingInline: 6,
+    borderRadius: 15,
     backgroundColor: "rgba(255, 255, 255, 0.96)",
+    backdropFilter: "blur(16px)",
     borderWidth: 1,
     borderStyle: "solid",
-    borderColor: "rgba(15, 23, 42, 0.1)",
-    boxShadow: "0 4px 16px rgba(15, 23, 42, 0.1)",
+    borderColor: "rgba(20, 20, 24, 0.09)",
+    boxShadow: "0 6px 24px rgba(20, 20, 24, 0.09)",
   },
   strip: {
     position: "absolute",
@@ -82,12 +86,12 @@ const styles = stylex.create({
     scrollbarWidth: "none",
     paddingBlock: 5,
     paddingInline: 6,
-    borderRadius: 12,
+    borderRadius: 14,
     backgroundColor: "rgba(255, 255, 255, 0.96)",
     borderWidth: 1,
     borderStyle: "solid",
-    borderColor: "rgba(15, 23, 42, 0.1)",
-    boxShadow: "0 4px 16px rgba(15, 23, 42, 0.1)",
+    borderColor: "rgba(20, 20, 24, 0.1)",
+    boxShadow: "0 4px 16px rgba(20, 20, 24, 0.1)",
     zIndex: 20,
   },
   btn: {
@@ -96,32 +100,26 @@ const styles = stylex.create({
     justifyContent: "center",
     width: 34,
     height: 34,
-    borderRadius: 8,
+    borderRadius: 10,
     borderWidth: 0,
     backgroundColor: "transparent",
-    color: "#334155",
+    color: "#3f3f46",
     cursor: "pointer",
     flexShrink: 0,
   },
   btnActive: {
-    backgroundColor: "#eff6ff",
-    color: "#1d4ed8",
+    backgroundColor: "#efeaff",
+    color: "#5630eb",
   },
   btnDisabled: {
-    opacity: 0.38,
+    opacity: 0.36,
     cursor: "default",
-  },
-  dividerH: {
-    width: 22,
-    height: 1,
-    backgroundColor: "rgba(15, 23, 42, 0.1)",
-    marginBlock: 2,
   },
   dividerV: {
     width: 1,
-    height: 22,
-    backgroundColor: "rgba(15, 23, 42, 0.1)",
-    marginInline: 2,
+    height: 20,
+    backgroundColor: "rgba(20, 20, 24, 0.1)",
+    marginInline: 3,
   },
   swatch: {
     width: 18,
@@ -161,8 +159,8 @@ const styles = stylex.create({
     cursor: "pointer",
   },
   swatchSelected: {
-    borderColor: "#2563eb",
-    boxShadow: "0 0 0 2px rgba(37, 99, 235, 0.25)",
+    borderColor: "#6b46ff",
+    boxShadow: "0 0 0 2px rgba(107, 70, 255, 0.25)",
   },
   swatchFill: (backgroundColor: string) => ({
     backgroundColor,
@@ -269,6 +267,27 @@ interface WhiteboardToolbarProps {
   onTriggerPdfImport?: () => void;
 }
 
+/** Dedicated laser-beam glyph (keeps sparkles/Orb strictly reserved for Orb AI). */
+function LaserBeamIcon() {
+  return (
+    <svg
+      width={17}
+      height={17}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="17" cy="7" r="2.8" fill="currentColor" />
+      <path d="M4 20l9.5-9.5" />
+      <path d="M17 2v1.5M22 7h-1.5M20.5 3.5l-1 1" strokeWidth={1.6} />
+    </svg>
+  );
+}
+
 export function WhiteboardToolbar({
   controller,
   chrome,
@@ -279,7 +298,7 @@ export function WhiteboardToolbar({
   const ui = controller.ui;
   const canEdit = controller.canMutate;
   const isRegular = chrome.variant === "regular";
-  const popoverSide = isRegular ? "right" : "top";
+  const popoverSide = isRegular ? "bottom" : "top";
   const activePage = controller.document.pages.find((p) => p.id === ui.activePageId);
 
   const selectTool = (tool: BoardTool) => {
@@ -293,7 +312,7 @@ export function WhiteboardToolbar({
   const toolbarContent = (
     <div
       data-wb-hud="true"
-      {...stylex.props(isRegular ? styles.rail : styles.strip)}
+      {...stylex.props(isRegular ? styles.ribbon : styles.strip)}
       role="toolbar"
       aria-label="Whiteboard tools"
     >
@@ -321,7 +340,7 @@ export function WhiteboardToolbar({
 
       {canEdit && (
         <>
-          <div {...stylex.props(isRegular ? styles.dividerH : styles.dividerV)} />
+          <div {...stylex.props(styles.dividerV)} />
 
           <button
             type="button"
@@ -364,7 +383,7 @@ export function WhiteboardToolbar({
             {...stylex.props(styles.btn, ui.tool === "laser" && styles.btnActive)}
             onClick={() => selectTool("laser")}
           >
-            <Sparkles size={17} />
+            <LaserBeamIcon />
           </button>
 
           <Popover.Root>
@@ -431,7 +450,7 @@ export function WhiteboardToolbar({
             <Crop size={17} />
           </button>
 
-          <div {...stylex.props(isRegular ? styles.dividerH : styles.dividerV)} />
+          <div {...stylex.props(styles.dividerV)} />
 
           {/* Color & stroke size popover */}
           <Popover.Root>
@@ -583,7 +602,7 @@ export function WhiteboardToolbar({
             </Popover.Root>
           )}
 
-          <div {...stylex.props(isRegular ? styles.dividerH : styles.dividerV)} />
+          <div {...stylex.props(styles.dividerV)} />
 
           <button
             type="button"
@@ -613,7 +632,7 @@ export function WhiteboardToolbar({
 
   if (isRegular) {
     return (
-      <div {...stylex.props(styles.railWrap(8 + railOffsetPx, WHITEBOARD_CONTROLS_BAND_PX))}>
+      <div {...stylex.props(styles.ribbonWrap(12 + railOffsetPx, WHITEBOARD_CONTROLS_BAND_PX))}>
         {toolbarContent}
       </div>
     );

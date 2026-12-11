@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Button, buttonStyles, openExternalUrl } from "@orbmeet/ui/react";
+import { Button, buttonStyles, openExternalUrl, Spinner } from "@orbmeet/ui/react";
 import { ReadOnlyWhiteboard } from "@orbmeet/whiteboard-client/react";
 import { AlertTriangle, Copy, Download, RefreshCw, SquarePen } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
@@ -93,7 +93,15 @@ const styles = stylex.create({
     fontSize: text.sm,
     color: ink.muted,
   },
+  noticeStatus: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: space.s2_5,
+  },
   errorText: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: space.s1_5,
     color: danger.d600,
     fontSize: text.sm,
   },
@@ -109,10 +117,21 @@ export function MeetingWhiteboardPanel({
   const queryClient = useQueryClient();
   const meetingId = meeting.meetingId;
 
+  const isCapturing = meeting.whiteboardCaptureState === "capturing";
+
   const historyQuery = useQuery({
     queryKey: queryKeys.whiteboards.meetingHistory(meetingId),
     queryFn: () => getMeetingWhiteboardHistory({ data: { meetingId } }),
+    refetchInterval: isCapturing ? 3_000 : false,
   });
+
+  // When the parent poll observes capture finishing, immediately pull the
+  // newly persisted whiteboard revisions instead of waiting for a manual reload.
+  useEffect(() => {
+    if (meeting.whiteboardCaptureState === "captured") {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.whiteboards.meetingHistory(meetingId) });
+    }
+  }, [meeting.whiteboardCaptureState, meetingId, queryClient]);
 
   const whiteboards = historyQuery.data?.whiteboards ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -183,10 +202,42 @@ export function MeetingWhiteboardPanel({
   }, [selected]);
 
   if (historyQuery.isPending) {
-    return <div {...stylex.props(styles.notice)}>Loading meeting whiteboards…</div>;
+    return (
+      <div {...stylex.props(styles.notice)}>
+        <span {...stylex.props(styles.noticeStatus)}>
+          <Spinner size="sm" />
+          Loading meeting whiteboards…
+        </span>
+      </div>
+    );
   }
 
   if (whiteboards.length === 0) {
+    if (isCapturing) {
+      return (
+        <div {...stylex.props(styles.notice)}>
+          <span {...stylex.props(styles.noticeStatus)}>
+            <Spinner size="sm" />
+            Finalizing meeting whiteboard…
+          </span>
+        </div>
+      );
+    }
+    if (meeting.whiteboardCaptureState === "failed") {
+      return (
+        <div {...stylex.props(styles.notice)}>
+          <span {...stylex.props(styles.errorText)}>
+            <AlertTriangle size={14} /> Capturing the meeting whiteboard failed.
+          </span>
+          {meeting.canManageMeeting && (
+            <Button size="sm" variant="secondary" loading={retryMutation.isPending} onClick={() => retryMutation.mutate()}>
+              <RefreshCw size={14} />
+              Retry capture
+            </Button>
+          )}
+        </div>
+      );
+    }
     return <div {...stylex.props(styles.notice)}>No whiteboards were shared in this meeting.</div>;
   }
 
@@ -292,9 +343,14 @@ export function MeetingWhiteboardPanel({
         </div>
       ) : (
         <div {...stylex.props(styles.notice)}>
-          {snapshotQuery.isPending
-            ? "Loading whiteboard snapshot…"
-            : "This whiteboard snapshot is not ready yet."}
+          {snapshotQuery.isPending || isCapturing ? (
+            <span {...stylex.props(styles.noticeStatus)}>
+              <Spinner size="sm" />
+              {isCapturing ? "Finalizing whiteboard snapshot…" : "Loading whiteboard snapshot…"}
+            </span>
+          ) : (
+            "This whiteboard snapshot is not ready yet."
+          )}
         </div>
       )}
     </section>

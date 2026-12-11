@@ -11,6 +11,7 @@ import * as stylex from "@stylexjs/stylex";
 import type { StyleXStyles } from "@stylexjs/stylex";
 
 import { MicrophoneLevelMeter } from "@/modules/meetings/client/components/microphone-level-meter";
+import { cleanMediaDeviceLabel } from "@/modules/meetings/client/media/devices";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 
 const styles = stylex.create({
@@ -204,7 +205,7 @@ function DeviceSection({
         <DeviceRow
           key={device.deviceId}
           selected={currentDeviceId === device.deviceId}
-          label={device.label || `${fallbackLabel} ${device.deviceId.slice(0, 8)}`}
+          label={cleanMediaDeviceLabel(device.label) || `${fallbackLabel} ${device.deviceId.slice(0, 8)}`}
           onClick={() => void onSelect(device.deviceId)}
         />
       ))}

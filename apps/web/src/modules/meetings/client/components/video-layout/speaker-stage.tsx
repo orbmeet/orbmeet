@@ -195,6 +195,9 @@ export interface SpeakerStageProps {
   connections?: ParticipantConnection[];
   excludeLocalParticipant?: boolean;
   railOrientation?: "vertical" | "horizontal";
+  /** External pin from Talk gallery hover pill; clicking unpin clears it. */
+  forcedPinnedId?: string | null;
+  onClearForcedPin?: () => void;
   videoDevices?: MediaDeviceInfo[];
   currentVideoDeviceId?: string;
   onSelectVideoDevice?: (deviceId: string | undefined) => void;
@@ -210,6 +213,8 @@ export function SpeakerStage({
   connections = [],
   excludeLocalParticipant = false,
   railOrientation = "vertical",
+  forcedPinnedId = null,
+  onClearForcedPin,
   videoDevices = [],
   currentVideoDeviceId,
   onSelectVideoDevice,
@@ -225,7 +230,15 @@ export function SpeakerStage({
     [allParticipants, excludeLocalParticipant],
   );
 
-  const { stageId, pinnedId, togglePin } = useActiveSpeakerStage(allParticipants);
+  const { stageId, pinnedId: localPinnedId, togglePin } = useActiveSpeakerStage(allParticipants);
+  const effectivePinnedId = forcedPinnedId ?? localPinnedId;
+  const handleTogglePin = (identity: string) => {
+    if (forcedPinnedId && identity === forcedPinnedId) {
+      onClearForcedPin?.();
+      return;
+    }
+    togglePin(identity);
+  };
 
   const cameraTracks = useActiveVideoTracks({ includeScreenShare: false });
   const cameraByIdentity = useMemo(() => {
@@ -242,11 +255,11 @@ export function SpeakerStage({
   // Resolve the stage holder to a present participant; fall back to the first
   // in stable order so the stage is never empty before anyone has spoken.
   const ordered = useMemo(
-    () => orderParticipants(participants, connectionsById, pinnedId),
-    [participants, connectionsById, pinnedId],
+    () => orderParticipants(participants, connectionsById, effectivePinnedId),
+    [participants, connectionsById, effectivePinnedId],
   );
   const stageParticipant =
-    participants.find((p) => p.identity === stageId) ?? ordered[0] ?? null;
+    participants.find((p) => p.identity === (effectivePinnedId ?? stageId)) ?? ordered[0] ?? null;
   const stageIsSpeaking = useIsSpeaking(stageParticipant ?? undefined);
   const railParticipants = useMemo(
     () => participants.filter((p) => p.identity !== stageParticipant?.identity),
@@ -317,10 +330,10 @@ export function SpeakerStage({
           </span>
         </div>
 
-        {pinnedId === stageParticipant.identity && (
+        {effectivePinnedId === stageParticipant.identity && (
           <button
             type="button"
-            onClick={() => togglePin(stageParticipant.identity)}
+            onClick={() => handleTogglePin(stageParticipant.identity)}
             {...stylex.props(pressable.base, motion.tint, styles.pinnedChip, blur.sm)}
           >
             Pinned · tap to unpin
@@ -339,8 +352,8 @@ export function SpeakerStage({
           cameraByIdentity={cameraByIdentity}
           connectionsById={connectionsById}
           maxTiles={isPhone ? railTileCount : 12}
-          pinnedId={pinnedId}
-          onTileClick={togglePin}
+          pinnedId={effectivePinnedId}
+          onTileClick={handleTogglePin}
         />
       </div>
     </div>

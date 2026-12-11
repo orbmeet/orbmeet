@@ -3,13 +3,13 @@ import {
   Captions,
   ChevronLeft,
   Keyboard,
+  LayoutGrid,
   LogOut,
   MessageSquareText,
   MoreHorizontal,
   PhoneOff,
   Radio,
   Timer,
-  Users,
 } from "lucide-react";
 import { Toolbar } from "@base-ui/react/toolbar";
 import { progress } from "@orbmeet/ui/styles/animations";
@@ -34,13 +34,14 @@ import { GoLiveForm } from "./go-live-button";
 import { CountdownTimerPanel } from "./countdown-timer-button";
 import {
   DockButton,
-  DockLabel,
   DockMenuRow,
   SpeechWave,
   dockAccessibleName,
   dockItemStyles,
   dockStyles,
 } from "./dock-primitives";
+import { OrbPopoverButton, type OrbPopoverControls } from "./orb-popover";
+import { PeopleFacepile } from "./people-facepile";
 import { commandKLabel } from "@/lib/command-k";
 
 export interface MeetingRoomActionsProps {
@@ -77,6 +78,10 @@ export interface MeetingRoomActionsProps {
   };
   /** The people in the room. Omit where there is no People panel. */
   people?: { open: boolean; count: number; onToggle: () => void };
+  /** First-class Orb popover launcher in the top rail. */
+  orb?: OrbPopoverControls;
+  /** Talk stage layout toggle (Auto gallery vs Spotlight). */
+  layoutMode?: { spotlight: boolean; onToggle: () => void };
   /** Opens the command palette. Omit where there is no keyboard to drive it. */
   onOpenCommands?: () => void;
   /** True while a leave or end request is in flight. */
@@ -180,6 +185,11 @@ const styles = stylex.create({
     outlineStyle: "none",
   },
   leavePanel: { width: 272, padding: space.s1_5 },
+  peopleButton: {
+    gap: space.s1_5,
+    paddingInlineStart: space.s1_5,
+    paddingInlineEnd: space.s2_5,
+  },
 });
 
 interface RecordButtonProps {
@@ -295,6 +305,7 @@ function MenuKeyboardGlyph() {
 function MoreMenu({
   record,
   countdown,
+  layoutMode,
   showGoLive,
   goLiveDisabledReason,
   onGoLive,
@@ -306,6 +317,7 @@ function MoreMenu({
   /** Starting a recording, while none is running. Omit to hide the row. */
   record?: { disabledReason: string | null; onStart: () => void };
   countdown: SharedCountdownState;
+  layoutMode?: { spotlight: boolean; onToggle: () => void };
   showGoLive: boolean;
   goLiveDisabledReason: string | null;
   onGoLive?: (platform: StreamingPlatform, streamKey: string) => Promise<void>;
@@ -326,17 +338,29 @@ function MoreMenu({
 
   return (
     <PopoverRoot open={open} onOpenChange={handleOpenChange}>
-      <Toolbar.Button
-        render={<PopoverTrigger />}
-        aria-label="More controls"
-        {...stylex.props(pressable.base, ...dockItemStyles({ active: open }))}
-      >
-        <MoreHorizontal size={20} strokeWidth={1.75} aria-hidden="true" />
-        <DockLabel wide>More</DockLabel>
-      </Toolbar.Button>
+      <Tooltip content="More controls" side="bottom">
+        <Toolbar.Button
+          render={<PopoverTrigger />}
+          aria-label="More controls"
+          {...stylex.props(pressable.base, ...dockItemStyles({ active: open }))}
+        >
+          <MoreHorizontal size={19} strokeWidth={1.75} aria-hidden="true" />
+        </Toolbar.Button>
+      </Tooltip>
       <PopoverContent title="More controls" side="bottom" align="end" sx={dockStyles.menuPanel}>
         {view === "menu" ? (
           <>
+            {layoutMode && (
+              <DockMenuRow
+                icon={LayoutGrid}
+                label={layoutMode.spotlight ? "Switch to gallery view" : "Switch to spotlight view"}
+                hint={layoutMode.spotlight ? "Show everyone evenly with floating self-view" : "Pin active speaker large with sidebar stack"}
+                onClick={() => {
+                  layoutMode.onToggle();
+                  setOpen(false);
+                }}
+              />
+            )}
             {record && (
               <DockMenuRow
                 icon={MenuRecordDot}
@@ -497,6 +521,8 @@ export function MeetingRoomActions({
   captions,
   timeline,
   people,
+  orb,
+  layoutMode,
   onOpenCommands,
   leavePending = false,
   onLeave,
@@ -551,11 +577,12 @@ export function MeetingRoomActions({
           onToggle={recording.onToggle}
         />
       )}
+      {orb && <OrbPopoverButton {...orb} />}
       <div {...stylex.props(dockStyles.cluster)}>
         <DockButton
           icon={Captions}
           label="Captions"
-          showLabel="wide"
+          showLabel={false}
           tooltip={captions.shown ? "Hide captions on your screen" : "Show captions on your screen · what is said, over the meeting"}
           active={captions.shown}
           onClick={captions.onToggle}
@@ -563,7 +590,7 @@ export function MeetingRoomActions({
         <DockButton
           icon={MessageSquareText}
           label="Chat"
-          showLabel
+          showLabel={false}
           tooltip={timelineTooltip}
           active={timeline.open}
           badge={timelineBadge}
@@ -575,17 +602,23 @@ export function MeetingRoomActions({
           onClick={timeline.onToggle}
         />
         {people && (
-          <DockButton
-            icon={Users}
-            label="People"
-            showLabel
-            count={people.count}
-            tooltip={people.open ? `People ${people.count}, close the people list` : `People ${people.count}, in the meeting`}
-            active={people.open}
-            onClick={people.onToggle}
-          />
+          <Tooltip
+            content={people.open ? `People ${people.count}, close the people list` : `People ${people.count}, in the meeting`}
+            side="bottom"
+          >
+            <Toolbar.Button
+              onClick={people.onToggle}
+              aria-pressed={people.open ? true : undefined}
+              aria-label={`People ${people.count}, ${people.open ? "close the people list" : "in the meeting"}`}
+              {...stylex.props(pressable.base, ...dockItemStyles({ active: people.open }), styles.peopleButton)}
+            >
+              <PeopleFacepile />
+              <span {...stylex.props(dockStyles.count)}>{people.count}</span>
+            </Toolbar.Button>
+          </Tooltip>
         )}
         <MoreMenu
+          layoutMode={layoutMode}
           record={
             recording && !recording.isRecording && !recording.recordingPending
               ? {

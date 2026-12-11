@@ -14,8 +14,9 @@ import type {
   DockAudioDeviceControls,
   DockBackgroundControls,
 } from "./dock-controls";
-import { DockButton, DockMenuRow, DockSplitMenu, dockStyles } from "./dock-primitives";
+import { DockButton, DockMenuRow, DockSplitMenu, SpeechWave, dockStyles } from "./dock-primitives";
 import { MeetingAudioDevicePanel } from "./meeting-audio-device-panel";
+import { cleanMediaDeviceLabel } from "@/modules/meetings/client/media/devices";
 
 const styles = stylex.create({
   menuWide: { width: 320 },
@@ -180,7 +181,7 @@ function CameraMenu({
             <DockMenuRow
               key={device.deviceId}
               icon={camera.currentVideoDeviceId === device.deviceId ? Check : Camera}
-              label={device.label || `Camera ${device.deviceId.slice(0, 8)}`}
+              label={cleanMediaDeviceLabel(device.label) || `Camera ${device.deviceId.slice(0, 8)}`}
               onClick={() => {
                 camera.onSelectVideoDevice(device.deviceId);
                 close();
@@ -203,6 +204,7 @@ function CameraMenu({
           <div {...stylex.props(styles.effects)}>
             <BackgroundEffectPicker
               variant="light"
+              hideHeading
               mode={effects.mode}
               imagePath={effects.imagePath}
               isProcessing={effects.isProcessing}
@@ -271,6 +273,7 @@ export function SelfControls({
           <DockSplitMenu
             label="Audio settings"
             off={!isMicOn}
+            trigger={isMicOn ? <SpeechWave /> : undefined}
             panelSx={spokenLanguage ? styles.menuWide : undefined}
             onOpenChange={(open) => {
               if (!open) setPickingLanguage(false);

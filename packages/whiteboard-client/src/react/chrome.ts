@@ -1,9 +1,9 @@
 import {
   WHITEBOARD_CONTROLS_BAND_PX,
   WHITEBOARD_EDGE_INSET_PX,
-  WHITEBOARD_PALETTE_BAND_PX,
   WHITEBOARD_PHONE_LANDSCAPE_INSETS,
   WHITEBOARD_PHONE_PORTRAIT_INSETS,
+  WHITEBOARD_RIBBON_BAND_PX,
   WHITEBOARD_TOOLBAR_HEIGHT,
 } from "../camera/viewport-insets.ts";
 import type { CameraInsets } from "../camera/camera.ts";
@@ -60,9 +60,9 @@ export function computeBoardCameraInsets(
     };
   }
   return {
-    left: hasTools ? WHITEBOARD_PALETTE_BAND_PX : WHITEBOARD_EDGE_INSET_PX,
+    left: WHITEBOARD_EDGE_INSET_PX,
     right: WHITEBOARD_EDGE_INSET_PX,
-    top: WHITEBOARD_CONTROLS_BAND_PX,
+    top: hasTools ? WHITEBOARD_CONTROLS_BAND_PX + WHITEBOARD_RIBBON_BAND_PX : WHITEBOARD_CONTROLS_BAND_PX,
     bottom: WHITEBOARD_EDGE_INSET_PX,
   };
 }

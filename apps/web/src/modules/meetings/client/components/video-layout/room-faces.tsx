@@ -4,10 +4,10 @@ import { useIsMuted, useIsSpeaking, useParticipants, useSpeakingParticipants } f
 import { useResponsive } from "@/lib/hooks/use-responsive";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { Track, type Participant } from "livekit-client";
-import { ChevronDown, ChevronUp, Hand, MicOff } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp, Hand, MicOff } from "lucide-react";
 import { Avatar, Tooltip } from "@orbmeet/ui/react";
 import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { accent, border, danger, ink, neutral, surface, warning } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, border, danger, ink, live, neutral, surface, warning } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
@@ -78,18 +78,54 @@ const styles = stylex.create({
     gridAutoFlow: "column",
     gap: space.s2,
   },
-  /** Compact horizontal capsule in the board's top-right header band (40px tall, inside 52px band). */
+  /**
+   * Readable floating dark-glass face strip in the board's top-right corner,
+   * collapsible to a compact live pill for 100% uninterrupted canvas.
+   */
   strip: {
     display: "inline-flex",
-    height: 40,
     boxSizing: "border-box",
     alignItems: "center",
-    gap: space.s1,
-    borderRadius: radii.field,
-    backgroundColor: surface.raised,
-    padding: 2,
-    boxShadow: `inset 0 0 0 1px ${border.subtle}, ${shadows.hairline}`,
+    gap: 6,
+    borderRadius: 15,
+    backgroundColor: `color-mix(in oklab, ${neutral.n950} 88%, transparent)`,
+    backdropFilter: "blur(16px)",
+    padding: 5,
+    boxShadow: shadows.float,
   },
+  stripCollapsed: {
+    display: "inline-flex",
+    height: 36,
+    alignItems: "center",
+    gap: space.s2,
+    borderWidth: 0,
+    borderRadius: radii.pill,
+    backgroundColor: `color-mix(in oklab, ${neutral.n950} 88%, transparent)`,
+    backdropFilter: "blur(16px)",
+    paddingInline: space.s3,
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    fontWeight: weight.semibold,
+    color: ink.onDark,
+    boxShadow: shadows.float,
+    cursor: "pointer",
+  },
+  stripCollapseBtn: {
+    display: "grid",
+    width: 24,
+    height: 58,
+    flexShrink: 0,
+    placeItems: "center",
+    borderWidth: 0,
+    borderRadius: 9,
+    backgroundColor: {
+      default: "transparent",
+      [env.hoverable]: { default: "transparent", ":hover": `color-mix(in oklab, ${ink.onDark} 12%, transparent)` },
+    },
+    color: `color-mix(in oklab, ${ink.onDark} 72%, transparent)`,
+    cursor: "pointer",
+  },
+  stripLiveDot: { width: 6, height: 6, borderRadius: radii.pill, backgroundColor: live.l500 },
   face: { display: "flex", minWidth: 0, flexDirection: "column", gap: space.s1 },
   frame: {
     position: "relative",
@@ -112,16 +148,21 @@ const styles = stylex.create({
    * into a letterbox, so a phone's faces showed foreheads and ceiling fans.
    */
   frameRow: { aspectRatio: "4 / 3", maxHeight: 104 },
-  /** Compact 16:10 thumbnail inside the top-right header strip (when camera is on). */
-  frameStrip: { width: 58, height: 36, flexShrink: 0 },
-  /** Compact inline pill inside the top-right header strip when camera is off (no badge-over-initials overlap). */
+  /** Readable 16:10 thumbnail inside the top-right floating board strip. */
+  frameStrip: { width: 94, height: 58, flexShrink: 0, borderRadius: 10 },
+  /** Compact inline tile inside the top-right dark strip when camera is off. */
   frameStripAudio: {
     display: "inline-flex",
-    height: 36,
+    height: 58,
+    minWidth: 84,
     maxWidth: 112,
     flexShrink: 0,
+    flexDirection: "column",
     alignItems: "center",
-    gap: 5,
+    justifyContent: "center",
+    gap: 3,
+    borderRadius: 10,
+    backgroundColor: `color-mix(in oklab, ${ink.onDark} 8%, transparent)`,
     paddingInline: 6,
   },
   stripHandInline: {
@@ -136,13 +177,14 @@ const styles = stylex.create({
   },
   stripNameInline: {
     minWidth: 0,
+    maxWidth: "100%",
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
     fontSize: text.xs2,
     lineHeight: "14px",
     fontWeight: weight.semibold,
-    color: ink.strong,
+    color: ink.onDark,
   },
   /** The ring over the picture, not under it: an inset shadow is painted beneath a child <video>. */
   ring: {
@@ -196,13 +238,17 @@ const styles = stylex.create({
     color: ink.strong,
   },
   chipStrip: {
-    left: 2,
-    bottom: 2,
-    maxWidth: "calc(100% - 4px)",
-    paddingInline: 4,
+    left: 5,
+    bottom: 4,
+    maxWidth: "calc(100% - 10px)",
+    paddingInline: 0,
+    backgroundColor: "transparent",
+    color: ink.onDark,
+    textShadow: "0 1px 4px rgba(0, 0, 0, 0.85)",
     lineHeight: "14px",
   },
   muted: { flexShrink: 0, color: danger.d500 },
+  mutedOnDark: { flexShrink: 0, color: danger.d300 },
   more: {
     display: "grid",
     aspectRatio: "4 / 3",
@@ -220,8 +266,17 @@ const styles = stylex.create({
   },
   moreStrip: {
     aspectRatio: "auto",
-    height: 36,
-    minWidth: 32,
+    height: 58,
+    minWidth: 34,
+    borderRadius: 10,
+    backgroundColor: {
+      default: `color-mix(in oklab, ${ink.onDark} 10%, transparent)`,
+      [env.hoverable]: {
+        default: `color-mix(in oklab, ${ink.onDark} 10%, transparent)`,
+        ":hover": `color-mix(in oklab, ${ink.onDark} 18%, transparent)`,
+      },
+    },
+    color: ink.onDark,
     paddingInline: space.s1_5,
     fontSize: text.xs,
   },
@@ -297,6 +352,7 @@ export function RoomFaces({
   // Folded by your choice, else by the window: in a short one, faces over a
   // panel left the Chat a 55px slit between them and the box.
   const [foldChoice, setFolded] = useState<boolean | null>(null);
+  const [stripCollapsed, setStripCollapsed] = useState(false);
   const { isShortWindow: short } = useResponsive();
   const folded = foldChoice ?? (!roomy && short);
   const participants = useParticipants({ updateOnlyOn: CONNECTION_EVENTS });
@@ -329,6 +385,19 @@ export function RoomFaces({
   ));
 
   if (variant === "strip") {
+    if (stripCollapsed) {
+      return (
+        <button
+          type="button"
+          onClick={() => setStripCollapsed(false)}
+          aria-label={`Show faces, ${everyone}`}
+          {...stylex.props(pressable.base, motion.tint, focus.ring, styles.stripCollapsed)}
+        >
+          <span aria-hidden="true" {...stylex.props(styles.stripLiveDot)} />
+          <span>{participants.length} in meeting</span>
+        </button>
+      );
+    }
     return (
       <section aria-label="People in the meeting" {...stylex.props(styles.strip)}>
         {faces}
@@ -341,6 +410,18 @@ export function RoomFaces({
           >
             {`+${hidden}`}
           </button>
+        )}
+        {!readOnly && (
+          <Tooltip content="Collapse faces for full canvas" side="bottom">
+            <button
+              type="button"
+              onClick={() => setStripCollapsed(true)}
+              aria-label="Collapse faces"
+              {...stylex.props(pressable.base, motion.tint, focus.ring, styles.stripCollapseBtn)}
+            >
+              <ChevronRight size={14} aria-hidden="true" />
+            </button>
+          </Tooltip>
         )}
       </section>
     );
@@ -550,7 +631,14 @@ function Face({
           </span>
         )}
         <span aria-hidden="true" {...stylex.props(styles.chip, isStrip && styles.chipStrip)}>
-          {muted && <MicOff size={isStrip ? 10 : 12} strokeWidth={2.2} aria-hidden="true" {...stylex.props(styles.muted)} />}
+          {muted && (
+            <MicOff
+              size={isStrip ? 10 : 12}
+              strokeWidth={2.2}
+              aria-hidden="true"
+              {...stylex.props(isStrip ? styles.mutedOnDark : styles.muted)}
+            />
+          )}
           <span {...stylex.props(layout.truncate)}>{shownName}</span>
         </span>
       </div>

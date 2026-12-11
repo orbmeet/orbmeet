@@ -381,6 +381,28 @@ export function LiveMeetingLayout({
     void meeting.leaveEnd.handleLeave();
   };
   const [endOnly, setEndOnly] = React.useState(false);
+  const [spotlightMode, setSpotlightMode] = React.useState(false);
+  const [spotlightIdentity, setSpotlightIdentity] = React.useState<string | null>(null);
+  const clearSpotlight = React.useCallback(() => {
+    setSpotlightMode(false);
+    setSpotlightIdentity(null);
+  }, []);
+  const toggleSpotlightFor = React.useCallback((identity: string) => {
+    setSpotlightIdentity((prev) => {
+      if (prev === identity) {
+        setSpotlightMode(false);
+        return null;
+      }
+      setSpotlightMode(true);
+      return identity;
+    });
+  }, []);
+  const toggleLayoutMode = React.useCallback(() => {
+    setSpotlightMode((prev) => {
+      if (prev) setSpotlightIdentity(null);
+      return !prev;
+    });
+  }, []);
   const endMeetingForEveryone = () => {
     setEndOnly(true);
     meeting.leaveEnd.setShowEndConfirm(true);
@@ -457,6 +479,8 @@ export function LiveMeetingLayout({
       void meeting.removals?.removeParticipant(identity);
     },
     onMessagePrivately: messagePrivately,
+    spotlightIdentity,
+    onToggleSpotlight: !meeting.isPhone && meeting.connectedParticipants.length >= 2 ? toggleSpotlightFor : undefined,
   };
   const tileActions = useParticipantTileActions(meeting.connectedParticipants, participantManagement);
   const copyMeetingLink = () =>
@@ -707,6 +731,53 @@ export function LiveMeetingLayout({
               count: meeting.connectedParticipants.length,
               onToggle: peopleToggle,
             }}
+            orb={
+              orbAssistant
+                ? {
+                    boardOpen: showSurfaceContent,
+                    working: orbAssistant.runs.length > 0,
+                    onPrompt: async (question, scope) => {
+                      const error = await orbAssistant.prompt(question, {
+                        audience: { kind: scope === "private" ? "private" : "room" },
+                        said: lately(),
+                      });
+                      if (!error) {
+                        if (scope === "private") showOrbThread();
+                        else showRoomThread();
+                        openTimelinePanel("timeline");
+                      }
+                      return error;
+                    },
+                    onDrawPrompt: async (question) => {
+                      if (!showSurfaceContent) {
+                        (surfaceToolbar?.onShowBoard ?? surfaceToolbar?.onToggle)?.();
+                      }
+                      const error = await orbAssistant.prompt(question, {
+                        audience: { kind: "room" },
+                        said: lately(),
+                      });
+                      if (!error) {
+                        showRoomThread();
+                        openTimelinePanel("timeline");
+                      }
+                      return error;
+                    },
+                    onOpenTimeline: (scope) => {
+                      if (scope === "private") showOrbThread();
+                      else showRoomThread();
+                      openTimelinePanel("timeline");
+                    },
+                  }
+                : undefined
+            }
+            layoutMode={
+              !hasContent && meeting.connectedParticipants.length >= 2
+                ? {
+                    spotlight: spotlightMode || spotlightIdentity !== null,
+                    onToggle: toggleLayoutMode,
+                  }
+                : undefined
+            }
             onOpenCommands={commands.openPalette}
             leavePending={meeting.leaveEnd.actionPending}
             onLeave={leaveMeetingNow}
@@ -865,6 +936,9 @@ export function LiveMeetingLayout({
       onSelectVideoDevice={tileCameraSwitch}
       onRefreshVideoDevices={refreshVideoDevices}
       renderTileActions={tileActions.renderTileActions}
+      forceSpotlight={spotlightMode}
+      spotlightIdentity={spotlightIdentity}
+      onClearSpotlight={clearSpotlight}
     >
       {/* Words-when-degraded: the bar carries no ambient health dot, so a poor
           connection announces itself in a sentence instead. Full disconnects

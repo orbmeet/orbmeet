@@ -27,31 +27,37 @@ const styles = stylex.create({
     fontFamily: "inherit",
     textAlign: "start",
     cursor: "pointer",
-    // Overlay wrappers (`stageCaption`, `boardCaption`, `phoneCaption`) set
-    // `pointer-events: none` so empty space passes clicks to the stage/board;
-    // opt the interactive button itself back in so it remains clickable.
     pointerEvents: "auto",
   },
-  /** Talk: a dark band over the bottom of the stage, where subtitles are read. */
+  /** Non-interactive pass-through subtitle (stage + board): palm & Apple Pencil draw straight through it. */
+  passThrough: {
+    display: "flex",
+    alignItems: "center",
+    gap: space.s2_5,
+    pointerEvents: "none",
+    userSelect: "none",
+  },
+  /** Talk & Board: a sleek dark frosted subtitle at the bottom center of the stage. */
   stage: {
-    width: "min(720px, calc(100% - 48px))",
+    width: "min(620px, calc(100% - 48px))",
     borderRadius: radii.card,
     backgroundColor: `color-mix(in oklab, ${neutral.n900} 82%, transparent)`,
-    backdropFilter: "blur(12px)",
+    backdropFilter: "blur(16px)",
     paddingInline: space.s4,
-    paddingBlock: space.s3,
+    paddingBlock: space.s2_5,
     color: ink.onDark,
     boxShadow: shadows.float,
   },
-  /** Board: one line at the top of the board, away from the writing hand. */
+  /** Board: compact bottom-center pass-through subtitle — zero collision with top tools or faces. */
   board: {
-    width: "min(470px, calc(100% - 32px))",
-    height: 44,
-    borderRadius: radii.control,
-    backgroundColor: { default: `color-mix(in oklab, ${surface.raised} 95%, transparent)`, [env.hoverable]: { default: `color-mix(in oklab, ${surface.raised} 95%, transparent)`, ":hover": surface.raised } },
-    paddingInline: space.s3_5,
-    color: neutral.n800,
-    boxShadow: `0 0 0 1px ${neutral.n150}, ${shadows.float}`,
+    width: "min(560px, calc(100% - 48px))",
+    borderRadius: radii.card,
+    backgroundColor: `color-mix(in oklab, ${neutral.n900} 82%, transparent)`,
+    backdropFilter: "blur(16px)",
+    paddingInline: space.s4,
+    paddingBlock: space.s2_5,
+    color: ink.onDark,
+    boxShadow: shadows.float,
   },
   /** Phone: a card above the thumb zone, two lines, with what is new. */
   card: {
@@ -191,7 +197,7 @@ export function LiveCaption({
   const caption = latestCaption(entries, now);
   if (!caption) return null;
 
-  const onDark = variant === "stage";
+  const onDark = variant === "stage" || variant === "board";
   const fresh = newCount > 0 && (
     <span {...stylex.props(styles.fresh, onDark && styles.freshOnDark)}>{newCount > 9 ? "9+" : newCount} new</span>
   );
@@ -231,13 +237,13 @@ export function LiveCaption({
   }
 
   return (
-    <button
-      type="button"
-      onClick={onOpen}
+    <div
+      role="status"
+      aria-live="polite"
       aria-label={label}
-      {...stylex.props(pressable.base, motion.tint, focus.ring, styles.base, styles[variant], enter.fade)}
+      {...stylex.props(styles.passThrough, styles[variant], enter.fade)}
     >
-      <span {...stylex.props(styles.name, onDark && styles.nameOnDark)}>{firstName(caption.userName)}</span>
+      <span {...stylex.props(styles.name, styles.nameOnDark)}>{firstName(caption.userName)}</span>
       <span
         aria-hidden="true"
         {...stylex.props(styles.words, variant === "stage" ? styles.wordsStage : [styles.wordsOneLine, layout.minZero])}
@@ -245,6 +251,6 @@ export function LiveCaption({
         {words}
       </span>
       {fresh}
-    </button>
+    </div>
   );
 }
