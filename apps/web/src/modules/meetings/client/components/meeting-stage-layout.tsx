@@ -104,9 +104,13 @@ const styles = stylex.create({
     overflow: "hidden",
     backgroundColor: surface.board,
   },
+  surfaceCellTopRightInset: (inset: string) => ({
+    "--wb-top-right-inset": inset,
+  }),
   /**
-   * Compact horizontal face strip tucked into the empty top-right corner of
-   * the board's existing 52px header band (0px side width lost, 0px extra height).
+   * Compact horizontal face strip tucked into the top-right corner of the
+   * board's 52px header band; its width is measured and published as
+   * `--wb-top-right-inset` so ViewportControls flows cleanly beside it.
    */
   boardFacesStrip: {
     position: "absolute",
@@ -278,6 +282,8 @@ export function MeetingStageLayout({
   const surfaceMounted = Boolean(stageSurface?.canMount);
   const surfaceHidden = !showSurfaceContent;
   const surfaceContainerRef = React.useRef<HTMLDivElement | null>(null);
+  const facesStripRef = React.useRef<HTMLDivElement | null>(null);
+  const [facesStripInsetPx, setFacesStripInsetPx] = React.useState(0);
 
   // When a mounted board moves behind Talk or a screen share, blur any focused
   // element inside it so keyboard shortcuts never fire against the hidden canvas.
@@ -316,6 +322,25 @@ export function MeetingStageLayout({
     ? hasContent && hasRemoteParticipants
     : roomLayout.faces === "column";
   const sideColumnShown = roomLayout.placement === "side" || (readOnly && facesInColumn);
+  const showFacesStrip = hasContent && !readOnly && roomLayout.faces === "strip";
+  React.useEffect(() => {
+    if (!showFacesStrip) {
+      setFacesStripInsetPx(0);
+      return;
+    }
+    const el = facesStripRef.current;
+    if (!el) return;
+    const measure = () => {
+      const width = Math.ceil(el.getBoundingClientRect().width);
+      setFacesStripInsetPx(width > 0 ? width + 8 : 0);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [showFacesStrip, connectedParticipants.length]);
+
   const defaultPanelWidth = sideColumnShown ? `calc(${SIDE_PANEL_WIDTH} + ${space.s3})` : "0px";
 
   const facesColumn = facesInColumn && (
@@ -425,7 +450,7 @@ export function MeetingStageLayout({
         )}
       />
 
-      <div {...stylex.props(styles.stage, hasContent ? inStage.fill : inStage.fillBesidePanel)}>
+      <main aria-label="Meeting stage" {...stylex.props(styles.stage, hasContent ? inStage.fill : inStage.fillBesidePanel)}>
         {(hasContent || surfaceMounted) && (
           <div
             aria-hidden={!hasContent || undefined}
@@ -438,7 +463,13 @@ export function MeetingStageLayout({
             )}
           >
             <div {...stylex.props(styles.contentRow)}>
-              <div {...stylex.props(styles.surfaceCell, !isPhone && styles.surfaceCard)}>
+              <div
+                {...stylex.props(
+                  styles.surfaceCell,
+                  !isPhone && styles.surfaceCard,
+                  facesStripInsetPx > 0 && styles.surfaceCellTopRightInset(`${facesStripInsetPx}px`),
+                )}
+              >
                 <div
                   {...stylex.props(
                     layout.fill,
@@ -463,8 +494,8 @@ export function MeetingStageLayout({
                     </div>
                   )}
                   {hasContent && boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
-                  {hasContent && !readOnly && roomLayout.faces === "strip" && (
-                    <div {...stylex.props(styles.boardFacesStrip)}>
+                  {showFacesStrip && (
+                    <div ref={facesStripRef} {...stylex.props(styles.boardFacesStrip)}>
                       <RoomFaces
                         variant="strip"
                         roomy={!isNarrow}
@@ -526,7 +557,7 @@ export function MeetingStageLayout({
             </>
           )
         )}
-      </div>
+      </main>
 
       {children}
 

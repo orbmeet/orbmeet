@@ -14,7 +14,7 @@ import {
 } from "@orbmeet/whiteboard-core/document";
 import { generateKeyBetween, generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import type { AtomicBoardOp, BoardOp } from "@orbmeet/whiteboard-core/ops";
-import type { PageBackground } from "@orbmeet/whiteboard-core/page-background";
+import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import type { WhiteboardCapabilities } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import type { EphemeralEvent, WhiteboardRoomState } from "@orbmeet/whiteboard-core/wire";
 import type { EraserCursor, LiveLaser, LiveStroke, RemoteCursor } from "./renderer.ts";
@@ -940,7 +940,16 @@ export class BoardController {
   }
 
   setPageBackground(pageId: PageId, background: PageBackground): boolean {
-    return this.dispatchOp({ op: "page.update", pageId, patch: { background } });
+    const ok = this.dispatchOp({ op: "page.update", pageId, patch: { background } });
+    if (ok && pageId === this.state.activePageId) {
+      const dark = isDarkPageBackground(background);
+      if (dark && this.state.strokeColor === "#111827") {
+        this.patchUi({ strokeColor: "#ffffff" });
+      } else if (!dark && this.state.strokeColor === "#ffffff") {
+        this.patchUi({ strokeColor: "#111827" });
+      }
+    }
+    return ok;
   }
 
   clearPage(pageId: PageId): boolean {

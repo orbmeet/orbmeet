@@ -170,6 +170,7 @@ export function ReadOnlyWhiteboard({
       ref={rootRef}
       className="om-wb-root"
       onPointerDown={(e) => {
+        if (e.target instanceof Element && e.target.closest("[data-wb-hud]")) return;
         e.currentTarget.setPointerCapture(e.pointerId);
         panDragRef.current = {
           startX: e.clientX,
@@ -227,9 +228,10 @@ export function ReadOnlyWhiteboard({
         </div>
 
         {showPager && document.pages.length > 1 && (
-          <div {...stylex.props(styles.pager)}>
+          <div data-wb-hud="true" {...stylex.props(styles.pager)}>
             <button
               type="button"
+              aria-label="Previous page"
               {...stylex.props(styles.btn)}
               disabled={pageIndex <= 0}
               onClick={() => setPageIndex((i) => Math.max(0, i - 1))}
@@ -241,6 +243,7 @@ export function ReadOnlyWhiteboard({
             </span>
             <button
               type="button"
+              aria-label="Next page"
               {...stylex.props(styles.btn)}
               disabled={pageIndex >= document.pages.length - 1}
               onClick={() => setPageIndex((i) => Math.min(document.pages.length - 1, i + 1))}

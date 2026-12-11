@@ -14,6 +14,8 @@ import {
   followCameraTarget,
   visiblePageRange,
 } from "../camera/camera.ts";
+import { WHITEBOARD_CONTROLS_BAND_PX } from "../camera/viewport-insets.ts";
+import { computeBoardCameraInsets, resolveWhiteboardChrome } from "../react/chrome.ts";
 import { BoardController } from "./controller.ts";
 import {
   findBindingTarget,
@@ -448,5 +450,57 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     const hugePts: Array<[number, number, number]> = Array.from({ length: 12_000 }, (_, i) => [i, i % 10, 0.5]);
     const clamped = normalizeStrokePoints(hugePts);
     expect(clamped.points.length).toBeLessThanOrEqual(10_000);
+  });
+
+  it("preserves exact stroke outline geometry between live and committed normalized points (no post-processing jump)", () => {
+    const rawPts: Array<[number, number, number]> = [
+      [120.25, 240.5, 0.52],
+      [124.8, 242.1, 0.58],
+      [131.4, 246.9, 0.64],
+      [140.1, 255.2, 0.61],
+      [152.7, 260.8, 0.49],
+      [165.3, 258.4, 0.44],
+    ];
+    const norm = normalizeStrokePoints(rawPts);
+    expect(norm.points).toHaveLength(rawPts.length);
+
+    const liveOutline = buildStrokeOutline(rawPts, 4);
+    const committedOutline = buildStrokeOutline(norm.points, 4);
+    expect(committedOutline).toHaveLength(liveOutline.length);
+    for (let i = 0; i < liveOutline.length; i += 1) {
+      expect(committedOutline[i].x + norm.x).toBeCloseTo(liveOutline[i].x, 1);
+      expect(committedOutline[i].y + norm.y).toBeCloseTo(liveOutline[i].y, 1);
+    }
+  });
+
+  it("auto-adapts default black/white ink when toggling dark and light page backgrounds", () => {
+    const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    expect(ctrl.ui.strokeColor).toBe("#111827");
+
+    ctrl.setPageBackground("page_1", "dark-grid");
+    expect(ctrl.ui.strokeColor).toBe("#ffffff");
+
+    ctrl.setPageBackground("page_1", "white-dots");
+    expect(ctrl.ui.strokeColor).toBe("#111827");
+
+    // Custom colors are never overwritten
+    ctrl.patchUi({ strokeColor: "#2563eb" });
+    ctrl.setPageBackground("page_1", "dark");
+    expect(ctrl.ui.strokeColor).toBe("#2563eb");
+  });
+
+  it("reserves non-overlapping top HUD and bottom tool dock insets on phone portrait and landscape", () => {
+    const portraitChrome = resolveWhiteboardChrome({ isPhone: true, isPhonePortrait: true });
+    const portraitInsets = computeBoardCameraInsets(portraitChrome, true);
+    expect(portraitInsets.top).toBe(WHITEBOARD_CONTROLS_BAND_PX);
+    expect(portraitInsets.bottom).toBeGreaterThanOrEqual(portraitChrome.toolbarHeightPx);
+
+    const landscapeChrome = resolveWhiteboardChrome({ isPhone: true, isPhonePortrait: false });
+    const landscapeInsets = computeBoardCameraInsets(landscapeChrome, true);
+    expect(landscapeInsets.top).toBe(WHITEBOARD_CONTROLS_BAND_PX);
+    expect(landscapeInsets.bottom).toBeGreaterThanOrEqual(landscapeChrome.toolbarHeightPx);
   });
 });

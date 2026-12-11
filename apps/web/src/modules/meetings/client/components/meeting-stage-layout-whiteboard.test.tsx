@@ -83,8 +83,9 @@ describe("MeetingStageLayout keeps mounted whiteboard alive across Talk and scre
 
     const content = <WhiteboardProbe />;
 
-    // 1. Board open and visible.
+    // 1. Board open and visible inside a <main> landmark.
     await renderStage({ show: true, canMount: true, content });
+    expect(container.querySelector("main[aria-label='Meeting stage']")).not.toBeNull();
     expect(mountCount).toBe(1);
     expect(unmountCount).toBe(0);
     expect(container.querySelector("[data-testid='whiteboard-probe']")?.textContent).toBe(instanceDraft);

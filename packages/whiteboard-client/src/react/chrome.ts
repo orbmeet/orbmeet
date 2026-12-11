@@ -1,7 +1,6 @@
 import {
   WHITEBOARD_CONTROLS_BAND_PX,
   WHITEBOARD_EDGE_INSET_PX,
-  WHITEBOARD_PAGER_BAND_PX,
   WHITEBOARD_PALETTE_BAND_PX,
   WHITEBOARD_PHONE_LANDSCAPE_INSETS,
   WHITEBOARD_PHONE_PORTRAIT_INSETS,
@@ -48,16 +47,16 @@ export function computeBoardCameraInsets(
     return {
       left: WHITEBOARD_PHONE_PORTRAIT_INSETS.left,
       right: WHITEBOARD_PHONE_PORTRAIT_INSETS.right,
-      top: hasTools ? chrome.toolbarHeightPx + 8 : WHITEBOARD_PHONE_PORTRAIT_INSETS.top,
-      bottom: WHITEBOARD_PAGER_BAND_PX,
+      top: WHITEBOARD_CONTROLS_BAND_PX,
+      bottom: hasTools ? chrome.toolbarHeightPx + 8 : WHITEBOARD_EDGE_INSET_PX,
     };
   }
   if (chrome.variant === "compact") {
     return {
       left: WHITEBOARD_PHONE_LANDSCAPE_INSETS.left,
       right: WHITEBOARD_PHONE_LANDSCAPE_INSETS.right,
-      top: hasTools ? chrome.toolbarHeightPx + 8 : WHITEBOARD_PHONE_LANDSCAPE_INSETS.top,
-      bottom: WHITEBOARD_PHONE_LANDSCAPE_INSETS.bottom,
+      top: WHITEBOARD_CONTROLS_BAND_PX,
+      bottom: hasTools ? chrome.toolbarHeightPx + 8 : WHITEBOARD_EDGE_INSET_PX,
     };
   }
   return {

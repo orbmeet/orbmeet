@@ -32,7 +32,6 @@ import {
 import {
   hitTestStrokeSegment,
   normalizeStrokePoints,
-  simplifyStrokePoints,
   simulateVelocityPressure,
 } from "../engine/ink.ts";
 import { renderActivePageCanvas, renderStaticPageCanvas } from "../engine/renderer.ts";
@@ -1109,8 +1108,9 @@ export function PageView({
     if (g.kind === "stroke") {
       controller.setLocalLiveStroke(null);
       onEphemeral?.({ kind: "stroke.end", strokeId: g.strokeId, pageId: page.id });
-      const simplified = simplifyStrokePoints(g.points);
-      const norm = normalizeStrokePoints(simplified);
+      // Commit the exact points rendered live so lifting the pen never triggers
+      // visible post-processing or shape shifting.
+      const norm = normalizeStrokePoints(g.points);
       controller.insertElements([
         {
           id: g.strokeId,

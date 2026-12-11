@@ -2,23 +2,29 @@ import { useEffect, useRef } from "react";
 import type { BoardDocument, PageRecord } from "@orbmeet/whiteboard-core/document";
 import * as stylex from "@stylexjs/stylex";
 import { ArrowDown, ArrowUp, Copy, Eraser, Plus, Trash2 } from "lucide-react";
-import { WHITEBOARD_PAGE_RAIL_WIDTH_PX } from "../camera/viewport-insets.ts";
+import {
+  WHITEBOARD_CONTROLS_BAND_PX,
+  WHITEBOARD_PAGE_RAIL_WIDTH_PX,
+} from "../camera/viewport-insets.ts";
 import type { BoardController } from "../engine/controller.ts";
 import { renderStaticPageCanvas } from "../engine/renderer.ts";
 
 const styles = stylex.create({
-  rail: (width: number) => ({
+  rail: (width: number, top: number) => ({
     position: "absolute",
     left: 0,
-    top: 0,
+    top,
     bottom: 0,
     width,
     display: "flex",
     flexDirection: "column",
     gap: 8,
-    paddingBlock: 12,
+    paddingBlock: 10,
     paddingInline: 8,
     backgroundColor: "rgba(248, 250, 252, 0.96)",
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: "rgba(15, 23, 42, 0.08)",
     borderRightWidth: 1,
     borderRightStyle: "solid",
     borderRightColor: "rgba(15, 23, 42, 0.08)",
@@ -30,7 +36,7 @@ const styles = stylex.create({
     display: "flex",
     flexDirection: "column",
     alignItems: "center",
-    gap: 4,
+    gap: 5,
     paddingBlock: 4,
     paddingInline: 4,
     borderRadius: 8,
@@ -38,11 +44,22 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: "transparent",
     backgroundColor: "transparent",
-    cursor: "pointer",
   },
   cardActive: {
     borderColor: "#2563eb",
     backgroundColor: "rgba(37, 99, 235, 0.06)",
+  },
+  selectBtn: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 4,
+    paddingBlock: 0,
+    paddingInline: 0,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    cursor: "pointer",
+    width: "100%",
   },
   thumbCanvas: {
     width: 88,
@@ -69,9 +86,9 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: 21,
-    height: 21,
-    borderRadius: 5,
+    width: 26,
+    height: 26,
+    borderRadius: 6,
     borderWidth: 0,
     backgroundColor: "rgba(15, 23, 42, 0.06)",
     color: "#475569",
@@ -153,25 +170,27 @@ export function WhiteboardPageRail({
   };
 
   return (
-    <aside {...stylex.props(styles.rail(WHITEBOARD_PAGE_RAIL_WIDTH_PX))} aria-label="Pages">
+    <aside
+      data-wb-hud="true"
+      {...stylex.props(styles.rail(WHITEBOARD_PAGE_RAIL_WIDTH_PX, WHITEBOARD_CONTROLS_BAND_PX))}
+      aria-label="Pages"
+    >
       {pages.map((page, index) => {
         const active = page.id === activePageId;
         return (
           <div
             key={page.id}
-            role="button"
-            tabIndex={0}
             {...stylex.props(styles.card, active && styles.cardActive)}
-            onClick={() => controller.navigateToPage(page.id)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                controller.navigateToPage(page.id);
-              }
-            }}
           >
-            <PageThumbnail doc={doc} page={page} resolveImage={resolveImage} />
-            <span {...stylex.props(styles.label)}>Page {index + 1}</span>
+            <button
+              type="button"
+              aria-current={active ? "page" : undefined}
+              {...stylex.props(styles.selectBtn)}
+              onClick={() => controller.navigateToPage(page.id)}
+            >
+              <PageThumbnail doc={doc} page={page} resolveImage={resolveImage} />
+              <span {...stylex.props(styles.label)}>Page {index + 1}</span>
+            </button>
             {canEdit && active && (
               <div {...stylex.props(styles.actions)}>
                 {index > 0 && (
@@ -180,12 +199,9 @@ export function WhiteboardPageRail({
                     title="Move up"
                     aria-label="Move page up"
                     {...stylex.props(styles.iconBtn)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      movePage(index, -1);
-                    }}
+                    onClick={() => movePage(index, -1)}
                   >
-                    <ArrowUp size={11} />
+                    <ArrowUp size={13} />
                   </button>
                 )}
                 {index < pages.length - 1 && (
@@ -194,12 +210,9 @@ export function WhiteboardPageRail({
                     title="Move down"
                     aria-label="Move page down"
                     {...stylex.props(styles.iconBtn)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      movePage(index, 1);
-                    }}
+                    onClick={() => movePage(index, 1)}
                   >
-                    <ArrowDown size={11} />
+                    <ArrowDown size={13} />
                   </button>
                 )}
                 <button
@@ -207,24 +220,18 @@ export function WhiteboardPageRail({
                   title="Duplicate page"
                   aria-label="Duplicate page"
                   {...stylex.props(styles.iconBtn)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    controller.duplicatePage(page.id);
-                  }}
+                  onClick={() => controller.duplicatePage(page.id)}
                 >
-                  <Copy size={11} />
+                  <Copy size={13} />
                 </button>
                 <button
                   type="button"
                   title="Clear page"
                   aria-label="Clear page"
                   {...stylex.props(styles.iconBtn)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    controller.clearPage(page.id);
-                  }}
+                  onClick={() => controller.clearPage(page.id)}
                 >
-                  <Eraser size={11} />
+                  <Eraser size={13} />
                 </button>
                 {pages.length > 1 && (
                   <button
@@ -232,12 +239,9 @@ export function WhiteboardPageRail({
                     title="Delete page"
                     aria-label="Delete page"
                     {...stylex.props(styles.iconBtn)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      controller.deletePage(page.id);
-                    }}
+                    onClick={() => controller.deletePage(page.id)}
                   >
-                    <Trash2 size={11} />
+                    <Trash2 size={13} />
                   </button>
                 )}
               </div>

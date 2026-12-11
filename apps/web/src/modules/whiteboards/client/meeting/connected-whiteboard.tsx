@@ -298,9 +298,10 @@ export function MeetingWhiteboard({
         boardRef.current?.clearPendingEditRequest(principalKey);
       },
       presentCurrentPage: () => {
-        const ctrl = boardRef.current?.controller;
-        if (!ctrl) return;
-        const pageId = ctrl.ui.activePageId;
+        const handle = boardRef.current;
+        if (!handle) return;
+        handle.presentCurrentPage();
+        const pageId = handle.controller.ui.activePageId;
         void recordWhiteboardPagePresented({
           data: { meetingId, whiteboardId, connectionId, pageId },
         }).catch(() => undefined);

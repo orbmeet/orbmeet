@@ -163,6 +163,7 @@ export function SelectionBar({
 
   return (
     <div
+      data-wb-hud="true"
       {...stylex.props(styles.bar(Math.max(120, screenX), Math.max(56, screenY - 14)))}
       onPointerDown={(e) => e.stopPropagation()}
     >

@@ -29,6 +29,7 @@ import {
   Type,
   Undo2,
 } from "lucide-react";
+import { WHITEBOARD_CONTROLS_BAND_PX } from "../camera/viewport-insets.ts";
 import {
   BOARD_COLORS,
   FILL_COLORS,
@@ -39,15 +40,25 @@ import {
 import type { WhiteboardChromeConfig } from "./chrome.ts";
 
 const styles = stylex.create({
-  rail: {
+  railWrap: (left: number, top: number) => ({
     position: "absolute",
-    left: 8,
-    top: "50%",
-    transform: "translateY(-50%)",
+    left,
+    top,
+    bottom: 10,
+    display: "flex",
+    alignItems: "center",
+    pointerEvents: "none",
+    zIndex: 20,
+  }),
+  rail: {
+    pointerEvents: "auto",
     display: "flex",
     flexDirection: "column",
     alignItems: "center",
     gap: 4,
+    maxHeight: "100%",
+    overflowY: "auto",
+    scrollbarWidth: "none",
     paddingBlock: 6,
     paddingInline: 5,
     borderRadius: 12,
@@ -56,11 +67,10 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: "rgba(15, 23, 42, 0.1)",
     boxShadow: "0 4px 16px rgba(15, 23, 42, 0.1)",
-    zIndex: 20,
   },
   strip: {
     position: "absolute",
-    top: 8,
+    bottom: 8,
     left: "50%",
     transform: "translateX(-50%)",
     display: "flex",
@@ -69,6 +79,7 @@ const styles = stylex.create({
     gap: 4,
     maxWidth: "calc(100% - 16px)",
     overflowX: "auto",
+    scrollbarWidth: "none",
     paddingBlock: 5,
     paddingInline: 6,
     borderRadius: 12,
@@ -223,9 +234,37 @@ const BG_LABELS: Record<PageBackground, string> = {
   "dark-grid": "Dark Grid",
 };
 
+const COLOR_NAMES: Record<string, string> = {
+  "#111827": "Black",
+  "#dc2626": "Red",
+  "#2563eb": "Blue",
+  "#16a34a": "Green",
+  "#ea580c": "Orange",
+  "#7c3aed": "Violet",
+  "#db2777": "Pink",
+  "#ffffff": "White",
+  "#facc15": "Yellow",
+  "#4ade80": "Light green",
+  "#60a5fa": "Sky blue",
+  "#f472b6": "Rose",
+  "#fb923c": "Amber",
+  transparent: "No fill",
+  "#fef08a": "Soft yellow",
+  "#dbeafe": "Soft blue",
+  "#dcfce7": "Soft green",
+  "#fce7f3": "Soft pink",
+  "#ffedd5": "Soft orange",
+  "#f1f5f9": "Light gray",
+};
+
+function colorLabel(prefix: string, hex: string): string {
+  return `${prefix} ${COLOR_NAMES[hex] ?? hex}`;
+}
+
 interface WhiteboardToolbarProps {
   controller: BoardController;
   chrome: WhiteboardChromeConfig;
+  railOffsetPx?: number;
   onTriggerImageUpload?: () => void;
   onTriggerPdfImport?: () => void;
 }
@@ -233,12 +272,14 @@ interface WhiteboardToolbarProps {
 export function WhiteboardToolbar({
   controller,
   chrome,
+  railOffsetPx = 0,
   onTriggerImageUpload,
   onTriggerPdfImport,
 }: WhiteboardToolbarProps) {
   const ui = controller.ui;
   const canEdit = controller.canMutate;
   const isRegular = chrome.variant === "regular";
+  const popoverSide = isRegular ? "right" : "top";
   const activePage = controller.document.pages.find((p) => p.id === ui.activePageId);
 
   const selectTool = (tool: BoardTool) => {
@@ -249,8 +290,9 @@ export function WhiteboardToolbar({
   const palette = ui.tool === "highlighter" ? HIGHLIGHTER_COLORS : BOARD_COLORS;
   const pluginInsertActions = controller.getPlugins().flatMap((p) => p.insertActions ?? []);
 
-  return (
+  const toolbarContent = (
     <div
+      data-wb-hud="true"
       {...stylex.props(isRegular ? styles.rail : styles.strip)}
       role="toolbar"
       aria-label="Whiteboard tools"
@@ -259,6 +301,7 @@ export function WhiteboardToolbar({
         type="button"
         title="Select (V)"
         aria-label="Select"
+        aria-pressed={ui.tool === "select"}
         {...stylex.props(styles.btn, ui.tool === "select" && styles.btnActive)}
         onClick={() => selectTool("select")}
       >
@@ -269,6 +312,7 @@ export function WhiteboardToolbar({
         type="button"
         title="Pan (H)"
         aria-label="Pan"
+        aria-pressed={ui.tool === "hand"}
         {...stylex.props(styles.btn, ui.tool === "hand" && styles.btnActive)}
         onClick={() => selectTool("hand")}
       >
@@ -283,6 +327,7 @@ export function WhiteboardToolbar({
             type="button"
             title="Pen (P)"
             aria-label="Pen"
+            aria-pressed={ui.tool === "pen"}
             {...stylex.props(styles.btn, ui.tool === "pen" && styles.btnActive)}
             onClick={() => selectTool("pen")}
           >
@@ -293,6 +338,7 @@ export function WhiteboardToolbar({
             type="button"
             title="Highlighter"
             aria-label="Highlighter"
+            aria-pressed={ui.tool === "highlighter"}
             {...stylex.props(styles.btn, ui.tool === "highlighter" && styles.btnActive)}
             onClick={() => selectTool("highlighter")}
           >
@@ -303,6 +349,7 @@ export function WhiteboardToolbar({
             type="button"
             title="Stroke eraser (E)"
             aria-label="Stroke eraser"
+            aria-pressed={ui.tool === "eraser"}
             {...stylex.props(styles.btn, ui.tool === "eraser" && styles.btnActive)}
             onClick={() => selectTool("eraser")}
           >
@@ -313,6 +360,7 @@ export function WhiteboardToolbar({
             type="button"
             title="Laser pointer (L)"
             aria-label="Laser pointer"
+            aria-pressed={ui.tool === "laser"}
             {...stylex.props(styles.btn, ui.tool === "laser" && styles.btnActive)}
             onClick={() => selectTool("laser")}
           >
@@ -323,17 +371,19 @@ export function WhiteboardToolbar({
             <Popover.Trigger
               aria-label="Shapes"
               title="Shapes"
+              aria-pressed={ui.tool === "shape"}
               {...stylex.props(styles.btn, ui.tool === "shape" && styles.btnActive)}
             >
               <Shapes size={17} />
             </Popover.Trigger>
             <Popover.Portal>
-              <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
-                <Popover.Popup {...stylex.props(styles.popover)}>
+              <Popover.Positioner side={popoverSide} sideOffset={8}>
+                <Popover.Popup aria-label="Shapes" {...stylex.props(styles.popover)}>
                   {SHAPE_OPTIONS.map(({ kind, label, icon: Icon }) => (
                     <button
                       key={kind}
                       type="button"
+                      aria-pressed={ui.tool === "shape" && ui.shapeKind === kind}
                       {...stylex.props(styles.menuItem)}
                       onClick={() => {
                         controller.patchUi({ tool: "shape", shapeKind: kind, editingElementId: null });
@@ -352,6 +402,7 @@ export function WhiteboardToolbar({
             type="button"
             title="Text & Math ($x^2$)"
             aria-label="Text and Math"
+            aria-pressed={ui.tool === "text"}
             {...stylex.props(styles.btn, ui.tool === "text" && styles.btnActive)}
             onClick={() => selectTool("text")}
           >
@@ -362,6 +413,7 @@ export function WhiteboardToolbar({
             type="button"
             title="Truth Table / Grid"
             aria-label="Table"
+            aria-pressed={ui.tool === "table"}
             {...stylex.props(styles.btn, ui.tool === "table" && styles.btnActive)}
             onClick={() => selectTool("table")}
           >
@@ -372,6 +424,7 @@ export function WhiteboardToolbar({
             type="button"
             title="Snip area to image"
             aria-label="Snip screenshot"
+            aria-pressed={ui.tool === "snip"}
             {...stylex.props(styles.btn, ui.tool === "snip" && styles.btnActive)}
             onClick={() => selectTool("snip")}
           >
@@ -386,14 +439,15 @@ export function WhiteboardToolbar({
               <span {...stylex.props(styles.swatch, styles.swatchFill(activeColor))} />
             </Popover.Trigger>
             <Popover.Portal>
-              <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
-                <Popover.Popup {...stylex.props(styles.popover)}>
+              <Popover.Positioner side={popoverSide} sideOffset={8}>
+                <Popover.Popup aria-label="Color and size" {...stylex.props(styles.popover)}>
                   <div {...stylex.props(styles.swatchGrid)}>
                     {palette.map((hex) => (
                       <button
                         key={hex}
                         type="button"
-                        aria-label={`Color ${hex}`}
+                        aria-label={colorLabel("Color", hex)}
+                        aria-pressed={activeColor === hex}
                         {...stylex.props(
                           styles.swatchBtn,
                           styles.swatchFill(hex),
@@ -411,6 +465,7 @@ export function WhiteboardToolbar({
                         <button
                           key={s.label}
                           type="button"
+                          aria-pressed={ui.strokeSize === s.value}
                           {...stylex.props(styles.sizeBtn, ui.strokeSize === s.value && styles.btnActive)}
                           onClick={() => controller.patchUi({ strokeSize: s.value })}
                         >
@@ -425,7 +480,8 @@ export function WhiteboardToolbar({
                             <button
                               key={hex}
                               type="button"
-                              aria-label={`Fill ${hex}`}
+                              aria-label={colorLabel("Fill", hex)}
+                              aria-pressed={ui.fillColor === hex}
                               {...stylex.props(
                                 styles.swatchBtn,
                                 styles.swatchFill(hex === "transparent" ? "#f8fafc" : hex),
@@ -440,6 +496,7 @@ export function WhiteboardToolbar({
                             <button
                               key={dash}
                               type="button"
+                              aria-pressed={ui.dash === dash}
                               {...stylex.props(styles.sizeBtn, ui.dash === dash && styles.btnActive)}
                               onClick={() => controller.patchUi({ dash })}
                             >
@@ -451,6 +508,7 @@ export function WhiteboardToolbar({
                     )}
                     <button
                       type="button"
+                      aria-pressed={ui.penOnlyTouch}
                       {...stylex.props(styles.sizeBtn, ui.penOnlyTouch && styles.btnActive)}
                       onClick={() => controller.patchUi({ penOnlyTouch: !ui.penOnlyTouch })}
                     >
@@ -467,8 +525,8 @@ export function WhiteboardToolbar({
               <Plus size={17} />
             </Popover.Trigger>
             <Popover.Portal>
-              <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
-                <Popover.Popup {...stylex.props(styles.popover)}>
+              <Popover.Positioner side={popoverSide} sideOffset={8}>
+                <Popover.Popup aria-label="Insert" {...stylex.props(styles.popover)}>
                   {onTriggerImageUpload && (
                     <button type="button" {...stylex.props(styles.menuItem)} onClick={onTriggerImageUpload}>
                       <ImagePlus size={15} />
@@ -504,13 +562,14 @@ export function WhiteboardToolbar({
                 <Grid size={17} />
               </Popover.Trigger>
               <Popover.Portal>
-                <Popover.Positioner side={isRegular ? "right" : "bottom"} sideOffset={8}>
-                  <Popover.Popup {...stylex.props(styles.popover)}>
+                <Popover.Positioner side={popoverSide} sideOffset={8}>
+                  <Popover.Popup aria-label="Page background" {...stylex.props(styles.popover)}>
                     <div {...stylex.props(styles.bgGrid)}>
                       {PAGE_BACKGROUNDS.map((bg) => (
                         <button
                           key={bg}
                           type="button"
+                          aria-pressed={activePage.background === bg}
                           {...stylex.props(styles.sizeBtn, activePage.background === bg && styles.btnActive)}
                           onClick={() => controller.setPageBackground(activePage.id, bg)}
                         >
@@ -551,4 +610,14 @@ export function WhiteboardToolbar({
       )}
     </div>
   );
+
+  if (isRegular) {
+    return (
+      <div {...stylex.props(styles.railWrap(8 + railOffsetPx, WHITEBOARD_CONTROLS_BAND_PX))}>
+        {toolbarContent}
+      </div>
+    );
+  }
+
+  return toolbarContent;
 }

@@ -911,8 +911,8 @@ export function LiveMeetingLayout({
         />
       )}
 
-      {/* On its side, a phone has no header: the room's name rides on the stage. */}
-      {phoneLandscape && (
+      {/* On its side, a phone has no header: the room's name rides on Talk's stage (omitted on board so it never covers the pager). */}
+      {phoneLandscape && !showSurfaceStage && (
         <div {...stylex.props(styles.landscapeIdentity, inStage.top("0.5rem"))}>
           <span {...stylex.props(styles.landscapeTitle)}>{meeting.meetingTitle || meeting.code}</span>
         </div>
