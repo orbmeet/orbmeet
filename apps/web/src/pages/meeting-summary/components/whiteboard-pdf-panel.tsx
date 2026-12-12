@@ -268,7 +268,7 @@ export function MeetingWhiteboardPanel({
               <Download size={14} />
               Download PDF
             </Button>
-          ) : (
+          ) : meeting.canManageMeeting ? (
             <Button
               size="sm"
               variant="secondary"
@@ -278,7 +278,7 @@ export function MeetingWhiteboardPanel({
               <Download size={14} />
               Export PDF
             </Button>
-          )}
+          ) : null}
 
           {selected && meeting.canManageMeeting && (
             <Button

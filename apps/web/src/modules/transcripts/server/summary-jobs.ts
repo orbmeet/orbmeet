@@ -64,8 +64,13 @@ export async function summarizeMeeting(
 
   // A transcript with no segments has nothing to summarize.
   let skipReason: SkipReason | null = revision > 0 ? null : "no_transcript";
+  let summarizedSnapshot: { segmentCount: number; lastUpdatedSeconds: number | null } | null =
+    revision > 0 ? null : { segmentCount: 0, lastUpdatedSeconds: null };
   if (revision > 0) {
-    let outcome: { kind: "generated" } | { kind: "skipped"; reason: SkipReason } | { kind: "superseded" };
+    let outcome:
+      | { kind: "generated"; snapshot: { segmentCount: number; lastUpdatedSeconds: number | null } | null }
+      | { kind: "skipped"; reason: SkipReason }
+      | { kind: "superseded" };
     try {
       outcome = await step.do("generate summary", GENERATE_STEP, async () => {
         // Checked on every attempt, not once before them: a step that succeeded
@@ -74,7 +79,17 @@ export async function summarizeMeeting(
         // run per retry.
         if ((await owedRevision(db, request)) === null) return { kind: "superseded" as const };
         const result = await generateMeetingSummaryForMeeting(db, env, request);
-        if (result.summary || result.error === undefined) return { kind: "generated" as const };
+        if (result.summary || result.error === undefined) {
+          const snapshot = result.summary && typeof result.summary.transcriptSegmentCount === "number"
+            ? {
+                segmentCount: result.summary.transcriptSegmentCount,
+                lastUpdatedSeconds: result.summary.transcriptLastUpdatedAt instanceof Date
+                  ? Math.floor(result.summary.transcriptLastUpdatedAt.getTime() / 1000)
+                  : null,
+              }
+            : null;
+          return { kind: "generated" as const, snapshot };
+        }
         if (isSkipReason(result.error)) return { kind: "skipped" as const, reason: result.error };
         // The meeting is no longer ended, or a newer request came while the
         // model ran: whatever owes it a Summary now is newer, and writes it.
@@ -92,8 +107,10 @@ export async function summarizeMeeting(
     }
     if (outcome.kind === "superseded") return;
     if (outcome.kind === "skipped") skipReason = outcome.reason;
+    else summarizedSnapshot = outcome.snapshot;
   }
-  await step.do("record summary", () => settleSummary(db, request, "settled", skipReason));
+  await step.do("record summary", () =>
+    settleSummary(db, request, "settled", skipReason, summarizedSnapshot));
 }
 
 /**
@@ -209,13 +226,22 @@ async function owedRevision(db: Database, request: { meetingId: string; seq: num
     : null;
 }
 
-/** Settle only the request this job owns; a newer request keeps the Summary pending. */
+/** Settle only the request this job owns; a newer request or newer transcript keeps the Summary pending. */
 async function settleSummary(
   db: Database,
   request: { meetingId: string; seq: number },
   status: "settled" | "failed",
   skipReason: SkipReason | null,
+  snapshot: { segmentCount: number; lastUpdatedSeconds: number | null } | null = null,
 ): Promise<null> {
+  const snapshotFence = snapshot
+    ? and(
+        eq(meetings.transcriptSegmentCount, snapshot.segmentCount),
+        snapshot.lastUpdatedSeconds === null
+          ? sql`${meetings.transcriptLastIngestedAt} is null`
+          : sql`${meetings.transcriptLastIngestedAt} = ${snapshot.lastUpdatedSeconds}`,
+      )
+    : undefined;
   await db
     .update(meetings)
     .set({ summaryStatus: status, summarySkipReason: skipReason })
@@ -223,6 +249,7 @@ async function settleSummary(
       eq(meetings.id, request.meetingId),
       eq(meetings.summaryRequestSeq, request.seq),
       eq(meetings.summaryStatus, "pending"),
+      snapshotFence,
     ));
   return null;
 }

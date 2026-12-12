@@ -131,21 +131,30 @@ export function validateBoardDocument(
  * Server-side handout page filtering!
  *
  * Returns a clean `BoardDocument` containing ONLY pages whose IDs are in
- * `allowedPageIds` (preserving `allowedPageIds` order if specified, otherwise
- * document order), plus ONLY elements on those pages and assets referenced by
- * those elements. Prevents unpresented pages on reused Space boards from ever
- * leaking over the wire to meeting guests or recap viewers.
+ * `allowedPageIds` (strictly preserving `allowedPageIds` order), plus ONLY
+ * elements on those pages and assets referenced by those elements.
+ *
+ * Fail-closed: if `allowedPageIds` is non-empty and none of those pages exist
+ * in `doc`, returns `null` rather than exposing unshared pages.
  */
 export function filterBoardDocumentPages(
   doc: BoardDocument,
   allowedPageIds: readonly PageId[],
-): BoardDocument {
+): BoardDocument | null {
   if (allowedPageIds.length === 0) return doc;
-  const allowedSet = new Set(allowedPageIds);
-  const filteredPages = doc.pages.filter((page) => allowedSet.has(page.id));
-  if (filteredPages.length === 0) return doc;
+  const pageById = new Map(doc.pages.map((page) => [page.id, page]));
+  const seen = new Set<PageId>();
+  const filteredPages: BoardDocument["pages"] = [];
+  for (const id of allowedPageIds) {
+    if (seen.has(id)) continue;
+    const page = pageById.get(id);
+    if (!page) continue;
+    seen.add(id);
+    filteredPages.push(page);
+  }
+  if (filteredPages.length === 0) return null;
 
-  const keptPageIds = new Set(filteredPages.map((p) => p.id));
+  const keptPageIds = seen;
   const elements: Record<string, BoardElement> = {};
   const referencedAssetIds = new Set<string>();
 
@@ -173,6 +182,39 @@ export function filterBoardDocumentPages(
       ...doc.nav,
       pageId: navPageId,
     },
+  };
+}
+
+/**
+ * Strip any asset whose `src` fails `isAuthorizedSrc` along with image elements
+ * referencing removed assets. Used as a trust boundary before serving or
+ * exporting snapshots so forged cross-board asset references cannot leak R2
+ * objects.
+ */
+export function filterBoardDocumentAssets(
+  doc: BoardDocument,
+  isAuthorizedSrc: (src: string) => boolean,
+): BoardDocument {
+  let droppedAny = false;
+  const assets: Record<string, BoardAsset> = {};
+  for (const [assetId, asset] of Object.entries(doc.assets)) {
+    if (isAuthorizedSrc(asset.src)) {
+      assets[assetId] = asset;
+    } else {
+      droppedAny = true;
+    }
+  }
+  if (!droppedAny) return doc;
+
+  const elements: Record<string, BoardElement> = {};
+  for (const [id, el] of Object.entries(doc.elements)) {
+    if (el.type === "image" && !Object.hasOwn(assets, el.assetId)) continue;
+    elements[id] = el;
+  }
+  return {
+    ...doc,
+    assets,
+    elements,
   };
 }
 

@@ -361,6 +361,8 @@ export function PageView({
   }, []);
 
   // Layer 1: Static page canvas (background + PDF + non-previewed committed elements)
+  // Include `ephemeralTick` only while preview elements exist so bound arrows track drags live.
+  const previewTick = hiddenStaticKey ? ephemeralTick : 0;
   useEffect(() => {
     const canvas = staticCanvasRef.current;
     if (!canvas) return;
@@ -383,7 +385,7 @@ export function PageView({
       previewOverrides: controller.getPreviewOverridesForPage(page.id),
       editingElementId: ui.editingElementId,
     });
-  }, [controller, doc, page, resolveImage, settledZoom, hiddenStaticKey, ui.editingElementId]);
+  }, [controller, doc, page, resolveImage, settledZoom, hiddenStaticKey, previewTick, ui.editingElementId]);
 
   // Layer 2: Active 60/120fps overlay canvas (previews, live strokes, lasers, selection, cursors)
   useEffect(() => {
@@ -729,8 +731,8 @@ export function PageView({
           }
         }
 
-        // 2. Rotation handle (shapes & images)
-        if (single.type === "shape" || single.type === "image") {
+        // 2. Rotation handle (non-line shapes & images)
+        if ((single.type === "shape" && single.kind !== "line" && single.kind !== "arrow") || single.type === "image") {
           const origBounds: Rect = { x: single.x, y: single.y, w: single.w, h: single.h };
           if (hitTestRotateHandle(origBounds, pt.x, pt.y, zoom, single.rotation)) {
             const cx = single.x + single.w / 2;

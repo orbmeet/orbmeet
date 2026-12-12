@@ -16,6 +16,8 @@ const CONTROL_CHARACTER_RUNS = /[\u0000-\u001f\u007f-\u009f]+/g;
 const MAX_NAME_LENGTH = 256;
 export const WHITEBOARD_ROLES = ["participant", "guest"] as const;
 export type WhiteboardRole = (typeof WHITEBOARD_ROLES)[number];
+export const WHITEBOARD_SERVICES = ["meeting", "solo", "recorder"] as const;
+export type WhiteboardService = (typeof WHITEBOARD_SERVICES)[number];
 
 export const STANDALONE_WHITEBOARD_CONNECTION_ID_PREFIX = "solo_";
 const SCOPED_STANDALONE_CONNECTION_ID_PATTERN =
@@ -89,7 +91,7 @@ const claimsSchema = v.object(
       v.custom<WhiteboardGrantPrincipal>(isWhiteboardGrantPrincipal, "Invalid JWT grant principal"),
       v.transform(({ type, id }): WhiteboardGrantPrincipal => ({ type, id })),
     ),
-    service: v.optional(text(1, 64, "Invalid JWT service claim")),
+    service: v.optional(v.picklist(WHITEBOARD_SERVICES, "Invalid JWT service claim")),
     /** Durable document identity used to bind storage-backed asset writes. */
     documentId: v.optional(text(1, 128, "Invalid JWT document id")),
     /**

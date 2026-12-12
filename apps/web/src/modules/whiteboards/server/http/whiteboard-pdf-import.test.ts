@@ -1,6 +1,11 @@
 import { it, expect, vi } from "vitest";
 import { handlePdfImport } from "./whiteboard-pdf-import";
-const mocks = vi.hoisted(() => ({ commit: vi.fn(), retire: vi.fn(async () => {}), sync: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  commit: vi.fn(),
+  retire: vi.fn(async () => {}),
+  enqueueCleanup: vi.fn(async () => {}),
+  sync: vi.fn(),
+}));
 vi.mock("@orbmeet/db", () => ({
   createDb: () => ({
     query: { whiteboards: { findFirst: async () => ({ id: "board", syncRoomId: "room", spaceId: "space" }) } },
@@ -13,6 +18,9 @@ vi.mock("./active-whiteboard-auth", () => ({
   }),
 }));
 vi.mock("@/platform/http/rate-limit.server", () => ({ enforceRateLimit: vi.fn() }));
+vi.mock("@/modules/assets/server/r2-cleanup.server", () => ({
+  enqueueR2ObjectCleanup: mocks.enqueueCleanup,
+}));
 vi.mock("@/modules/assets/server/upload-reservations", () => ({
   reserveUploadBytes: vi.fn(),
   releaseUploadReservation: vi.fn(async () => {}),
@@ -48,4 +56,18 @@ it.each([
   await expect(handlePdfImport(req, env as unknown as Env)).rejects.toMatchObject({ statusCode });
   expect(mocks.commit).toHaveBeenCalledTimes(1);
   expect(mocks.retire).toHaveBeenCalledTimes(calls);
+});
+
+it("retires partially committed rows when commitPdfImportAssets fails", async () => {
+  mocks.retire.mockClear();
+  mocks.enqueueCleanup.mockClear();
+  mocks.commit.mockRejectedValueOnce(new Error("chunk 2 failed"));
+  const env = { R2_BUCKET: { put: vi.fn(), delete: async () => {} } };
+  const req = new Request("https://example.test/api/whiteboard/pdf-import?whiteboardId=board", {
+    method: "POST",
+    body: "%PDF-test",
+  });
+  await expect(handlePdfImport(req, env as unknown as Env)).rejects.toThrow("chunk 2 failed");
+  expect(mocks.retire).toHaveBeenCalledTimes(1);
+  expect(mocks.enqueueCleanup).toHaveBeenCalledWith(expect.anything(), ["page-1.png"]);
 });

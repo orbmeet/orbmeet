@@ -21,12 +21,16 @@ export function renderMathToHtml(
   const cached = cache.get(cacheKey);
   if (cached) return cached;
 
-  const compiled = compileMathInput(input, options.syntax);
   let html = "";
+  let latex = "";
+  let syntax: MathSyntax = options.syntax === "latex" ? "latex" : "asciimath";
   let error: string | null = null;
 
-  if (compiled.latex) {
-    try {
+  try {
+    const compiled = compileMathInput(input, options.syntax);
+    latex = compiled.latex;
+    syntax = compiled.syntax;
+    if (compiled.latex) {
       html = katex.renderToString(compiled.latex, {
         displayMode: display,
         throwOnError: false,
@@ -34,13 +38,13 @@ export function renderMathToHtml(
         trust: false,
         output: "html",
       });
-    } catch (err) {
-      error = err instanceof Error ? err.message : "Invalid math expression";
-      html = "";
     }
+  } catch (err) {
+    error = err instanceof Error ? err.message : "Invalid math expression";
+    html = "";
   }
 
-  const result: RenderedMath = { html, latex: compiled.latex, syntax: compiled.syntax, error };
+  const result: RenderedMath = { html, latex, syntax, error };
   if (cache.size >= MAX_CACHE) {
     const first = cache.keys().next().value;
     if (first !== undefined) cache.delete(first);

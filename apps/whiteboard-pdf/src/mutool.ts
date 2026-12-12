@@ -13,6 +13,7 @@ export interface RasterizedPage {
 }
 
 const RENDER_DPI = 144;
+const RENDER_MAX_PIXEL_DIM = 2_400;
 const RENDER_TIMEOUT_MS = 120_000;
 
 /** Read PNG dimensions from the IHDR chunk (bytes 16..23). */
@@ -68,6 +69,8 @@ export async function rasterizePdfPages(
       "draw",
       "-F", "png",
       "-r", String(RENDER_DPI),
+      "-w", String(RENDER_MAX_PIXEL_DIM),
+      "-h", String(RENDER_MAX_PIXEL_DIM),
       "-o", outPattern,
       inputPath,
       `${start}-${end}`,
@@ -92,6 +95,29 @@ export async function rasterizePdfPages(
       pages.push({ pageNumber: file.pageNumber, png, width, height });
     }
     return { totalPages, pages };
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Transcode GIF / WebP / other MuPDF-supported raster images into PNG bytes so
+ * `pdf-lib` can embed every image format accepted by whiteboard uploads.
+ */
+export async function transcodeImageToPng(
+  bytes: Uint8Array,
+  extension: "gif" | "webp",
+): Promise<Uint8Array | null> {
+  const workDir = await mkdtemp(join(tmpdir(), "img-convert-"));
+  try {
+    const inputPath = join(workDir, `input.${extension}`);
+    const outPath = join(workDir, "out.png");
+    await writeFile(inputPath, bytes);
+    const res = await runMutool(["draw", "-F", "png", "-o", outPath, inputPath, "1"], 30_000);
+    if (res.code !== 0) return null;
+    return new Uint8Array(await readFile(outPath));
+  } catch {
+    return null;
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

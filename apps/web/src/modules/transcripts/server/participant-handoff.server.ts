@@ -5,19 +5,17 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { meetingSummaries, meetingWhiteboardPages, meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
-import { filterCapturedHandoutPageIds } from "@/modules/whiteboards/server/handout-pages";
+import { meetingSummaries, meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
 import { Errors } from "@/lib/app-errors";
-import { filterBoardDocumentPages } from "@orbmeet/whiteboard-core/snapshot";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { canAccessMeetingHistory, guestCanAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
+import { findMeetingHandoutPages } from "@/modules/whiteboards/server/export.server";
 import { summaryMatchesTranscriptSnapshot } from "./transcript-chunks";
 import type { RequestFnContext } from "@/app/bootstrap/middleware";
 import { getGuestCookieSecret } from "@/modules/meetings/server/access/guest-cookie.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { isSummaryGenerationConfigured } from "@/modules/meetings/server/history/summary-generation-policy";
-import { readStoredSnapshot } from "@/modules/whiteboards/server/sync-commands.server";
-import type { WhiteboardSnapshotExport } from "@/modules/whiteboards/server/export.server";
+import { loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/sync-commands.server";
 import type { ParticipantHandoffInput } from "./participant-handoff.functions";
 import type { ParticipantHandoffWhiteboardInput } from "./participant-handoff.functions";
 import { NO_SPEECH_GRACE_MS, summaryStateOf, type SummarySkipReason, type SummaryState } from "./summary-state";
@@ -102,6 +100,7 @@ export async function getParticipantHandoffSummaryImpl({
   context: RequestFnContext;
 }) {
   await enforceRateLimit(env, `summary:get:${clientNetwork}`);
+  await assertParticipantHandoffAccess(db, user, data.meetingId, data.admissionId);
 
   const meeting = await db.query.meetings.findFirst({
     where: { id: data.meetingId },
@@ -116,8 +115,6 @@ export async function getParticipantHandoffSummaryImpl({
     },
   });
   if (!meeting) throw Errors.NOT_FOUND("Meeting");
-
-  await assertParticipantHandoffAccess(db, user, meeting.id, data.admissionId);
 
   if (meeting.status !== "ended") {
     const whiteboards = await listParticipantHandoffWhiteboards(db, meeting.id);
@@ -197,6 +194,7 @@ export async function getParticipantHandoffWhiteboardImpl({
       meetingWhiteboardId: meetingWhiteboards.id,
       revisionId: whiteboardRevisions.id,
       r2Key: whiteboardRevisions.snapshotR2Key,
+      assetManifest: whiteboardRevisions.assetManifest,
     })
     .from(meetingWhiteboards)
     .innerJoin(
@@ -212,29 +210,18 @@ export async function getParticipantHandoffWhiteboardImpl({
     )
     .limit(1);
   if (!captured) throw Errors.NOT_FOUND("Meeting Whiteboard version");
-  const [snapshot, pages] = await Promise.all([
-    readStoredSnapshot<WhiteboardSnapshotExport>(env, captured.r2Key),
-    db
-      .select({ pageId: meetingWhiteboardPages.pageId })
-      .from(meetingWhiteboardPages)
-      .where(eq(meetingWhiteboardPages.meetingWhiteboardId, captured.meetingWhiteboardId))
-      .orderBy(
-        asc(meetingWhiteboardPages.handoutOrder),
-        asc(meetingWhiteboardPages.firstPresentedAt),
-        asc(meetingWhiteboardPages.firstEditedAt),
-        asc(meetingWhiteboardPages.pageId),
-      ),
-  ]);
-  if (!snapshot) throw Errors.NOT_FOUND("Meeting Whiteboard version");
-  const pageIds = filterCapturedHandoutPageIds(
-    snapshot,
-    pages.map((page) => page.pageId),
-  );
-  const filteredSnapshot = pageIds.length > 0 ? filterBoardDocumentPages(snapshot, pageIds) : snapshot;
+  const handoutPages = await findMeetingHandoutPages(db, [captured.meetingWhiteboardId]);
+  const selected = await loadAuthorizedCapturedDocument(env, {
+    r2Key: captured.r2Key,
+    recordedPageIds: handoutPages.get(captured.meetingWhiteboardId) ?? [],
+    assetManifest: captured.assetManifest,
+    enforceAssetManifest: true,
+  });
+  if (!selected.document) throw Errors.NOT_FOUND("Meeting Whiteboard version");
   return {
     revisionId: captured.revisionId,
-    pageIds,
-    snapshot: filteredSnapshot,
+    pageIds: selected.pageIds,
+    snapshot: selected.document,
   };
 }
 

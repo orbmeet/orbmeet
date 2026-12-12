@@ -709,7 +709,9 @@ export class BoardController {
   }
 
   duplicateSelected(offset = 24): boolean {
-    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    const selected = this.getSelectedElements()
+      .filter((el) => !el.locked)
+      .sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : 0));
     if (selected.length === 0) return false;
     const byPage = new Map<PageId, BoardElement[]>();
     for (const el of selected) {
@@ -740,7 +742,9 @@ export class BoardController {
   }
 
   copySelected(): number {
-    const selected = this.getSelectedElements().filter((el) => !el.locked);
+    const selected = this.getSelectedElements()
+      .filter((el) => !el.locked)
+      .sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : 0));
     if (selected.length === 0) return 0;
     this.clipboard = selected.map((el) => structuredClone(el));
     return this.clipboard.length;

@@ -11,20 +11,18 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { runSerially } from "@/app/serial/serial";
 import { boundedStatements } from "@/platform/database/db-batching";
+import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { stagingWhiteboardPdfKey } from "@/platform/storage/r2-keys";
 import { assertPastMeetingManager } from "@/modules/meetings/server/access/access-assertions";
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
+import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { nodeForNewBoard } from "@/modules/whiteboards/server/board-placement.server";
 import { exportBoardPdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
-import { readStoredSnapshot } from "@/modules/whiteboards/server/sync-commands.server";
+import { loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/sync-commands.server";
 import { duplicateWhiteboard } from "@/modules/whiteboards/server/document-revisions";
-import { selectCapturedHandoutDocument } from "@/modules/whiteboards/server/handout-pages";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
-import type { SaveMeetingCopyInput } from "./export.functions";
-import type { HistoryRequestInput } from "./export.functions";
+import type { ExportMeetingPdfInput, HistoryRequestInput, SaveMeetingCopyInput } from "./export.functions";
 import { ensurePersonalSpace } from "@/modules/spaces/server/personal";
-
-export type WhiteboardSnapshotExport = BoardDocument;
 
 async function assertExportAccess(db: Database, meetingId: string, userId: string) {
   if (!(await canAccessMeetingHistory(db, meetingId, userId))) {
@@ -45,6 +43,7 @@ async function findCapturedWhiteboardRevisions(
       revisionId: whiteboardRevisions.id,
       capturedAt: meetingWhiteboards.capturedAt,
       r2Key: whiteboardRevisions.snapshotR2Key,
+      assetManifest: whiteboardRevisions.assetManifest,
       snapshotSize: whiteboardRevisions.snapshotSize,
       allowParticipantCopy: meetingWhiteboards.allowParticipantCopy,
       attachedAt: meetingWhiteboards.attachedAt,
@@ -75,6 +74,7 @@ export async function saveMeetingWhiteboardCopyImpl({
   await assertExportAccess(db, data.meetingId, user.id);
   const [captured] = await db
     .select({
+      meetingWhiteboardId: meetingWhiteboards.id,
       whiteboardId: meetingWhiteboards.whiteboardId,
       revisionId: meetingWhiteboards.capturedRevisionId,
       allowParticipantCopy: meetingWhiteboards.allowParticipantCopy,
@@ -90,16 +90,26 @@ export async function saveMeetingWhiteboardCopyImpl({
   if (!captured?.revisionId) throw Errors.NOT_FOUND("Meeting Whiteboard version");
   if (!captured.allowParticipantCopy) await assertPastMeetingManager(db, data.meetingId, user.id);
 
-  const personalSpaceId = await ensurePersonalSpace(db, user);
+  const [personalSpaceId, handoutPages] = await Promise.all([
+    ensurePersonalSpace(db, user),
+    findMeetingHandoutPages(db, [captured.meetingWhiteboardId]),
+  ]);
+  const recordedPageIds = handoutPages.get(captured.meetingWhiteboardId) ?? [];
   return duplicateWhiteboard(env, {
     whiteboardId: captured.whiteboardId,
     revisionId: captured.revisionId,
     destinationSpaceId: personalSpaceId,
     userId: user.id,
+    handout: { recordedPageIds },
   });
 }
 
-async function findHandoutPages(
+/**
+ * Load recorded handout page IDs for one or more `meeting_whiteboards` attachments,
+ * ordered consistently with SQLite `NULLS LAST` semantics so presented pages
+ * always precede edited-only pages.
+ */
+export async function findMeetingHandoutPages(
   db: Database,
   meetingWhiteboardIds: string[],
 ): Promise<Map<string, string[]>> {
@@ -114,8 +124,11 @@ async function findHandoutPages(
       .where(inArray(meetingWhiteboardPages.meetingWhiteboardId, ids))
       .orderBy(
         asc(meetingWhiteboardPages.meetingWhiteboardId),
+        sql`${meetingWhiteboardPages.handoutOrder} IS NULL ASC`,
         asc(meetingWhiteboardPages.handoutOrder),
+        sql`${meetingWhiteboardPages.firstPresentedAt} IS NULL ASC`,
         asc(meetingWhiteboardPages.firstPresentedAt),
+        sql`${meetingWhiteboardPages.firstEditedAt} IS NULL ASC`,
         asc(meetingWhiteboardPages.firstEditedAt),
         asc(meetingWhiteboardPages.pageId),
       ));
@@ -143,13 +156,14 @@ export async function getWhiteboardSnapshotImpl({
     findCapturedWhiteboardRevisions(db, data.meetingId, data.whiteboardId),
   ]);
   if (!captured) return { snapshot: null, whiteboard: null, pageIds: [] };
-  const [snapshot, handoutPages] = await Promise.all([
-    readStoredSnapshot<WhiteboardSnapshotExport>(env, captured.r2Key),
-    findHandoutPages(db, [captured.meetingWhiteboardId]),
-  ]);
-  if (!snapshot) return { snapshot: null, whiteboard: null, pageIds: [] };
+  const handoutPages = await findMeetingHandoutPages(db, [captured.meetingWhiteboardId]);
   const recordedPageIds = handoutPages.get(captured.meetingWhiteboardId) ?? [];
-  const selected = selectCapturedHandoutDocument(snapshot, recordedPageIds);
+  const selected = await loadAuthorizedCapturedDocument(env, {
+    r2Key: captured.r2Key,
+    recordedPageIds,
+    assetManifest: captured.assetManifest,
+    enforceAssetManifest: true,
+  });
   if (!selected.document) return { snapshot: null, whiteboard: null, pageIds: [] };
   return {
     snapshot: selected.document,
@@ -205,42 +219,61 @@ export async function getMeetingWhiteboardHistoryImpl({
 /**
  * Generate and publish a meeting whiteboard handout PDF server-side via the
  * isolated `whiteboard-pdf` sidecar, merging all captured handout pages.
+ *
+ * Strictly restricted to managers of an ended meeting (matching `handlePdfUpload`)
+ * because publishing replaces the shared `whiteboard_pdf` artifact and charges the
+ * meeting's billing principal.
  */
 export async function exportMeetingWhiteboardPdfImpl({
   data,
   context: { user, db, env },
 }: {
-  data: HistoryRequestInput;
+  data: ExportMeetingPdfInput;
   context: AuthFnContext;
 }) {
+  await enforceRateLimit(env, `whiteboard:export-pdf:${user.id}`);
   const meeting = await assertPastMeetingManager(db, data.meetingId, user.id);
   if (meeting.status !== "ended") {
     throw Errors.VALIDATION("Whiteboard PDF can only be exported after the meeting ends");
   }
-  const captured = await findCapturedWhiteboardRevisions(db, data.meetingId, data.whiteboardId);
+
+  // Always export the meeting's full captured board set (never a partial single-board subset).
+  const captured = await findCapturedWhiteboardRevisions(db, data.meetingId);
   if (captured.length === 0) throw Errors.NOT_FOUND("Captured whiteboard");
 
-  const handoutMap = await findHandoutPages(
+  const handoutMap = await findMeetingHandoutPages(
     db,
     captured.map((c) => c.meetingWhiteboardId),
   );
-  const docs = await Promise.all(
-    captured.map(async (item) => {
-      const snap = await readStoredSnapshot<BoardDocument>(env, item.r2Key);
-      if (!snap) return null;
-      const recorded = handoutMap.get(item.meetingWhiteboardId) ?? [];
-      return selectCapturedHandoutDocument(snap, recorded).document;
-    }),
+  const loaded = await Promise.all(
+    captured.map((item) =>
+      loadAuthorizedCapturedDocument(env, {
+        r2Key: item.r2Key,
+        recordedPageIds: handoutMap.get(item.meetingWhiteboardId) ?? [],
+        assetManifest: item.assetManifest,
+        enforceAssetManifest: true,
+      }),
+    ),
   );
-  const validDocs = docs.filter((d): d is BoardDocument => d !== null);
+  const validDocs: BoardDocument[] = [];
+  const allowedAssetKeys = new Set<string>();
+  for (const entry of loaded) {
+    if (!entry.document) continue;
+    validDocs.push(entry.document);
+    for (const key of entry.allowedAssetKeys) allowedAssetKeys.add(key);
+  }
   if (validDocs.length === 0) throw Errors.NOT_FOUND("Whiteboard snapshot");
 
   const uploadId = crypto.randomUUID();
   const stagedKey = stagingWhiteboardPdfKey(data.meetingId, uploadId);
+  // Register cleanup debt before writing to R2 so timeouts or publish failures
+  // never strand an orphaned staged PDF object.
+  await enqueueR2ObjectCleanup(db, [stagedKey], new Date(), { referenceWithinMs: 5 * 60_000 });
   const node = await nodeForNewBoard(db, env, {}, uploadId);
   const exported = await exportBoardPdfOnNode(node, {
     documents: validDocs,
     destinationKey: stagedKey,
+    allowedAssetKeys: [...allowedAssetKeys],
   });
 
   const published = await runSerially(

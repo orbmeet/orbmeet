@@ -279,6 +279,7 @@ export type Reply =
   | { kind: "transcription"; on: boolean }
   | { kind: "duration"; endsAt: number | null }
   | { kind: "left"; found: boolean }
+  | { kind: "boardEdit"; targetRole: MeetingRole; canEditWhiteboard: boolean }
   /**
    * Who a removal keeps out: their account, the network a guest joined from,
    * or nobody (a guest whose network was unknown can come back as a new guest).

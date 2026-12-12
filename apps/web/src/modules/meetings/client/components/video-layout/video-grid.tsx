@@ -560,7 +560,7 @@ export function VideoGrid({
       {!isScreenShareTrack(track) && <TileHandBadge participant={track.participant} compact={isPhone} />}
     </>
   );
-  const avatarTile = (p: Participant) => (
+  const avatarTile = (p: Participant, tileHeightOverride?: number) => (
     <>
       <GridAvatarTile
         participant={p}
@@ -569,7 +569,7 @@ export function VideoGrid({
         isLocal={p.isLocal}
         isMicrophoneEnabled={p.isMicrophoneEnabled}
         isPhone={isPhone}
-        tileHeight={galleryFit?.tileHeight ?? 0}
+        tileHeight={tileHeightOverride ?? galleryFit?.tileHeight ?? 0}
         renderActions={renderTileActions}
       />
       <TileHandBadge participant={p} compact={isPhone} />
@@ -658,7 +658,7 @@ export function VideoGrid({
         {grid}
       </div>
 
-      {alone && !inviteDismissed && !isPhone && (
+      {alone && !inviteDismissed && !isPhone && !embedded && (
         <aside aria-label="Invite others" {...stylex.props(styles.inviteFloat)}>
           <div {...stylex.props(styles.inviteFloatHead)}>
             <h2 {...stylex.props(styles.inviteFloatTitle)}>Your meeting&rsquo;s ready</h2>
@@ -715,7 +715,7 @@ export function VideoGrid({
               selfInCornerDesktop && stylex.defaultMarker(),
             )}
           >
-            {cornerTrack ? trackTile(cornerTrack) : cornerAvatar && avatarTile(cornerAvatar)}
+            {cornerTrack ? trackTile(cornerTrack) : cornerAvatar && avatarTile(cornerAvatar, 0)}
             {selfInCornerDesktop && (
               <button
                 type="button"

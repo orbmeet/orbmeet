@@ -133,6 +133,10 @@ async function serviceVerdict(
     return active ? "active" : "denied";
   }
 
+  if (claim.service !== undefined && claim.service !== "meeting") {
+    return "denied";
+  }
+
   return null;
 }
 

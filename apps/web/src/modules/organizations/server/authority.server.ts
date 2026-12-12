@@ -109,7 +109,9 @@ export function retainsOrganizationAdminSql(organizationId: string, userId: stri
   return sql`exists (
     select 1
     from ${organizations} governed_organization
+    inner join ${users} acting_user on acting_user.id = ${userId}
     where governed_organization.id = ${organizationId}
+      and acting_user.deletion_started_at is null
       and (
         governed_organization.owner_id = ${userId}
         or exists (

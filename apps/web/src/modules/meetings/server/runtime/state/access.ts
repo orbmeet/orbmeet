@@ -97,10 +97,18 @@ export function isAdmin(subject: Subject): subject is Extract<Subject, { kind: "
 export function requireHost(
   state: MeetingState,
   subject: Subject,
-  options: { fromOutside?: boolean } = {},
+  options: { fromOutside?: boolean; allowEnded?: boolean } = {},
 ): { userId: string } {
-  if (!isOpen(state)) throw Errors.NOT_FOUND("Meeting");
+  if (!options.allowEnded && !isOpen(state)) throw Errors.NOT_FOUND("Meeting");
   if (options.fromOutside && isAdmin(subject)) return { userId: subject.userId };
+  if (
+    options.allowEnded
+    && !isOpen(state)
+    && subject.kind === "user"
+    && (subject.userId === state.meta.startedByUserId || subject.userId === state.meta.organizerUserId)
+  ) {
+    return { userId: subject.userId };
+  }
   const seated = seatedAdmissionOf(state, subject);
   if (!seated?.userId || !canManage(state, seated)) throw Errors.FORBIDDEN();
   return { userId: seated.userId };

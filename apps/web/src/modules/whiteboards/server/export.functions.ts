@@ -41,12 +41,17 @@ export const getMeetingWhiteboardHistory = createServerFn({ method: "POST" })
     return getMeetingWhiteboardHistoryImpl({ data, context });
   });
 
+const exportMeetingPdfSchema = v.object({
+  meetingId: idSchema,
+});
+
 export const exportMeetingWhiteboardPdf = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(serverInput(historyRequestSchema))
+  .validator(serverInput(exportMeetingPdfSchema))
   .handler(async ({ data, context }) => {
     return exportMeetingWhiteboardPdfImpl({ data, context });
   });
 
 export type HistoryRequestInput = v.InferOutput<typeof historyRequestSchema>;
+export type ExportMeetingPdfInput = v.InferOutput<typeof exportMeetingPdfSchema>;
 export type SaveMeetingCopyInput = v.InferOutput<typeof saveMeetingCopySchema>;

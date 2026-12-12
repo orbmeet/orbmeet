@@ -182,7 +182,7 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
       if (isTyping) return;
       // The board has its own keys: Escape deselects, H is the hand tool. A
       // press meant for it must not also close the panel or raise a hand.
-      if (target?.closest(".tl-container")) return;
+      if (target?.closest("[data-orbmeet-whiteboard-canvas]")) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       // Each of these toggles: a held key would flip it at the repeat rate.
       if (event.repeat) return;

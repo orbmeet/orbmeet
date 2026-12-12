@@ -335,15 +335,16 @@ export function prepare(inv: Inventory, c: Secrets, dir: string): void {
 }
 
 /** The Worker's NODES, checked with the schema the Worker reads it with. */
-export function nodesSecret(inv: Inventory, c: Secrets, drained?: string): string {
+export function nodesSecret(inv: Inventory, c: Secrets, drained?: string | ReadonlySet<string>): string {
   const nodes: NodesInput = {};
   for (const [name, { region, weight, services, mediaCapacity }] of Object.entries(inv.nodes)) {
     const hosts = nodeHostnames(inv.domain, name);
     const s = c.nodes[name];
+    const isDrained = typeof drained === "string" ? name === drained : Boolean(drained?.has(name));
     nodes[name] = {
       region,
       // A draining node keeps its Meetings and boards but is given no new ones.
-      weight: name === drained ? 0 : weight,
+      weight: isDrained ? 0 : weight,
       ...(services.includes("media")
         ? { media: { url: `wss://${hosts.rtc}`, capacity: mediaCapacity!, keys: s.LIVEKIT_KEYS } }
         : {}),

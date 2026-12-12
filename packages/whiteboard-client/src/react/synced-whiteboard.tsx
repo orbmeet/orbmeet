@@ -147,8 +147,13 @@ export interface SyncedWhiteboardHandle {
   getDocument: () => BoardDocument;
   reconnect: (markTokenStale?: boolean) => void;
   clearPendingEditRequest: (principalKey: string) => void;
-  presentCurrentPage: () => void;
+  presentCurrentPage: () => boolean;
 }
+
+const DEFAULT_WHITEBOARD_CHROME = resolveWhiteboardChrome({
+  isPhone: false,
+  isPhonePortrait: false,
+});
 
 export interface SyncedWhiteboardProps {
   ref?: Ref<SyncedWhiteboardHandle>;
@@ -170,6 +175,7 @@ export interface SyncedWhiteboardProps {
   onLocalPageEdited?: (pageIds: readonly PageId[]) => void;
   onPagePresented?: (pageId: PageId) => void;
   onFollowStateChange?: (state: WhiteboardFollowState | null) => void;
+  onCanMutateChange?: (canMutate: boolean) => void;
   onPendingEditRequestsChange?: (requests: PendingEditRequest[]) => void;
   onToast?: (message: string, tone?: "info" | "success" | "error") => void;
   surfaceOverlay?: ReactNode;
@@ -207,11 +213,12 @@ export function SyncedWhiteboard({
   onLocalPageEdited,
   onPagePresented,
   onFollowStateChange,
+  onCanMutateChange,
   onPendingEditRequestsChange,
   onToast,
   surfaceOverlay,
 }: SyncedWhiteboardProps) {
-  const chrome = chromeProp ?? resolveWhiteboardChrome({ isPhone: false, isPhonePortrait: false });
+  const chrome = chromeProp ?? DEFAULT_WHITEBOARD_CHROME;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -233,7 +240,9 @@ export function SyncedWhiteboard({
   const [hydrated, setHydrated] = useState(false);
   const [spacePanActive, setSpacePanActive] = useState(false);
   const [, setRenderTick] = useState(0);
+  const [imageTick, setImageTick] = useState(0);
   const bumpRender = useCallback(() => setRenderTick((n) => n + 1), []);
+  const bumpImageRender = useCallback(() => setImageTick((n) => n + 1), []);
 
   const identity = useMemo(() => {
     const claims = decodeUnverifiedWhiteboardJwtPayload(token);
@@ -302,11 +311,11 @@ export function SyncedWhiteboard({
 
   // Subscribe to store & controller changes
   useEffect(() => {
-    const u1 = store.subscribe((doc, changedPageIds) => {
+    const u1 = store.subscribe((doc, changedPageIds, isLocal) => {
       bumpRender();
       const hasContent = Object.keys(doc.elements).length > 0 || doc.pages.length > 1;
       onContentStateChange?.(hasContent);
-      if (changedPageIds.length > 0 && store.pendingCount > 0) {
+      if (isLocal && changedPageIds.length > 0) {
         onLocalPageEditedRef.current?.(changedPageIds);
       }
     });
@@ -349,7 +358,7 @@ export function SyncedWhiteboard({
           let toResend: ReadonlyArray<{ clientOpId: string; op: import("@orbmeet/whiteboard-core/ops").BoardOp }> = [];
           if (welcome.document) {
             toResend = store.hydrate(welcome.seq, welcome.document, {
-              preservePending: store.seq > 0,
+              preservePending: store.hydrated,
             });
           } else if (welcome.ops) {
             for (const entry of welcome.ops) {
@@ -487,30 +496,47 @@ export function SyncedWhiteboard({
     isPresenterRef.current = isPresenter;
   }, [isPresenter]);
 
-  // Initial camera placement on hydration + smooth re-fit/re-center on viewport or inset changes
+  // Initial camera placement on hydration + smooth re-fit/re-center on viewport or inset changes.
+  // Deliberately does NOT depend on `doc.pages` or `doc.nav.pageId` so unrelated page edits
+  // never snap scrolled users back to the top of their current page.
   const didInitialPlaceRef = useRef(false);
   const isFitZoomRef = useRef(true);
   useEffect(() => {
     if (!hydrated || viewport.width <= 0) return;
+    const currentDoc = store.document;
     if (!didInitialPlaceRef.current) {
       didInitialPlaceRef.current = true;
       isFitZoomRef.current = true;
-      const idx = Math.max(0, doc.pages.findIndex((p) => p.id === doc.nav.pageId));
-      setCamera(cameraForPage(idx, viewport, insets, doc.pages));
+      const idx = Math.max(0, currentDoc.pages.findIndex((p) => p.id === currentDoc.nav.pageId));
+      setCamera(cameraForPage(idx, viewport, insets, currentDoc.pages));
       return;
     }
-    const idx = Math.max(0, doc.pages.findIndex((p) => p.id === controller.ui.activePageId));
+    const idx = Math.max(0, currentDoc.pages.findIndex((p) => p.id === controller.ui.activePageId));
     if (isFitZoomRef.current) {
-      setCamera(cameraForPage(idx, viewport, insets, doc.pages));
+      setCamera(cameraForPage(idx, viewport, insets, currentDoc.pages));
     } else {
-      setCamera((curr) => clampCamera(curr, viewport, insets, doc.pages));
+      setCamera((curr) => clampCamera(curr, viewport, insets, currentDoc.pages));
     }
-  }, [hydrated, viewport, insets, doc.pages, doc.nav.pageId, controller]);
+  }, [hydrated, viewport, insets, store, controller]);
 
-  // Follow presenter page changes when `following && !roam`
-  const lastNavKeyRef = useRef(`${doc.nav.pageId}:${doc.nav.roam}`);
+  // Keep camera inside the page stack when pages are deleted (e.g. deleting the last visible page).
+  const prevPageCountRef = useRef(doc.pages.length);
   useEffect(() => {
-    const navKey = `${doc.nav.pageId}:${doc.nav.roam}`;
+    const prevCount = prevPageCountRef.current;
+    prevPageCountRef.current = doc.pages.length;
+    if (!hydrated || viewport.width <= 0 || doc.pages.length >= prevCount) return;
+    const idx = Math.max(0, doc.pages.findIndex((p) => p.id === controller.ui.activePageId));
+    setCamera((curr) =>
+      isFitZoomRef.current
+        ? cameraForPage(idx, viewport, insets, doc.pages)
+        : clampCamera(curr, viewport, insets, doc.pages),
+    );
+  }, [hydrated, doc.pages, viewport, insets, controller]);
+
+  // Follow presenter page changes when `following && !roam` (including immediately on re-enabling follow).
+  const lastNavKeyRef = useRef(`${doc.nav.pageId}:${doc.nav.roam}:${ui.following}`);
+  useEffect(() => {
+    const navKey = `${doc.nav.pageId}:${doc.nav.roam}:${ui.following}`;
     if (navKey === lastNavKeyRef.current) return;
     lastNavKeyRef.current = navKey;
     if (!presents || isPresenter || !ui.following || doc.nav.roam) return;
@@ -560,6 +586,11 @@ export function SyncedWhiteboard({
     });
   }, [presents, isPresenter, ui.following, doc.nav.roam, activePageIdx, doc.pages.length, onFollowStateChange]);
 
+  const canMutate = controller.canMutate;
+  useEffect(() => {
+    onCanMutateChange?.(canMutate);
+  }, [canMutate, onCanMutateChange]);
+
   const navigateToPageIndex = useCallback(
     (index: number) => {
       // Read live `store.document.pages` so synchronous post-dispatch navigation (addPage/duplicatePage) always sees new pages
@@ -582,9 +613,12 @@ export function SyncedWhiteboard({
     [store, controller, presents, identity.userId, onPagePresented],
   );
 
-  // Image cache + automatic retry for /api/wb-assets/
+  // Image cache + automatic retry for /api/wb-assets/.
+  // Depending on `imageTick` gives `resolveImage` a fresh reference whenever an image finishes
+  // loading so `PageView` and `PageThumbnail` static canvases repaint immediately.
   const resolveImage = useCallback(
     (src: string): HTMLImageElement | null => {
+      void imageTick;
       const viewerUrl = buildWhiteboardAssetViewerUrl(src, whiteboardId);
       if (!viewerUrl) return null;
       const cached = imageCacheRef.current.get(viewerUrl);
@@ -592,7 +626,7 @@ export function SyncedWhiteboard({
       const img = new Image();
       img.decoding = "async";
       let attempts = 0;
-      img.onload = () => bumpRender();
+      img.onload = () => bumpImageRender();
       img.onerror = () => {
         if (attempts < 4) {
           attempts += 1;
@@ -607,7 +641,7 @@ export function SyncedWhiteboard({
       imageCacheRef.current.set(viewerUrl, img);
       return img;
     },
-    [whiteboardId, bumpRender],
+    [whiteboardId, imageTick, bumpImageRender],
   );
 
   // Wire BoardController canvas hooks (composite capture includes KaTeX text & tables!)
@@ -649,12 +683,14 @@ export function SyncedWhiteboard({
       reconnect: (markTokenStale) => syncClientRef.current?.reconnectNow(markTokenStale),
       clearPendingEditRequest: (principalKey) => controller.clearPendingEditRequest(principalKey),
       presentCurrentPage: () => {
+        if (!isPresenterRef.current) return false;
         const pageId = controller.ui.activePageId;
-        if (!pageId) return;
-        controller.dispatchOp(
+        if (!pageId || !store.document.pages.some((p) => p.id === pageId)) return false;
+        const ok = controller.dispatchOp(
           { op: "nav.set", pageId, presenterId: identity.userId, roam: false },
           { recordHistory: false },
         );
+        if (!ok) return false;
         const entry = stackRef.current.find((s) => s.id === pageId);
         if (entry) {
           syncClientRef.current?.sendEphemeral({
@@ -665,6 +701,7 @@ export function SyncedWhiteboard({
             active: true,
           });
         }
+        return true;
       },
     }),
     [controller, store, identity.userId],
@@ -907,13 +944,13 @@ export function SyncedWhiteboard({
       const mod = e.metaKey || e.ctrlKey;
       const k = e.key.toLowerCase();
 
-      if (mod && k === "z") {
+      if (mod && k === "z" && controller.canMutate) {
         e.preventDefault();
         if (e.shiftKey) store.redo();
         else store.undo();
         return;
       }
-      if (mod && k === "y") {
+      if (mod && k === "y" && controller.canMutate) {
         e.preventDefault();
         store.redo();
         return;

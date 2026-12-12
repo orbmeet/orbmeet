@@ -5,6 +5,7 @@ import {
   boardElementSchema,
   hasUnsafeObjectKeyDeep,
   isValidId,
+  MAX_DOCUMENT_DEPTH,
   pageRecordSchema,
   tableElementSchema,
   type BoardAsset,
@@ -80,7 +81,10 @@ export const pageClearOpSchema = v.strictObject({
 
 export const elementUpsertOpSchema = v.strictObject({
   op: v.literal("element.upsert"),
-  element: boardElementSchema,
+  element: v.pipe(
+    boardElementSchema,
+    v.check((el) => !hasUnsafeObjectKeyDeep(el, MAX_DOCUMENT_DEPTH), "Unsafe element key or depth"),
+  ),
 });
 
 const cellText = v.pipe(v.string(), v.maxLength(WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH));
@@ -113,7 +117,7 @@ export const elementPatchOpSchema = v.strictObject({
   elementId: idSchema,
   patch: v.pipe(
     v.record(v.string(), v.unknown()),
-    v.check((patch) => !hasUnsafeObjectKeyDeep(patch, 16), "Unsafe patch key"),
+    v.check((patch) => !hasUnsafeObjectKeyDeep(patch, MAX_DOCUMENT_DEPTH), "Unsafe patch key"),
     v.check((patch) => !("id" in patch) && !("type" in patch) && !("createdBy" in patch), "Cannot patch immutable element fields"),
   ),
 });
@@ -554,7 +558,7 @@ export function splitBoardOpForWire(
   let current: AtomicBoardOp[] = [];
   let currentBytes = 64;
   for (const sub of flat) {
-    const subBytes = JSON.stringify(sub).length + 2;
+    const subBytes = UTF8_ENCODER.encode(JSON.stringify(sub)).byteLength + 2;
     if (
       current.length > 0
       && (current.length >= maxBatchOps || currentBytes + subBytes > maxChunkBytes)

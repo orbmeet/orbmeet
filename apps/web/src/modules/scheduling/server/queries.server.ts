@@ -178,6 +178,8 @@ async function selectScheduleRows(
       and(
         filters.scheduleId ? eq(meetingSchedules.id, filters.scheduleId) : undefined,
         filters.spaceId ? eq(meetingSchedules.spaceId, filters.spaceId) : undefined,
+        // Archived (deleted) Spaces and their schedules cease to be readable immediately.
+        isNull(spaces.archivedAt),
         filters.cursor
           ? or(
               gt(meetingSchedules.startsAt, filters.cursor.startsAt),

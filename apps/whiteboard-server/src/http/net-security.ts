@@ -79,21 +79,22 @@ export function isTrustedProxyIp(ip: string, trustedProxies: readonly TrustedPro
 }
 
 /**
- * Resolve the real client IP from X-Forwarded-For.
+ * Resolve the real client IP from `X-Forwarded-For` when (and ONLY when) the
+ * immediate TCP peer (`connectingIp`) is a configured trusted proxy.
  *
- * The leftmost XFF entries are client-supplied and therefore spoofable — an
- * attacker can prepend any value to mint a fresh rate-limit bucket per request.
- * The reverse proxy (Caddy) appends the real peer to the *right* of whatever the
- * client sent, so we walk right-to-left and return the first hop that is not
- * itself a trusted proxy. Only call this once the immediate peer has been
- * confirmed to be a trusted proxy; otherwise XFF must be ignored entirely.
+ * Uses a named options object so `xForwardedFor` and `connectingIp` can never
+ * be accidentally swapped at call sites.
  */
-export function resolveClientIp(
-  xForwardedFor: string | null,
-  connectingIp: string,
-  trustedProxies: readonly TrustedProxyMatcher[],
-): string {
-  if (!xForwardedFor) return connectingIp;
+export function resolveClientIp(input: {
+  xForwardedFor: string | null;
+  connectingIp: string;
+  trustedProxies: readonly TrustedProxyMatcher[];
+}): string {
+  const { xForwardedFor, connectingIp, trustedProxies } = input;
+  const normalizedPeer = normalizeProxyIp(connectingIp);
+  if (!xForwardedFor || !normalizedPeer || !isTrustedProxyIp(normalizedPeer, trustedProxies)) {
+    return normalizedPeer || connectingIp;
+  }
   const hops = xForwardedFor
     .split(",")
     .map((hop) => normalizeProxyIp(hop))
@@ -101,7 +102,7 @@ export function resolveClientIp(
   for (let i = hops.length - 1; i >= 0; i--) {
     if (!isTrustedProxyIp(hops[i], trustedProxies)) return hops[i];
   }
-  return connectingIp;
+  return normalizedPeer;
 }
 
 /**

@@ -274,7 +274,11 @@ async function reconcileOrganizationSeats(
       current = credited.subscription;
       if (credited.belowFloor) floorReachedAt = creditTarget;
     }
-    if (stored) await clearSeatReservation(db, organizationId);
+    // Keep the reservation while Polar could not apply the credit (e.g. past_due/paused)
+    // so an immediate credit still runs once the subscription becomes active again.
+    if (stored && ((current.seats ?? 0) <= creditTarget || floorReachedAt !== null)) {
+      await clearSeatReservation(db, organizationId);
+    }
   } else if (stored) {
     // The stored purchase belonged to an earlier subscription; drop it.
     await clearSeatReservation(db, organizationId);

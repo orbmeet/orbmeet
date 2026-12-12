@@ -10,8 +10,10 @@ import * as v from "valibot";
 
 export const WHITEBOARD_ORB_PATH = "/api/whiteboard/orb";
 export const MAX_ASSISTANT_PROMPT_LENGTH = 4_000;
+export const MAX_ASSISTANT_REPLY_LENGTH = 16_000;
 export const MAX_ASSISTANT_SAID_LENGTH = 24_000;
 export const MAX_ASSISTANT_SCREENSHOT_LENGTH = 480_000;
+export const MAX_ASSISTANT_SELECTED_IDS = 200;
 
 export const assistantAudienceSchema = v.variant("kind", [
   v.strictObject({ kind: v.literal("room") }),
@@ -29,7 +31,6 @@ export const assistantAudienceRequestSchema = v.variant("kind", [
     kind: v.literal("private"),
     members: v.optional(v.pipe(v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(256))), v.minLength(1), v.maxLength(2))),
     with: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(256))),
-    withUserId: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(256))),
   }),
 ]);
 
@@ -67,6 +68,8 @@ export type AssistantEntry =
     text: string;
     audience?: AssistantAudience;
     lookedAt?: AssistantLookedAt;
+    /** Received from a peer over LiveKit data packets rather than produced locally. */
+    relayed?: boolean;
   }
   | {
     id: string;
@@ -76,6 +79,7 @@ export type AssistantEntry =
     done: boolean;
     audience?: AssistantAudience;
     error?: string;
+    relayed?: boolean;
   }
   | {
     id: string;
@@ -88,6 +92,7 @@ export type AssistantEntry =
     created?: string[];
     changed?: string[];
     audience?: AssistantAudience;
+    relayed?: boolean;
   }
   | {
     id: string;
@@ -95,6 +100,7 @@ export type AssistantEntry =
     at: number;
     text: string;
     audience?: AssistantAudience;
+    relayed?: boolean;
   };
 
 export interface AssistantRun {
@@ -138,7 +144,7 @@ export const assistantPromptRequestSchema = v.strictObject({
   whiteboardId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
   text: v.pipe(v.string(), v.minLength(1), v.maxLength(MAX_ASSISTANT_PROMPT_LENGTH)),
   pageId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
-  selectedIds: v.optional(v.pipe(v.array(v.string()), v.maxLength(200))),
+  selectedIds: v.optional(v.pipe(v.array(v.string()), v.maxLength(MAX_ASSISTANT_SELECTED_IDS))),
   /** Compact structured summary of elements on the active page (text, bounds, selection). */
   pageContext: v.optional(v.pipe(v.string(), v.maxLength(16_000))),
   /** Current highest element zIndex on the active page so Orb appends cleanly on top. */
@@ -159,3 +165,74 @@ export const assistantPromptRequestSchema = v.strictObject({
 });
 
 export type AssistantPromptRequest = v.InferOutput<typeof assistantPromptRequestSchema>;
+
+const boundedIdSchema = v.pipe(v.string(), v.minLength(1), v.maxLength(128));
+const boundedElementIdsSchema = v.pipe(v.array(boundedIdSchema), v.maxLength(200));
+
+/**
+ * Validated wire shape for ephemeral peer-to-peer Orb packets sent over
+ * LiveKit data channels. Receivers still overwrite author/requester identity
+ * and timestamps from the authenticated LiveKit sender and local clock.
+ */
+const orbWireEntrySchema = v.variant("kind", [
+  v.strictObject({
+    id: boundedIdSchema,
+    kind: v.literal("prompt"),
+    at: v.pipe(v.number(), v.finite()),
+    author: v.pipe(v.string(), v.maxLength(256)),
+    authorId: v.pipe(v.string(), v.minLength(1), v.maxLength(256)),
+    text: v.pipe(v.string(), v.minLength(1), v.maxLength(MAX_ASSISTANT_PROMPT_LENGTH)),
+    audience: v.optional(assistantAudienceSchema),
+  }),
+  v.strictObject({
+    id: boundedIdSchema,
+    kind: v.literal("reply"),
+    at: v.pipe(v.number(), v.finite()),
+    text: v.pipe(v.string(), v.maxLength(MAX_ASSISTANT_REPLY_LENGTH)),
+    done: v.boolean(),
+    audience: v.optional(assistantAudienceSchema),
+    error: v.optional(v.pipe(v.string(), v.maxLength(500))),
+  }),
+  v.strictObject({
+    id: boundedIdSchema,
+    kind: v.literal("tool"),
+    at: v.pipe(v.number(), v.finite()),
+    tool: v.optional(v.pipe(v.string(), v.maxLength(64))),
+    label: v.pipe(v.string(), v.minLength(1), v.maxLength(256)),
+    status: v.picklist(["running", "done", "failed"]),
+    pageId: v.optional(boundedIdSchema),
+    created: v.optional(boundedElementIdsSchema),
+    changed: v.optional(boundedElementIdsSchema),
+    audience: v.optional(assistantAudienceSchema),
+  }),
+  v.strictObject({
+    id: boundedIdSchema,
+    kind: v.literal("notice"),
+    at: v.pipe(v.number(), v.finite()),
+    text: v.pipe(v.string(), v.minLength(1), v.maxLength(1_000)),
+    audience: v.optional(assistantAudienceSchema),
+  }),
+]);
+
+const orbWireRunSchema = v.strictObject({
+  id: boundedIdSchema,
+  requesterUserId: v.pipe(v.string(), v.minLength(1), v.maxLength(256)),
+  requesterName: v.optional(v.pipe(v.string(), v.maxLength(256))),
+  audience: v.optional(assistantAudienceSchema),
+  status: v.optional(v.picklist(["thinking", "drawing", "done", "error", "cancelled"])),
+  startedAt: v.optional(v.pipe(v.number(), v.finite())),
+});
+
+export const orbLiveKitPacketSchema = v.variant("type", [
+  v.strictObject({
+    type: v.literal("orb.entries"),
+    entries: v.pipe(v.array(orbWireEntrySchema), v.minLength(1), v.maxLength(8)),
+  }),
+  v.strictObject({
+    type: v.literal("orb.run"),
+    run: orbWireRunSchema,
+    done: v.optional(v.boolean()),
+  }),
+]);
+
+export type OrbLiveKitPacket = v.InferOutput<typeof orbLiveKitPacketSchema>;

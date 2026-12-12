@@ -208,11 +208,14 @@ export async function generateMeetingSummaryForMeeting(
 
   const participantCount = await countMeetingParticipants(db, meetingId);
   const moments = toMoments(object.moments, durationSeconds);
-  const owed = summaryStillOwed(request);
-  const followUpChanges = await followUpStatements(db, meetingId, object.followUps ?? [], owed);
   const nowSeconds = Math.floor(Date.now() / 1000);
   const nowDate = new Date(nowSeconds * 1000);
   const lastUpdatedSeconds = transcript.lastUpdatedAt ? Math.floor(transcript.lastUpdatedAt.getTime() / 1000) : null;
+  const owed = summaryStillOwed(request, {
+    segmentCount: transcript.segmentCount,
+    lastUpdatedSeconds,
+  });
+  const followUpChanges = await followUpStatements(db, meetingId, object.followUps ?? [], owed);
   const namingChanges = !meeting.title && object.title
     ? nameUntitledMeetingStatements(db, {
         meetingId,
@@ -273,13 +276,24 @@ export interface SummaryRequest {
   seq: number;
 }
 
-/** True while `request` is the one the meeting is owed a Summary for. */
-function summaryStillOwed(request: SummaryRequest): SQL {
+/**
+ * True while `request` is still the one the meeting is owed a Summary for AND
+ * the meeting's transcript counters still match the exact snapshot summarized.
+ */
+function summaryStillOwed(
+  request: SummaryRequest,
+  snapshot: { segmentCount: number; lastUpdatedSeconds: number | null },
+): SQL {
+  const lastIngestedMatches = snapshot.lastUpdatedSeconds === null
+    ? sql`${meetings.transcriptLastIngestedAt} is null`
+    : sql`${meetings.transcriptLastIngestedAt} = ${snapshot.lastUpdatedSeconds}`;
   return sql`exists (
     select 1 from ${meetings}
     where ${meetings.id} = ${request.meetingId}
       and ${meetings.summaryRequestSeq} = ${request.seq}
       and ${meetings.summaryStatus} = 'pending'
+      and ${meetings.transcriptSegmentCount} = ${snapshot.segmentCount}
+      and ${lastIngestedMatches}
   )`;
 }
 

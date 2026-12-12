@@ -63,6 +63,7 @@ import {
   strongestRole,
 } from "./state/authority";
 import {
+  abandonEgressStart,
   failEgress,
   planEgressStart,
   setEgress,
@@ -73,6 +74,7 @@ import {
 import {
   abandonNode,
   endMeeting,
+  isMediaNodeEffectKey,
   nodeUnreachable,
   observe,
   place,
@@ -223,8 +225,10 @@ function pruneRetries(state: MeetingState, now: number): void {
   }
 }
 
-/** Effects that look at the meeting's room on its media node. */
-const ROOM_LOOKS = new Set(["presence", "egress.list", "room.delete"]);
+/** Effects whose failure indicates the meeting's media node may be unreachable. */
+function countsTowardNodeUnreachable(key: string): boolean {
+  return isMediaNodeEffectKey(key) && key !== "egress.start";
+}
 
 // ─── Time ────────────────────────────────────────────────────────────────────
 
@@ -542,11 +546,16 @@ function command(
         throw Errors.VALIDATION("The grant target is not an admitted participant of this Meeting");
       }
       // Hosts and moderators edit already; there is nothing to grant them.
-      if (roleOf(state, target) === "attendee" && !target.boardEdit) {
+      const targetRole = roleOf(state, target);
+      if (targetRole === "attendee" && !target.boardEdit) {
         target.boardEdit = true;
         touch(target, now);
       }
-      return { kind: "ok" };
+      return {
+        kind: "boardEdit",
+        targetRole,
+        canEditWhiteboard: targetRole !== "attendee" || target.boardEdit,
+      };
     }
     case "revokeBoardEdit": {
       requireModerator(state, input.subject);
@@ -556,11 +565,16 @@ function command(
       if (!target || target.status !== "approved" || (input.principal.type === "guest_admission" && target.userId !== null)) {
         throw Errors.VALIDATION("The revoke target is not an admitted participant of this Meeting");
       }
+      const targetRole = roleOf(state, target);
       if (target.boardEdit) {
         target.boardEdit = false;
         touch(target, now);
       }
-      return { kind: "ok" };
+      return {
+        kind: "boardEdit",
+        targetRole,
+        canEditWhiteboard: targetRole !== "attendee" || target.boardEdit,
+      };
     }
     case "requestBoard": {
       const admission = ownApprovedAdmission(state, input.subject, input.attemptId);
@@ -647,9 +661,11 @@ function command(
       return { kind: "surface", surface: surfaceViewFor(state) };
     }
     case "end": {
-      // Ended already, by this request's retry or anyone: what was asked is done.
+      if (input.subject.kind !== "system") {
+        requireHost(state, input.subject, { fromOutside: true, allowEnded: true });
+      }
+      // Ended already, by this request's retry or another host: what was asked is done.
       if (!isOpen(state)) return { kind: "ok" };
-      if (input.subject.kind !== "system") requireHost(state, input.subject, { fromOutside: true });
       if (input.onlyIfEmpty) {
         const occupied =
           Object.values(state.attempts).some((attempt) => attempt.endedAt === null) ||
@@ -793,21 +809,27 @@ function join(
     throw Errors.MEETING_OPEN_ELSEWHERE();
   }
 
+  // Placement goes with the join it came with: this join is let in, so the
+  // meeting goes where it said, unless a join committed meanwhile placed or
+  // moved it already. A move ends the attempts on the node it leaves, which
+  // frees their seats before this one asks for its own. Apply placement before
+  // checking idempotent retries so a retry carrying a failover placement moves
+  // the meeting rather than handing back an attempt pinned to the dead node.
+  if (input.placement && meta.nodeId === input.placement.from) place(state, input.placement.nodeId, now);
+
   const existing = Object.values(state.attempts).find(
     (attempt) =>
-      attempt.admissionId === admission.id && attempt.clientAttemptId === input.clientAttemptId,
+      attempt.admissionId === admission.id &&
+      attempt.clientAttemptId === input.clientAttemptId &&
+      attempt.nodeId === meta.nodeId &&
+      attempt.endReason !== "media_node_moved",
   );
   if (existing) {
-    // The same request, repeated: hand back the attempt it already created.
+    // The same request, repeated on the current placement: hand back the attempt it already created.
     if (existing.endedAt !== null) throw Errors.MEETING_CONNECTION_CLOSED();
     return { kind: "admitted", participant: view(state, admission, existing), newGuestAdmission };
   }
 
-  // Placement goes with the join it came with: this join is let in, so the
-  // meeting goes where it said, unless a join committed meanwhile placed or
-  // moved it already. A move ends the attempts on the node it leaves, which
-  // frees their seats before this one asks for its own.
-  if (input.placement && meta.nodeId === input.placement.from) place(state, input.placement.nodeId, now);
   if (!holdsSeat(state, admission.id) && !seatAvailable(state, admission)) {
     throw Errors.PLAN_LIMIT_REACHED("Meeting is full");
   }
@@ -851,11 +873,13 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
     case "grantApplied": {
       // Applied to the session it was planned for. A session that has
       // replaced it since holds an unknown grant, which is planned anew.
+      state.room.unreachableSince = null;
       const attempt = state.attempts[input.attemptId];
       if (attempt && attempt.sid === input.sid) attempt.appliedGrant = input.hash;
       return;
     }
     case "removed":
+      state.room.unreachableSince = null;
       for (const attempt of Object.values(state.attempts)) {
         if (attempt.identity === input.identity) attempt.removed = true;
       }
@@ -871,6 +895,7 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
       }
       return;
     case "metadataApplied":
+      state.room.unreachableSince = null;
       // Written to a room that has since gone: the current one holds none of it.
       if (input.room !== state.room.instance) return;
       state.room.appliedVersion = Math.max(state.room.appliedVersion, input.version);
@@ -885,13 +910,17 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
       egress.op = null;
       // Asked for before the host changed their mind: a refusal of it says
       // nothing about what is wanted now, and what it started is not that.
+      // Bump egress revision with `transition = "stopped"` so clients waiting
+      // on a cancel revision clear their pending state instead of wedging.
       const wanted = startStillWanted(egress, op);
       if (!input.egressId) {
         if (wanted) failEgress(state, input.error ?? "LiveKit egress did not start.");
+        else abandonEgressStart(state);
         return;
       }
       if (!wanted) {
         addStrayEgress(state, input.egressId);
+        abandonEgressStart(state);
         return;
       }
       const startedAt = op.startedAt;
@@ -903,6 +932,7 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
       return;
     }
     case "egressStopped":
+      state.room.unreachableSince = null;
       state.egress.strays = state.egress.strays.filter((egressId) => egressId !== input.egressId);
       if (state.egress.egressId === input.egressId) {
         if (input.missing) settleEgress(state, null);
@@ -944,7 +974,7 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
     case "effectFailed": {
       recordFailure(state, input.key, now);
       giveUpStalePins(state, now);
-      if (ROOM_LOOKS.has(input.key)) state.room.unreachableSince ??= now;
+      if (countsTowardNodeUnreachable(input.key)) state.room.unreachableSince ??= now;
       // A start that failed without an answer may still have created an
       // egress: its op stays, and the room lookup adopts or clears it.
       return;

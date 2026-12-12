@@ -2,10 +2,9 @@ import * as React from "react";
 
 import type { MeetingExtensions } from "@/modules/meetings/client/components/live-meeting-layout";
 import type { LiveMeetingState } from "@/modules/meetings/client/use-live-meeting";
-import { toLocalTime } from "@/modules/meetings/client/meeting-clock";
 import type { JoinResult } from "@/modules/meetings/contract/types";
 import type { MeetingSurfaceState } from "@/modules/meetings/contract/live-state";
-import type { WhiteboardConnectAttempt } from "@orbmeet/whiteboard-client/react";
+import type { WhiteboardConnectAttempt, WhiteboardFollowState } from "@orbmeet/whiteboard-client/react";
 import type { MeetingAssistant } from "@/modules/meetings/client/orb";
 import { logError } from "@/lib/logger";
 import { getServerErrorCode } from "@/lib/error-inspection";
@@ -128,22 +127,19 @@ export function useMeetingWhiteboard({
   const [whiteboardRequests, setWhiteboardRequests] = React.useState<
     PendingEditorAccessRequest[]
   >([]);
+  const [followState, setFollowState] = React.useState<WhiteboardFollowState | null>(null);
   const [showWhiteboardPicker, setShowWhiteboardPicker] = React.useState(false);
   const [orbAssistant, setOrbAssistant] = React.useState<MeetingAssistant | null>(null);
   const [orbHistory, setOrbHistory] = React.useState<MeetingAssistant["entries"]>([]);
-  const { meetingClock } = meeting;
+  // Orb entry timestamps are already stamped on this browser's clock (like LiveKit chat).
   const orbHost = React.useMemo<AssistantHost>(
     () => ({
       onChange: (assistant) => {
-        const local = assistant && {
-          ...assistant,
-          entries: assistant.entries.map((entry) => ({ ...entry, at: toLocalTime(meetingClock, entry.at) })),
-        };
-        setOrbAssistant(local);
-        if (local) setOrbHistory(local.entries);
+        setOrbAssistant(assistant);
+        if (assistant) setOrbHistory(assistant.entries);
       },
     }),
-    [meetingClock],
+    [],
   );
 
   const addToast = meeting.addToast;
@@ -246,7 +242,7 @@ export function useMeetingWhiteboard({
   );
   // Stay mounted while the shared surface remains open (`whiteboardState.canMount`),
   // even when locally hidden in Talk or temporarily behind a screen share, so
-  // unsynced local edits in TLSyncClient are preserved.
+  // unsynced local edits in the whiteboard store are preserved.
   const whiteboardCanMount =
     whiteboardState.canMount &&
     whiteboardState.accessReady &&
@@ -412,11 +408,13 @@ export function useMeetingWhiteboard({
                 meetingId={joinResult.meetingId}
                 whiteboardId={resolvedWhiteboardId!}
                 connectionId={joinResult.connectionId}
+                room={meeting.roomInstance}
                 onStatusChange={handleMeasuredWhiteboardStatusChange}
                 onConnectionStatusChange={session.canvasConnectionChanged}
                 aiEnabled
                 assistantHost={orbHost}
                 onPendingEditorRequestsChange={setWhiteboardRequests}
+                onFollowStateChange={setFollowState}
                 isAuthenticated={isAuthenticated}
               />
             </WhiteboardSurfaceErrorBoundary>
@@ -458,7 +456,15 @@ export function useMeetingWhiteboard({
           : undefined,
       chooseExistingLabel: "Open a Whiteboard",
       onSync: handleSyncWhiteboard,
-      follow: undefined,
+      follow:
+        followState && !followState.isPresenter && !followState.roam
+          ? {
+              presenterName: "Presenter",
+              following: followState.following,
+              onFollow: () => whiteboardRef.current?.setFollowing(true),
+              onStopFollowing: () => whiteboardRef.current?.setFollowing(false),
+            }
+          : undefined,
       disabled: !whiteboardCanAttemptOpen,
       disabledReason: null,
     },

@@ -73,6 +73,13 @@ export async function getMyOrganizationsImpl({
       })
       .from(organizationOwnershipTransfers)
       .innerJoin(
+        organizationMembers,
+        and(
+          eq(organizationMembers.organizationId, organizationOwnershipTransfers.organizationId),
+          eq(organizationMembers.userId, user.id),
+        ),
+      )
+      .innerJoin(
         organizations,
         and(
           eq(organizations.id, organizationOwnershipTransfers.organizationId),
@@ -109,33 +116,48 @@ export async function createOrganizationImpl({
   // An Organization starts unfunded: its owner, Free limits, no invitations.
   // Its owner then subscribes on its behalf.
   const now = new Date();
+  const nowSeconds = Math.floor(now.getTime() / 1000);
   const orgId = generateId("ORGANIZATION");
   const memberId = generateId("ORGANIZATION_MEMBER");
+  const one = sql`(select 1)`;
 
   try {
     const [organizationInsert] = await db.batch([
-      db.run(sql`
-          insert into ${organizations} (
-            id, name, owner_id, archived_at, created_at, updated_at
-          )
-          select
-            ${orgId}, ${data.name}, ${user.id}, null,
-            ${Math.floor(now.getTime() / 1000)}, ${Math.floor(now.getTime() / 1000)}
-          from ${users} creating_owner
-          where creating_owner.id = ${user.id}
-            and creating_owner.deletion_started_at is null
-        `),
-      db.run(sql`
-          insert into ${organizationMembers} (
-            id, organization_id, user_id, role, joined_at
-          )
-          select ${memberId}, ${orgId}, ${user.id}, 'admin',
-            ${Math.floor(now.getTime() / 1000)}
-          where exists (
-            select 1 from ${organizations} created_organization
-            where created_organization.id = ${orgId}
-          )
-        `),
+      db.insert(organizations).select(
+        db
+          .select({
+            id: sql`${orgId}`.as("id"),
+            name: sql`${data.name}`.as("name"),
+            ownerId: sql`${user.id}`.as("owner_id"),
+            createdAt: sql`${nowSeconds}`.as("created_at"),
+            updatedAt: sql`${nowSeconds}`.as("updated_at"),
+          })
+          .from(one)
+          .where(
+            sql`exists (
+              select 1 from ${users} creating_owner
+              where creating_owner.id = ${user.id}
+                and creating_owner.deletion_started_at is null
+            )`,
+          ),
+      ),
+      db.insert(organizationMembers).select(
+        db
+          .select({
+            id: sql`${memberId}`.as("id"),
+            organizationId: sql`${orgId}`.as("organization_id"),
+            userId: sql`${user.id}`.as("user_id"),
+            role: sql`'admin'`.as("role"),
+            joinedAt: sql`${nowSeconds}`.as("joined_at"),
+          })
+          .from(one)
+          .where(
+            sql`exists (
+              select 1 from ${organizations} created_organization
+              where created_organization.id = ${orgId}
+            )`,
+          ),
+      ),
     ]);
     if (getRunChanges(organizationInsert) === 0) {
       throw Errors.CONFLICT("Account deletion has started; Organization creation is unavailable.");

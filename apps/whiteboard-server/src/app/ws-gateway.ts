@@ -100,6 +100,14 @@ export class WsGateway {
     );
   }
 
+  /** Enforce the node-wide outbound WebSocket backlog cap (internally throttled at 200ms). */
+  checkBacklog(): void {
+    for (const slow of this.backlog.socketsToShed()) {
+      logWarn("[ws-gateway] shedding slow socket under node backlog cap");
+      slow.terminate();
+    }
+  }
+
   start(): void {
     this.heartbeatTimer = setInterval(() => {
       for (const entry of Array.from(this.tracked)) {
@@ -116,10 +124,7 @@ export class WsGateway {
           entry.ws.terminate();
         }
       }
-      for (const slow of this.backlog.socketsToShed()) {
-        logWarn("[ws-gateway] shedding slow socket under node backlog cap");
-        slow.terminate();
-      }
+      this.checkBacklog();
     }, HEARTBEAT_INTERVAL_MS);
   }
 
@@ -154,11 +159,11 @@ export class WsGateway {
       return;
     }
 
-    const clientIp = resolveClientIp(
-      req.socket.remoteAddress ?? "",
-      header(req, "X-Forwarded-For") ?? "",
-      this.trustedProxies,
-    );
+    const clientIp = resolveClientIp({
+      xForwardedFor: header(req, "X-Forwarded-For") ?? null,
+      connectingIp: req.socket.remoteAddress ?? "",
+      trustedProxies: this.trustedProxies,
+    });
     if (!this.ipLimiter.check(clientIp)) {
       rejectHttpUpgrade(socket, 429, "Too Many Requests");
       return;
@@ -218,7 +223,18 @@ export class WsGateway {
       });
       ws.on("message", (data) => {
         entry.alive = true;
-        prepared.handleMessage(session.sessionId, rawDataToString(data));
+        try {
+          prepared.handleMessage(session.sessionId, rawDataToString(data));
+        } catch (error) {
+          logWarn(`[ws] unhandled error processing message for room ${claims.sid}`, error);
+          this.tracked.delete(entry);
+          prepared.disconnect(session.sessionId);
+          try {
+            ws.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.UNKNOWN_ERROR);
+          } catch {
+            // ignore close race
+          }
+        }
       });
       ws.on("close", () => {
         this.tracked.delete(entry);

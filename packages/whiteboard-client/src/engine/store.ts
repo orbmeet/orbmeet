@@ -7,12 +7,44 @@ import {
   applyBoardOp,
   invertBoardOpFull,
   splitBoardOpForWire,
+  type AtomicBoardOp,
   type BoardOp,
   type OpActor,
 } from "@orbmeet/whiteboard-core/ops";
 import type { SequencedOp } from "@orbmeet/whiteboard-core/wire";
 
 import { BoardHistory, type HistoryChange } from "./history.ts";
+
+/**
+ * Convert blanket `page.clear` ops into explicit `element.delete` ops targeting
+ * only the elements present in `before`, so redoing a clear after another
+ * collaborator draws never wipes their new elements.
+ */
+function historyForwardOp(before: BoardDocument, op: BoardOp): BoardOp {
+  const expandClear = (clearOp: Extract<AtomicBoardOp, { op: "page.clear" }>): AtomicBoardOp | null => {
+    const keepBackground = clearOp.keepBackground ?? true;
+    const elementIds: string[] = [];
+    for (const [id, el] of Object.entries(before.elements)) {
+      const dropped = el.pageId === clearOp.pageId && !(keepBackground && el.type === "image" && el.isPageBackground);
+      if (dropped) elementIds.push(id);
+    }
+    return elementIds.length > 0 ? { op: "element.delete", elementIds } : null;
+  };
+
+  if (op.op === "page.clear") {
+    return expandClear(op) ?? op;
+  }
+  if (op.op === "batch" && op.ops.some((sub) => sub.op === "page.clear")) {
+    const mapped = op.ops.flatMap((sub) => {
+      if (sub.op !== "page.clear") return [sub];
+      const expanded = expandClear(sub);
+      return expanded ? [expanded] : [];
+    });
+    if (mapped.length === 0) return op;
+    return mapped.length === 1 ? mapped[0] : { op: "batch", ops: mapped };
+  }
+  return op;
+}
 
 export interface PendingOp {
   clientOpId: string;
@@ -238,7 +270,7 @@ export class BoardStore {
       : [];
     if (history === "edit") {
       const inverse = invertBoardOpFull(before, op);
-      history = inverse ? { kind: "edit", entry: { forward: op, inverse } } : null;
+      history = inverse ? { kind: "edit", entry: { forward: historyForwardOp(before, op), inverse } } : null;
     }
     if (history) this.history.record(history, outgoing.map(item => item.clientOpId));
     if (!this.onLocalOp) this.confirmedDoc = cursor;

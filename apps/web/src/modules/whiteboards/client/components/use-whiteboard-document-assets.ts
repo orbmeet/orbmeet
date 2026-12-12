@@ -109,6 +109,9 @@ export function useWhiteboardDocumentAssets({
             else reject(new Error(`Upload failed: ${xhr.status}`));
           });
           xhr.addEventListener("error", () => reject(new Error("Upload failed")));
+          xhr.addEventListener("abort", () => reject(new Error("Upload aborted")));
+          xhr.addEventListener("timeout", () => reject(new Error("Upload timed out")));
+          xhr.timeout = 120_000;
           xhr.open("PUT", uploadUrl);
           xhr.setRequestHeader("Content-Type", mimeType);
           xhr.send(blob);

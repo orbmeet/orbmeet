@@ -19,7 +19,6 @@ const CACHE_TTL_MS = 30_000;
 let cachedAt = 0;
 let cachedResult: ServiceUptime[] | null = null;
 let cachedFetchedAt: string | null = null;
-let inflightFetch: Promise<ServiceUptime[] | null> | null = null;
 
 export type UptimeDataState = "live" | "stale" | "not_configured" | "error";
 
@@ -32,40 +31,34 @@ interface UptimeStatusResponse {
 }
 
 async function fetchFresh(): Promise<ServiceUptime[] | null> {
-  if (inflightFetch) return inflightFetch;
+  // Never share an in-flight `fetch()` promise across Worker requests:
+  // workerd rejects cross-request I/O with "Cannot perform I/O on behalf of a different request".
+  const env = await getEnv();
+  if (!env.UPTIMEROBOT_API_KEY) return null;
 
-  inflightFetch = (async () => {
-    const env = await getEnv();
-    if (!env.UPTIMEROBOT_API_KEY) return null;
+  // One monitor per media server, comma-separated; Video meetings is up
+  // while any of them is.
+  const monitors: StatusMonitorConfig[] = [
+    {
+      service: "meetings",
+      name: "Video meetings",
+      monitorIds: parseMonitorIds(env.UPTIMEROBOT_MONITOR_LIVEKIT_ID),
+    },
+    ...(whiteboardNodes(env).length > 0
+      ? [{
+          service: "whiteboard" as const,
+          name: "Whiteboard",
+          monitorIds: parseMonitorIds(env.UPTIMEROBOT_MONITOR_WHITEBOARD_ID),
+        }]
+      : []),
+  ];
 
-    // One monitor per media server, comma-separated; Video meetings is up
-    // while any of them is.
-    const monitors: StatusMonitorConfig[] = [
-      {
-        service: "meetings",
-        name: "Video meetings",
-        monitorIds: parseMonitorIds(env.UPTIMEROBOT_MONITOR_LIVEKIT_ID),
-      },
-      ...(whiteboardNodes(env).length > 0
-        ? [{
-            service: "whiteboard" as const,
-            name: "Whiteboard",
-            monitorIds: parseMonitorIds(env.UPTIMEROBOT_MONITOR_WHITEBOARD_ID),
-          }]
-        : []),
-    ];
+  const result = await fetchServiceUptime(env.UPTIMEROBOT_API_KEY, monitors);
 
-    const result = await fetchServiceUptime(env.UPTIMEROBOT_API_KEY, monitors);
-
-    cachedAt = Date.now();
-    cachedFetchedAt = new Date(cachedAt).toISOString();
-    cachedResult = result;
-    return result;
-  })().finally(() => {
-    inflightFetch = null;
-  });
-
-  return inflightFetch;
+  cachedAt = Date.now();
+  cachedFetchedAt = new Date(cachedAt).toISOString();
+  cachedResult = result;
+  return result;
 }
 
 export const getUptimeStatus = createServerFn({ method: "GET" }).handler(async () => {

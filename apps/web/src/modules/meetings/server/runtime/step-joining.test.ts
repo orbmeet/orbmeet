@@ -183,6 +183,53 @@ describe("joining", () => {
     expect(back.nodeId).toBe("node-b");
   });
 
+  it("moves the meeting and issues a new attempt when a retry carries a failover placement", () => {
+    const m = new Meeting();
+    const first = m.admitted(ada, { clientAttemptId: "c-failover" });
+    expect(first.nodeId).toBe("node-a");
+
+    // Same clientAttemptId retried with failover placement moves to node-b and issues a new attempt.
+    const moved = m.admitted(ada, {
+      admissionId: first.admissionId,
+      clientAttemptId: "c-failover",
+      placement: { nodeId: "node-b", from: "node-a" },
+    });
+    expect(m.state.meta.nodeId).toBe("node-b");
+    expect(moved.nodeId).toBe("node-b");
+    expect(moved.attemptId).not.toBe(first.attemptId);
+    expect(m.state.attempts[first.attemptId].endReason).toBe("media_node_moved");
+
+    // A duplicate delivery of the same failover request is idempotent on node-b.
+    const dup = m.admitted(ada, {
+      admissionId: first.admissionId,
+      clientAttemptId: "c-failover",
+      placement: { nodeId: "node-b", from: "node-a" },
+    });
+    expect(dup.attemptId).toBe(moved.attemptId);
+  });
+
+  it("clamps a future LiveKit webhook timestamp to coordinator time so presence reconciliation does not stall", () => {
+    const m = new Meeting();
+    const a = m.admitted(ada);
+    // Remote LiveKit node clock is 10 minutes ahead of coordinator clock.
+    m.apply({
+      kind: "participantJoined",
+      identity: a.identity,
+      sid: "s1",
+      joinedAt: m.now + 10 * 60_000,
+      at: m.now + 10 * 60_000,
+    });
+    expect(m.state.attempts[a.attemptId].joinedAt).toBe(m.now);
+
+    // Presence listing right after departure immediately starts absence grace instead of being skipped.
+    m.advance(1_000);
+    m.listed([]);
+    expect(m.state.attempts[a.attemptId].absentSince).toBe(m.now);
+    m.advance(ABSENT_GRACE_MS);
+    m.listed([]);
+    expect(m.state.attempts[a.attemptId].endReason).toBe("participant_left");
+  });
+
   it("keeps a closed door closed except to a manager", () => {
     const m = new Meeting({ joinPolicy: "closed" });
     expect(m.refuse({

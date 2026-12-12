@@ -47,6 +47,7 @@ export class RoomManager {
   private readonly objects: ObjectStore;
   private readonly authority: AuthorityValidator;
   private readonly assertOwned: () => void;
+  private onAfterSend: (() => void) | undefined;
 
   private readonly rooms = new Map<WhiteboardRoomId, Room>();
   /** Single serialized per-room actor queue covering prepare, commands, flushes, idle close, and purge. */
@@ -61,12 +62,18 @@ export class RoomManager {
     objects: ObjectStore;
     authority: AuthorityValidator;
     assertOwned: () => void;
+    onAfterSend?: () => void;
   }) {
     this.dataDir = options.dataDir;
     this.objects = options.objects;
     this.authority = options.authority;
     this.assertOwned = options.assertOwned;
+    this.onAfterSend = options.onAfterSend;
     mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  setOnAfterSend(fn: (() => void) | undefined): void {
+    this.onAfterSend = fn;
   }
 
   start(): void {
@@ -84,27 +91,6 @@ export class RoomManager {
 
   getAllRooms(): IterableIterator<Room> {
     return this.rooms.values();
-  }
-
-  getTotalBufferedBytes(): number {
-    let total = 0;
-    for (const room of this.rooms.values()) {
-      total += room.getTotalBufferedBytes();
-    }
-    return total;
-  }
-
-  shedSlowestSocket(): boolean {
-    let worstRoom: Room | null = null;
-    let worstBytes = 0;
-    for (const room of this.rooms.values()) {
-      const b = room.getTotalBufferedBytes();
-      if (b > worstBytes) {
-        worstBytes = b;
-        worstRoom = room;
-      }
-    }
-    return worstRoom ? worstRoom.shedSlowestSocket() : false;
   }
 
   /**
@@ -199,9 +185,15 @@ export class RoomManager {
         }
       }
 
-      const room = new Room(roomId, store, this.authority, (id) => {
-        void this.closeIdleRoom(id);
-      });
+      const room = new Room(
+        roomId,
+        store,
+        this.authority,
+        (id) => {
+          void this.closeIdleRoom(id);
+        },
+        () => this.onAfterSend?.(),
+      );
       this.rooms.set(roomId, room);
       return room;
     } catch (error) {

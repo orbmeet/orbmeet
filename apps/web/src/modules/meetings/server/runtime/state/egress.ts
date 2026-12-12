@@ -78,12 +78,15 @@ export function observeEgress(
     );
     // One that no longer matches what is wanted is left untracked, and so
     // stopped below.
-    if (orphan && startStillWanted(egress, egress.op)) {
+    const wanted = startStillWanted(egress, egress.op);
+    if (orphan && wanted) {
       egress.egressId = orphan.egressId;
       egress.mode = egress.desired;
       egress.status = "starting";
       egress.startedAt = egress.op.startedAt;
       egress.knownSince = listedAt;
+    } else if (!wanted) {
+      abandonEgressStart(state);
     } else if ((state.retries["egress.start"]?.failures ?? 0) >= 3) {
       failEgress(state, "LiveKit egress could not be started.");
     }
@@ -185,6 +188,12 @@ export function settleEgress(state: MeetingState, error: string | null): void {
 /** Whether what a start asked for is still what is wanted. */
 export function startStillWanted(egress: EgressState, op: NonNullable<EgressState["op"]>): boolean {
   return egress.desired === op.mode && egress.target === op.target;
+}
+
+/** Announce that an in-flight start cancelled by the host has finished standing down. */
+export function abandonEgressStart(state: MeetingState): void {
+  state.egress.transition = "stopped";
+  bumpEgress(state);
 }
 
 export function failEgress(state: MeetingState, message: string): void {

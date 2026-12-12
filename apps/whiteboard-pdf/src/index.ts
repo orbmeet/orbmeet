@@ -24,17 +24,39 @@ const rasterizeRequestSchema = v.strictObject({
 });
 
 const MAX_TOTAL_EXPORT_PAGES = 500;
+const MAX_CONCURRENT_RASTERIZATIONS = 2;
+let activeRasterizations = 0;
+
+const allowedAssetKeysSchema = v.pipe(
+  v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(512))),
+  v.maxLength(2_000),
+);
 
 const exportPdfRequestSchema = v.union([
   v.strictObject({
     document: v.unknown(),
     destinationKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+    allowedAssetKeys: allowedAssetKeysSchema,
   }),
   v.strictObject({
     documents: v.pipe(v.array(v.unknown()), v.minLength(1), v.maxLength(50)),
     destinationKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+    allowedAssetKeys: allowedAssetKeysSchema,
   }),
 ]);
+
+function decodeInlineImageDataUrl(src: string): { bytes: Uint8Array; mimeType: string } | null {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(src);
+  if (!match) return null;
+  try {
+    return {
+      mimeType: match[1].toLowerCase(),
+      bytes: new Uint8Array(Buffer.from(match[2], "base64")),
+    };
+  } catch {
+    return null;
+  }
+}
 
 const previewRequestSchema = v.strictObject({
   document: v.unknown(),
@@ -138,42 +160,57 @@ function startServer(): void {
           sendJson(res, 400, { error: parsed.issues[0]?.message ?? "Invalid request" });
           return;
         }
-        const sourceRes = await r2.fetch(r2Url(parsed.output.sourceKey), { method: "GET" });
-        if (!sourceRes.ok) {
-          sendJson(res, 404, { error: "Source PDF not found" });
+        if (activeRasterizations >= MAX_CONCURRENT_RASTERIZATIONS) {
+          sendJson(res, 503, { error: "PDF rasterizer is busy; try again shortly" });
           return;
         }
-        const pdfBytes = new Uint8Array(await sourceRes.arrayBuffer());
-        const rendered = await rasterizePdfPages(pdfBytes, {
-          startPage: parsed.output.startPage,
-          endPage: parsed.output.endPage,
-        });
-        const uploaded = [];
-        for (const page of rendered.pages) {
-          const assetKey = buildWhiteboardPdfImportAssetKey(
-            parsed.output.whiteboardId,
-            parsed.output.importId,
-            page.pageNumber,
-          );
-          const putRes = await r2.fetch(r2Url(assetKey), {
-            method: "PUT",
-            headers: { "Content-Type": "image/png" },
-            body: page.png as BodyInit,
-          });
-          if (!putRes.ok) {
-            sendJson(res, 502, { error: `Failed uploading rendered page ${page.pageNumber}` });
+        activeRasterizations += 1;
+        const uploadedKeys: string[] = [];
+        try {
+          const sourceRes = await r2.fetch(r2Url(parsed.output.sourceKey), { method: "GET" });
+          if (!sourceRes.ok) {
+            sendJson(res, 404, { error: "Source PDF not found" });
             return;
           }
-          uploaded.push({
-            pageNumber: page.pageNumber,
-            assetKey,
-            width: page.width,
-            height: page.height,
-            bytes: page.png.byteLength,
+          const pdfBytes = new Uint8Array(await sourceRes.arrayBuffer());
+          const rendered = await rasterizePdfPages(pdfBytes, {
+            startPage: parsed.output.startPage,
+            endPage: parsed.output.endPage,
           });
+          const uploaded = [];
+          for (const page of rendered.pages) {
+            const assetKey = buildWhiteboardPdfImportAssetKey(
+              parsed.output.whiteboardId,
+              parsed.output.importId,
+              page.pageNumber,
+            );
+            const putRes = await r2.fetch(r2Url(assetKey), {
+              method: "PUT",
+              headers: { "Content-Type": "image/png" },
+              body: page.png as BodyInit,
+            });
+            if (!putRes.ok) {
+              // Best-effort cleanup of pages already uploaded in this batch before returning 502.
+              await Promise.all(
+                uploadedKeys.map((key) => r2.fetch(r2Url(key), { method: "DELETE" }).catch(() => undefined)),
+              );
+              sendJson(res, 502, { error: `Failed uploading rendered page ${page.pageNumber}` });
+              return;
+            }
+            uploadedKeys.push(assetKey);
+            uploaded.push({
+              pageNumber: page.pageNumber,
+              assetKey,
+              width: page.width,
+              height: page.height,
+              bytes: page.png.byteLength,
+            });
+          }
+          sendJson(res, 200, { ok: true, totalPages: rendered.totalPages, pages: uploaded });
+          return;
+        } finally {
+          activeRasterizations = Math.max(0, activeRasterizations - 1);
         }
-        sendJson(res, 200, { ok: true, totalPages: rendered.totalPages, pages: uploaded });
-        return;
       }
 
       if (url.pathname === "/export-pdf") {
@@ -198,8 +235,13 @@ function startServer(): void {
           }
           validatedDocs.push(docResult.document);
         }
+        const allowedAssets = new Set(parsed.output.allowedAssetKeys);
         const pdfBytes = await exportBoardDocumentsToPdf(validatedDocs, async (src) => {
+          if (src.startsWith("data:")) {
+            return decodeInlineImageDataUrl(src);
+          }
           const key = src.replace(/^\/api\/wb-assets\//, "");
+          if (!allowedAssets.has(key)) return null;
           const r = await r2.fetch(r2Url(key), { method: "GET" });
           if (!r.ok) return null;
           return {

@@ -403,12 +403,8 @@ function LiveMeetingRoute() {
   React.useEffect(() => {
     if (phase === "recovering") {
       media.audioSession.discardPreUnlockedRoom();
-    } else if (phase === "failed") {
-      media.audioSession.release();
-    } else if (phase === "ended") {
-      media.mic.stopHardwareNow();
-      media.camera.stopHardwareNow();
-      media.audioSession.release();
+    } else if (phase === "failed" || phase === "ended") {
+      media.stopAllHardware();
     }
   }, [media, phase]);
 

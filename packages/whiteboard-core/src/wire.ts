@@ -209,6 +209,8 @@ export const TERMINAL_CLOSE_REASONS: ReadonlySet<string> = new Set([
   WHITEBOARD_CLOSE_REASONS.MESSAGE_TOO_LARGE,
 ]);
 
+const WIRE_UTF8_ENCODER = new TextEncoder();
+
 export function parseClientWireMessage(raw: string): {
   ok: true;
   message: ClientWireMessage;
@@ -217,7 +219,7 @@ export function parseClientWireMessage(raw: string): {
   message: string;
   clientOpId?: string;
 } {
-  if (raw.length > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES) {
+  if (WIRE_UTF8_ENCODER.encode(raw).byteLength > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES) {
     return { ok: false, message: "Frame exceeds maximum size" };
   }
   let parsedJson: unknown;

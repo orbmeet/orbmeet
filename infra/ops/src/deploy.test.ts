@@ -194,6 +194,25 @@ describe("deploy", () => {
     ]);
   });
 
+  it("keeps a previously failed node drained across reruns until apply succeeds even if livekit is stopped", async () => {
+    f.state.plan = "transcription\n";
+    f.state.failApply = true;
+    await expect(deploy(f.ctx(), ["my1"])).rejects.toThrow("my1: apply failed");
+
+    // Failed apply left livekit stopped; rerunning deploy must not un-drain my1 before apply succeeds.
+    f.state.steps.length = 0;
+    f.state.running.clear();
+    f.state.failApply = true;
+    await expect(deploy(f.ctx(), ["my1"])).rejects.toThrow("my1: apply failed");
+    expect(f.state.steps.filter((step) => step.startsWith("publish"))).toEqual([]);
+
+    // Once fixed and apply succeeds, weight is restored.
+    f.state.steps.length = 0;
+    f.state.failApply = false;
+    await deploy(f.ctx(), ["my1"]);
+    expect(f.state.steps.filter((step) => step.startsWith("publish"))).toEqual(["publish sg1=2 my1=1"]);
+  });
+
   it("restores a drained node's weight when interrupted during drain", async () => {
     f.state.plan = "livekit\n";
     f.state.live = { rooms: 2, recording: false };

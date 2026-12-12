@@ -42,18 +42,36 @@ describe("bounded chat packets", () => {
   it("rejects oversized UTF-8 before publish or decode", () => {
     expect(encodeBoundedPacket("éé", 3)).toBeNull();
     const payload = new TextEncoder().encode("éé");
-    expect(decodeBoundedPacket(payload, 3, 10)).toBeNull();
+    expect(decodeBoundedPacket(payload, 3)).toBeNull();
   });
 
-  it("rejects malformed UTF-8 and decoded text beyond the character cap", () => {
-    expect(decodeBoundedPacket(new Uint8Array([0xff]), 10, 10)).toBeNull();
-    expect(decodeBoundedPacket(new TextEncoder().encode("abcd"), 10, 3)).toBeNull();
+  it("rejects malformed UTF-8 and empty payloads", () => {
+    expect(decodeBoundedPacket(new Uint8Array([0xff]), 10)).toBeNull();
+    expect(decodeBoundedPacket(new Uint8Array([]), 10)).toBeNull();
   });
 
-  it("round-trips a bounded packet", () => {
+  it("round-trips a bounded packet including 480-char quoted DMs", () => {
     const payload = encodeBoundedPacket("hello", 10);
     expect(payload).not.toBeNull();
-    expect(decodeBoundedPacket(payload!, 10, 10)).toBe("hello");
+    expect(decodeBoundedPacket(payload!, 10)).toBe("hello");
+
+    const quotedText = '"'.repeat(480);
+    const json = JSON.stringify({
+      type: "chat",
+      id: "00000000-0000-0000-0000-000000000000",
+      text: quotedText,
+      to: "guest:11111111-1111-1111-1111-111111111111",
+    });
+    const encoded = encodeBoundedPacket(json, 4 * 1024);
+    expect(encoded).not.toBeNull();
+    const decoded = decodeBoundedPacket(encoded!, 4 * 1024);
+    expect(decoded).toBe(json);
+    expect(parseChatPacket(decoded!, "guest:11111111-1111-1111-1111-111111111111")).toEqual({
+      type: "chat",
+      id: "00000000-0000-0000-0000-000000000000",
+      text: quotedText,
+      to: "guest:11111111-1111-1111-1111-111111111111",
+    });
   });
 
   it("awaits the underlying LiveKit publish result", async () => {

@@ -18,7 +18,7 @@ import type { deleteFileSchema, getFileDownloadUrlSchema, listFilesSchema } from
 import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { spaceUploadKey, stagingSpacePdfKey } from "@/platform/storage/r2-keys";
-import { assertSpaceCapability, retainsSpaceManagerSql } from "./helpers";
+import { assertSpaceCapability, retainsSpaceManagerSql, retainsSpaceViewerSql } from "./helpers";
 import {
   MAX_SPACE_PDF_BYTES,
   type FinalizePdfFileUploadInput,
@@ -144,7 +144,10 @@ export async function deleteFileImpl({
             eq(files.id, file.id),
             eq(files.spaceId, file.spaceId),
             eq(files.status, "committed"),
-            or(eq(files.uploadedByUserId, user.id), retainsSpaceManagerSql(file.spaceId, user.id)),
+            or(
+              and(eq(files.uploadedByUserId, user.id), retainsSpaceViewerSql(file.spaceId, user.id)),
+              retainsSpaceManagerSql(file.spaceId, user.id),
+            ),
           ),
         ),
     { idempotent: true },
@@ -190,7 +193,6 @@ export async function grantPdfFileUploadImpl({
   const entitlement = await loadSpaceEntitlement(db, spaceId);
 
   const assetId = generateId("ASSET");
-  const reservationPrincipal = storagePrincipalKey(entitlement.billingPrincipal);
   const reservationScope = spacePdfUploadReservationScope(spaceId, user.id);
   try {
     await reserveUploadBytes(db, {
@@ -224,7 +226,7 @@ export async function grantPdfFileUploadImpl({
   } catch (error) {
     await releaseUploadReservation(db, {
       id: assetId,
-      principal: reservationPrincipal,
+      principal: entitlement.billingPrincipal,
       scope: reservationScope,
     }).catch(() => undefined);
     throw error;

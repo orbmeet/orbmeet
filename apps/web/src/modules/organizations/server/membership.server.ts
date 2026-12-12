@@ -7,6 +7,7 @@
 import type { Database } from "@orbmeet/db";
 import {
   organizationMembers,
+  organizationOwnershipTransfers,
   organizationSeatReservations,
   organizations,
   spaces,
@@ -340,28 +341,50 @@ export async function removeOrganizationMember(
     );
   }
 
-  const deleted = await withD1Retry(
+  const [deleted] = await withD1Retry(
     () =>
-      db.delete(organizationMembers).where(
-        and(
-          eq(organizationMembers.id, membership.id),
-          eq(organizationMembers.organizationId, organizationId),
-          retainsOrganizationAuthoritySql(
-            organizationId,
-            actorUserId,
-            membership.role === "admin",
+      db.batch([
+        db.delete(organizationMembers).where(
+          and(
+            eq(organizationMembers.id, membership.id),
+            eq(organizationMembers.organizationId, organizationId),
+            eq(organizationMembers.role, membership.role),
+            sql`exists (
+              select 1 from ${organizations}
+              where ${organizations.id} = ${organizationId}
+                and ${organizations.ownerId} <> ${memberUserId}
+            )`,
+            retainsOrganizationAuthoritySql(
+              organizationId,
+              actorUserId,
+              membership.role === "admin",
+            ),
+            // Serialize license release with the admission statement itself. If a
+            // Space membership won the race, the license must remain allocated.
+            sql`not exists (
+          select 1
+          from ${spaceMembers} member
+          inner join ${spaces} funded_space on funded_space.id = member.space_id
+          where funded_space.organization_id = ${organizationId}
+            and member.user_id = ${memberUserId}
+        )`,
           ),
-          // Serialize license release with the admission statement itself. If a
-          // Space membership won the race, the license must remain allocated.
-          sql`not exists (
-        select 1
-        from ${spaceMembers} member
-        inner join ${spaces} funded_space on funded_space.id = member.space_id
-        where funded_space.organization_id = ${organizationId}
-          and member.user_id = ${memberUserId}
-      )`,
         ),
-      ),
+        // Atomically clear any pending ownership transfer nominated to this
+        // member once their membership row is gone so a later re-add cannot
+        // let them claim ownership from a stale nomination.
+        db.delete(organizationOwnershipTransfers).where(
+          and(
+            eq(organizationOwnershipTransfers.organizationId, organizationId),
+            eq(organizationOwnershipTransfers.proposedOwnerUserId, memberUserId),
+            sql`not exists (
+              select 1 from ${organizationMembers}
+              where ${organizationMembers.organizationId} = ${organizationId}
+                and ${organizationMembers.userId} = ${memberUserId}
+            )`,
+          ),
+        ),
+      ]),
     { idempotent: true },
   );
   if (getRunChanges(deleted) === 0) {

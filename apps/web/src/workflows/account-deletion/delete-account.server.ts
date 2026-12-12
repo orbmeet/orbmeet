@@ -77,6 +77,7 @@ export async function deleteAccountImpl({
         eq(spaceMembers.userId, currentUser.id),
         eq(spaceMembers.role, "admin"),
         sql`${spaces.organizationId} is not null`,
+        isNull(spaces.archivedAt),
         sql`not ${anotherSpaceManagerRemainsSql(spaces.id, currentUser.id)}`,
       ),
     )
@@ -154,6 +155,7 @@ export async function deleteAccountImpl({
             where deleting_admin.user_id = ${currentUser.id}
               and deleting_admin.role = 'admin'
               and funded_space.organization_id is not null
+              and funded_space.archived_at is null
               and not ${anotherSpaceManagerRemainsSql(sql`funded_space.id`, currentUser.id)}
           )`,
             ),

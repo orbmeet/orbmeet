@@ -84,14 +84,20 @@ export async function verifyActiveWhiteboardBearer(
       },
     };
   }
-  if (claims.service === "recorder") return new Response("Forbidden", { status: 403 });
+  if (claims.service !== undefined && claims.service !== "meeting") {
+    return new Response("Forbidden", { status: 403 });
+  }
   const [lookup] = await lookupWhiteboardSocketAccesses(
     db,
     syncRoomId,
-    [{ connectionId: claims.connectionId }],
+    [{ connectionId: claims.connectionId, documentId: claims.documentId }],
     { allowClosing: false },
   );
-  if (lookup?.status !== "seated" || lookup.access.participantIdentity !== claims.sub) {
+  if (
+    lookup?.status !== "seated"
+    || lookup.documentChanged
+    || lookup.access.participantIdentity !== claims.sub
+  ) {
     return new Response("Forbidden", { status: 403 });
   }
 

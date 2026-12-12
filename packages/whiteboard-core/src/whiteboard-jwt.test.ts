@@ -288,7 +288,7 @@ describe("createWhiteboardJWT / verifyWhiteboardJWT", () => {
       KEYRING,
     )).rejects.toThrow(/valid non-empty identities/);
     await expect(verifyWhiteboardJWT(
-      await createWhiteboardJWT(KEYRING, { ...BASE_PAYLOAD, service: "s".repeat(65) }),
+      await createWhiteboardJWT(KEYRING, { ...BASE_PAYLOAD, service: "s".repeat(65) as never }),
       KEYRING,
     )).rejects.toThrow("Invalid JWT service claim");
   });

@@ -311,6 +311,40 @@ describe("ending", () => {
     expect(m.apply({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).reply).toEqual({ kind: "ok" });
   });
 
+  it("refuses an outsider trying to end an already-ended meeting", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    m.joined(h.identity);
+    m.apply({ kind: "end", subject: host, reason: "host" });
+    expect(m.state.meta.phase).toBe("ended");
+
+    // Host repeating end is idempotent.
+    expect(m.apply({ kind: "end", subject: host, reason: "host" }).reply).toEqual({ kind: "ok" });
+    // Non-host outsider is refused with FORBIDDEN rather than succeeding.
+    expect(m.refuse({ kind: "end", subject: ada, reason: "host" }).code).toBe("FORBIDDEN");
+  });
+
+  it("drains an ended meeting whose stray egress stop fails on an unreachable media node", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    m.joined(h.identity);
+    m.apply({ kind: "end", subject: host, reason: "host" });
+    m.state.finalized = true;
+    m.state.postMeetingDone = true;
+    m.state.surface.captureStarted = true;
+    m.state.room.deleted = true;
+    m.state.attempts[h.attemptId].removed = true;
+    m.state.egress.strays = ["eg_stray_1"];
+
+    // Stopping the stray egress fails repeatedly because the media node is unreachable.
+    m.apply({ kind: "effectFailed", key: "egress.stop:eg_stray_1", error: "unreachable", placement: m.here() });
+    expect(m.state.room.unreachableSince).toBe(m.now);
+
+    m.advance(10 * 60_000);
+    expect(m.state.egress.strays).toEqual([]);
+    expect(m.plan()).toContainEqual({ key: "drain", kind: "meeting.drain" });
+  });
+
   it("refuses onlyIfEmpty while a freshly approved lobby attendee has not yet polled, then allows reclaim after ISSUE_GRACE_MS (c#8)", () => {
     const m = new Meeting({ joinPolicy: "approval_required" });
     const h = m.admitted(host);

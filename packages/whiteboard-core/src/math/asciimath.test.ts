@@ -81,4 +81,36 @@ describe("rich-text & delimited math spans", () => {
     }
     expect(isValidRichTextDoc({ type: "doc", content: [node] })).toBe(false);
   });
+
+  it("escapes LaTeX metacharacters, merges double primes, and handles astral code points in AsciiMath", () => {
+    const tex = asciiMathToLatex("f''(x) + 50% & #1");
+    expect(tex).toContain("''");
+    expect(tex).toContain("\\%");
+    expect(tex).toContain("\\&");
+    expect(tex).toContain("\\#");
+    // Astral code point does not split surrogate pairs
+    expect(asciiMathToLatex("𝑥 + 1")).toContain("𝑥");
+  });
+
+  it("parses multiple $$ on one line without collapsing into display math and honors CommonMark flanking *", () => {
+    const multiDisplay = plainTextToRichText("$$a$$ + $$b$$");
+    expect(multiDisplay.content[0]?.type).toBe("paragraph");
+
+    // 2 * 3 * 4 has non-flanking asterisks and must stay plain text
+    const mathMult = plainTextToRichText("2 * 3 * 4");
+    expect(richTextToPlainText(mathMult)).toBe("2 * 3 * 4");
+    const firstPara = mathMult.content[0];
+    expect(firstPara?.type === "paragraph" && firstPara.content?.every((n) => n.type === "text" && !n.marks?.length)).toBe(true);
+
+    // Nested bold + italic survives cleanly
+    const nested = plainTextToRichText("**bold *and italic* end**");
+    expect(isValidRichTextDoc(nested)).toBe(true);
+    expect(richTextToPlainText(nested)).toContain("bold");
+    expect(richTextToPlainText(nested)).toContain("and italic");
+  });
+
+  it("treats Object.prototype property names as plain identifiers instead of crashing", () => {
+    expect(asciiMathToLatex("hasOwnProperty")).toBe("hasOwnProperty");
+    expect(asciiMathToLatex("constructor + valueOf + toString")).toBe("constructor + valueOf + toString");
+  });
 });

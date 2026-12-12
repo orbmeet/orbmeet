@@ -468,4 +468,33 @@ describe("egress, late and failed", () => {
     expect(m.state.egress.status).not.toBe("active");
     expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.stopEgress", egressId: "EG_1" }));
   });
+
+  it("bumps egress revision with transition=stopped when an in-flight start is cancelled", () => {
+    const m = new Meeting({ recordingEnabled: true });
+    m.joined(m.admitted(host).identity);
+
+    const startEffect = m.apply({
+      kind: "setEgress",
+      subject: host,
+      mode: "recording",
+      on: true,
+      target: null,
+    }).once[0];
+    expect(startEffect?.kind).toBe("livekit.startEgress");
+    if (!startEffect) throw new Error("expected livekit.startEgress effect");
+    const revBeforeCancel = m.state.egress.revision;
+
+    m.apply({ kind: "setEgress", subject: host, mode: "recording", on: false, target: null });
+    m.apply({
+      kind: "egressStartResult",
+      placement: m.here(),
+      opId: startEffect.opId,
+      egressId: "EG_ABANDONED",
+      error: null,
+    });
+
+    expect(m.state.egress.revision).toBeGreaterThan(revBeforeCancel);
+    expect(m.state.egress.transition).toBe("stopped");
+    expect(m.state.egress.strays).toContain("EG_ABANDONED");
+  });
 });

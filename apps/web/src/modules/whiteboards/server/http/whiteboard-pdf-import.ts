@@ -1,8 +1,12 @@
 import { createDb } from "@orbmeet/db";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { estimatePdfImportReserveBytes, PDF_MAX_IMPORT_SIZE } from "@orbmeet/whiteboard-core/pdf-geometry";
+import { whiteboardPdfImportPrefix } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { Errors } from "@/lib/app-errors";
 import { logWarn } from "@/lib/logger";
+import { enforceRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
+import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { releaseUploadReservation, reserveUploadBytes } from "@/modules/assets/server/upload-reservations";
 import { loadSpaceEntitlement } from "@/modules/billing/server/entitlements.server";
 import {
@@ -17,6 +21,7 @@ import { verifyActiveWhiteboardBearer } from "./active-whiteboard-auth";
 import { noStoreJsonResponse } from "./json-proxy-helpers";
 
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d] as const; // %PDF-
+const MAX_GUEST_PDF_IMPORT_BYTES = 50 * 1024 * 1024;
 
 function hasPdfSignature(bytes: Uint8Array): boolean {
   if (bytes.byteLength < PDF_MAGIC.length) return false;
@@ -87,6 +92,13 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
     return noStoreJsonResponse({ error: "Whiteboard edit access is required" }, 403);
   }
 
+  const rateKey = `whiteboard:pdf-import:${auth.access.userId ?? auth.access.admissionId ?? auth.syncRoomId}`;
+  try {
+    await enforceRateLimit(env, rateKey);
+  } catch (error) {
+    return rateLimitErrorResponse(error, "whiteboard-pdf-import");
+  }
+
   const url = new URL(request.url);
   const whiteboardId = url.searchParams.get("whiteboardId") ?? "";
   const afterPageParam = url.searchParams.get("afterPageNumber");
@@ -122,6 +134,9 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
   const scope = `whiteboard:${whiteboardId}:pdf-import:${importId}`;
   const entitlement = await loadSpaceEntitlement(db, board.spaceId);
   const estimatedBytes = estimatePdfImportReserveBytes(pdfBytes.byteLength);
+  if (!auth.access.userId && estimatedBytes > MAX_GUEST_PDF_IMPORT_BYTES) {
+    return noStoreJsonResponse({ error: "Guest Whiteboard import quota exceeded" }, 403);
+  }
 
   try {
     await reserveUploadBytes(db, {
@@ -148,23 +163,44 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
   }
 
   let uploadedPageKeys: string[] = [];
+  let rasterizeStarted = false;
+  let commitStarted = false;
   let cleanup: "unregistered" | "retire" | "keep" = "unregistered";
   try {
+    await enqueueR2ObjectCleanup(db, [sourceKey], new Date(), { referenceWithinMs: 5 * 60_000 });
     await env.R2_BUCKET.put(sourceKey, pdfBytes, {
       httpMetadata: { contentType: "application/pdf" },
     });
 
+    rasterizeStarted = true;
+    // Every board holds at least 1 page, so rendering at most MAX_PAGES - 1 pages
+    // avoids wasting a full rasterize + R2 upload on PDFs guaranteed to exceed MAX_PAGES.
     const rasterized = await rasterizePdfOnNode(placement.node, {
       whiteboardId,
       importId,
       sourceKey,
+      endPage: WHITEBOARD_CONFIG.MAX_PAGES - 1,
     });
     if (rasterized.pages.length === 0) {
       return noStoreJsonResponse({ error: "PDF contained no renderable pages" }, 400);
     }
     uploadedPageKeys = rasterized.pages.map((p) => p.assetKey);
 
+    // Re-verify edit access after the potentially slow rasterization step so a
+    // participant revoked or removed mid-import cannot commit pages to the board.
+    const recheck = await verifyActiveWhiteboardBearer(request, env, db);
+    if (
+      recheck instanceof Response
+      || recheck.syncRoomId !== board.syncRoomId
+      || !recheck.access.capabilities.canEditWhiteboard
+    ) {
+      return noStoreJsonResponse({ error: "Whiteboard edit access is required" }, 403);
+    }
+
     const totalActualBytes = rasterized.pages.reduce((sum, p) => sum + p.bytes, 0);
+    if (!auth.access.userId && totalActualBytes > MAX_GUEST_PDF_IMPORT_BYTES) {
+      return noStoreJsonResponse({ error: "Guest Whiteboard import quota exceeded" }, 403);
+    }
     try {
       await reserveUploadBytes(db, {
         id: importId,
@@ -180,6 +216,7 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
       throw error;
     }
 
+    commitStarted = true;
     await commitPdfImportAssets(db, {
       whiteboardId,
       spaceId: board.spaceId,
@@ -222,8 +259,9 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
       200,
     );
   } finally {
-    if (cleanup === "retire") {
-      // Retire committed D1 asset rows ONLY when the sync node definitively rejected placement.
+    if (cleanup === "retire" || (cleanup === "unregistered" && commitStarted)) {
+      // Retire any D1 rows committed (fully or partially before an error) so they
+      // never leak quota as dangling `committed` records.
       await retireUnplacedPdfImportAssets(db, {
         whiteboardId,
         importId,
@@ -231,22 +269,39 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
       }).catch((err) => {
         logWarn("[whiteboard-pdf] failed retiring unplaced PDF import assets", { whiteboardId, importId }, err);
       });
-    } else if (cleanup === "unregistered" && uploadedPageKeys.length > 0) {
-      // Rendered PNGs were uploaded to R2 before D1 registration succeeded; delete directly.
-      await Promise.all(
-        uploadedPageKeys.map((key) =>
-          env.R2_BUCKET.delete(key).catch((err) => {
-            logWarn("[whiteboard-pdf] failed deleting uncommitted PDF page asset", { key }, err);
-          }),
-        ),
-      );
+      // For a partial commit failure, enqueue any uploaded R2 objects for cleanup
+      // instead of deleting them before D1 retirement settles.
+      if (cleanup === "unregistered" && uploadedPageKeys.length > 0) {
+        await enqueueR2ObjectCleanup(db, uploadedPageKeys).catch((err) => {
+          logWarn("[whiteboard-pdf] failed enqueuing uncommitted PDF page assets", { whiteboardId, importId }, err);
+        });
+      }
+    } else if (cleanup === "unregistered") {
+      const keysToDelete = new Set(uploadedPageKeys);
+      if (rasterizeStarted && keysToDelete.size === 0) {
+        // Rasterization may have uploaded partial PNGs before failing or timing out.
+        const prefix = whiteboardPdfImportPrefix(whiteboardId, importId);
+        const listed = await env.R2_BUCKET.list({ prefix, limit: 200 }).catch(() => null);
+        if (listed) {
+          for (const obj of listed.objects) keysToDelete.add(obj.key);
+        }
+      }
+      if (keysToDelete.size > 0) {
+        await Promise.all(
+          [...keysToDelete].map((key) =>
+            env.R2_BUCKET.delete(key).catch((err) => {
+              logWarn("[whiteboard-pdf] failed deleting uncommitted PDF page asset", { key }, err);
+            }),
+          ),
+        );
+      }
     }
     await env.R2_BUCKET.delete(sourceKey).catch((err) => {
       logWarn("[whiteboard-pdf] failed deleting staged PDF source", { sourceKey }, err);
     });
     await releaseUploadReservation(db, {
       id: importId,
-      principal: entitlement.billingPrincipal.id,
+      principal: entitlement.billingPrincipal,
       scope,
     }).catch(() => undefined);
   }

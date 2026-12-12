@@ -6,23 +6,26 @@ import { markdownToRichText } from "@orbmeet/whiteboard-core/math";
 import type { BoardOp } from "@orbmeet/whiteboard-core/ops";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import * as v from "valibot";
+import { enforceRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
 import { verifyActiveWhiteboardBearer } from "./active-whiteboard-auth";
 import { noStoreJsonResponse } from "./json-proxy-helpers";
 import { runSyncCommand } from "../sync-commands.server";
 
-interface OrbDrawDirective {
-  type: "text" | "sticky" | "rect" | "ellipse" | "arrow" | "table";
-  x: number;
-  y: number;
-  w?: number;
-  h?: number;
-  x2?: number;
-  y2?: number;
-  text?: string;
-  color?: string;
-  fillColor?: string;
-  cells?: string[][];
-}
+const orbDrawDirectiveSchema = v.object({
+  type: v.optional(v.picklist(["text", "sticky", "rect", "ellipse", "arrow", "table"])),
+  x: v.optional(v.number()),
+  y: v.optional(v.number()),
+  w: v.optional(v.number()),
+  h: v.optional(v.number()),
+  x2: v.optional(v.number()),
+  y2: v.optional(v.number()),
+  text: v.optional(v.string()),
+  color: v.optional(v.string()),
+  fillColor: v.optional(v.string()),
+  cells: v.optional(v.array(v.array(v.unknown()))),
+});
+
+type OrbDrawDirective = v.InferOutput<typeof orbDrawDirectiveSchema>;
 
 const ORB_SYSTEM_PROMPT = [
   "You are Orb, an intelligent collaborative whiteboard tutor and assistant inside Orb Meet.",
@@ -67,6 +70,13 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
   const auth = await verifyActiveWhiteboardBearer(request, env, db);
   if (auth instanceof Response) return auth;
 
+  const rateKey = `orb:${auth.access.userId ?? auth.access.admissionId ?? auth.syncRoomId}`;
+  try {
+    await enforceRateLimit(env, rateKey);
+  } catch (error) {
+    return rateLimitErrorResponse(error, "whiteboard-orb");
+  }
+
   let bodyJson: unknown;
   try {
     bodyJson = await request.json();
@@ -89,7 +99,9 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
 
   const pageWidth = input.pageWidth ?? 1200;
   const pageHeight = input.pageHeight ?? 900;
-  const mayDraw = Boolean(input.canDraw && auth.access.capabilities.canEditWhiteboard);
+  // Private Orb threads must NEVER mutate the shared whiteboard, even if the requester can edit.
+  const isRoomAudience = !input.audience || input.audience.kind === "room";
+  const mayDraw = Boolean(isRoomAudience && input.canDraw && auth.access.capabilities.canEditWhiteboard);
 
   const parts: Array<Record<string, unknown>> = [
     {
@@ -141,9 +153,17 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
   let reply = rawText.trim();
   let drawItems: OrbDrawDirective[] = [];
   try {
-    const structured = JSON.parse(rawText) as { reply?: string; draw?: OrbDrawDirective[] };
-    if (typeof structured.reply === "string") reply = structured.reply;
-    if (Array.isArray(structured.draw)) drawItems = structured.draw.slice(0, 16);
+    const structured: unknown = JSON.parse(rawText);
+    if (structured && typeof structured === "object" && !Array.isArray(structured)) {
+      const obj = structured as Record<string, unknown>;
+      if (typeof obj.reply === "string") reply = obj.reply;
+      if (Array.isArray(obj.draw)) {
+        for (const rawItem of obj.draw.slice(0, 16)) {
+          const parsedItem = v.safeParse(orbDrawDirectiveSchema, rawItem);
+          if (parsedItem.success) drawItems.push(parsedItem.output);
+        }
+      }
+    }
   } catch {
     // Plain text fallback
   }
@@ -282,17 +302,28 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
     }
 
     if (ops.length > 0) {
-      try {
-        await runSyncCommand(env, "applyOps", {
-          whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
-          whiteboardId: board.id,
-          actorId: "assistant:orb",
-          actorName: "Orb",
-          ops,
-        });
-        createdIds = candidateIds;
-      } catch (err) {
-        drawError = err instanceof Error ? err.message : "Could not place Orb drawings on the board";
+      // Re-verify edit access after the AI round-trip so a participant revoked or
+      // removed while Gemini ran cannot mutate the board via privileged sync ops.
+      const recheck = await verifyActiveWhiteboardBearer(request, env, db);
+      if (
+        recheck instanceof Response
+        || recheck.syncRoomId !== board.syncRoomId
+        || !recheck.access.capabilities.canEditWhiteboard
+      ) {
+        drawError = "Whiteboard edit access changed before Orb could draw on the board";
+      } else {
+        try {
+          await runSyncCommand(env, "applyOps", {
+            whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
+            whiteboardId: board.id,
+            actorId: "assistant:orb",
+            actorName: "Orb",
+            ops,
+          });
+          createdIds = candidateIds;
+        } catch (err) {
+          drawError = err instanceof Error ? err.message : "Could not place Orb drawings on the board";
+        }
       }
     }
   }

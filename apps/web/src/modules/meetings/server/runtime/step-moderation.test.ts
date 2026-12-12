@@ -701,4 +701,20 @@ describe("renaming the meeting", () => {
     m.apply({ kind: "end", subject: host, reason: "host" });
     expect(m.refuse({ kind: "renameMeeting", subject: host, title: "Late", expectedTitle: null }).code).toBe("NOT_FOUND");
   });
+
+  it("clears boardEdit when revoking from a promoted moderator so demoting them does not restore edit access", () => {
+    const m = new Meeting();
+    m.joined(m.admitted(host).identity);
+    const a = m.admitted(ada);
+    m.joined(a.identity);
+
+    if (ada.kind !== "user") throw new Error("expected user subject");
+    const principal = { type: "user" as const, id: ada.userId };
+    m.apply({ kind: "grantBoardEdit", subject: host, principal });
+    m.apply({ kind: "setModerator", subject: host, identity: a.identity, moderator: true });
+    m.apply({ kind: "revokeBoardEdit", subject: host, principal });
+    m.apply({ kind: "setModerator", subject: host, identity: a.identity, moderator: false });
+
+    expect(m.state.admissions[a.admissionId]?.boardEdit).toBe(false);
+  });
 });

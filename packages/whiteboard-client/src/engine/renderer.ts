@@ -82,6 +82,8 @@ export interface RenderActivePageOptions {
   snipRect?: Rect | null;
   zoom: number;
   isReadonly: boolean;
+  /** Whether to clear the canvas before painting (false when composited onto a static layer). */
+  clear?: boolean;
 }
 
 interface RenderPageOptions {
@@ -593,7 +595,9 @@ export function renderActivePageCanvas(
   } = options;
 
   ctx.save();
-  ctx.clearRect(0, 0, page.width, page.height);
+  if (options.clear !== false) {
+    ctx.clearRect(0, 0, page.width, page.height);
+  }
 
   for (const el of previewElements) {
     if (el.pageId !== page.id) continue;
@@ -701,6 +705,7 @@ export function renderPageCanvas(ctx: CanvasRenderingContext2D, options: RenderP
     snipRect: options.snipRect,
     zoom: options.zoom,
     isReadonly: options.isReadonly,
+    clear: false,
   });
 }
 

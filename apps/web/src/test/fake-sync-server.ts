@@ -141,7 +141,7 @@ export function emulatedSyncServer(
     const doc = parseDoc(body);
     return {
       key,
-      hash: await computeBoardSnapshotHash(bytes),
+      hash: doc ? await computeBoardContentHash(doc) : await computeBoardSnapshotHash(bytes),
       documentClock: ++documentClock,
       size: bytes.byteLength,
       assetKeys: doc ? extractBoardAssetKeys(doc) : [],

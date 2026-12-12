@@ -86,6 +86,7 @@ export class WhiteboardSyncApp {
       roomManager: this.roomManager,
       isDraining: () => this.draining,
     });
+    this.roomManager.setOnAfterSend(() => this.wsGateway.checkBacklog());
 
     this.server = createServer((req: IncomingMessage, res: ServerResponse) => {
       void this.router.route(req).then(
@@ -132,8 +133,11 @@ export class WhiteboardSyncApp {
     if (signal) logInfo(`[whiteboard-server] received ${signal}, shutting down`);
 
     this.shutdownPromise = (async () => {
-      this.wsGateway.stop();
+      // Drain rooms first so every live peer receives `{ type: "reconnect", reason: "drain" }`
+      // before the WebSocket gateway tears down remaining sockets.
       await this.roomManager.shutdown();
+      this.wsGateway.stop();
+      this.server.closeIdleConnections();
       await new Promise<void>((resolve) => this.server.close(() => resolve()));
       this.writerLock.release();
     })();

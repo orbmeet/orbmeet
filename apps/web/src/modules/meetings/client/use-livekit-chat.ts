@@ -42,19 +42,20 @@ interface ChatPacket {
   to?: string;
 }
 
-const MAX_CHAT_PACKET_LENGTH = MESSAGE_LIMITS.MAX_TEXT_LENGTH + 128;
-const MAX_CHAT_PACKET_BYTES = 2 * 1024;
+// Bounded packet size in UTF-8 bytes (fits 500-char Unicode/JSON-escaped text
+// plus envelope fields symmetrically on send and receive).
+const MAX_CHAT_PACKET_BYTES = 4 * 1024;
 
 export function encodeBoundedPacket(text: string, maxBytes: number): Uint8Array<ArrayBuffer> | null {
   const bytes = new TextEncoder().encode(text);
   return bytes.byteLength <= maxBytes ? bytes : null;
 }
 
-export function decodeBoundedPacket(payload: Uint8Array, maxBytes: number, maxLength: number): string | null {
-  if (payload.byteLength > maxBytes) return null;
+export function decodeBoundedPacket(payload: Uint8Array, maxBytes: number): string | null {
+  if (payload.byteLength === 0 || payload.byteLength > maxBytes) return null;
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(payload);
-    return text.length > 0 && text.length <= maxLength ? text : null;
+    return text.length > 0 ? text : null;
   } catch {
     return null;
   }
@@ -158,7 +159,7 @@ export function useLiveKitChat(
       if (topic !== LIVEKIT_TOPICS.CHAT || kind !== DataPacket_Kind.RELIABLE) return;
       const senderIdentity = participant?.identity ?? "";
       if (!senderIdentity || !receiverLimiter.shouldAllow(senderIdentity)) return;
-      const text = decodeBoundedPacket(payload, MAX_CHAT_PACKET_BYTES, MAX_CHAT_PACKET_LENGTH);
+      const text = decodeBoundedPacket(payload, MAX_CHAT_PACKET_BYTES);
       if (text !== null) receive(senderIdentity, text);
     };
     room.on(RoomEvent.DataReceived, onData);

@@ -136,13 +136,15 @@ describe("whiteboard network security helpers", () => {
 
     // Caddy (trusted) appends the real peer to the right of any client value.
     // The spoofed leftmost entry must be ignored.
-    expect(resolveClientIp("1.2.3.4, 203.0.113.9", "172.30.20.2", trusted)).toBe("203.0.113.9");
+    expect(resolveClientIp({ xForwardedFor: "1.2.3.4, 203.0.113.9", connectingIp: "172.30.20.2", trustedProxies: trusted })).toBe("203.0.113.9");
     // Trailing trusted-proxy hops are skipped to reach the real client.
-    expect(resolveClientIp("203.0.113.9, 172.30.20.2", "172.30.20.2", trusted)).toBe("203.0.113.9");
+    expect(resolveClientIp({ xForwardedFor: "203.0.113.9, 172.30.20.2", connectingIp: "172.30.20.2", trustedProxies: trusted })).toBe("203.0.113.9");
     // No header → fall back to the connecting peer.
-    expect(resolveClientIp(null, "172.30.20.2", trusted)).toBe("172.30.20.2");
+    expect(resolveClientIp({ xForwardedFor: null, connectingIp: "172.30.20.2", trustedProxies: trusted })).toBe("172.30.20.2");
     // IPv4-mapped IPv6 forms are normalized.
-    expect(resolveClientIp("::ffff:203.0.113.9", "172.30.20.2", trusted)).toBe("203.0.113.9");
+    expect(resolveClientIp({ xForwardedFor: "::ffff:203.0.113.9", connectingIp: "172.30.20.2", trustedProxies: trusted })).toBe("203.0.113.9");
+    // Direct connection from an untrusted peer ignores X-Forwarded-For completely.
+    expect(resolveClientIp({ xForwardedFor: "1.2.3.4", connectingIp: "198.51.100.7", trustedProxies: trusted })).toBe("198.51.100.7");
   });
 
   it("rejects loopback IPv4 addresses", async () => {

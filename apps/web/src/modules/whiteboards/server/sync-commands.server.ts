@@ -3,10 +3,14 @@ import { createDb } from "@orbmeet/db";
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { readSnapshotMetadata, SNAPSHOT_METADATA } from "@orbmeet/whiteboard-core/document-keys";
 import {
-  computeBoardSnapshotHash,
+  computeBoardContentHash,
   extractBoardAssetKeys,
   validateBoardDocument,
 } from "@orbmeet/whiteboard-core/snapshot";
+import {
+  sanitizeDocumentAssetsForManifest,
+  selectCapturedHandoutDocument,
+} from "./handout-pages";
 import {
   syncCommandFailure,
   type SnapshotMeta,
@@ -120,7 +124,7 @@ export async function readStoredSnapshotWithMeta(
   if (!validated.ok) {
     throw Errors.VALIDATION(`Corrupted whiteboard snapshot: ${validated.message}`);
   }
-  const hash = await computeBoardSnapshotHash(bytes);
+  const hash = await computeBoardContentHash(validated.document);
   const custom = readSnapshotMetadata(object.customMetadata);
   return {
     document: validated.document,
@@ -149,7 +153,7 @@ export async function copyStoredSnapshot(
   const validated = validateBoardDocument(bytes);
   if (!validated.ok) throw Errors.VALIDATION(validated.message);
 
-  const hash = await computeBoardSnapshotHash(bytes);
+  const hash = await computeBoardContentHash(validated.document);
   const meta = readSnapshotMetadata(source.customMetadata);
   const documentClock = meta.documentClock ?? 0;
   const assetKeys = extractBoardAssetKeys(validated.document);
@@ -170,5 +174,40 @@ export async function copyStoredSnapshot(
       size: bytes.byteLength,
       assetKeys,
     },
+  };
+}
+
+/**
+ * Single authoritative trust boundary for reading a captured Meeting whiteboard revision.
+ * Applies both fail-closed handout page filtering (preserving handout order) and
+ * `asset_manifest` sanitization so unpresented pages or forged cross-board R2 asset keys
+ * can never leak to viewers, handoffs, AI summaries, or the `whiteboard-pdf` sidecar.
+ */
+export async function loadAuthorizedCapturedDocument(
+  env: Env,
+  input: {
+    r2Key: string;
+    recordedPageIds: readonly string[];
+    /** When provided, strips any R2 asset not listed in the revision's authorized manifest. */
+    assetManifest?: string | null;
+    enforceAssetManifest?: boolean;
+  },
+): Promise<{ document: BoardDocument | null; pageIds: string[]; allowedAssetKeys: string[] }> {
+  const snapshot = await readStoredSnapshot<BoardDocument>(env, input.r2Key);
+  if (!snapshot) return { document: null, pageIds: [], allowedAssetKeys: [] };
+  const selected = selectCapturedHandoutDocument(snapshot, input.recordedPageIds);
+  if (!selected.document) return { document: null, pageIds: [], allowedAssetKeys: [] };
+  if (input.enforceAssetManifest) {
+    const sanitized = sanitizeDocumentAssetsForManifest(selected.document, input.assetManifest);
+    return {
+      document: sanitized.document,
+      pageIds: selected.pageIds,
+      allowedAssetKeys: sanitized.allowedAssetKeys,
+    };
+  }
+  return {
+    document: selected.document,
+    pageIds: selected.pageIds,
+    allowedAssetKeys: [],
   };
 }

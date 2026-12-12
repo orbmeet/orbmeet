@@ -58,6 +58,8 @@ export interface RoomSession {
   capabilities: WhiteboardCapabilities;
   welcomed: boolean;
   writesSuspended: boolean;
+  /** Bumped on write suspension or permission change so older revalidations cannot clear a newer suspension. */
+  authorityEpoch: number;
 }
 
 const WS_OPEN = 1;
@@ -172,6 +174,7 @@ export class Room {
   readonly store: RoomStore;
   private readonly authority: AuthorityValidator;
   private readonly onIdleClose: (roomId: WhiteboardRoomId) => void;
+  private readonly onAfterSend: (() => void) | undefined;
 
   private _document: BoardDocument;
   private _seq: number;
@@ -207,11 +210,13 @@ export class Room {
     store: RoomStore,
     authority: AuthorityValidator,
     onIdleClose: (roomId: WhiteboardRoomId) => void,
+    onAfterSend?: () => void,
   ) {
     this.roomId = roomId;
     this.store = store;
     this.authority = authority;
     this.onIdleClose = onIdleClose;
+    this.onAfterSend = onAfterSend;
 
     const meta = store.readMeta();
     const state = store.loadState();
@@ -424,6 +429,7 @@ export class Room {
       capabilities: { ...claims.capabilities },
       welcomed: false,
       writesSuspended: false,
+      authorityEpoch: 0,
     };
 
     this.sessions.set(session.sessionId, session);
@@ -700,9 +706,12 @@ export class Room {
     let updated = 0;
     for (const session of this.sessions.values()) {
       if (session.principalKey !== principalKey) continue;
-      if (service !== undefined && session.service !== service) continue;
+      // Meeting tokens minted before explicit `service: "meeting"` carry `service === undefined`.
+      const sessionService = session.service ?? "meeting";
+      if (service !== undefined && sessionService !== service) continue;
       session.capabilities = { ...capabilities };
       session.writesSuspended = false;
+      session.authorityEpoch += 1;
       updated += 1;
       if (session.welcomed) {
         this.sendMessage(session, { type: "permissions", capabilities: session.capabilities });
@@ -716,6 +725,7 @@ export class Room {
     for (const session of this.sessions.values()) {
       if (session.principalKey === principalKey) {
         session.writesSuspended = true;
+        session.authorityEpoch += 1;
       }
     }
   }
@@ -724,13 +734,17 @@ export class Room {
   async revalidateAuthority(): Promise<void> {
     if (this._closed || this.sessions.size === 0) return;
 
-    const groups = new Map<string, { claim: AuthorityClaim; sessions: RoomSession[] }>();
+    const groups = new Map<
+      string,
+      { claim: AuthorityClaim; sessions: Array<{ session: RoomSession; epoch: number }> }
+    >();
     for (const session of this.sessions.values()) {
       const claim = authorityClaimForSession(session);
       const key = authorityClaimKey(claim);
+      const item = { session, epoch: session.authorityEpoch };
       const existing = groups.get(key);
-      if (existing) existing.sessions.push(session);
-      else groups.set(key, { claim, sessions: [session] });
+      if (existing) existing.sessions.push(item);
+      else groups.set(key, { claim, sessions: [item] });
     }
 
     const entries = [...groups.values()];
@@ -754,18 +768,21 @@ export class Room {
       const verdict = verdicts[i];
       const sessions = entries[i].sessions;
       if (verdict === "active") {
-        for (const s of sessions) s.writesSuspended = false;
+        // Only clear writesSuspended if no newer suspension/update arrived while in flight.
+        for (const { session, epoch } of sessions) {
+          if (session.authorityEpoch === epoch) session.writesSuspended = false;
+        }
       } else if (verdict === "refresh") {
-        for (const s of sessions) {
-          this.sendMessage(s, { type: "reconnect", reason: "authority" });
-          this.evictSession(s.sessionId, {
+        for (const { session } of sessions) {
+          this.sendMessage(session, { type: "reconnect", reason: "authority" });
+          this.evictSession(session.sessionId, {
             closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
             closeReason: WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED,
           });
         }
       } else {
-        for (const s of sessions) {
-          this.evictSession(s.sessionId, {
+        for (const { session } of sessions) {
+          this.evictSession(session.sessionId, {
             closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
             closeReason: WHITEBOARD_CLOSE_REASONS.FORBIDDEN,
           });
@@ -808,26 +825,6 @@ export class Room {
       // Best-effort local checkpoint before closing SQLite
     }
     this.store.close();
-  }
-
-  getTotalBufferedBytes(): number {
-    let total = 0;
-    for (const s of this.sessions.values()) {
-      total += s.socket.bufferedAmount;
-    }
-    return total;
-  }
-
-  shedSlowestSocket(): boolean {
-    let worst: RoomSession | null = null;
-    for (const s of this.sessions.values()) {
-      if (!worst || s.socket.bufferedAmount > worst.socket.bufferedAmount) {
-        worst = s;
-      }
-    }
-    if (!worst || worst.socket.bufferedAmount === 0) return false;
-    this.evictSession(worst.sessionId, { terminate: true });
-    return true;
   }
 
   private buildRoomState(forSession: RoomSession): WhiteboardRoomState {
@@ -882,6 +879,7 @@ export class Room {
     }
     try {
       session.socket.send(encoded);
+      this.onAfterSend?.();
     } catch {
       this.evictSession(session.sessionId, { terminate: true });
     }

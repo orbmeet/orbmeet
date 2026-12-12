@@ -7,7 +7,7 @@ import {
   type RichTextNode,
 } from "@orbmeet/whiteboard-core/math";
 import * as stylex from "@stylexjs/stylex";
-import { renderMathToHtml } from "../engine/katex.ts";
+import { MathSpan } from "./math-span.tsx";
 
 const styles = stylex.create({
   box: (
@@ -97,26 +97,26 @@ function renderInlineNodes(nodes: readonly RichTextNode[] | undefined, keyPrefix
       return <span key={key}>{el}</span>;
     }
     if (node.type === "inlineMath") {
-      const rendered = renderMathToHtml(node.attrs.latex || node.attrs.input, {
-        display: false,
-        syntax: "latex",
-      });
-      return rendered.html ? (
-        <span key={key} dangerouslySetInnerHTML={{ __html: rendered.html }} />
-      ) : (
-        <span key={key}>{`$${node.attrs.input}$`}</span>
+      return (
+        <MathSpan
+          key={key}
+          input={node.attrs.latex || node.attrs.input}
+          fallback={`$${node.attrs.input}$`}
+          display={false}
+          syntax="latex"
+        />
       );
     }
     if (node.type === "displayMath") {
       const attrs = node.attrs as { input: string; latex: string };
-      const rendered = renderMathToHtml(attrs.latex || attrs.input, {
-        display: true,
-        syntax: "latex",
-      });
-      return rendered.html ? (
-        <div key={key} dangerouslySetInnerHTML={{ __html: rendered.html }} />
-      ) : (
-        <div key={key}>{`$$${attrs.input}$$`}</div>
+      return (
+        <MathSpan
+          key={key}
+          input={attrs.latex || attrs.input}
+          fallback={`$$${attrs.input}$$`}
+          display={true}
+          syntax="latex"
+        />
       );
     }
     if (node.type === "hardBreak") return <br key={key} />;
@@ -129,14 +129,14 @@ function renderBlockNodes(blocks: readonly RichTextBlockNode[], keyPrefix = "b")
     const key = `${keyPrefix}-${index}`;
     if (block.type === "displayMath") {
       const attrs = (block.attrs ?? {}) as { input?: string; latex?: string };
-      const rendered = renderMathToHtml(attrs.latex || attrs.input || "", {
-        display: true,
-        syntax: "latex",
-      });
-      return rendered.html ? (
-        <div key={key} dangerouslySetInnerHTML={{ __html: rendered.html }} />
-      ) : (
-        <div key={key}>{`$$${attrs.input ?? ""}$$`}</div>
+      return (
+        <MathSpan
+          key={key}
+          input={attrs.latex || attrs.input || ""}
+          fallback={`$$${attrs.input ?? ""}$$`}
+          display={true}
+          syntax="latex"
+        />
       );
     }
     if (block.type === "heading") {

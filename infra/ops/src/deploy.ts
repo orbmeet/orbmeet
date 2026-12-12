@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT, SERVICES } from "./catalog.ts";
 import type { Inventory } from "./inventory.ts";
@@ -30,14 +30,44 @@ export interface Context {
 /** How often a drain asks the node's LiveKit whether its rooms have ended. */
 const DRAIN_POLL_MS = 30_000;
 
+function drainedPath(ctx: Context): string {
+  return join(ctx.local, "drained.json");
+}
+
+function readDrained(ctx: Context): Set<string> {
+  const path = drainedPath(ctx);
+  if (!existsSync(path)) return new Set();
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((name): name is string => typeof name === "string" && name in ctx.inv.nodes));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDrained(ctx: Context, drained: ReadonlySet<string>): void {
+  const path = drainedPath(ctx);
+  const names = [...drained].filter((name) => name in ctx.inv.nodes).sort();
+  if (names.length === 0) {
+    rmSync(path, { force: true });
+    return;
+  }
+  writePrivate(path, `${JSON.stringify(names)}\n`);
+}
+
 /**
  * Install the Worker's secrets for the nodes, when they changed. `drained`
- * names a node published at weight 0: it keeps its Meetings, takes no new ones.
+ * names a node published at weight 0 in addition to any nodes persisted as
+ * drained from an earlier failed apply: drained nodes keep their Meetings,
+ * take no new ones.
  */
 export async function publish(ctx: Context, drained?: string): Promise<void> {
   const { inv, secrets: c } = ctx;
+  const effectiveDrained = readDrained(ctx);
+  if (drained) effectiveDrained.add(drained);
   const values: Record<string, string> = {
-    NODES: nodesSecret(inv, c, drained),
+    NODES: nodesSecret(inv, c, effectiveDrained),
     TRANSCRIPTION_INTERNAL_KEYS: transcriptionKeysSecret(inv, c),
     // Meeting summaries share the one key the whiteboard assistant uses.
     ...(c[AI_KEY] ? { [AI_KEY]: c[AI_KEY] } : {}),
@@ -102,12 +132,14 @@ function describe(live: Activity): string {
  */
 async function applyNode(ctx: Context, name: string): Promise<void> {
   const { inv, shell } = ctx;
+  const drained = readDrained(ctx);
+  const wasDrained = drained.has(name);
   const changed = await plan(shell, inv, name);
   const media = changed.filter((service) => (SERVICES.media as readonly string[]).includes(service));
   if (media.length && !ctx.assumeYes && await runs(shell, inv, name, "livekit")) {
     // Drained, a node that alone takes Meetings would still be given every new one.
     const others = Object.entries(inv.nodes).filter(([other, node]) =>
-      other !== name && node.services.includes("media") && node.weight > 0);
+      other !== name && !drained.has(other) && node.services.includes("media") && node.weight > 0);
     if (others.length === 0) {
       const live = await liveOn(ctx, name);
       if (busy(live)) {
@@ -115,7 +147,9 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
           + `rerun with --yes to restart its ${describe(live)} now`);
       }
     } else {
-      await publish(ctx, name);
+      drained.add(name);
+      writeDrained(ctx, drained);
+      await publish(ctx);
       let applyStarted = false;
       let applySucceeded = false;
       try {
@@ -140,9 +174,12 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
         await deployScript(shell, inv, name, ["apply"]);
         applySucceeded = true;
       } finally {
-        // Restore weight if interrupted before apply began or once apply succeeds.
-        // If apply failed, leave the node drained so new Meetings are not routed to it.
-        if (!applyStarted || applySucceeded) {
+        // Restore weight if interrupted before apply began (and it wasn't already
+        // drained before this run) or once apply succeeds. If apply failed, leave
+        // the node drained so new Meetings are not routed to it, even across reruns.
+        if (applySucceeded || (!applyStarted && !wasDrained)) {
+          drained.delete(name);
+          writeDrained(ctx, drained);
           await publish(ctx);
         } else {
           ctx.log(`[drain] ${name}: apply failed; leaving it drained (weight 0). Fix the node and rerun 'pnpm ops deploy ${name}'.`);
@@ -153,6 +190,11 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
   }
   ctx.log(`[apply] ${name}: ${changed.join(", ") || "no changes"}`);
   await deployScript(shell, inv, name, ["apply"]);
+  if (wasDrained) {
+    drained.delete(name);
+    writeDrained(ctx, drained);
+    await publish(ctx);
+  }
 }
 
 /** One node at a time, so a refused apply leaves later nodes untouched. */

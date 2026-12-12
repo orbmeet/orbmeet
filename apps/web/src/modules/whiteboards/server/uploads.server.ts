@@ -16,7 +16,7 @@ import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { stagingKey } from "@/platform/storage/r2-keys";
 import { promoteImmutableUpload } from "@/modules/assets/server/immutable-upload";
 import { enqueueR2ObjectCleanup, keepR2ObjectStatement } from "@/modules/assets/server/r2-cleanup.server";
-import { storagePrincipalKey } from "@/modules/assets/server/storage";
+import type { StoragePrincipal } from "@/modules/assets/server/storage";
 import { assertActiveMeetingParticipantWithSpaceAccess, assertMeetingExists } from "@/modules/meetings/server/access/access-assertions";
 import { assertSpaceCapability } from "@/modules/spaces/server/helpers";
 import { buildWhiteboardAssetApiPath, buildWhiteboardDocumentAssetKey, extractWhiteboardDocumentAssetIdentity, whiteboardAssetKeyOfSrc } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
@@ -70,7 +70,7 @@ export async function getWhiteboardUploadUrlImpl({
   let uploader: WhiteboardAssetUploader;
   // Set only once bytes are actually reserved, so the cleanup below releases
   // exactly the reservation this request holds and never a phantom one.
-  let reservationPrincipal: string | null = null;
+  let reservationPrincipal: StoragePrincipal | null = null;
 
   let document: { whiteboardId: string; syncRoomId: string; spaceId: string };
   if (data.meetingId) {
@@ -93,7 +93,7 @@ export async function getWhiteboardUploadUrlImpl({
     };
   }
   const entitlement = await loadSpaceEntitlement(db, document.spaceId);
-  const storagePrincipal = storagePrincipalKey(entitlement.billingPrincipal);
+  const storagePrincipal = entitlement.billingPrincipal;
 
   if (!data.meetingId) {
     const user = authenticatedUser;
@@ -238,7 +238,7 @@ export async function finalizeWhiteboardUploadImpl({
   let callerOwnerId: string | null = null;
   let participantIdentity: string | null = null;
   let callerCanEdit = false;
-  let reservationPrincipal: string | null = null;
+  let reservationPrincipal: StoragePrincipal | null = null;
 
   if (!r2Key) throw Errors.FORBIDDEN();
   const assetIdentity = extractWhiteboardDocumentAssetIdentity(r2Key);
@@ -280,7 +280,7 @@ export async function finalizeWhiteboardUploadImpl({
     };
   }
   const entitlement = await loadSpaceEntitlement(db, document.spaceId);
-  reservationPrincipal = storagePrincipalKey(entitlement.billingPrincipal);
+  reservationPrincipal = entitlement.billingPrincipal;
 
   if (!data.meetingId) {
     const user = await requireAuth();

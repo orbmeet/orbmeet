@@ -230,6 +230,14 @@ export class MeetingMedia {
     this.camera.detachRoom(room);
   }
 
+  /** Immediately stops local mic/camera hardware and releases the audio session. */
+  stopAllHardware(): void {
+    this.cancelProbes();
+    this.mic.stopHardwareNow();
+    this.camera.stopHardwareNow();
+    this.audioSession.release();
+  }
+
   /**
    * Immediately stops hardware tracks (camera LED & mic indicator off in 0ms)
    * and disconnects the room without waiting on LiveKit capture locks.
@@ -599,7 +607,9 @@ export class MeetingMedia {
     ctx?: { restored?: boolean; reason?: "rotation" | "foreground" | "reconnect" },
   ): void {
     if (!this.room) {
-      if (!(error instanceof BackgroundProcessorError)) {
+      // A failed pre-join switch that restored the previous working camera must
+      // not mark cameraStatus unavailable and disable the camera on join.
+      if (!(error instanceof BackgroundProcessorError) && !(kind === "switch" && ctx?.restored)) {
         const inv = this.inventory.getSnapshot();
         this.cameraStatus = {
           state: "unavailable",

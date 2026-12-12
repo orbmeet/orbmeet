@@ -10,6 +10,7 @@ import { runSerially } from "@/app/serial/serial";
 import { Errors } from "@/lib/app-errors";
 import { generateId } from "@/lib/ids";
 import { boundedStatements } from "@/platform/database/db-batching";
+import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { isLiveSpaceMember } from "@/modules/spaces/server/helpers";
 import { nodeForNewBoard, placeBoard } from "./board-placement.server";
 import type { WhiteboardNode } from "./config.server";
@@ -23,7 +24,7 @@ import {
   filterAuthorizedWhiteboardAssetKeys,
   insertAssetReferencesForBoard,
 } from "./revision-assets";
-import { newCommandId, runSyncCommand } from "./sync-commands.server";
+import { loadAuthorizedCapturedDocument, newCommandId, runSyncCommand } from "./sync-commands.server";
 
 /**
  * Duplicates a Whiteboard inside its Space, or into another one. The copy is
@@ -40,6 +41,12 @@ export interface DuplicateWhiteboardInput {
   revisionId?: string;
   destinationSpaceId?: string;
   title?: string;
+  /**
+   * When duplicating a Meeting's captured handout, restrict the copy to the
+   * Meeting's recorded handout pages and the revision's authorized asset manifest
+   * so unpresented Space pages and private assets are never leaked.
+   */
+  handout?: { recordedPageIds: readonly string[] };
   /** Each node's latency for whoever asked for the copy: a copy of a revision is created on a node fast for them. */
   nodeLatencies?: NodeLatencies;
 }
@@ -68,17 +75,41 @@ export async function copyWhiteboard(
   });
   if (!board) throw Errors.NOT_FOUND("Whiteboard");
 
+  const whiteboardId = generateId("WHITEBOARD");
+  const title = (input.title ?? `Copy of ${board.title}`).slice(0, 200);
+  const destinationSpaceId = input.destinationSpaceId ?? board.spaceId;
+  const now = new Date();
+
   let source: SyncCommandRequest<"seed">["source"];
+  let stagedSeedKey: string | null = null;
+  let handoutAllowedAssetKeys: Set<string> | null = null;
   // The copy is created where it is seeded from: a live board's own node,
   // which reads its current state there.
   let node: WhiteboardNode;
   if (input.revisionId) {
     const revision = await db.query.whiteboardRevisions.findFirst({
       where: { id: input.revisionId, whiteboardId: board.id },
-      columns: { snapshotR2Key: true },
+      columns: { snapshotR2Key: true, assetManifest: true },
     });
     if (!revision) throw Errors.NOT_FOUND("Whiteboard");
-    source = { key: revision.snapshotR2Key };
+    if (input.handout) {
+      const selected = await loadAuthorizedCapturedDocument(env, {
+        r2Key: revision.snapshotR2Key,
+        recordedPageIds: input.handout.recordedPageIds,
+        assetManifest: revision.assetManifest,
+        enforceAssetManifest: true,
+      });
+      if (!selected.document) throw Errors.NOT_FOUND("Meeting Whiteboard version");
+      handoutAllowedAssetKeys = new Set(selected.allowedAssetKeys);
+      stagedSeedKey = `staging/whiteboard-copy/${board.id}/${whiteboardId}.json`;
+      await enqueueR2ObjectCleanup(db, [stagedSeedKey], now, { referenceWithinMs: 2 * 60_000 });
+      await env.R2_BUCKET.put(stagedSeedKey, JSON.stringify(selected.document), {
+        httpMetadata: { contentType: "application/json" },
+      });
+      source = { key: stagedSeedKey };
+    } else {
+      source = { key: revision.snapshotR2Key };
+    }
     node = await nodeForNewBoard(db, env, input.nodeLatencies ?? {}, `${board.id}/${input.revisionId}`);
   } else {
     const placement = await placeBoard(db, env, board.syncRoomId, { kind: "service" });
@@ -91,11 +122,6 @@ export async function copyWhiteboard(
     node = placement.node;
   }
   const copyPlacement = { node, generation: 1 };
-
-  const whiteboardId = generateId("WHITEBOARD");
-  const title = (input.title ?? `Copy of ${board.title}`).slice(0, 200);
-  const destinationSpaceId = input.destinationSpaceId ?? board.spaceId;
-  const now = new Date();
 
   // The source board's serial scope keeps a board purge from deleting a live
   // source mid-seed. A purge of some other namespace that removes what the
@@ -117,9 +143,16 @@ export async function copyWhiteboard(
       );
     }
     throw error;
+  } finally {
+    if (stagedSeedKey) {
+      await env.R2_BUCKET.delete(stagedSeedKey).catch(() => undefined);
+    }
   }
   try {
-    const authorizedKeys = await filterAuthorizedWhiteboardAssetKeys(db, board.id, assetKeys);
+    const scopedAssetKeys = handoutAllowedAssetKeys
+      ? assetKeys.filter((key) => handoutAllowedAssetKeys.has(key))
+      : assetKeys;
+    const authorizedKeys = await filterAuthorizedWhiteboardAssetKeys(db, board.id, scopedAssetKeys);
     // What the copy can show is what exists. An image the source names whose
     // object is gone — an upload never finished, a file since deleted — shows
     // broken on both boards, and holding a reference to it would keep nothing;

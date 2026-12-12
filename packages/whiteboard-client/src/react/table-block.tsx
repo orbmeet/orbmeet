@@ -3,7 +3,7 @@ import type { AtomicBoardOp } from "@orbmeet/whiteboard-core/ops";
 import { parseDelimitedMathSpans } from "@orbmeet/whiteboard-core/math";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import * as stylex from "@stylexjs/stylex";
-import { renderMathToHtml } from "../engine/katex.ts";
+import { MathSpan } from "./math-span.tsx";
 
 const styles = stylex.create({
   root: (left: number, top: number, width: number, height: number, color: string) => ({
@@ -95,8 +95,14 @@ function renderCellContent(value: string) {
   const spans = parseDelimitedMathSpans(value);
   return spans.map((span, idx) => {
     if (span.type === "text") return <span key={idx}>{span.content}</span>;
-    const html = renderMathToHtml(span.content, { display: false }).html;
-    return <span key={idx} dangerouslySetInnerHTML={{ __html: html || span.content }} />;
+    return (
+      <MathSpan
+        key={idx}
+        input={span.content}
+        fallback={`$${span.content}$`}
+        display={false}
+      />
+    );
   });
 }
 
@@ -142,7 +148,7 @@ export function TableBlock({
     <div
       {...stylex.props(
         styles.root(element.x, element.y, element.w, element.h, element.color),
-        isEditing || isSelected ? styles.interactive : styles.passthrough,
+        isEditing ? styles.interactive : styles.passthrough,
       )}
       onPointerDown={(e) => {
         if (isEditing) e.stopPropagation();
@@ -183,7 +189,7 @@ export function TableBlock({
       </table>
       {canEdit && (isSelected || isEditing) && (
         <div
-          {...stylex.props(styles.bar)}
+          {...stylex.props(styles.bar, styles.interactive)}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <button type="button" {...stylex.props(styles.btn)} onClick={() => resize("row", "append")}>+Row</button>

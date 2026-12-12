@@ -205,6 +205,7 @@ async function mintMeetingWhiteboardAccess(
     sid: whiteboardRoomId,
     connectionId: callerIdentity.connectionId,
     grantPrincipal: callerIdentity.grantPrincipal,
+    service: "meeting",
     documentId: document.whiteboardId,
     generation: placement.generation,
   });
@@ -236,21 +237,25 @@ export async function grantWhiteboardEditAccessImpl({
     throw Errors.VALIDATION("Invalid whiteboard grant principal");
   }
   const subject = await requestSubject(db, meeting.id, context.user, { attemptId: callerIdentity.connectionId });
-  await callCoordinator(env, {
+  const reply = await callCoordinator(env, {
     kind: "command",
     meetingId: meeting.id,
     command: { kind: "grantBoardEdit", subject, principal },
   });
-  // Push in-place permission update over the grantee's live WebSocket (zero reconnect!)
-  await runSyncCommand(env, "updatePermissions", {
-    whiteboardRoomId,
-    principalKey: data.targetPrincipalKey,
-    capabilities: {
-      canEditWhiteboard: true,
-      canControlSurface: false,
-      canManageWhiteboard: false,
-    },
-  }).catch(() => undefined);
+  // Push in-place permission update ONLY for attendees, scoped to meeting sessions
+  // so hosts, moderators, and standalone solo tabs are never downgraded.
+  if (reply.kind === "boardEdit" && reply.targetRole === "attendee") {
+    await runSyncCommand(env, "updatePermissions", {
+      whiteboardRoomId,
+      principalKey: data.targetPrincipalKey,
+      service: "meeting",
+      capabilities: {
+        canEditWhiteboard: reply.canEditWhiteboard,
+        canControlSurface: false,
+        canManageWhiteboard: false,
+      },
+    }).catch(() => undefined);
+  }
   return { success: true, status: "approved" as const };
 }
 
@@ -294,23 +299,27 @@ export async function revokeWhiteboardEditAccessImpl({
   const subject = await requestSubject(db, meeting.id, context.user, {
     attemptId: callerIdentity.connectionId,
   });
-  await callCoordinator(env, {
+  const reply = await callCoordinator(env, {
     kind: "command",
     meetingId: meeting.id,
     command: { kind: "revokeBoardEdit", subject, principal },
   });
-  // Push in-place downgrade over the revoked participant's live WebSocket (zero reconnect!)
-  const activeBoard = await findMeetingWhiteboardDocument(db, meeting.id);
-  if (activeBoard && activeBoard.status === "active") {
-    await runSyncCommand(env, "updatePermissions", {
-      whiteboardRoomId: toWhiteboardRoomId(activeBoard.syncRoomId),
-      principalKey: data.targetPrincipalKey,
-      capabilities: {
-        canEditWhiteboard: false,
-        canControlSurface: false,
-        canManageWhiteboard: false,
-      },
-    }).catch(() => undefined);
+  // Push in-place downgrade ONLY for attendees, scoped to meeting sessions
+  // so hosts, moderators, and standalone solo tabs are never downgraded.
+  if (reply.kind === "boardEdit" && reply.targetRole === "attendee") {
+    const activeBoard = await findMeetingWhiteboardDocument(db, meeting.id);
+    if (activeBoard && activeBoard.status === "active") {
+      await runSyncCommand(env, "updatePermissions", {
+        whiteboardRoomId: toWhiteboardRoomId(activeBoard.syncRoomId),
+        principalKey: data.targetPrincipalKey,
+        service: "meeting",
+        capabilities: {
+          canEditWhiteboard: reply.canEditWhiteboard,
+          canControlSurface: false,
+          canManageWhiteboard: false,
+        },
+      }).catch(() => undefined);
+    }
   }
   return { success: true };
 }

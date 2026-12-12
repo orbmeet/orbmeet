@@ -32,8 +32,17 @@ export function isValidId(value: unknown): value is string {
   return typeof value === "string" && ID_PATTERN.test(value) && !UNSAFE_KEYS.has(value);
 }
 
+/**
+ * Single authoritative nesting-depth limit shared across op ingress
+ * (`element.upsert`, `element.patch`) and snapshot validation (`validateBoardDocument`).
+ * Sized comfortably above the rich-text schema's 32 logical levels (each node adds
+ * object + `content` array = 2 JSON levels, plus document/element wrapper levels)
+ * so any accepted op is guaranteed to survive save and reload.
+ */
+export const MAX_DOCUMENT_DEPTH = 96;
+
 /** Reject prototype-pollution keys anywhere in an untrusted JSON value. */
-export function hasUnsafeObjectKeyDeep(value: unknown, maxDepth = 32): boolean {
+export function hasUnsafeObjectKeyDeep(value: unknown, maxDepth = MAX_DOCUMENT_DEPTH): boolean {
   const stack: Array<{ val: unknown; depth: number }> = [{ val: value, depth: 0 }];
   while (stack.length > 0) {
     const { val, depth } = stack.pop()!;

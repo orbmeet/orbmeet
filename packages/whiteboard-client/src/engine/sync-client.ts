@@ -82,6 +82,7 @@ export class WhiteboardSyncClient {
 
   private ws: WebSocket | null = null;
   private disposed = false;
+  private fatal = false;
   private connectGen = 0;
   private attempt = 0;
   private tokenRejected = false;
@@ -150,6 +151,7 @@ export class WhiteboardSyncClient {
   /** Force an immediate fresh token + reconnect (e.g. host switched boards). */
   reconnectNow(markTokenStale = false): void {
     if (this.disposed) return;
+    this.fatal = false;
     this.tokenRejected = markTokenStale;
     this.clearTimers();
     this.closeCurrentSocket();
@@ -157,7 +159,7 @@ export class WhiteboardSyncClient {
   }
 
   private readonly handleWake = (): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.fatal) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -218,12 +220,22 @@ export class WhiteboardSyncClient {
     }
 
     if (gen !== this.connectGen || this.disposed) return;
-    const { url, token, generation } = extractWsRequest(rawUri);
+    let url: string;
+    let token: string | null;
+    let generation: number | null;
+    let ws: WebSocket;
+    try {
+      ({ url, token, generation } = extractWsRequest(rawUri));
+      const protocols = token ? [token, WHITEBOARD_WS_SUBPROTOCOL] : [WHITEBOARD_WS_SUBPROTOCOL];
+      ws = new WebSocket(url, protocols);
+    } catch {
+      if (gen === this.connectGen && !this.disposed) {
+        this.scheduleReconnect();
+      }
+      return;
+    }
     const generationChanged =
       generation !== null && this.lastGeneration !== null && generation !== this.lastGeneration;
-
-    const protocols = token ? [token, WHITEBOARD_WS_SUBPROTOCOL] : [WHITEBOARD_WS_SUBPROTOCOL];
-    const ws = new WebSocket(url, protocols);
     this.ws = ws;
     this.welcomed = false;
 
@@ -313,6 +325,9 @@ export class WhiteboardSyncClient {
       this.clearTimers();
 
       if (ev.code === WHITEBOARD_CLOSE_CODES.ERROR && TERMINAL_CLOSE_REASONS.has(ev.reason)) {
+        this.fatal = true;
+        // Keep wake listeners attached (`handleWake` already no-ops while `fatal` is true)
+        // so a later `reconnectNow()` automatically restores online/visibility recovery.
         this.handlers.onStatusChange("fatal", ev.reason);
         return;
       }

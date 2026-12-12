@@ -102,7 +102,9 @@ function markJoined(
   }
   attempt.absentSince = null;
   if (attempt.joinedAt !== null) return;
-  const joinedAt = Math.max(at, attempt.issuedAt);
+  // Clamp remote LiveKit clock to coordinator `now` so a fast media node clock
+  // cannot place `joinedAt` in the future and stall `reconcilePresence`.
+  const joinedAt = Math.max(Math.min(at, now), attempt.issuedAt);
   attempt.joinedAt = joinedAt;
 
   // The newest attempt to join is the participant: it ends every earlier one
@@ -238,6 +240,18 @@ export function place(state: MeetingState, nodeId: string, now: number): void {
   meta.placement += 1;
 }
 
+/** Whether a retry/effect key represents a request to the meeting's media node. */
+export function isMediaNodeEffectKey(key: string): boolean {
+  return (
+    key === "presence" ||
+    key === "metadata" ||
+    key === "room.delete" ||
+    key.startsWith("egress.") ||
+    key.startsWith("grant:") ||
+    key.startsWith("remove:")
+  );
+}
+
 /**
  * Let go of the meeting's media node: nothing on it can be reached. Its
  * attempts end there with nothing left to remove, and so does any egress.
@@ -266,14 +280,7 @@ export function abandonNode(state: MeetingState, reason: string, now: number): v
   state.room.unreachableSince = null;
   // Backoff earned by a dead or abandoned node does not carry over to its replacement.
   for (const key of Object.keys(state.retries)) {
-    if (
-      key === "presence" ||
-      key === "metadata" ||
-      key === "room.delete" ||
-      key.startsWith("egress.") ||
-      key.startsWith("grant:") ||
-      key.startsWith("remove:")
-    ) {
+    if (isMediaNodeEffectKey(key)) {
       delete state.retries[key];
     }
   }

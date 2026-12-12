@@ -12,6 +12,8 @@ describe("roomAllowsTranscription", () => {
     expect(roomAllowsTranscription("")).toBe(false);
     expect(roomAllowsTranscription("{not json")).toBe(false);
     expect(roomAllowsTranscription("null")).toBe(false);
+    expect(roomAllowsTranscription("[]")).toBe(false);
+    expect(roomAllowsTranscription(JSON.stringify({ transcription: "false" }))).toBe(false);
   });
 
   it("reads metadata written before the switch existed as on", () => {

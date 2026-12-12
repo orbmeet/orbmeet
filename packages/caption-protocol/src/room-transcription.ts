@@ -20,7 +20,8 @@ export function roomAllowsTranscription(metadata: string | null | undefined): bo
   } catch {
     return false;
   }
-  if (typeof parsed !== "object" || parsed === null) return false;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
   const value = (parsed as Record<string, unknown>)[ROOM_TRANSCRIPTION_FIELD];
-  return typeof value === "boolean" ? value : true;
+  if (value === undefined) return true;
+  return typeof value === "boolean" ? value : false;
 }

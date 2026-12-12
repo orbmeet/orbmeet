@@ -602,4 +602,44 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     expect(store.undo()).toBe(true);
     expect(store.document.elements.grid).toMatchObject({ cells: [["", "theirs"]] });
   });
+
+  it("redoes page.clear without deleting elements a collaborator added after undo", () => {
+    const store = tableStore();
+    const pageId = store.document.pages[0].id;
+    const clearOp = { op: "page.clear" as const, pageId, keepBackground: true };
+    expect(store.dispatch(clearOp)).toBe(true);
+    expect(store.document.elements.grid).toBeUndefined();
+    store.applyRemoteOp(1, "me", clearOp, store.getPendingOps()[0].clientOpId);
+
+    expect(store.undo()).toBe(true);
+    expect(store.document.elements.grid).toBeDefined();
+    const undoPending = store.getPendingOps()[0];
+    store.applyRemoteOp(2, "me", undoPending.op, undoPending.clientOpId);
+
+    // Another collaborator adds a new element before redo.
+    store.applyRemoteOp(3, "peer", {
+      op: "element.upsert",
+      element: {
+        id: "peer_rect",
+        type: "shape",
+        kind: "rect",
+        pageId,
+        zIndex: "a2",
+        x: 50,
+        y: 50,
+        w: 100,
+        h: 60,
+        rotation: 0,
+        locked: false,
+        strokeColor: "#111827",
+        fillColor: "#ffffff",
+        strokeWidth: 2,
+        dash: "solid",
+        opacity: 1,
+      },
+    });
+    expect(store.redo()).toBe(true);
+    expect(store.document.elements.grid).toBeUndefined();
+    expect(store.document.elements.peer_rect).toBeDefined();
+  });
 });

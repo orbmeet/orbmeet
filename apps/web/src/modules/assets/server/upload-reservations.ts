@@ -1,13 +1,13 @@
 import { uploadReservations, type Database } from "@orbmeet/db";
 import { and, eq, lte, sql } from "drizzle-orm";
 import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
-import { principalStoredBytesSql, type StoragePrincipal } from "@/modules/assets/server/storage";
+import { principalStoredBytesSql, storagePrincipalKey, type StoragePrincipal } from "@/modules/assets/server/storage";
 
 const RESERVATION_TTL_MS = 10 * 60 * 1000;
 
 export interface UploadReservationIdentity {
   id: string;
-  principal?: string;
+  principal?: StoragePrincipal;
   scope: string;
 }
 
@@ -21,7 +21,7 @@ export function releaseUploadReservationStatement(
     eq(uploadReservations.scope, input.scope),
   ];
   if (input.principal !== undefined) {
-    conditions.push(eq(uploadReservations.principal, input.principal));
+    conditions.push(eq(uploadReservations.principal, storagePrincipalKey(input.principal)));
   }
   return db.delete(uploadReservations).where(and(...conditions));
 }
@@ -65,7 +65,7 @@ export async function reserveUploadBytes(
   const nowSeconds = Math.floor(now.getTime() / 1000);
   const expiresAtSeconds = Math.floor(expiresAt.getTime() / 1000);
   const id = input.id ?? crypto.randomUUID();
-  const principalKey = `${input.principal.type}:${input.principal.id}`;
+  const principalKey = storagePrincipalKey(input.principal);
 
   const committedUsage = principalStoredBytesSql(input.principal);
   const withinLimit = input.limitBytes === null

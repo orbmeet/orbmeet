@@ -116,7 +116,9 @@ export function recentConversation(
     if (entry.audience?.kind === "private" || !recent(entry.at)) continue;
     if (entry.kind === "prompt" && entry.text.trim()) {
       events.push({ at: entry.at, name: entry.author, text: `@${ORB_NAME} ${entry.text.trim()}`, chat: true });
-    } else if (entry.kind === "reply" && entry.done && entry.text.trim()) {
+    } else if (entry.kind === "reply" && entry.done && !entry.relayed && entry.text.trim()) {
+      // Peer-relayed replies are unverified client data packets, so keep them
+      // out of the model context sent for other participants' requests.
       events.push({ at: entry.at, name: ORB_NAME, text: entry.text.trim(), chat: true });
     }
   }

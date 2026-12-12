@@ -95,27 +95,6 @@ export async function createMeetingScheduleRecord(
       invitedAt: now,
     };
   });
-  const scheduleValues = (meetingLinkId: string, spaceId: string) => ({
-    id: scheduleId,
-    meetingLinkId,
-    meetingId: null,
-    organizerUserId: organizer.id,
-    spaceId,
-    title,
-    joinPolicy: input.joinPolicy,
-    startsAt: timing.startsAt,
-    endsAt: timing.endsAt,
-    timeZone: input.timeZone,
-    reminderMinutesBefore: input.reminderMinutesBefore ?? null,
-    idempotencyKey: input.idempotencyKey ?? null,
-    idempotencyFingerprint: idempotencyFingerprint ?? null,
-    revision: 1,
-    canceledAt: null,
-    canceledByUserId: null,
-    cancelReason: null,
-    createdAt: now,
-    updatedAt: now,
-  });
   // Every row below belongs to the schedule its batch inserts first, and is
   // written only once that schedule exists: when the schedule's own guard
   // (an overlap, a link archived meanwhile, a role lost) writes nothing, they
@@ -366,31 +345,84 @@ export async function createMeetingScheduleRecord(
   let meetingLinkId = "";
   let code = "";
 
+  const startsAtSeconds = Math.floor(timing.startsAt.getTime() / 1000);
+  const endsAtSeconds = Math.floor(timing.endsAt.getTime() / 1000);
+  const expiresAtSeconds = Math.floor(timing.linkExpiresAt.getTime() / 1000);
+  const one = sql`(select 1)`;
+
   for (let attempt = 0; attempt < MAX_CODE_COLLISION_ATTEMPTS; attempt++) {
     meetingLinkId = generateId("MEETING_LINK");
     code = generateMeetingCode();
-    const insertLink = db.insert(meetingLinks).values({
-      id: meetingLinkId,
-      code,
-      reusePolicy: "one_time",
-      spaceId: personalSpaceId,
-      spaceKind: "personal",
-      spentAt: null,
-      title,
-      allowGuests: true,
-      joinPolicy: input.joinPolicy,
-      lastUsedAt: null,
-      expiresAt: timing.linkExpiresAt,
-      archivedAt: null,
-      createdAt: now,
-      updatedAt: now,
-    });
-    const insertSchedule = db
-      .insert(meetingSchedules)
-      .values(scheduleValues(meetingLinkId, personalSpaceId));
+    // Fence the personal one-time link on `users.deletion_started_at is null` inside
+    // the write batch so a concurrent account deletion cannot race with link creation.
+    const insertLink = db.insert(meetingLinks).select(
+      db
+        .select({
+          id: sql`${meetingLinkId}`.as("id"),
+          code: sql`${code}`.as("code"),
+          reusePolicy: sql`'one_time'`.as("reuse_policy"),
+          spaceId: sql`${personalSpaceId}`.as("space_id"),
+          spaceKind: sql`'personal'`.as("space_kind"),
+          spentAt: sql`null`.as("spent_at"),
+          title: sql`${title}`.as("title"),
+          allowGuests: sql`1`.as("allow_guests"),
+          joinPolicy: sql`${input.joinPolicy}`.as("join_policy"),
+          lastUsedAt: sql`null`.as("last_used_at"),
+          expiresAt: sql`${expiresAtSeconds}`.as("expires_at"),
+          archivedAt: sql`null`.as("archived_at"),
+          createdAt: sql`${nowSeconds}`.as("created_at"),
+          updatedAt: sql`${nowSeconds}`.as("updated_at"),
+        })
+        .from(one)
+        .where(
+          sql`exists (
+            select 1 from ${users} organizing_user
+            where organizing_user.id = ${organizer.id}
+              and organizing_user.deletion_started_at is null
+          )`,
+        ),
+    );
+    const insertSchedule = db.insert(meetingSchedules).select(
+      db
+        .select({
+          id: sql`${scheduleId}`.as("id"),
+          meetingLinkId: sql`${meetingLinkId}`.as("meeting_link_id"),
+          meetingId: sql`null`.as("meeting_id"),
+          organizerUserId: sql`${organizer.id}`.as("organizer_user_id"),
+          spaceId: sql`${personalSpaceId}`.as("space_id"),
+          title: sql`${title}`.as("title"),
+          joinPolicy: sql`${input.joinPolicy}`.as("join_policy"),
+          startsAt: sql`${startsAtSeconds}`.as("starts_at"),
+          endsAt: sql`${endsAtSeconds}`.as("ends_at"),
+          timeZone: sql`${input.timeZone}`.as("time_zone"),
+          reminderMinutesBefore: sql`${input.reminderMinutesBefore ?? null}`.as(
+            "reminder_minutes_before",
+          ),
+          idempotencyKey: sql`${input.idempotencyKey ?? null}`.as("idempotency_key"),
+          idempotencyFingerprint: sql`${idempotencyFingerprint ?? null}`.as(
+            "idempotency_fingerprint",
+          ),
+          revision: sql`1`.as("revision"),
+          canceledAt: sql`null`.as("canceled_at"),
+          canceledByUserId: sql`null`.as("canceled_by_user_id"),
+          cancelReason: sql`null`.as("cancel_reason"),
+          createdAt: sql`${nowSeconds}`.as("created_at"),
+          updatedAt: sql`${nowSeconds}`.as("updated_at"),
+        })
+        .from(one)
+        .where(sql`exists (select 1 from ${meetingLinks} where ${meetingLinks.id} = ${meetingLinkId})`),
+    );
 
     try {
-      await db.batch([insertLink, insertSchedule, ...attendeeInserts, ...notificationInserts]);
+      const [linkInsertResult] = await db.batch([
+        insertLink,
+        insertSchedule,
+        ...attendeeInserts,
+        ...notificationInserts,
+      ]);
+      if (getRunChanges(linkInsertResult) === 0) {
+        throw Errors.CONFLICT("Account deletion has started; scheduling is unavailable.");
+      }
       return serializeCreated(meetingLinkId, code);
     } catch (error) {
       const existing = await loadIdempotentMeetingScheduleCreate(

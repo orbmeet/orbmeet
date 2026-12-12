@@ -92,6 +92,7 @@ export async function exportBoardPdfOnNode(
   input: {
     documents: BoardDocument[];
     destinationKey: string;
+    allowedAssetKeys: string[];
   },
 ): Promise<ExportPdfResponse> {
   return postPdfSidecar(node, "/export-pdf", input, exportPdfResponseSchema);

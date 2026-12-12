@@ -624,6 +624,54 @@ function TimelineComposer({
     setTipsOff(true);
   };
 
+  const submitQueuedOrb = async (queued: { question: string; thread: TimelineThread; sentText: string; threadKey: string }) => {
+    if (sendingRef.current) return;
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      const result = await onAskOrb(queued.question, queued.thread);
+      if (result.offerBoard) offerBoardFor(queued);
+      if (result.error) {
+        setErrorsByThread((prev) =>
+          prev[queued.threadKey] === result.error ? prev : { ...prev, [queued.threadKey]: result.error ?? null },
+        );
+        setRetryableByThread((prev) =>
+          prev[queued.threadKey] === !result.offerBoard
+            ? prev
+            : { ...prev, [queued.threadKey]: !result.offerBoard },
+        );
+        return;
+      }
+      setErrorsByThread((prev) => (prev[queued.threadKey] === null ? prev : { ...prev, [queued.threadKey]: null }));
+      setRetryableByThread((prev) =>
+        prev[queued.threadKey] === false ? prev : { ...prev, [queued.threadKey]: false },
+      );
+      onClearExternalError();
+      setDraftsByThread((prev) =>
+        prev[queued.threadKey] === queued.sentText ? { ...prev, [queued.threadKey]: "" } : prev,
+      );
+      onSent();
+    } catch {
+      setErrorsByThread((prev) => ({ ...prev, [queued.threadKey]: "Message not sent. Wait a moment and try again." }));
+      setRetryableByThread((prev) => ({ ...prev, [queued.threadKey]: true }));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const orbReady = Boolean(orb && (orb.live || !orb.available));
+  const { boardAsk, setBoardAsk, offerBoardFor, clearBoardAsk } = useOrbBoardAsk<{
+    question: string;
+    thread: TimelineThread;
+    sentText: string;
+    threadKey: string;
+  }>({
+    orbReady,
+    onSubmitPayload: submitQueuedOrb,
+    onTimeout: setSendError,
+  });
+
   const submit = async () => {
     if (sendingRef.current) return;
     const sentText = inputValue;
@@ -636,7 +684,7 @@ function TimelineComposer({
     try {
       if (question !== null) {
         const result = await onAskOrb(question, thread);
-        if (result.offerBoard) setBoardAsk("offered");
+        if (result.offerBoard) offerBoardFor({ question, thread, sentText, threadKey });
         if (result.error) {
           setSendError(result.error, !result.offerBoard);
           inputRef.current?.focus();
@@ -661,19 +709,12 @@ function TimelineComposer({
     }
     setSendError(null);
     onClearExternalError();
-    setBoardAsk(null);
+    clearBoardAsk();
     // What was typed while it was sending is the next message, not this one.
     setInputValue((current) => (current === sentText ? "" : current));
     onSent();
     inputRef.current?.focus();
   };
-
-  const orbReady = Boolean(orb && (orb.live || !orb.available));
-  const { boardAsk, setBoardAsk } = useOrbBoardAsk({
-    orbReady,
-    onSubmit: submit,
-    onTimeout: setSendError,
-  });
 
   // Short enough to fit a phone or a 300px panel whole: who it goes to, no more.
   const placeholder = withOrb
@@ -760,7 +801,7 @@ function TimelineComposer({
               setInputValue(event.target.value);
               if (sendError) setSendError(null);
               if (externalError) onClearExternalError();
-              setBoardAsk(null);
+              clearBoardAsk();
             }}
             onInput={(event) => {
               const next = event.currentTarget.value;
@@ -768,7 +809,7 @@ function TimelineComposer({
                 setInputValue(next);
                 if (sendError) setSendError(null);
                 if (externalError) onClearExternalError();
-                setBoardAsk(null);
+                clearBoardAsk();
               }
             }}
             onKeyDown={(event) => {

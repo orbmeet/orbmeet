@@ -50,6 +50,7 @@ export function isGuestIdentity(identity: string): boolean {
 /** Data-packet topics: transient messages only. Moderator state is in contract/live-state. */
 export const LIVEKIT_TOPICS = {
   CHAT: "chat",
+  ORB: "orbmeet-orb",
 } as const;
 
 export const MESSAGE_LIMITS = {

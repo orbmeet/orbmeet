@@ -2,7 +2,7 @@ import "@tanstack/react-start/server-only";
 
 import type { Database } from "@orbmeet/db";
 import { meetingLinks, meetings, spaces, users } from "@orbmeet/db/schema";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lte } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { withD1Retry } from "@/platform/database/db-utils";
@@ -70,13 +70,15 @@ export async function deleteAccount(
     // The personal space is the account's erasure boundary: its links,
     // meetings, whiteboards, and files are removed with the account. An
     // account that never created anything has none.
+    const deletionStartedSeconds = Math.floor(deletionStartedAt.getTime() / 1000);
+    const monotonicArchivedAt = sql`max(${meetingLinks.createdAt}, ${deletionStartedSeconds})`;
     const personalSpaceId = await findPersonalSpaceId(db, userId);
     if (personalSpaceId) {
       await withD1Retry(
         () =>
           db
             .update(meetingLinks)
-            .set({ archivedAt: deletionStartedAt, updatedAt: deletionStartedAt })
+            .set({ archivedAt: monotonicArchivedAt, updatedAt: monotonicArchivedAt })
             .where(and(eq(meetingLinks.spaceId, personalSpaceId), isNull(meetingLinks.archivedAt))),
         { idempotent: true },
       );
@@ -93,7 +95,7 @@ export async function deleteAccount(
     const archivals = boundedStatements(organizedSchedules.map((item) => item.meetingLinkId), (ids) =>
       db
         .update(meetingLinks)
-        .set({ archivedAt: deletionStartedAt, updatedAt: deletionStartedAt })
+        .set({ archivedAt: monotonicArchivedAt, updatedAt: monotonicArchivedAt })
         .where(and(
           inArray(meetingLinks.id, ids),
           eq(meetingLinks.reusePolicy, "one_time"),

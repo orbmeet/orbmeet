@@ -90,7 +90,7 @@ export function ReadOnlyWhiteboard({
   const [pageIndex, setPageIndex] = useState(initialPageIndex);
   const [camera, setCamera] = useState<CameraState>({ panX: 16, panY: 16, zoom: 0.75 });
   const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
 
   const controller = useMemo(
     () => new BoardController(new BoardStore({ initialDocument: document })),
@@ -150,6 +150,7 @@ export function ReadOnlyWhiteboard({
 
   const resolveImage = useCallback(
     (src: string): HTMLImageElement | null => {
+      void tick;
       const url = resolveAssetUrl ? resolveAssetUrl(src) : buildWhiteboardAssetViewerUrl(src, whiteboardId);
       if (!url) return null;
       const existing = imageCacheRef.current.get(url);
@@ -160,7 +161,7 @@ export function ReadOnlyWhiteboard({
       imageCacheRef.current.set(url, img);
       return img;
     },
-    [resolveAssetUrl, whiteboardId],
+    [resolveAssetUrl, whiteboardId, tick],
   );
 
   const visible = useMemo(() => visiblePageRange(camera, viewport, stack, 1), [camera, viewport, stack]);

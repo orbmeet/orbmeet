@@ -96,7 +96,8 @@ export const maintenanceCursors = sqliteTable(
   },
   (table) => [
     check("maintenance_cursors_job_length_check", requiredTrimmedTextLength(table.job, 100)),
-    check("maintenance_cursors_cursor_id_length_check", requiredTrimmedTextLength(table.cursorId, 255)),
+    // R2 list() continuation tokens are opaque base64 strings that can exceed 255 characters.
+    check("maintenance_cursors_cursor_id_length_check", requiredTrimmedTextLength(table.cursorId, 4096)),
   ],
 );
 

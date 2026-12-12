@@ -204,6 +204,8 @@ describe("BoardDocument, Ops, and Snapshot invariants", () => {
     if (!batch.ok) return;
 
     const filtered = filterBoardDocumentPages(batch.doc, ["page_1"]);
+    expect(filtered).not.toBeNull();
+    if (!filtered) return;
     expect(filtered.pages.map((p) => p.id)).toEqual(["page_1"]);
     expect(Object.keys(filtered.elements).sort()).toEqual(["img_1", "tbl_1"]);
     expect(extractBoardAssetKeys(filtered)).toEqual(["whiteboards/wb_1/assets/a1.png"]);
@@ -451,5 +453,35 @@ describe("BoardDocument, Ops, and Snapshot invariants", () => {
     for (const chunk of deleteChunks) {
       expect(parseClientWireMessage(JSON.stringify({ type: "op", clientOpId: "c", op: chunk })).ok).toBe(true);
     }
+
+    // 4. UTF-8 byte-based splitting keeps multi-byte batches under WIRE_MAX_MESSAGE_BYTES
+    const emojiLabel = "😀".repeat(8000); // 16k UTF-16 chars, 32k UTF-8 bytes
+    const emojiBatch = {
+      op: "batch" as const,
+      ops: Array.from({ length: 17 }, (_, i) => ({
+        op: "element.upsert" as const,
+        element: {
+          ...s1,
+          id: `emoji_${i}`,
+          label: plainTextToRichText(emojiLabel),
+        },
+      })),
+    };
+    const utf8Chunks = splitBoardOpForWire(emojiBatch);
+    expect(utf8Chunks.length).toBeGreaterThan(1);
+    for (const chunk of utf8Chunks) {
+      expect(parseClientWireMessage(JSON.stringify({ type: "op", clientOpId: "c", op: chunk })).ok).toBe(true);
+    }
+
+    // 5. filterBoardDocumentPages preserves allowedPageIds order and fails closed on empty match
+    const multiDoc = applyBoardOp(createEmptyBoardDocument("p1"), {
+      op: "page.insert",
+      page: createPageRecord({ id: "p2", name: "Page 2" }),
+    });
+    expect(multiDoc.ok).toBe(true);
+    if (!multiDoc.ok) return;
+    const reordered = filterBoardDocumentPages(multiDoc.doc, ["p2", "p1"]);
+    expect(reordered?.pages.map((p) => p.id)).toEqual(["p2", "p1"]);
+    expect(filterBoardDocumentPages(multiDoc.doc, ["nonexistent"])).toBeNull();
   });
 });

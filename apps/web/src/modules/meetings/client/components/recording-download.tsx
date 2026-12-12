@@ -4,12 +4,16 @@ import { getMeetingArtifactDownloadUrl } from "@/modules/meetings/server/history
 
 /** Kept apart from the player: the page shows this without loading Vidstack. */
 export function downloadRecording(artifactId: string) {
-  void getMeetingArtifactDownloadUrl({ data: { artifactId } }).then((res) => {
-    // The URL is served as an attachment, so navigating to it downloads
-    // without leaving the page. A popup opened after this await has lost
-    // the click's user activation and is silently blocked.
-    window.location.assign(res.url);
-  });
+  void getMeetingArtifactDownloadUrl({ data: { artifactId } })
+    .then((res) => {
+      // The URL is served as an attachment, so navigating to it downloads
+      // without leaving the page. A popup opened after this await has lost
+      // the click's user activation and is silently blocked.
+      window.location.assign(res.url);
+    })
+    .catch((err: unknown) => {
+      console.error("Failed to fetch recording download URL:", err);
+    });
 }
 
 /** The "Download" action that sits in the Recording section's header. */

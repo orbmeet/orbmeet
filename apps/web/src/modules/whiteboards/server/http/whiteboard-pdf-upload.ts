@@ -17,7 +17,6 @@ import { buildPresignedUploadHeaders } from "@/modules/assets/server/upload-head
 import { runSerially, type SerialResults, type SerialTask } from "@/app/serial/serial";
 import { logWarn } from "@/lib/logger";
 import { resolveMeetingEntitlement } from "@/modules/billing/server/entitlements.server";
-import { storagePrincipalKey } from "@/modules/assets/server/storage";
 import {
   releaseUploadReservation,
   reserveUploadBytes,
@@ -117,7 +116,6 @@ export async function handlePdfUpload(request: Request, env: Env): Promise<Respo
     }
     const uploadId = crypto.randomUUID();
     const entitlement = await resolveMeetingEntitlement(db, meeting);
-    const reservationPrincipal = storagePrincipalKey(entitlement.billingPrincipal);
     const reservationScope = handoutReservationScope(meetingId);
     try {
       await reserveUploadBytes(db, {
@@ -150,7 +148,7 @@ export async function handlePdfUpload(request: Request, env: Env): Promise<Respo
     } catch (error) {
       await releaseUploadReservation(db, {
         id: uploadId,
-        principal: reservationPrincipal,
+        principal: entitlement.billingPrincipal,
         scope: reservationScope,
       }).catch(() => undefined);
       throw error;
@@ -194,7 +192,6 @@ export async function publishMeetingWhiteboardPdf(
   if (!meeting) throw Errors.NOT_FOUND("Meeting");
   const stagedR2Key = stagingWhiteboardPdfKey(meetingId, uploadId);
   const entitlement = await resolveMeetingEntitlement(db, meeting);
-  const reservationPrincipal = storagePrincipalKey(entitlement.billingPrincipal);
   const reservationScope = handoutReservationScope(meetingId);
   const r2Key = meetingWhiteboardHandoutKey(meetingId, uploadId);
   let stagingCleanupReady = false;
@@ -293,7 +290,7 @@ export async function publishMeetingWhiteboardPdf(
       ...(stagingCleanupReady ? [env.R2_BUCKET.delete(stagedR2Key)] : []),
       releaseUploadReservation(db, {
         id: uploadId,
-        principal: reservationPrincipal,
+        principal: entitlement.billingPrincipal,
         scope: reservationScope,
       }),
     ]);

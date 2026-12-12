@@ -179,7 +179,9 @@ export class MicChannel {
     if (this.disposed) return Promise.resolve();
     const next = isConcreteMediaDeviceId(deviceId) ? deviceId : undefined;
     if (next === this.deviceId && !this.queue.pending) return Promise.resolve();
-    const needsInput = this.rawTrack?.readyState === "live" || (this.desiredEnabled && this.room);
+    const needsInput =
+      this.rawTrack?.readyState === "live"
+      || (this.desiredEnabled && (Boolean(this.room) || this.queue.pending));
     const constraints = buildAudioTrackConstraints(next, Boolean(next));
     return this.run(async (op, started) => {
       try {

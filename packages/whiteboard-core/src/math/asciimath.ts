@@ -272,8 +272,24 @@ function tokenize(source: string): Token[] {
       case ";": tokens.push({ kind: "semicolon", value: ";" }); break;
       case "*": tokens.push({ kind: "op", value: "\\cdot" }); break;
       case "~": tokens.push({ kind: "op", value: "\\sim" }); break;
-      case "'": tokens.push({ kind: "op", value: "'" }); break;
-      default: tokens.push({ kind: "op", value: ch }); break;
+      case "%": tokens.push({ kind: "op", value: "\\%" }); break;
+      case "&": tokens.push({ kind: "op", value: "\\&" }); break;
+      case "#": tokens.push({ kind: "op", value: "\\#" }); break;
+      case "$": tokens.push({ kind: "op", value: "\\$" }); break;
+      case "'": {
+        let j = i + 1;
+        while (j < n && source[j] === "'") j += 1;
+        tokens.push({ kind: "op", value: source.slice(i, j) });
+        i = j;
+        continue;
+      }
+      default: {
+        const cp = source.codePointAt(i);
+        const char = cp !== undefined ? String.fromCodePoint(cp) : ch;
+        tokens.push({ kind: "op", value: char });
+        i += char.length;
+        continue;
+      }
     }
     i += 1;
   }
@@ -460,7 +476,7 @@ class AsciiMathParser {
       this.next();
       const word = tok.value;
 
-      const binary = BINARY_FUNCS[word];
+      const binary = Object.hasOwn(BINARY_FUNCS, word) ? BINARY_FUNCS[word] : undefined;
       if (binary) {
         const a = this.parsePrimary(stopAt);
         const b = this.parsePrimary(stopAt);
@@ -468,14 +484,14 @@ class AsciiMathParser {
         return { tex, unwrapped: tex };
       }
 
-      const unary = UNARY_FUNCS[word];
+      const unary = Object.hasOwn(UNARY_FUNCS, word) ? UNARY_FUNCS[word] : undefined;
       if (unary) {
         const a = this.parsePrimary(stopAt);
         const tex = unary(a.unwrapped);
         return { tex, unwrapped: tex };
       }
 
-      const symbol = SYMBOLS[word];
+      const symbol = Object.hasOwn(SYMBOLS, word) ? SYMBOLS[word] : undefined;
       if (symbol) {
         return { tex: symbol, unwrapped: symbol };
       }

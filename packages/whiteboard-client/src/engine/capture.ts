@@ -91,9 +91,17 @@ async function tryDrawDomOverlay(
         el.onerror = () => reject(new Error("foreignObject render failed"));
         el.src = url;
       });
+      // Probe canvas taint on a disposable 1×1 scratch canvas BEFORE touching `ctx`,
+      // so Safari foreignObject taint never poisons the main output canvas before fallback!
+      const probe = document.createElement("canvas");
+      probe.width = 1;
+      probe.height = 1;
+      const probeCtx = probe.getContext("2d");
+      if (!probeCtx) return false;
+      probeCtx.drawImage(img, 0, 0, 1, 1);
+      probeCtx.getImageData(0, 0, 1, 1);
+
       ctx.drawImage(img, srcX, srcY, srcW, srcH, 0, 0, destW, destH);
-      // Probe canvas taint (Safari taints canvas after drawing foreignObject SVG)
-      ctx.getImageData(0, 0, 1, 1);
       return true;
     } finally {
       URL.revokeObjectURL(url);

@@ -186,6 +186,15 @@ export function createEmptyRichTextDoc(): RichTextDoc {
   return { type: "doc", content: [{ type: "paragraph" }] };
 }
 
+function isStandaloneDisplayMathLine(trimmed: string): boolean {
+  return (
+    trimmed.startsWith("$$")
+    && trimmed.endsWith("$$")
+    && trimmed.length > 4
+    && !trimmed.slice(2, -2).includes("$$")
+  );
+}
+
 /**
  * Build a RichTextDoc from plain text, converting `$...$` into `inlineMath`
  * nodes and standalone `$$...$$` lines into `displayMath` blocks.
@@ -196,7 +205,7 @@ export function plainTextToRichText(text: string): RichTextDoc {
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4) {
+    if (isStandaloneDisplayMathLine(trimmed)) {
       const compiled = compileMathInput(trimmed.slice(2, -2));
       blocks.push({
         type: "displayMath",
@@ -284,29 +293,132 @@ export function richTextHasMath(doc: RichTextDoc): boolean {
   return false;
 }
 
-function parseInlineMarkdownMarks(text: string): RichTextInlineNode[] {
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9]/.test(ch);
+}
+
+function isSpaceChar(ch: string | undefined): boolean {
+  return ch === undefined || /\s/.test(ch);
+}
+
+function appendMarks(
+  nodes: RichTextInlineNode[],
+  extra: readonly RichTextMark[],
+): RichTextInlineNode[] {
+  if (extra.length === 0) return nodes;
+  return nodes.map((node) => {
+    if (node.type !== "text") return node;
+    const existing = node.marks ?? [];
+    const merged = [...existing];
+    for (const mark of extra) {
+      if (!merged.some((m) => m.type === mark.type)) merged.push(mark);
+    }
+    return { ...node, marks: merged };
+  });
+}
+
+function parseInlineMarkdownMarks(
+  text: string,
+  inheritedMarks: readonly RichTextMark[] = [],
+  depth = 0,
+): RichTextInlineNode[] {
+  if (!text) return [];
+  if (depth > 4) {
+    return [{ type: "text", text, ...(inheritedMarks.length > 0 ? { marks: [...inheritedMarks] } : {}) }];
+  }
   const nodes: RichTextInlineNode[] = [];
-  const pattern = /(\*\*([^*]+)\*\*|~~([^~]+)~~|`([^`]+)`|\*([^*]+)\*)/g;
-  let lastIndex = 0;
-  for (const match of text.matchAll(pattern)) {
-    const idx = match.index ?? 0;
-    if (idx > lastIndex) {
-      nodes.push({ type: "text", text: text.slice(lastIndex, idx) });
+  const pushPlain = (slice: string) => {
+    if (!slice) return;
+    nodes.push({
+      type: "text",
+      text: slice,
+      ...(inheritedMarks.length > 0 ? { marks: [...inheritedMarks] } : {}),
+    });
+  };
+
+  let i = 0;
+  let plainStart = 0;
+  const n = text.length;
+
+  while (i < n) {
+    const ch = text[i];
+
+    if (ch === "`") {
+      const close = text.indexOf("`", i + 1);
+      if (close > i + 1) {
+        pushPlain(text.slice(plainStart, i));
+        nodes.push(...appendMarks([{ type: "text", text: text.slice(i + 1, close) }], [...inheritedMarks, { type: "code" }]));
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
     }
-    if (match[2] !== undefined) {
-      nodes.push({ type: "text", text: match[2], marks: [{ type: "bold" }] });
-    } else if (match[3] !== undefined) {
-      nodes.push({ type: "text", text: match[3], marks: [{ type: "strike" }] });
-    } else if (match[4] !== undefined) {
-      nodes.push({ type: "text", text: match[4], marks: [{ type: "code" }] });
-    } else if (match[5] !== undefined) {
-      nodes.push({ type: "text", text: match[5], marks: [{ type: "italic" }] });
+
+    if (ch === "~" && text[i + 1] === "~" && !isSpaceChar(text[i + 2])) {
+      let close = text.indexOf("~~", i + 2);
+      while (close !== -1 && isSpaceChar(text[close - 1])) {
+        close = text.indexOf("~~", close + 2);
+      }
+      if (close > i + 2) {
+        pushPlain(text.slice(plainStart, i));
+        nodes.push(...parseInlineMarkdownMarks(text.slice(i + 2, close), [...inheritedMarks, { type: "strike" }], depth + 1));
+        i = close + 2;
+        plainStart = i;
+        continue;
+      }
     }
-    lastIndex = idx + match[0].length;
+
+    if (ch === "*") {
+      let run = 1;
+      while (i + run < n && text[i + run] === "*" && run < 3) run += 1;
+      const prev = i > 0 ? text[i - 1] : undefined;
+      const next = text[i + run];
+      const canOpen = !isSpaceChar(next) && !(run === 1 && isWordChar(prev) && isWordChar(next));
+      if (canOpen) {
+        const delim = "*".repeat(run);
+        let searchFrom = i + run;
+        let close = -1;
+        while (searchFrom < n) {
+          const candidate = text.indexOf(delim, searchFrom);
+          if (candidate === -1) break;
+          const beforeClose = text[candidate - 1];
+          const afterClose = text[candidate + run];
+          const exactRun = run === 3 || (text[candidate - 1] !== "*" && text[candidate + run] !== "*");
+          const intraword = run === 1 && isWordChar(beforeClose) && isWordChar(afterClose);
+          if (exactRun && candidate > i + run && !isSpaceChar(beforeClose) && !intraword) {
+            close = candidate;
+            break;
+          }
+          searchFrom = candidate + 1;
+        }
+        if (close !== -1) {
+          pushPlain(text.slice(plainStart, i));
+          const addedMarks: RichTextMark[] =
+            run === 3
+              ? [{ type: "bold" }, { type: "italic" }]
+              : run === 2
+                ? [{ type: "bold" }]
+                : [{ type: "italic" }];
+          nodes.push(
+            ...parseInlineMarkdownMarks(
+              text.slice(i + run, close),
+              [...inheritedMarks, ...addedMarks],
+              depth + 1,
+            ),
+          );
+          i = close + run;
+          plainStart = i;
+          continue;
+        }
+      }
+      i += run;
+      continue;
+    }
+
+    i += 1;
   }
-  if (lastIndex < text.length) {
-    nodes.push({ type: "text", text: text.slice(lastIndex) });
-  }
+
+  pushPlain(text.slice(plainStart));
   return nodes;
 }
 
@@ -339,7 +451,7 @@ export function markdownToRichText(source: string): RichTextDoc {
     const line = lines[i];
     const trimmed = line.trim();
 
-    if (trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4) {
+    if (isStandaloneDisplayMathLine(trimmed)) {
       const compiled = compileMathInput(trimmed.slice(2, -2));
       blocks.push({ type: "displayMath", attrs: { ...compiled } });
       continue;

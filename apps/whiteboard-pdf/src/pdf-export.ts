@@ -15,6 +15,33 @@ import {
 import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import { PDF_A4_WIDTH_PT } from "@orbmeet/whiteboard-core/pdf-geometry";
 import { degrees, LineCapStyle, PDFDocument, rgb, StandardFonts, type RGB } from "pdf-lib";
+import { transcodeImageToPng } from "./mutool.ts";
+
+function isGifBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 6
+    && bytes[0] === 0x47
+    && bytes[1] === 0x49
+    && bytes[2] === 0x46
+    && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39)
+    && bytes[5] === 0x61
+  );
+}
+
+function isWebpBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 12
+    && bytes[0] === 0x52
+    && bytes[1] === 0x49
+    && bytes[2] === 0x46
+    && bytes[3] === 0x46
+    && bytes[8] === 0x57
+    && bytes[9] === 0x45
+    && bytes[10] === 0x42
+    && bytes[11] === 0x50
+  );
+}
 
 function hexToRgb(hex: string, fallback: RGB = rgb(0.07, 0.09, 0.15)): RGB {
   const clean = hex.trim().replace(/^#/, "");
@@ -313,10 +340,22 @@ async function drawElementOnPdfPage(
       try {
         const isPng = isPngBytes(loaded.bytes) || (!isJpegBytes(loaded.bytes) && loaded.mimeType.includes("png"));
         const isJpg = isJpegBytes(loaded.bytes) || (!isPng && /jpe?g/i.test(loaded.mimeType));
-        if (!isPng && !isJpg) return;
-        const embedded = isPng
-          ? await pdf.embedPng(loaded.bytes)
-          : await pdf.embedJpg(loaded.bytes);
+        let embedded;
+        if (isPng) {
+          embedded = await pdf.embedPng(loaded.bytes);
+        } else if (isJpg) {
+          embedded = await pdf.embedJpg(loaded.bytes);
+        } else if (isGifBytes(loaded.bytes) || loaded.mimeType.includes("gif")) {
+          const png = await transcodeImageToPng(loaded.bytes, "gif");
+          if (!png) return;
+          embedded = await pdf.embedPng(png);
+        } else if (isWebpBytes(loaded.bytes) || loaded.mimeType.includes("webp")) {
+          const png = await transcodeImageToPng(loaded.bytes, "webp");
+          if (!png) return;
+          embedded = await pdf.embedPng(png);
+        } else {
+          return;
+        }
         const bl = rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation);
         pdfPage.drawImage(embedded, {
           x: toPdfX(bl.x),
@@ -376,7 +415,14 @@ async function drawElementOnPdfPage(
       const borderColor = hexToRgb(el.strokeColor);
       const hasFill = el.fillColor !== "" && el.fillColor !== "transparent";
       const fillColor = hasFill ? hexToRgb(el.fillColor) : undefined;
-      const strokeW = Math.max(0.6, el.strokeWidth * scale);
+      const hasStroke = el.strokeWidth > 0;
+      const strokeW = hasStroke ? Math.max(0.6, el.strokeWidth * scale) : 0;
+      const dashArray =
+        el.dash === "dashed"
+          ? [6 * scale, 4 * scale]
+          : el.dash === "dotted"
+            ? [1.5 * scale, 3 * scale]
+            : undefined;
 
       if (el.kind === "line" || el.kind === "arrow") {
         const resolved = resolveLinePagePoints(doc, el);
@@ -404,6 +450,7 @@ async function drawElementOnPdfPage(
             color: borderColor,
             opacity: el.opacity,
             lineCap: LineCapStyle.Round,
+            ...(dashArray ? { dashArray } : {}),
           });
         }
         if (el.kind === "arrow" && drawPts.length >= 2) {
@@ -433,11 +480,10 @@ async function drawElementOnPdfPage(
             y: toPdfY(cy),
             xScale: (el.w / 2) * scale,
             yScale: (el.h / 2) * scale,
-            borderColor,
-            borderWidth: strokeW,
+            ...(hasStroke ? { borderColor, borderWidth: strokeW, borderOpacity: el.opacity } : {}),
+            ...(hasStroke && dashArray ? { borderDashArray: dashArray } : {}),
             ...(fillColor ? { color: fillColor } : {}),
             opacity: el.opacity,
-            borderOpacity: el.opacity,
           });
         }
       } else if (el.kind === "diamond") {
@@ -462,11 +508,10 @@ async function drawElementOnPdfPage(
           y: toPdfY(bl.y),
           width: el.w * scale,
           height: el.h * scale,
-          borderColor,
-          borderWidth: strokeW,
+          ...(hasStroke ? { borderColor, borderWidth: strokeW, borderOpacity: el.opacity } : {}),
+          ...(hasStroke && dashArray ? { borderDashArray: dashArray } : {}),
           ...(fillColor ? { color: fillColor } : {}),
           opacity: el.opacity,
-          borderOpacity: el.opacity,
           ...(pdfRotate ? { rotate: pdfRotate } : {}),
         });
       }
@@ -535,39 +580,47 @@ async function drawElementOnPdfPage(
       const border = rgb(0.79, 0.83, 0.88);
       const textColor = hexToRgb(el.color);
 
+      const outerBl = rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation);
       pdfPage.drawRectangle({
-        x: toPdfX(el.x),
-        y: toPdfY(el.y + el.h),
+        x: toPdfX(outerBl.x),
+        y: toPdfY(outerBl.y),
         width: el.w * scale,
         height: el.h * scale,
         borderColor: border,
         borderWidth: Math.max(0.5, scale),
         color: rgb(1, 1, 1),
+        ...(pdfRotate ? { rotate: pdfRotate } : {}),
       });
 
       if (el.headerRow && rows > 0) {
+        const headerBl = rotatePoint(el.x, el.y + cellH, cx, cy, el.rotation);
         pdfPage.drawRectangle({
-          x: toPdfX(el.x),
-          y: toPdfY(el.y + cellH),
+          x: toPdfX(headerBl.x),
+          y: toPdfY(headerBl.y),
           width: el.w * scale,
           height: cellH * scale,
           color: rgb(0.95, 0.96, 0.98),
+          ...(pdfRotate ? { rotate: pdfRotate } : {}),
         });
       }
 
-      // Draw inner cell gridlines
+      // Draw inner cell gridlines (rotated around table center)
       for (let r = 1; r < rows; r += 1) {
+        const p0 = rotatePoint(el.x, el.y + r * cellH, cx, cy, el.rotation);
+        const p1 = rotatePoint(el.x + el.w, el.y + r * cellH, cx, cy, el.rotation);
         pdfPage.drawLine({
-          start: { x: toPdfX(el.x), y: toPdfY(el.y + r * cellH) },
-          end: { x: toPdfX(el.x + el.w), y: toPdfY(el.y + r * cellH) },
+          start: { x: toPdfX(p0.x), y: toPdfY(p0.y) },
+          end: { x: toPdfX(p1.x), y: toPdfY(p1.y) },
           thickness: Math.max(0.4, 0.75 * scale),
           color: border,
         });
       }
       for (let c = 1; c < cols; c += 1) {
+        const p0 = rotatePoint(el.x + c * cellW, el.y, cx, cy, el.rotation);
+        const p1 = rotatePoint(el.x + c * cellW, el.y + el.h, cx, cy, el.rotation);
         pdfPage.drawLine({
-          start: { x: toPdfX(el.x + c * cellW), y: toPdfY(el.y) },
-          end: { x: toPdfX(el.x + c * cellW), y: toPdfY(el.y + el.h) },
+          start: { x: toPdfX(p0.x), y: toPdfY(p0.y) },
+          end: { x: toPdfX(p1.x), y: toPdfY(p1.y) },
           thickness: Math.max(0.4, 0.75 * scale),
           color: border,
         });
@@ -577,12 +630,14 @@ async function drawElementOnPdfPage(
         for (let c = 0; c < cols; c += 1) {
           const text = sanitizeWinAnsi(formatTableCellForPdf(el.cells[r][c] ?? ""));
           if (text) {
+            const pt = rotatePoint(el.x + c * cellW + 6, el.y + r * cellH + cellH * 0.64, cx, cy, el.rotation);
             pdfPage.drawText(text, {
-              x: toPdfX(el.x + c * cellW + 6),
-              y: toPdfY(el.y + r * cellH + cellH * 0.64),
+              x: toPdfX(pt.x),
+              y: toPdfY(pt.y),
               size: Math.max(7, 13 * scale),
               font: el.headerRow && r === 0 ? boldFont : font,
               color: textColor,
+              ...(pdfRotate ? { rotate: pdfRotate } : {}),
             });
           }
         }
@@ -702,28 +757,96 @@ export function renderPagePreviewSvg(doc: BoardDocument, pageIndex = 0): string 
       );
     } else if (el.type === "shape") {
       const fill = el.fillColor && el.fillColor !== "transparent" ? escapeAttr(el.fillColor) : "none";
-      const stroke = escapeAttr(el.strokeColor);
+      const stroke = el.strokeWidth > 0 ? escapeAttr(el.strokeColor) : "none";
+      const dashAttr =
+        el.dash === "dashed"
+          ? ' stroke-dasharray="6 4"'
+          : el.dash === "dotted"
+            ? ' stroke-dasharray="1.5 3"'
+            : "";
       if (el.kind === "ellipse") {
         parts.push(
-          `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${(el.w / 2).toFixed(1)}" ry="${(el.h / 2).toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`,
+          `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${(el.w / 2).toFixed(1)}" ry="${(el.h / 2).toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${dashAttr}${transform}/>`,
         );
       } else if (el.kind === "diamond") {
         const pts = `${cx.toFixed(1)},${el.y.toFixed(1)} ${(el.x + el.w).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(el.y + el.h).toFixed(1)} ${el.x.toFixed(1)},${cy.toFixed(1)}`;
-        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`);
+        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${dashAttr}${transform}/>`);
       } else if (el.kind === "triangle") {
         const pts = `${cx.toFixed(1)},${el.y.toFixed(1)} ${(el.x + el.w).toFixed(1)},${(el.y + el.h).toFixed(1)} ${el.x.toFixed(1)},${(el.y + el.h).toFixed(1)}`;
-        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`);
+        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${dashAttr}${transform}/>`);
       } else if (el.kind === "line" || el.kind === "arrow") {
         const resolved = resolveLinePagePoints(doc, el);
         const d = resolved.points.length === 2 && resolved.bendControl
           ? `M${resolved.points[0][0].toFixed(1)},${resolved.points[0][1].toFixed(1)} Q${resolved.bendControl[0].toFixed(1)},${resolved.bendControl[1].toFixed(1)} ${resolved.points[1][0].toFixed(1)},${resolved.points[1][1].toFixed(1)}`
           : resolved.points.map(([px, py], i) => `${i === 0 ? "M" : "L"}${px.toFixed(1)},${py.toFixed(1)}`).join(" ");
-        parts.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${el.strokeWidth}" stroke-linecap="round"/>`);
+        parts.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${el.strokeWidth}" stroke-linecap="round"${dashAttr}/>`);
+        if (el.kind === "arrow" && resolved.points.length >= 2) {
+          const tip = resolved.points[resolved.points.length - 1];
+          const prev = resolved.points.length === 2 && resolved.bendControl
+            ? resolved.bendControl
+            : resolved.points[resolved.points.length - 2];
+          const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
+          const headLen = Math.max(10, el.strokeWidth * 4);
+          const ax = tip[0] - headLen * Math.cos(angle - Math.PI / 6);
+          const ay = tip[1] - headLen * Math.sin(angle - Math.PI / 6);
+          const bx = tip[0] - headLen * Math.cos(angle + Math.PI / 6);
+          const by = tip[1] - headLen * Math.sin(angle + Math.PI / 6);
+          parts.push(
+            `<path d="M${ax.toFixed(1)},${ay.toFixed(1)} L${tip[0].toFixed(1)},${tip[1].toFixed(1)} L${bx.toFixed(1)},${by.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${el.strokeWidth}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          );
+        }
       } else {
         parts.push(
-          `<rect x="${el.x.toFixed(1)}" y="${el.y.toFixed(1)}" width="${el.w.toFixed(1)}" height="${el.h.toFixed(1)}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${transform}/>`,
+          `<rect x="${el.x.toFixed(1)}" y="${el.y.toFixed(1)}" width="${el.w.toFixed(1)}" height="${el.h.toFixed(1)}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}"${dashAttr}${transform}/>`,
         );
       }
+      if (el.label) {
+        const label = escapeXml(elementPlainText(el).slice(0, 120));
+        if (label) {
+          const fontSize = el.fontSize ?? 15;
+          const labelColor = el.kind === "sticky" ? "#1e293b" : escapeAttr(el.strokeColor);
+          parts.push(
+            `<text x="${cx.toFixed(1)}" y="${(cy + fontSize * 0.35).toFixed(1)}" text-anchor="middle" fill="${labelColor}" font-family="system-ui, sans-serif" font-size="${fontSize}"${transform}>${label}</text>`,
+          );
+        }
+      }
+    } else if (el.type === "table") {
+      const rows = el.cells.length;
+      const cols = el.cells[0]?.length ?? 1;
+      const cellW = el.w / cols;
+      const cellH = el.h / rows;
+      parts.push(`<g${transform}>`);
+      parts.push(
+        `<rect x="${el.x.toFixed(1)}" y="${el.y.toFixed(1)}" width="${el.w.toFixed(1)}" height="${el.h.toFixed(1)}" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>`,
+      );
+      if (el.headerRow && rows > 0) {
+        parts.push(
+          `<rect x="${el.x.toFixed(1)}" y="${el.y.toFixed(1)}" width="${el.w.toFixed(1)}" height="${cellH.toFixed(1)}" fill="#f1f5f9"/>`,
+        );
+      }
+      for (let r = 1; r < rows; r += 1) {
+        const y = (el.y + r * cellH).toFixed(1);
+        parts.push(`<line x1="${el.x.toFixed(1)}" y1="${y}" x2="${(el.x + el.w).toFixed(1)}" y2="${y}" stroke="#cbd5e1" stroke-width="0.75"/>`);
+      }
+      for (let c = 1; c < cols; c += 1) {
+        const x = (el.x + c * cellW).toFixed(1);
+        parts.push(`<line x1="${x}" y1="${el.y.toFixed(1)}" x2="${x}" y2="${(el.y + el.h).toFixed(1)}" stroke="#cbd5e1" stroke-width="0.75"/>`);
+      }
+      for (let r = 0; r < rows; r += 1) {
+        for (let c = 0; c < cols; c += 1) {
+          const text = escapeXml((el.cells[r]?.[c] ?? "").slice(0, 60));
+          if (text) {
+            parts.push(
+              `<text x="${(el.x + c * cellW + 6).toFixed(1)}" y="${(el.y + r * cellH + cellH * 0.64).toFixed(1)}" fill="${escapeAttr(el.color)}" font-family="system-ui, sans-serif" font-size="13">${text}</text>`,
+            );
+          }
+        }
+      }
+      parts.push("</g>");
+    } else if (el.type === "image") {
+      parts.push(
+        `<rect x="${el.x.toFixed(1)}" y="${el.y.toFixed(1)}" width="${el.w.toFixed(1)}" height="${el.h.toFixed(1)}" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1" opacity="${el.opacity}"${transform}/>`,
+      );
     } else if (el.type === "text") {
       const text = escapeXml(elementPlainText(el).slice(0, 200));
       if (text) {

@@ -288,7 +288,9 @@ export function OrbPopoverButton({
   // Isolated draft & error per scope so switching tabs never leaks state.
   const [drafts, setDrafts] = React.useState<Record<OrbPopoverScope, string>>({ private: "", everyone: "" });
   const [errors, setErrors] = React.useState<Record<OrbPopoverScope, string | null>>({ private: null, everyone: null });
-  const [lastFailedPrompt, setLastFailedPrompt] = React.useState<Record<OrbPopoverScope, string | null>>({ private: null, everyone: null });
+  const [lastFailedPrompt, setLastFailedPrompt] = React.useState<
+    Record<OrbPopoverScope, { prompt: string; draw: boolean; fromChip: boolean } | null>
+  >({ private: null, everyone: null });
   const [submitting, setSubmitting] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement>(null);
 
@@ -300,7 +302,12 @@ export function OrbPopoverButton({
     setErrors((prev) => (prev[nextScope] ? { ...prev, [nextScope]: null } : prev));
   };
 
-  const runPrompt = async (question: string, targetScope: OrbPopoverScope, draw = false) => {
+  const runPrompt = async (
+    question: string,
+    targetScope: OrbPopoverScope,
+    draw = false,
+    fromChip = false,
+  ) => {
     const trimmed = question.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
@@ -311,9 +318,15 @@ export function OrbPopoverButton({
         : await onPrompt(trimmed, targetScope);
       if (failure) {
         setErrors((prev) => ({ ...prev, [targetScope]: failure }));
-        setLastFailedPrompt((prev) => ({ ...prev, [targetScope]: trimmed }));
+        setLastFailedPrompt((prev) => ({
+          ...prev,
+          [targetScope]: { prompt: trimmed, draw, fromChip },
+        }));
       } else {
-        setDrafts((prev) => ({ ...prev, [targetScope]: "" }));
+        // Only clear the user's typed draft when they actually submitted that draft (not a quick chip).
+        if (!fromChip) {
+          setDrafts((prev) => ({ ...prev, [targetScope]: "" }));
+        }
         setLastFailedPrompt((prev) => ({ ...prev, [targetScope]: null }));
         setOpen(false);
       }
@@ -324,7 +337,7 @@ export function OrbPopoverButton({
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
-    void runPrompt(draft, scope, false);
+    void runPrompt(draft, scope, false, false);
   };
 
   const prompts = boardOpen ? BOARD_PROMPTS : TALK_PROMPTS;
@@ -397,7 +410,7 @@ export function OrbPopoverButton({
                 onClick={() => {
                   const targetScope: OrbPopoverScope = item.draw ? "everyone" : scope;
                   if (item.draw && scope !== "everyone") setScope("everyone");
-                  void runPrompt(item.prompt, targetScope, Boolean(item.draw));
+                  void runPrompt(item.prompt, targetScope, Boolean(item.draw), true);
                 }}
                 {...stylex.props(pressable.base, motion.tint, focus.ring, styles.chip)}
               >
@@ -409,12 +422,15 @@ export function OrbPopoverButton({
 
           {error && (
             <div role="status" aria-live="polite" {...stylex.props(styles.errorBox)}>
-              <span>{ORB_NAME} couldn&rsquo;t reach the model just now.</span>
+              <span>{error}</span>
               {lastFailedPrompt[scope] && (
                 <button
                   type="button"
                   disabled={submitting}
-                  onClick={() => void runPrompt(lastFailedPrompt[scope] ?? draft, scope)}
+                  onClick={() => {
+                    const failed = lastFailedPrompt[scope];
+                    if (failed) void runPrompt(failed.prompt, scope, failed.draw, failed.fromChip);
+                  }}
                   {...stylex.props(pressable.base, styles.retryBtn)}
                 >
                   <RotateCcw size={11} aria-hidden="true" />
