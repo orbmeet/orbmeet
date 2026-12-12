@@ -12,7 +12,6 @@ import { generateKeyBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import type { AtomicBoardOp } from "@orbmeet/whiteboard-core/ops";
 import {
   computeBoardContentHash,
-  computeBoardSnapshotHash,
   extractBoardAssetKeys,
   validateBoardDocument,
 } from "@orbmeet/whiteboard-core/snapshot";
@@ -50,9 +49,8 @@ export class RoomManager {
   private readonly assertOwned: () => void;
 
   private readonly rooms = new Map<WhiteboardRoomId, Room>();
-  private readonly prepareInFlight = new Map<WhiteboardRoomId, Promise<Room | "conflict">>();
-  private readonly commandQueues = new Map<WhiteboardRoomId, Promise<unknown>>();
-  private readonly flushQueues = new Map<WhiteboardRoomId, Promise<void>>();
+  /** Single serialized per-room actor queue covering prepare, commands, flushes, idle close, and purge. */
+  private readonly roomQueues = new Map<WhiteboardRoomId, Promise<void>>();
 
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private authorityTimer: ReturnType<typeof setInterval> | null = null;
@@ -110,12 +108,34 @@ export class RoomManager {
   }
 
   /**
+   * Run `fn` exclusively inside `roomId`'s serialized actor queue.
+   * The stored tail promise always settles cleanly so a rejected operation
+   * (e.g. transient R2 failure) can never trigger an unhandledRejection crash.
+   */
+  private runSerialized<T>(roomId: WhiteboardRoomId, fn: () => Promise<T>): Promise<T> {
+    const prev = this.roomQueues.get(roomId) ?? Promise.resolve();
+    const result = prev.then(fn);
+    const tail = result
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.roomQueues.get(roomId) === tail) {
+          this.roomQueues.delete(roomId);
+        }
+      });
+    this.roomQueues.set(roomId, tail);
+    return result;
+  }
+
+  /**
    * Ensure `roomId` is open and hydrated to at least `generation`.
    * Returns `"conflict"` if this node already holds a strictly newer generation.
    */
   async prepare(roomId: WhiteboardRoomId, generation?: number): Promise<Room | "conflict"> {
     const existing = this.rooms.get(roomId);
-    if (existing && !existing.isClosed && !existing.isDrained) {
+    if (!this.roomQueues.has(roomId) && existing && !existing.isClosed && !existing.isDrained) {
       if (generation === undefined || existing.generation === generation) {
         return existing;
       }
@@ -123,15 +143,7 @@ export class RoomManager {
         return "conflict";
       }
     }
-
-    const inFlight = this.prepareInFlight.get(roomId);
-    if (inFlight) return inFlight;
-
-    const promise = this.prepareInternal(roomId, generation).finally(() => {
-      this.prepareInFlight.delete(roomId);
-    });
-    this.prepareInFlight.set(roomId, promise);
-    return promise;
+    return this.runSerialized(roomId, () => this.prepareInternal(roomId, generation));
   }
 
   private async prepareInternal(roomId: WhiteboardRoomId, generation?: number): Promise<Room | "conflict"> {
@@ -143,11 +155,9 @@ export class RoomManager {
       if (generation === undefined || (existing.generation === generation && !existing.isDrained)) {
         return existing;
       }
-      // Generation advanced: flush cleanly before closing old copy — abort if flush fails!
-      await this.flushRoom(existing, { forceCheckpoint: true });
-      if (existing.dirtyForR2) {
-        await this.flushRoom(existing, { forceCheckpoint: true });
-      }
+      // Generation advanced: drain first so no client ops can land during final R2 flush!
+      existing.drain();
+      await this.runFlushNow(existing, { forceCheckpoint: true });
       existing.close(WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED);
       this.rooms.delete(roomId);
     }
@@ -156,60 +166,56 @@ export class RoomManager {
 
     // Open local store and check its generation against requested generation
     let store = new RoomStore(this.dataDir, roomId, this.assertOwned);
-    const localMeta = store.readMeta();
+    try {
+      const localMeta = store.readMeta();
 
-    if (generation !== undefined && localMeta.generation > generation) {
-      store.close();
-      return "conflict";
-    }
-
-    const needsHydrate =
-      (generation !== undefined && localMeta.generation < generation)
-      || (localMeta.generation === 0 && store.loadState().seq === 0);
-
-    if (needsHydrate) {
-      const hydrated = await hydrateRoomFromR2(
-        this.objects,
-        roomId,
-        generation ?? Number.MAX_SAFE_INTEGER,
-      );
-      if (hydrated) {
+      if (generation !== undefined && localMeta.generation > generation) {
         store.close();
-        removeLocalRoomFiles(this.dataDir, roomId);
-        store = new RoomStore(this.dataDir, roomId, this.assertOwned);
-        if (hydrated.whiteboardId) store.setWhiteboardId(hydrated.whiteboardId);
-        store.setNavController(hydrated.navControllerUserId);
-        store.replaceDocument(hydrated.seq, hydrated.document);
-        store.setGeneration(generation ?? hydrated.generation);
-      } else if (generation !== undefined) {
-        store.setGeneration(generation);
+        return "conflict";
       }
-    }
 
-    const room = new Room(roomId, store, this.authority, (id) => {
-      void this.closeIdleRoom(id);
-    });
-    this.rooms.set(roomId, room);
-    return room;
+      const needsHydrate =
+        (generation !== undefined && localMeta.generation < generation)
+        || (localMeta.generation === 0 && store.loadState().seq === 0);
+
+      if (needsHydrate) {
+        const hydrated = await hydrateRoomFromR2(
+          this.objects,
+          roomId,
+          generation ?? Number.MAX_SAFE_INTEGER,
+        );
+        if (hydrated) {
+          store.close();
+          removeLocalRoomFiles(this.dataDir, roomId);
+          store = new RoomStore(this.dataDir, roomId, this.assertOwned);
+          if (hydrated.whiteboardId) store.setWhiteboardId(hydrated.whiteboardId);
+          store.setNavController(hydrated.navControllerUserId);
+          store.replaceDocument(hydrated.seq, hydrated.document, {
+            receipts: hydrated.receipts, command: hydrated.replacement,
+          });
+          store.setGeneration(generation ?? hydrated.generation);
+        } else if (generation !== undefined) {
+          store.setGeneration(generation);
+        }
+      }
+
+      const room = new Room(roomId, store, this.authority, (id) => {
+        void this.closeIdleRoom(id);
+      });
+      this.rooms.set(roomId, room);
+      return room;
+    } catch (error) {
+      store.close();
+      throw error;
+    }
   }
 
   /**
-   * Serialize every R2 flush for a room so periodic flushes, idle closes,
-   * drains, restores, seeds, and shutdown never overlap or overwrite newer checkpoints.
+   * Serialize every R2 flush for a room through its actor queue so periodic flushes,
+   * idle closes, drains, restores, seeds, purges, and shutdown never overlap.
    */
   private flushRoom(room: Room, options: { forceCheckpoint?: boolean } = {}): Promise<void> {
-    const prev = this.flushQueues.get(room.roomId) ?? Promise.resolve();
-    const run = prev.then(
-      () => this.runFlushNow(room, options),
-      () => this.runFlushNow(room, options),
-    );
-    const tracked = run.finally(() => {
-      if (this.flushQueues.get(room.roomId) === tracked) {
-        this.flushQueues.delete(room.roomId);
-      }
-    });
-    this.flushQueues.set(room.roomId, tracked);
-    return run;
+    return this.runSerialized(room.roomId, () => this.runFlushNow(room, options));
   }
 
   private async runFlushNow(room: Room, options: { forceCheckpoint?: boolean } = {}): Promise<void> {
@@ -235,33 +241,22 @@ export class RoomManager {
   }
 
   private async closeIdleRoom(roomId: WhiteboardRoomId): Promise<void> {
-    const room = this.rooms.get(roomId);
-    if (!room || !room.isIdle() || room.isClosed) return;
-    try {
-      while (room.dirtyForR2 && room.isIdle() && !room.isClosed) {
-        await this.flushRoom(room, { forceCheckpoint: true });
+    await this.runSerialized(roomId, async () => {
+      const room = this.rooms.get(roomId);
+      if (!room || !room.isIdle() || room.isClosed) return;
+      try {
+        while (room.dirtyForR2 && room.isIdle() && !room.isClosed) {
+          await this.runFlushNow(room, { forceCheckpoint: true });
+        }
+      } catch (error) {
+        logWarn(`[room-manager] failed flushing idle room ${roomId}`, error);
+        return; // Keep room resident rather than risking unsaved tail edits
       }
-    } catch (error) {
-      logWarn(`[room-manager] failed flushing idle room ${roomId}`, error);
-      return; // Keep room resident rather than risking unsaved tail edits
-    }
-    if (room.isIdle() && !room.isClosed && !room.dirtyForR2) {
-      room.close();
-      this.rooms.delete(roomId);
-    }
-  }
-
-  /** Serialize document commands per room to guarantee non-overlapping writes. */
-  private enqueue<T>(roomId: WhiteboardRoomId, fn: () => Promise<T>): Promise<T> {
-    const prev = this.commandQueues.get(roomId) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    const tracked = next.finally(() => {
-      if (this.commandQueues.get(roomId) === tracked) {
-        this.commandQueues.delete(roomId);
+      if (room.isIdle() && !room.isClosed && !room.dirtyForR2) {
+        room.close();
+        this.rooms.delete(roomId);
       }
     });
-    this.commandQueues.set(roomId, tracked);
-    return next;
   }
 
   async executeCommand<C extends SyncCommandName>(
@@ -308,8 +303,8 @@ export class RoomManager {
     whiteboardId: string | undefined,
     fn: (room: Room) => Promise<SyncCommandResult<SyncCommandName>>,
   ): Promise<T> {
-    return this.enqueue(roomId, async () => {
-      const prepared = await this.prepare(roomId, generation);
+    return this.runSerialized(roomId, async () => {
+      const prepared = await this.prepareInternal(roomId, generation);
       if (prepared === "conflict") {
         return syncCommandFailure("conflict", "Room generation is stale") as T;
       }
@@ -340,7 +335,7 @@ export class RoomManager {
   }
 
   private async cmdDrain(req: SyncCommandRequest<"drain">): Promise<SyncCommandResult<"drain">> {
-    return this.enqueue(req.whiteboardRoomId, async () => {
+    return this.runSerialized(req.whiteboardRoomId, async () => {
       const room = this.rooms.get(req.whiteboardRoomId);
       if (!room || room.isClosed) {
         return { ok: true, status: "not_resident", seq: 0 };
@@ -349,7 +344,7 @@ export class RoomManager {
         return syncCommandFailure("conflict", "Room generation is newer than drain target");
       }
       room.drain();
-      await this.flushRoom(room, { forceCheckpoint: true });
+      await this.runFlushNow(room, { forceCheckpoint: true });
       const seq = room.seq;
       room.close(WHITEBOARD_CLOSE_REASONS.DRAINING);
       this.rooms.delete(req.whiteboardRoomId);
@@ -367,7 +362,7 @@ export class RoomManager {
     if (req.generation !== undefined && room.generation !== req.generation) {
       return syncCommandFailure("conflict", "Room generation mismatch");
     }
-    const updatedSessions = room.updatePermissions(req.principalKey, req.capabilities);
+    const updatedSessions = room.updatePermissions(req.principalKey, req.capabilities, req.service);
     return { ok: true, status: "updated", updatedSessions };
   }
 
@@ -379,7 +374,7 @@ export class RoomManager {
   ): Promise<SnapshotMeta> {
     const json = JSON.stringify(document);
     const bytes = UTF8_ENCODER.encode(json);
-    const hash = await computeBoardSnapshotHash(bytes);
+    const hash = await computeBoardContentHash(document);
     const assetKeys = extractBoardAssetKeys(document);
     await this.objects.put(
       key,
@@ -403,7 +398,7 @@ export class RoomManager {
       if (existingObj) {
         const validated = validateBoardDocument(existingObj.body);
         if (validated.ok) {
-          const hash = await computeBoardSnapshotHash(existingObj.body);
+          const hash = await computeBoardContentHash(validated.document);
           const result: SyncCommandResult<"capture"> = {
             ok: true,
             copy: {
@@ -433,7 +428,11 @@ export class RoomManager {
   private async cmdRestore(req: SyncCommandRequest<"restore">): Promise<SyncCommandResult<"restore">> {
     return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
       const cached = room.store.getCommandResult<SyncCommandResult<"restore">>(req.commandId);
-      if (cached) return cached;
+      if (cached) {
+        // The local commit may have outlived a failed checkpoint upload.
+        await this.runFlushNow(room);
+        return cached;
+      }
       if (req.startBefore !== undefined && Date.now() > req.startBefore) {
         return syncCommandFailure("expired", "Restore expired before start");
       }
@@ -443,33 +442,37 @@ export class RoomManager {
       const validated = validateBoardDocument(sourceObj.body);
       if (!validated.ok) return syncCommandFailure("invalid", validated.message);
 
-      const currentHash = await computeBoardContentHash(room.document);
-      const targetHash = await computeBoardContentHash(validated.document);
-      if (currentHash === targetHash) {
-        const result: SyncCommandResult<"restore"> = { ok: true, restorePoint: null };
-        room.store.saveCommandResult(req.commandId, result);
+      const target = validated.document;
+      const targetHash = await computeBoardContentHash(target);
+      // Connected writers remain free to edit during R2 I/O. Only a backup of the
+      // exact revision being replaced may become the undo point.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const seq = room.seq;
+        const document = room.document;
+        const same = await computeBoardContentHash(document) === targetHash;
+        if (room.seq !== seq) continue;
+        if (same) {
+          const result = { ok: true, restorePoint: null } as const;
+          room.store.saveCommandResult(req.commandId, result);
+          return result;
+        }
+        const restorePoint = await this.writeSnapshotObject(req.restorePointKey, document, seq, { overwrite: true });
+        const result = { ok: true, restorePoint } as const;
+        if (!room.replaceIfCurrent(seq, target, { commandId: req.commandId, result })) continue;
+        await this.runFlushNow(room, { forceCheckpoint: true });
         return result;
       }
-
-      const restorePoint = await this.writeSnapshotObject(
-        req.restorePointKey,
-        room.document,
-        room.seq,
-        { overwrite: true },
-      );
-      room.replaceDocument(validated.document);
-      await this.flushRoom(room, { forceCheckpoint: true });
-
-      const result: SyncCommandResult<"restore"> = { ok: true, restorePoint };
-      room.store.saveCommandResult(req.commandId, result);
-      return result;
+      return syncCommandFailure("busy", "The board changed during restore. Please retry when editing pauses.");
     });
   }
 
   private async cmdSeed(req: SyncCommandRequest<"seed">): Promise<SyncCommandResult<"seed">> {
     return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
       const cached = room.store.getCommandResult<SyncCommandResult<"seed">>(req.commandId);
-      if (cached) return cached;
+      if (cached) {
+        await this.runFlushNow(room);
+        return cached;
+      }
       if (req.startBefore !== undefined && Date.now() > req.startBefore) {
         return syncCommandFailure("expired", "Seed expired before start");
       }
@@ -484,23 +487,25 @@ export class RoomManager {
         const validated = validateBoardDocument(obj.body);
         if (!validated.ok) return syncCommandFailure("invalid", validated.message);
         sourceDoc = validated.document;
+      } else if (req.source.whiteboardRoomId === req.whiteboardRoomId) {
+        sourceDoc = structuredClone(room.document);
       } else {
         const srcRoom = await this.prepare(req.source.whiteboardRoomId, req.source.generation);
         if (srcRoom === "conflict") return syncCommandFailure("conflict", "Source room generation conflict");
         sourceDoc = structuredClone(srcRoom.document);
       }
 
-      room.replaceDocument(sourceDoc);
-      await this.flushRoom(room, { forceCheckpoint: true });
-
-      const result: SyncCommandResult<"seed"> = { ok: true, assetKeys: extractBoardAssetKeys(sourceDoc) };
-      room.store.saveCommandResult(req.commandId, result);
+      const result = { ok: true, assetKeys: extractBoardAssetKeys(sourceDoc) } as const;
+      if (!room.replaceIfCurrent(0, sourceDoc, { commandId: req.commandId, result })) {
+        return syncCommandFailure("conflict", "Target room changed during seed");
+      }
+      await this.runFlushNow(room, { forceCheckpoint: true });
       return result;
     });
   }
 
   private async cmdPurge(req: SyncCommandRequest<"purge">): Promise<SyncCommandResult<"purge">> {
-    return this.enqueue(req.whiteboardRoomId, async () => {
+    return this.runSerialized(req.whiteboardRoomId, async () => {
       const room = this.rooms.get(req.whiteboardRoomId);
       if (room) {
         room.close(WHITEBOARD_CLOSE_REASONS.NOT_FOUND);
@@ -552,7 +557,7 @@ export class RoomManager {
         { userId: req.userId, userName: "", trustAuthorship: true },
       );
       if (!applied.ok) {
-        return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "conflict", applied.message);
+        return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "conflict", applied.message);
       }
       return { ok: true, status: "page_added", page: { pageId, pageNumber } };
     });
@@ -642,20 +647,15 @@ export class RoomManager {
         insertIndex += 1;
       }
 
+      const result = { ok: true, insertedPageIds, firstPageNumber } as const;
       const applied = room.applyServerOp(
         { op: "batch", ops },
         { userId: "system:pdf", userName: "PDF Import", trustAuthorship: true },
+        { commandId: req.commandId, result },
       );
       if (!applied.ok) {
-        return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "conflict", applied.message);
+        return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "conflict", applied.message);
       }
-
-      const result: SyncCommandResult<"insertPdfPages"> = {
-        ok: true,
-        insertedPageIds,
-        firstPageNumber,
-      };
-      room.store.saveCommandResult(req.commandId, result);
       return result;
     });
   }
@@ -678,7 +678,7 @@ export class RoomManager {
         trustAuthorship: false,
       });
       if (!applied.ok) {
-        return syncCommandFailure(applied.reason === "too_large" ? "too_large" : "invalid", applied.message);
+        return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "invalid", applied.message);
       }
       return { ok: true, seq: applied.seq, changedPageIds: applied.changedPageIds };
     });
@@ -758,8 +758,8 @@ export class RoomManager {
     for (const room of this.rooms.values()) {
       room.drain();
     }
-    // Wait for any in-flight periodic flushes, then force-checkpoint every room cleanly
-    await Promise.allSettled(this.flushQueues.values());
+    // Wait for any in-flight serialized room work, then force-checkpoint every room cleanly
+    await Promise.allSettled(this.roomQueues.values());
     await this.flushDirtyRooms({ forceCheckpoint: true });
     for (const room of this.rooms.values()) {
       room.close(WHITEBOARD_CLOSE_REASONS.DRAINING);

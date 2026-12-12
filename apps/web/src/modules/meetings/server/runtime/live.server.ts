@@ -24,6 +24,7 @@ import type {
 } from "@/modules/meetings/contract/schemas";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { clearWhiteboardAssetCookie } from "@/platform/http/whiteboard-cookies.server";
+import { assertPastMeetingManager } from "../access/access-assertions";
 import { buildRtmpUrl } from "../media/rtmp-destination.server";
 import type { CoordinatorCommand, SubjectInput } from "./api";
 import { callCoordinator, requestSubject } from "./client.server";
@@ -127,10 +128,14 @@ export async function releaseMeetingAccess(data: Input<typeof ownConnectionSchem
 }
 
 export async function endMeeting(data: Input<typeof endMeetingSchema>, context: AuthFnContext) {
+  let endedMeanwhile = false;
   await send(context, "end", data, (subject) => ({ kind: "end", subject, reason: "host" })).catch((error: unknown) => {
-    // Ended meanwhile, by this request's retry or anyone: what was asked is done.
+    // Ended meanwhile, by this request's retry or another host: verify the caller is authorized
+    // before treating it as an idempotent success or clearing meeting-scoped cookies.
     if ((error as { code?: unknown } | null)?.code !== "MEETING_ENDED") throw error;
+    endedMeanwhile = true;
   });
+  if (endedMeanwhile) await assertPastMeetingManager(context.db, data.meetingId, context.user.id);
   await clearMeetingWhiteboardCookies(context.db, context.env, data.meetingId);
   return { success: true };
 }

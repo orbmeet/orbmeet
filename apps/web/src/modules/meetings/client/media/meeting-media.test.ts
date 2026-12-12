@@ -2,6 +2,7 @@
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionState, Track, type Room } from "livekit-client";
+import { deferred } from "@/test/deferred";
 import { MeetingMedia } from "./meeting-media";
 
 function makeTrack(kind: "audio" | "video", id: string) {
@@ -67,20 +68,19 @@ describe("MeetingMedia", () => {
   });
 
   it("single-kind mic retry does not tear down camera preview or open an off camera", async () => {
-    const camTrack1 = makeTrack("video", "cam-1");
-    const micTrack1 = makeTrack("audio", "mic-1");
-
     const getUserMedia = vi.fn(async (constraints: MediaStreamConstraints) => {
       if (constraints.audio && constraints.video) {
         throw new DOMException("no mic", "NotFoundError");
       }
       if (constraints.video) {
+        const camTrack1 = makeTrack("video", "cam-1");
         return { getVideoTracks: () => [camTrack1], getAudioTracks: () => [], getTracks: () => [camTrack1] };
       }
       // First separate audio probe fails; retry succeeds!
       if (getUserMedia.mock.calls.filter((c) => c[0]?.audio && !c[0]?.video).length === 1) {
         throw new DOMException("no mic", "NotFoundError");
       }
+      const micTrack1 = makeTrack("audio", "mic-1");
       return { getAudioTracks: () => [micTrack1], getVideoTracks: () => [], getTracks: () => [micTrack1] };
     });
 
@@ -120,13 +120,46 @@ describe("MeetingMedia", () => {
     media.dispose();
   });
 
+  it("keeps independent camera and microphone retries alive together", async () => {
+    const mic = deferred<void>();
+    const getUserMedia = vi.fn(async (input: MediaStreamConstraints) => {
+      if (input.audio && input.video) throw Object.assign(new Error("denied"), { name: "NotAllowedError" });
+      if (input.audio) await mic.promise;
+      const track = input.audio ? makeTrack("audio", "mic") : makeTrack("video", "cam");
+      return {
+        getAudioTracks: () => input.audio ? [track] : [],
+        getVideoTracks: () => input.video ? [track] : [],
+        getTracks: () => [track],
+      };
+    });
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia, enumerateDevices: async () => [], addEventListener: vi.fn(), removeEventListener: vi.fn() },
+    });
+    const media = new MeetingMedia();
+    try {
+      media.startPreJoin();
+      await vi.waitFor(() => expect(media.getSnapshot().isLoadingDevices).toBe(false));
+      media.toggleMic();
+      media.toggleCamera();
+      await vi.waitFor(() => expect(media.getSnapshot().cameraStatus.state).toBe("ready"));
+      mic.resolve();
+      await vi.waitFor(() => expect(media.getSnapshot().microphoneStatus.state).toBe("ready"));
+      expect(media.getSnapshot().cameraStatus.state).toBe("ready");
+    } finally {
+      mic.resolve();
+      media.dispose();
+    }
+  });
+
   it("toggling mic/camera off while joining prevents attachRoom from reopening them", async () => {
-    const camTrack = makeTrack("video", "cam-1");
-    const micTrack = makeTrack("audio", "mic-1");
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
         getUserMedia: vi.fn(async (c: MediaStreamConstraints) => {
+          // Each browser capture returns new tracks. Preview cannot reuse the stopped probe.
+          const camTrack = makeTrack("video", "cam-1");
+          const micTrack = makeTrack("audio", "mic-1");
           const tracks = [
             ...(c.video ? [camTrack] : []),
             ...(c.audio ? [micTrack] : []),
@@ -171,10 +204,10 @@ describe("MeetingMedia", () => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
-        getUserMedia: vi.fn(async () => ({
-          getAudioTracks: () => [micTrack],
+        getUserMedia: vi.fn(async ({ audio }: MediaStreamConstraints) => ({
+          getAudioTracks: () => audio ? [micTrack] : [],
           getVideoTracks: () => [],
-          getTracks: () => [micTrack],
+          getTracks: () => audio ? [micTrack] : [],
         })),
         // Never-resolving device scan!
         enumerateDevices: vi.fn(() => new Promise(() => {})),
@@ -282,6 +315,32 @@ describe("MeetingMedia", () => {
     expect(media.getSnapshot().isMicOn).toBe(false);
     expect(camTrack.stop).toHaveBeenCalled();
     expect(micTrack.stop).toHaveBeenCalled();
+    media.dispose();
+  });
+
+  it("releases an active probe immediately even when device enumeration stalls", async () => {
+    const track = makeTrack("video", "cam");
+    const enumerating = deferred<void>();
+    const discovery = deferred<MediaDeviceInfo[]>();
+    const enumerateDevices = vi.fn(() => {
+      enumerating.resolve();
+      return discovery.promise;
+    });
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({
+          getVideoTracks: () => [track], getAudioTracks: () => [], getTracks: () => [track],
+        })),
+        enumerateDevices, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      },
+    });
+    const media = new MeetingMedia();
+    media.startPreJoin();
+    await enumerating.promise;
+    media.prepareForJoin();
+    expect(track.readyState).toBe("ended");
+    discovery.resolve([]);
     media.dispose();
   });
 });

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { deferred } from "@/test/deferred";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionState, RoomEvent, Track, type LocalAudioTrack, type Room } from "livekit-client";
@@ -49,13 +50,14 @@ function makeFakeRoom() {
       }),
     },
   });
-  return room as unknown as Room & EventEmitter & {
-    localParticipant: {
-      publications: Map<Track.Source, { track: LocalAudioTrack }>;
-      publishTrack: ReturnType<typeof vi.fn>;
-      unpublishTrack: ReturnType<typeof vi.fn>;
+  return room as unknown as Room &
+    EventEmitter & {
+      localParticipant: {
+        publications: Map<Track.Source, { track: LocalAudioTrack }>;
+        publishTrack: ReturnType<typeof vi.fn>;
+        unpublishTrack: ReturnType<typeof vi.fn>;
+      };
     };
-  };
 }
 
 describe("MicChannel", () => {
@@ -80,10 +82,7 @@ describe("MicChannel", () => {
   it("stops raw track on pre-join mute and keeps raw track live on in-call mute (userProvidedTrack: true)", async () => {
     const raw1 = makeRawAudioTrack("mic-1");
     const raw2 = makeRawAudioTrack("mic-2");
-    const getUserMedia = vi
-      .fn()
-      .mockResolvedValueOnce(makeStream(raw1))
-      .mockResolvedValueOnce(makeStream(raw2));
+    const getUserMedia = vi.fn().mockResolvedValueOnce(makeStream(raw1)).mockResolvedValueOnce(makeStream(raw2));
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: { getUserMedia },
@@ -127,9 +126,10 @@ describe("MicChannel", () => {
     let resolveSlow!: (stream: MediaStream) => void;
     const slowRaw = makeRawAudioTrack("slow-mic");
     const getUserMedia = vi.fn(
-      () => new Promise<MediaStream>((resolve) => {
-        resolveSlow = resolve;
-      }),
+      () =>
+        new Promise<MediaStream>((resolve) => {
+          resolveSlow = resolve;
+        }),
     );
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
@@ -187,11 +187,7 @@ describe("MicChannel", () => {
     await mic.attachRoom(room);
     expect(mic.getSnapshot().isOn).toBe(true);
 
-    room.emit(
-      RoomEvent.TrackMuted,
-      { source: Track.Source.Microphone },
-      room.localParticipant,
-    );
+    room.emit(RoomEvent.TrackMuted, { source: Track.Source.Microphone }, room.localParticipant);
     expect(mic.getSnapshot().isOn).toBe(false);
     expect(mic.getSnapshot().desiredEnabled).toBe(false);
     mic.dispose();
@@ -203,10 +199,7 @@ describe("MicChannel", () => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
-        getUserMedia: vi
-          .fn()
-          .mockResolvedValueOnce(makeStream(raw1))
-          .mockResolvedValueOnce(makeStream(raw2)),
+        getUserMedia: vi.fn().mockResolvedValueOnce(makeStream(raw1)).mockResolvedValueOnce(makeStream(raw2)),
       },
     });
 
@@ -231,10 +224,7 @@ describe("MicChannel", () => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
-        getUserMedia: vi
-          .fn()
-          .mockResolvedValueOnce(makeStream(raw1))
-          .mockResolvedValueOnce(makeStream(raw2)),
+        getUserMedia: vi.fn().mockResolvedValueOnce(makeStream(raw1)).mockResolvedValueOnce(makeStream(raw2)),
       },
     });
 
@@ -257,5 +247,106 @@ describe("MicChannel", () => {
     await vi.waitFor(() => expect(mic.getSnapshot().isOn).toBe(true));
     expect(onDeviceRestored).toHaveBeenCalledTimes(1);
     mic.dispose();
+  });
+
+  it("cleans up a started gesture capture if disposed before queue runs", async () => {
+    const first = makeRawAudioTrack();
+    const pending = deferred<MediaStream>();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockReturnValueOnce(pending.promise) },
+    });
+    const mic = new MicChannel();
+    mic.setDesiredWithoutCapture(false);
+    const op = mic.toggle();
+    mic.dispose();
+    pending.resolve(makeStream(first));
+    await op;
+
+    expect(first.readyState).toBe("ended");
+  });
+  it("stops a gesture capture queued when leaving", async () => {
+    const first = makeRawAudioTrack("first"),
+      second = makeRawAudioTrack("second");
+    const pending = deferred<MediaStream>();
+    const getUserMedia = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(makeStream(second));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    const mic = new MicChannel();
+    const attaching = mic.attachRoom(makeFakeRoom());
+    await Promise.resolve();
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    const resuming = mic.resume();
+    await Promise.resolve();
+    mic.dispose();
+    pending.resolve(makeStream(first));
+    await Promise.all([attaching, resuming]);
+    expect(first.readyState).toBe("ended");
+    expect(second.readyState).toBe("ended");
+  });
+  it("publishes a live microphone after muting during a sender swap", async () => {
+    const first = makeRawAudioTrack("first");
+    const second = makeRawAudioTrack("second");
+    const fresh = makeRawAudioTrack("fresh");
+    const getUserMedia = vi.fn()
+      .mockResolvedValueOnce(makeStream(first))
+      .mockResolvedValueOnce(makeStream(second))
+      .mockResolvedValueOnce(makeStream(fresh));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    const room = makeFakeRoom();
+    const mic = new MicChannel();
+    const swap = deferred<void>();
+    const started = deferred<void>();
+    try {
+      await mic.attachRoom(room);
+      // LiveKit commits the new track only once the WebRTC sender resolves.
+      const sender: Pick<RTCRtpSender, "replaceTrack"> = {
+        replaceTrack: async () => {
+          started.resolve();
+          await swap.promise;
+        },
+      };
+      mic.getSnapshot().localTrack!.sender = sender as RTCRtpSender;
+      const switching = mic.selectDevice("second");
+      await started.promise;
+      const muting = mic.setEnabled(false);
+      expect(second.readyState).toBe("ended");
+      swap.resolve();
+      await Promise.all([switching, muting]);
+      await mic.setEnabled(true);
+      const published = room.localParticipant.publications.get(Track.Source.Microphone)?.track;
+      expect(published?.mediaStreamTrack.readyState).toBe("live");
+      expect(published?.mediaStreamTrack).toBe(mic.getSnapshot().mediaTrack);
+      expect(published?.isMuted).toBe(false);
+    } finally {
+      swap.resolve();
+      mic.dispose();
+    }
+  });
+
+  it("does not retain a mic after disposal during replacement", async () => {
+    const first = makeRawAudioTrack("first"),
+      second = makeRawAudioTrack("second");
+    const getUserMedia = vi
+      .fn()
+      .mockResolvedValueOnce(makeStream(first))
+      .mockResolvedValueOnce(makeStream(second));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    const mic = new MicChannel();
+    await mic.attachRoom(makeFakeRoom());
+    const swap = deferred<void>(),
+      started = deferred<void>();
+    const local = mic.getSnapshot().localTrack!;
+    vi.spyOn(local, "replaceTrack").mockImplementation(async () => {
+      started.resolve();
+      await swap.promise;
+      return local;
+    });
+    const switching = mic.selectDevice("second");
+    await started.promise;
+    mic.dispose();
+    swap.resolve();
+    await switching;
+    expect(first.readyState).toBe("ended");
+    expect(second.readyState).toBe("ended");
   });
 });

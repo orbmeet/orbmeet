@@ -12,20 +12,14 @@ import {
 } from "@orbmeet/whiteboard-core/ops";
 import type { SequencedOp } from "@orbmeet/whiteboard-core/wire";
 
+import { BoardHistory, type HistoryChange } from "./history.ts";
+
 export interface PendingOp {
   clientOpId: string;
   op: BoardOp;
 }
 
-interface HistoryEntry {
-  clientOpIds: string[];
-  forward: BoardOp;
-  inverse: BoardOp;
-}
-
-const MAX_UNDO_HISTORY = 100;
-
-export type StoreListener = (doc: BoardDocument, changedPageIds: readonly PageId[]) => void;
+export type StoreListener = (doc: BoardDocument, changedPageIds: readonly PageId[], isLocal: boolean) => void;
 
 /**
  * Authoritative + optimistic local document store (single source of truth for
@@ -39,14 +33,13 @@ export type StoreListener = (doc: BoardDocument, changedPageIds: readonly PageId
 export class BoardStore {
   private confirmedDoc: BoardDocument;
   private confirmedSeq = 0;
+  private _hydrated = false;
   private effectiveDoc: BoardDocument;
   private pending: PendingOp[] = [];
-  private undoStack: HistoryEntry[] = [];
-  private redoStack: HistoryEntry[] = [];
+  private history = new BoardHistory();
   private readonly listeners = new Set<StoreListener>();
   private onLocalOp?: (clientOpId: string, op: BoardOp) => void;
   private actorProvider: () => OpActor | null;
-  private opCounter = 0;
 
   constructor(options: {
     initialDocument?: BoardDocument;
@@ -75,12 +68,16 @@ export class BoardStore {
     return this.confirmedSeq;
   }
 
+  get hydrated(): boolean {
+    return this._hydrated;
+  }
+
   get canUndo(): boolean {
-    return this.undoStack.length > 0;
+    return Boolean(this.history.next("undo"));
   }
 
   get canRedo(): boolean {
-    return this.redoStack.length > 0;
+    return Boolean(this.history.next("redo"));
   }
 
   get pendingCount(): number {
@@ -96,9 +93,9 @@ export class BoardStore {
     return () => this.listeners.delete(listener);
   }
 
-  private emit(changedPageIds: readonly PageId[]): void {
+  private emit(changedPageIds: readonly PageId[], isLocal = false): void {
     for (const listener of this.listeners) {
-      listener(this.effectiveDoc, changedPageIds);
+      listener(this.effectiveDoc, changedPageIds, isLocal);
     }
   }
 
@@ -111,6 +108,8 @@ export class BoardStore {
       if (res.ok) {
         doc = res.doc;
         stillValid.push(item);
+      } else {
+        this.history.settle(item.clientOpId, false);
       }
     }
     this.pending = stillValid;
@@ -127,32 +126,32 @@ export class BoardStore {
     doc: BoardDocument,
     options: { preservePending?: boolean } = {},
   ): readonly PendingOp[] {
+    this._hydrated = true;
     this.confirmedSeq = seq;
     this.confirmedDoc = doc;
     if (options.preservePending) {
       this.recomputeEffective();
     } else {
       this.pending = [];
+      this.history = new BoardHistory();
       this.effectiveDoc = doc;
     }
-    this.emit(this.effectiveDoc.pages.map((p) => p.id));
+    this.emit(this.effectiveDoc.pages.map((p) => p.id), false);
     return this.pending;
   }
 
   /**
    * Apply fast delta catch-up ops received in `welcome`. Drops any pending ops
-   * whose `clientOpId` was already committed in the delta and returns remaining
-   * unacknowledged pending ops for resend.
+   * whose `clientOpId` was already committed in the delta for the local actor
+   * and returns remaining unacknowledged pending ops for resend.
    */
   applyWelcomeDelta(seq: number, ops: readonly SequencedOp[]): readonly PendingOp[] {
+    this._hydrated = true;
+    const localActorId = this.actorProvider()?.userId ?? null;
     const changed = new Set<PageId>();
-    const ackedClientOpIds = new Set<string>();
-    const unmatchedOpsWithoutId: string[] = [];
     for (const entry of ops) {
-      if (entry.clientOpId) {
-        ackedClientOpIds.add(entry.clientOpId);
-      } else if (entry.seq > this.confirmedSeq) {
-        unmatchedOpsWithoutId.push(JSON.stringify(entry.op));
+      if (entry.clientOpId && (localActorId === null || entry.actorId === localActorId)) {
+        this.settle(entry.clientOpId, true);
       }
       if (entry.seq <= this.confirmedSeq) continue;
       const res = applyBoardOp(this.confirmedDoc, entry.op, {
@@ -166,37 +165,15 @@ export class BoardStore {
         for (const p of res.changedPageIds) changed.add(p);
       }
     }
-    if (ackedClientOpIds.size > 0) {
-      this.pending = this.pending.filter((p) => !ackedClientOpIds.has(p.clientOpId));
-    }
-    if (unmatchedOpsWithoutId.length > 0 && this.pending.length > 0) {
-      const consumed = new Set<number>();
-      for (const serialized of unmatchedOpsWithoutId) {
-        for (let i = 0; i < this.pending.length; i += 1) {
-          if (!consumed.has(i) && JSON.stringify(this.pending[i].op) === serialized) {
-            consumed.add(i);
-            break;
-          }
-        }
-      }
-      if (consumed.size > 0) {
-        this.pending = this.pending.filter((_, idx) => !consumed.has(idx));
-      }
-    }
     this.confirmedSeq = Math.max(this.confirmedSeq, seq);
     this.recomputeEffective();
-    this.emit([...changed]);
+    this.emit([...changed], false);
     return this.pending;
   }
 
   /** Reconcile a single broadcast server op (including idempotent reconnect echoes). */
   applyRemoteOp(seq: number, actorId: string, op: BoardOp, clientOpId?: string): void {
-    const removedPending = clientOpId
-      ? this.pending.some((p) => p.clientOpId === clientOpId)
-      : false;
-    if (clientOpId) {
-      this.pending = this.pending.filter((p) => p.clientOpId !== clientOpId);
-    }
+    const removedPending = clientOpId && this.settle(clientOpId, true);
     if (seq <= this.confirmedSeq) {
       // Idempotent dedupe echo of an already-applied op: recompute if we just cleared a pending entry
       if (removedPending) {
@@ -218,15 +195,18 @@ export class BoardStore {
     }
   }
 
-  /** Roll back a rejected local op cleanly without disconnecting. */
+  private settle(id: string, accepted: boolean): boolean {
+    const index = this.pending.findIndex(item => item.clientOpId === id);
+    if (index === -1) return false;
+    this.pending.splice(index, 1);
+    this.history.settle(id, accepted);
+    return true;
+  }
+
   handleNack(clientOpId: string): void {
-    const before = this.pending.length;
-    this.pending = this.pending.filter((p) => p.clientOpId !== clientOpId);
-    this.undoStack = this.undoStack.filter((entry) => !entry.clientOpIds.includes(clientOpId));
-    if (this.pending.length !== before) {
-      this.recomputeEffective();
-      this.emit(this.effectiveDoc.pages.map((p) => p.id));
-    }
+    if (!this.settle(clientOpId, false)) return;
+    this.recomputeEffective();
+    this.emit(this.effectiveDoc.pages.map(page => page.id));
   }
 
   /**
@@ -235,6 +215,10 @@ export class BoardStore {
    * undoable, and dispatch to sync.
    */
   dispatch(op: BoardOp, options: { recordHistory?: boolean } = {}): boolean {
+    return this.submit(op, options.recordHistory === false ? null : "edit");
+  }
+
+  private submit(op: BoardOp, history: HistoryChange | "edit" | null): boolean {
     const before = this.effectiveDoc;
     const actor = this.actorProvider();
     const chunks = splitBoardOpForWire(op);
@@ -242,71 +226,39 @@ export class BoardStore {
     // Validate all chunks transactionally against local state first
     let cursor = before;
     const changed = new Set<PageId>();
-    const normalizedChunks: BoardOp[] = [];
     for (const chunk of chunks) {
       const res = applyBoardOp(cursor, chunk, actor);
       if (!res.ok) return false;
       cursor = res.doc;
-      normalizedChunks.push(chunk);
       for (const pid of res.changedPageIds) changed.add(pid);
     }
 
-    const clientOpIds: string[] = [];
-    for (let i = 0; i < normalizedChunks.length; i += 1) {
-      this.opCounter += 1;
-      clientOpIds.push(`op_${Date.now().toString(36)}_${this.opCounter}`);
-    }
-
-    const recordHistory = options.recordHistory ?? true;
-    if (recordHistory) {
+    const outgoing = this.onLocalOp
+      ? chunks.map(chunk => ({ clientOpId: "op_" + crypto.randomUUID(), op: chunk }))
+      : [];
+    if (history === "edit") {
       const inverse = invertBoardOpFull(before, op);
-      if (inverse) {
-        this.undoStack.push({ clientOpIds, forward: op, inverse });
-        if (this.undoStack.length > MAX_UNDO_HISTORY) {
-          this.undoStack.shift();
-        }
-        this.redoStack = [];
-      }
+      history = inverse ? { kind: "edit", entry: { forward: op, inverse } } : null;
     }
-
-    if (this.onLocalOp) {
-      for (let i = 0; i < normalizedChunks.length; i += 1) {
-        this.pending.push({ clientOpId: clientOpIds[i], op: normalizedChunks[i] });
-      }
-      this.effectiveDoc = cursor;
-      this.emit([...changed]);
-      for (let i = 0; i < normalizedChunks.length; i += 1) {
-        this.onLocalOp(clientOpIds[i], normalizedChunks[i]);
-      }
-    } else {
-      // Local/offline read-write mode (tests or local preview)
-      this.confirmedDoc = cursor;
-      this.effectiveDoc = cursor;
-      this.emit([...changed]);
-    }
+    if (history) this.history.record(history, outgoing.map(item => item.clientOpId));
+    if (!this.onLocalOp) this.confirmedDoc = cursor;
+    this.pending.push(...outgoing);
+    this.effectiveDoc = cursor;
+    this.emit([...changed], true);
+    for (const item of outgoing) this.onLocalOp?.(item.clientOpId, item.op);
     return true;
   }
 
-  undo(): boolean {
-    while (this.undoStack.length > 0) {
-      const entry = this.undoStack.pop()!;
-      if (this.dispatch(entry.inverse, { recordHistory: false })) {
-        this.redoStack.push(entry);
-        return true;
-      }
-      // Target page or element was deleted remotely — skip gracefully!
+  private move(kind: "undo" | "redo"): boolean {
+    for (let entry = this.history.next(kind); entry; entry = this.history.next(kind)) {
+      const op = kind === "undo" ? entry.inverse : entry.forward;
+      if (this.submit(op, { kind, entry })) return true;
+      // A peer deleted the target.
+      this.history.record({ kind: "forget", entry }, []);
     }
     return false;
   }
 
-  redo(): boolean {
-    while (this.redoStack.length > 0) {
-      const entry = this.redoStack.pop()!;
-      if (this.dispatch(entry.forward, { recordHistory: false })) {
-        this.undoStack.push(entry);
-        return true;
-      }
-    }
-    return false;
-  }
+  undo(): boolean { return this.move("undo"); }
+  redo(): boolean { return this.move("redo"); }
 }

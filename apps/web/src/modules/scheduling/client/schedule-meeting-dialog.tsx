@@ -41,7 +41,7 @@ import {
   readableScheduleError,
 } from "@/modules/scheduling/client/schedule-form";
 import {
-  defaultStart,
+  defaultStartIso,
   isoToWallClock,
   MIN_START_LEAD_MS,
   resolveSubmittedStartIso,
@@ -205,18 +205,13 @@ function ScheduleMeetingDialogForm({
     ?? deviceTimeZone();
   const timeZone = timeZoneOverride ?? defaultTimeZone;
 
-  const defaultStartsAt = useMemo(
-    () =>
-      schedule
-        ? isoToWallClock(schedule.startsAt, schedule.timeZone)
-        : // A picked slot that is already past (or about to be) falls back to the
-          // next quarter hour, as if nothing had been picked.
-          initialStartsAt && Date.parse(initialStartsAt) > now + MIN_START_LEAD_MS
-          ? isoToWallClock(initialStartsAt, timeZone)
-          : defaultStart(timeZone, now),
-    [initialStartsAt, now, schedule, timeZone],
-  );
-  const startsAt = startsAtOverride ?? defaultStartsAt;
+  const original = schedule ?? {
+    startsAt: initialStartsAt && Date.parse(initialStartsAt) > now + MIN_START_LEAD_MS
+      ? initialStartsAt
+      : defaultStartIso(now),
+    timeZone,
+  };
+  const startsAt = startsAtOverride ?? isoToWallClock(original.startsAt, original.timeZone);
 
   // One key per intent. A submit whose response never arrived — a dropped
   // connection, a reloaded tab, a second click while the first request is
@@ -239,9 +234,8 @@ function ScheduleMeetingDialogForm({
     mutationFn: async (): Promise<CreatedSchedule | null> => {
       const startsAtIso = resolveSubmittedStartIso({
         startsAt,
-        defaultStartsAt,
+        original,
         timeZone,
-        schedule,
       });
       if (schedule) {
         const chosenReminder = reminder === "off" ? null : Number(reminder);

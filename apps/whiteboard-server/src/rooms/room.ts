@@ -9,6 +9,7 @@ import {
   type AtomicBoardOp,
   type BoardOp,
   type OpActor,
+  type OpRejectReason,
 } from "@orbmeet/whiteboard-core/ops";
 import {
   authorityClaimKey,
@@ -34,7 +35,7 @@ import {
 import type { AuthorityValidator } from "../http/authority-client.ts";
 import { logWarn } from "../lib/log.ts";
 import { RateLimiter } from "../lib/rate-limiter.ts";
-import type { RoomStore } from "../persistence/room-store.ts";
+import { MAX_LOCAL_OP_HISTORY, type CommandReceipt, type RoomStore } from "../persistence/room-store.ts";
 
 export interface RoomSocket {
   readonly readyState: number;
@@ -65,7 +66,7 @@ const MAX_CONNECTIONS_PER_USER = 3;
 const MAX_SOCKET_BUFFERED_BYTES = 16 * 1024 * 1024;
 const IDLE_CLOSE_DELAY_MS = 15 * 60_000;
 const AUTHORITY_STALE_ALLOW_MS = 30_000;
-const MAX_SEEN_CLIENT_OPS = 2_000;
+
 
 function computeNextBytesIncremental(
   prevDoc: BoardDocument,
@@ -80,18 +81,11 @@ function computeNextBytesIncremental(
 
   for (const sub of atomicOps) {
     switch (sub.op) {
-      case "element.upsert": {
-        const id = sub.element.id;
-        const oldSize = elementBytes.get(id) ?? 0;
-        const newEl = Object.hasOwn(nextDoc.elements, id) ? nextDoc.elements[id] : undefined;
-        const newSize = newEl ? estimateJsonBytes(newEl) + id.length + 4 : 0;
-        if (newSize > 0) elementBytes.set(id, newSize);
-        else elementBytes.delete(id);
-        delta += newSize - oldSize;
-        break;
-      }
-      case "element.patch": {
-        const id = sub.elementId;
+      case "element.upsert":
+      case "element.patch":
+      case "table.resize":
+      case "table.cell": {
+        const id = sub.op === "element.upsert" ? sub.element.id : sub.elementId;
         const oldSize = elementBytes.get(id) ?? 0;
         const newEl = Object.hasOwn(nextDoc.elements, id) ? nextDoc.elements[id] : undefined;
         const newSize = newEl ? estimateJsonBytes(newEl) + id.length + 4 : 0;
@@ -124,28 +118,13 @@ function computeNextBytesIncremental(
         if (sub.op === "page.delete") needsFullRecalc = true;
         break;
       }
-      case "asset.upsert": {
-        const prevAsset = Object.hasOwn(prevDoc.assets, sub.asset.id) ? prevDoc.assets[sub.asset.id] : undefined;
-        const nextAsset = Object.hasOwn(nextDoc.assets, sub.asset.id) ? nextDoc.assets[sub.asset.id] : undefined;
-        const oldSize = prevAsset ? estimateJsonBytes(prevAsset) + sub.asset.id.length + 4 : 0;
-        const newSize = nextAsset ? estimateJsonBytes(nextAsset) + sub.asset.id.length + 4 : 0;
-        delta += newSize - oldSize;
-        break;
-      }
-      case "page.insert": {
-        delta += estimateJsonBytes(sub.page) + 2;
-        break;
-      }
-      case "page.update": {
-        const prevPage = prevDoc.pages.find((p) => p.id === sub.pageId);
-        const nextPage = nextDoc.pages.find((p) => p.id === sub.pageId);
-        const oldSize = prevPage ? estimateJsonBytes(prevPage) : 0;
-        const newSize = nextPage ? estimateJsonBytes(nextPage) : 0;
-        delta += newSize - oldSize;
-        break;
-      }
+      case "asset.upsert":
+      case "page.insert":
+      case "page.update":
       case "nav.set": {
-        delta += estimateJsonBytes(nextDoc.nav) - estimateJsonBytes(prevDoc.nav);
+        // Non-hot-path structural ops recalculate exact document bytes once per op/batch,
+        // preventing repeated sub-ops in a batch from drifting incremental byte accounting.
+        needsFullRecalc = true;
         break;
       }
       case "page.reorder":
@@ -206,7 +185,7 @@ export class Room {
 
   private readonly sessions = new Map<string, RoomSession>();
   private readonly elementBytes = new Map<string, number>();
-  private readonly seenClientOps = new Map<string, { seq: number; op: BoardOp }>();
+  private readonly seenClientOps = new Map<string, number>();
   private readonly opLimiter = new RateLimiter(
     WHITEBOARD_CONFIG.CLIENT_INGRESS_OPS_PER_SECOND,
     1_000,
@@ -245,15 +224,17 @@ export class Room {
     this._dirtyForR2 = state.seq > meta.lastFlushedSeq;
     this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
     this.rebuildElementByteIndex(this._document);
-    for (const entry of store.readRecentClientOps()) {
-      this.recordSeenClientOp(entry.actorId, entry.clientOpId, entry.seq, entry.op);
+    for (const entry of store.readReceipts(state.seq)) {
+      this.recordSeenClientOp(entry.actorId, entry.clientOpId, entry.seq);
     }
+    // Every opened room enters the idle-eviction lifecycle immediately (e.g. seed sources or failed WS upgrades).
+    this.scheduleIdleIfEmpty();
   }
 
-  private recordSeenClientOp(actorId: string, clientOpId: string, seq: number, op: BoardOp): void {
+  private recordSeenClientOp(actorId: string, clientOpId: string, seq: number): void {
     const key = `${actorId}\0${clientOpId}`;
-    this.seenClientOps.set(key, { seq, op });
-    if (this.seenClientOps.size > MAX_SEEN_CLIENT_OPS) {
+    this.seenClientOps.set(key, seq);
+    if (this.seenClientOps.size > MAX_LOCAL_OP_HISTORY) {
       const oldest = this.seenClientOps.keys().next().value;
       if (oldest !== undefined) this.seenClientOps.delete(oldest);
     }
@@ -322,9 +303,11 @@ export class Room {
   }
 
   /** Replace the entire document (used by seed/restore), pushing a full reload to live peers. */
-  replaceDocument(nextDoc: BoardDocument): number {
-    this._seq += 1;
-    this._bytes = this.store.replaceDocument(this._seq, nextDoc);
+  replaceIfCurrent(expectedSeq: number, nextDoc: BoardDocument, command: CommandReceipt): boolean {
+    if (this._seq !== expectedSeq || this._drained || this._closed) return false;
+    const seq = expectedSeq + 1;
+    this._bytes = this.store.replaceDocument(seq, nextDoc, { command });
+    this._seq = seq;
     this._document = nextDoc;
     this.rebuildElementByteIndex(nextDoc);
     this._dirtyForR2 = true;
@@ -338,50 +321,57 @@ export class Room {
         roomState: this.buildRoomState(session),
       });
     }
-    return this._seq;
+    return true;
   }
 
-  /** Apply an authoritative server-originated op (e.g. pageAdd, insertPdfPages, Orb AI). */
-  applyServerOp(
+  applyServerOp(op: BoardOp, actor: OpActor, command?: CommandReceipt) {
+    return this.commit(op, actor, { command });
+  }
+
+  /** All durable edits take the same synchronous validate, persist, publish path. */
+  private commit(
     op: BoardOp,
     actor: OpActor,
-  ): { ok: true; seq: number; changedPageIds: PageId[] } | { ok: false; reason: string; message: string } {
-    if (this._drained || this._closed) {
-      return { ok: false, reason: "conflict", message: "Room is draining" };
-    }
+    origin: { session: RoomSession; clientOpId: string } | { command?: CommandReceipt },
+  ): { ok: true; seq: number; changedPageIds: PageId[] } | { ok: false; reason: OpRejectReason; message: string } {
+    if (this._drained || this._closed) return { ok: false, reason: "conflict", message: "Room is draining" };
     const result = applyBoardOp(this._document, op, actor);
-    if (!result.ok) {
-      return { ok: false, reason: result.reason, message: result.message };
-    }
-    const nextBytes = computeNextBytesIncremental(
-      this._document,
-      result.doc,
-      this._bytes,
-      op,
-      this.elementBytes,
+    if (!result.ok) return result;
+    const bytes = computeNextBytesIncremental(
+      this._document, result.doc, this._bytes, result.normalizedOp, this.elementBytes,
     );
-    if (nextBytes > WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES) {
+    if (bytes > WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES && bytes >= this._bytes) {
       this.rebuildElementByteIndex(this._document);
-      return { ok: false, reason: "too_large", message: "Board exceeds maximum size limit" };
+      return { ok: false, reason: "room_too_large", message: "Board has reached its maximum size limit" };
     }
-    this._seq += 1;
-    const { checkpointedBytes } = this.store.commitOp(this._seq, actor.userId, result.normalizedOp, result.doc);
-    this._bytes = checkpointedBytes ?? nextBytes;
+
+    const seq = this._seq + 1;
+    const entry = { seq, actorId: actor.userId, op: result.normalizedOp };
+    const client = "session" in origin ? origin : null;
+    try {
+      this._bytes = this.store.commitOp(
+        client ? { ...entry, clientOpId: client.clientOpId } : entry,
+        result.doc,
+        "command" in origin ? origin.command : undefined,
+      ) ?? bytes;
+    } catch (error) {
+      this.rebuildElementByteIndex(this._document);
+      logWarn("[room] SQLite commit failed", error);
+      return { ok: false, reason: "storage_error", message: "Failed to persist whiteboard operation" };
+    }
+    this._seq = seq;
     this._document = result.doc;
     this._dirtyForR2 = true;
-
-    const msg: ServerWireMessage = {
-      type: "op",
-      seq: this._seq,
-      actorId: actor.userId,
-      op: result.normalizedOp,
-    };
-    const encoded = JSON.stringify(msg);
-    for (const session of this.sessions.values()) {
-      if (session.welcomed) this.sendRaw(session, encoded);
+    if (client) {
+      this.recordSeenClientOp(actor.userId, client.clientOpId, seq);
+      this.sendMessage(client.session, { type: "op", ...entry, clientOpId: client.clientOpId });
+    }
+    const encoded = JSON.stringify({ type: "op", ...entry } satisfies ServerWireMessage);
+    for (const peer of this.sessions.values()) {
+      if (peer.welcomed && peer !== client?.session) this.sendRaw(peer, encoded);
     }
     this.checkRoomSizeTransition();
-    return { ok: true, seq: this._seq, changedPageIds: result.changedPageIds };
+    return { ok: true, seq, changedPageIds: result.changedPageIds };
   }
 
   /** Attach an authenticated WebSocket session. */
@@ -646,10 +636,11 @@ export class Room {
     if (alreadyCommitted) {
       this.sendMessage(session, {
         type: "op",
-        seq: alreadyCommitted.seq,
+        seq: alreadyCommitted,
         actorId: session.userId,
         clientOpId,
-        op: alreadyCommitted.op,
+        // The original sequence is already covered by welcome. Only the sender needs the acknowledgement.
+        op,
       });
       return;
     }
@@ -658,8 +649,7 @@ export class Room {
     const navOnly = opIsNavOnly(op);
     const canNav =
       session.capabilities.canManageWhiteboard
-      || (this._navControllerUserId !== null && this._navControllerUserId === session.userId)
-      || (this._navControllerUserId === null && session.capabilities.canEditWhiteboard);
+      || (this._navControllerUserId !== null && this._navControllerUserId === session.userId);
     if (session.writesSuspended) {
       this.sendMessage(session, {
         type: "nack",
@@ -688,83 +678,29 @@ export class Room {
       return;
     }
 
-    const result = applyBoardOp(this._document, op, {
-      userId: session.userId,
-      userName: session.userName,
-    });
+    const result = this.commit(
+      op,
+      { userId: session.userId, userName: session.userName },
+      { session, clientOpId },
+    );
     if (!result.ok) {
-      this.sendMessage(session, {
-        type: "nack",
-        clientOpId,
-        reason: result.reason,
-        message: result.message,
-      });
-      return;
+      this.sendMessage(session, { type: "nack", clientOpId, reason: result.reason, message: result.message });
     }
-
-    const nextBytes = computeNextBytesIncremental(
-      this._document,
-      result.doc,
-      this._bytes,
-      result.normalizedOp,
-      this.elementBytes,
-    );
-    // Allow shrinking edits even when already over ceiling so users can recover
-    if (nextBytes > WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES && nextBytes >= this._bytes) {
-      this.rebuildElementByteIndex(this._document);
-      this.sendMessage(session, {
-        type: "nack",
-        clientOpId,
-        reason: "room_too_large",
-        message: "Board has reached its maximum size limit",
-      });
-      return;
-    }
-
-    this._seq += 1;
-    const { checkpointedBytes } = this.store.commitOp(
-      this._seq,
-      session.userId,
-      result.normalizedOp,
-      result.doc,
-      clientOpId,
-    );
-    this._bytes = checkpointedBytes ?? nextBytes;
-    this._document = result.doc;
-    this._dirtyForR2 = true;
-    this.recordSeenClientOp(session.userId, clientOpId, this._seq, result.normalizedOp);
-
-    // Sender receives `clientOpId` to resolve its pending optimistic op; peers receive the same normalizedOp
-    const peerEncoded = JSON.stringify({
-      type: "op",
-      seq: this._seq,
-      actorId: session.userId,
-      op: result.normalizedOp,
-    } satisfies ServerWireMessage);
-
-    this.sendMessage(session, {
-      type: "op",
-      seq: this._seq,
-      actorId: session.userId,
-      clientOpId,
-      op: result.normalizedOp,
-    });
-    for (const peer of Array.from(this.sessions.values())) {
-      if (peer.sessionId !== session.sessionId && peer.welcomed) {
-        this.sendRaw(peer, peerEncoded);
-      }
-    }
-    this.checkRoomSizeTransition();
   }
 
   /**
    * Update capabilities for a connected principal IN-PLACE over their live
    * WebSocket — zero forced reconnects, instant edit grant or revocation!
    */
-  updatePermissions(principalKey: string, capabilities: WhiteboardCapabilities): number {
+  updatePermissions(
+    principalKey: string,
+    capabilities: WhiteboardCapabilities,
+    service?: "meeting" | "solo",
+  ): number {
     let updated = 0;
     for (const session of this.sessions.values()) {
       if (session.principalKey !== principalKey) continue;
+      if (service !== undefined && session.service !== service) continue;
       session.capabilities = { ...capabilities };
       session.writesSuspended = false;
       updated += 1;
@@ -856,6 +792,8 @@ export class Room {
     if (this._closed) return;
     this._closed = true;
     this.clearIdleTimer();
+    this.opLimiter.destroy();
+    this.ephemeralLimiter.destroy();
     for (const session of Array.from(this.sessions.values())) {
       this.evictSession(session.sessionId, {
         closeCode: WHITEBOARD_CLOSE_CODES.ERROR,

@@ -25,7 +25,7 @@ const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder();
 
 /** Keep recent ops in SQLite for fast reconnect delta catch-up. */
-const MAX_LOCAL_OP_HISTORY = 1_000;
+export const MAX_LOCAL_OP_HISTORY = 2_000;
 /** Periodically snapshot `room_state` in SQLite so crash replay stays short. */
 const LOCAL_CHECKPOINT_INTERVAL = 100;
 /** Compact a full R2 checkpoint after this many ops since last compaction. */
@@ -47,6 +47,30 @@ interface StoredOpRow {
   op_json: string;
 }
 
+export interface OperationReceipt {
+  seq: number;
+  actorId: string;
+  clientOpId: string;
+}
+
+export interface CommandReceipt {
+  commandId: string;
+  result: unknown;
+}
+
+function replay(document: BoardDocument, seq: number, entry: SequencedOp): BoardDocument {
+  if (entry.seq !== seq + 1) {
+    throw new Error(`Whiteboard operation gap after ${seq}, got ${entry.seq}`);
+  }
+  const applied = applyBoardOp(document, entry.op, {
+    userId: entry.actorId,
+    userName: "",
+    trustAuthorship: true,
+  });
+  if (!applied.ok) throw new Error(`Invalid whiteboard operation at ${entry.seq}. ${applied.message}`);
+  return applied.doc;
+}
+
 /**
  * Per-room SQLite op-log store + streaming incremental R2 persistence.
  *
@@ -61,6 +85,8 @@ export class RoomStore {
   private readonly db: SqliteDatabase;
   private readonly assertOwned: () => void;
   private closed = false;
+  /** Monotonic epoch incremented on full document replacements (seed/restore) to fence async R2 flushes. */
+  private writeEpoch = 0;
 
   constructor(dataDir: string, roomId: WhiteboardRoomId, assertOwned: () => void) {
     this.roomId = roomId;
@@ -182,16 +208,10 @@ export class RoomStore {
     ).all(seq) as unknown as StoredOpRow[];
     if (tailOps.length > 0) {
       for (const entry of tailOps) {
-        const parsedOp = JSON.parse(entry.op_json) as BoardOp;
-        const applied = applyBoardOp(document, parsedOp, {
-          userId: entry.actor_id,
-          userName: "",
-          trustAuthorship: true,
+        document = replay(document, seq, {
+          seq: entry.seq, actorId: entry.actor_id, op: JSON.parse(entry.op_json) as BoardOp,
         });
-        if (applied.ok) {
-          document = applied.doc;
-          seq = entry.seq;
-        }
+        seq = entry.seq;
       }
       bytes = this.checkpointState(seq, document);
     }
@@ -199,22 +219,26 @@ export class RoomStore {
     return { seq, document, bytes };
   }
 
-  readRecentClientOps(limit = MAX_LOCAL_OP_HISTORY): Array<{ actorId: string; clientOpId: string; seq: number; op: BoardOp }> {
-    const rows = this.db.prepare(
-      "SELECT seq, actor_id, client_op_id, op_json FROM room_ops WHERE client_op_id IS NOT NULL ORDER BY seq DESC LIMIT ?",
-    ).all(limit) as unknown as StoredOpRow[];
-    const out: Array<{ actorId: string; clientOpId: string; seq: number; op: BoardOp }> = [];
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const row = rows[i];
-      if (!row.client_op_id) continue;
-      out.push({
-        actorId: row.actor_id,
-        clientOpId: row.client_op_id,
-        seq: row.seq,
-        op: JSON.parse(row.op_json) as BoardOp,
-      });
+  // Receipts outlive delta history. A full replacement drops the old log but a
+  // reconnecting peer can still retry an edit from before that replacement.
+  readReceipts(through: number): OperationReceipt[] {
+    const recent = this.db.prepare(
+      "SELECT seq, actor_id AS actorId, client_op_id AS clientOpId FROM room_ops WHERE client_op_id IS NOT NULL AND seq <= ? ORDER BY seq DESC LIMIT ?",
+    ).all(through, MAX_LOCAL_OP_HISTORY) as unknown as OperationReceipt[];
+    const saved = JSON.parse(this.getMeta("receipts") ?? "[]") as OperationReceipt[];
+    return saved.concat(recent.reverse()).slice(-MAX_LOCAL_OP_HISTORY);
+  }
+
+  private transaction(write: () => void): void {
+    this.assertOwned();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      write();
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
-    return out;
   }
 
   writeState(seq: number, document: BoardDocument, preSerializedJson?: string, preBytes?: number): number {
@@ -231,101 +255,70 @@ export class RoomStore {
   /** Persist a local `room_state` checkpoint and prune safely flushed+checkpointed old ops. */
   checkpointState(seq: number, document: BoardDocument): number {
     this.assertOwned();
-    const docJson = JSON.stringify(document);
-    const bytes = UTF8_ENCODER.encode(docJson).byteLength;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.prepare(
-        "INSERT OR REPLACE INTO room_state (id, seq, document_json, bytes) VALUES (1, ?, ?, ?)",
-      ).run(seq, docJson, bytes);
-      this.setMeta("last_local_checkpoint_seq", String(seq));
-      if (seq > MAX_LOCAL_OP_HISTORY) {
-        const pruneBefore = seq - MAX_LOCAL_OP_HISTORY;
-        const lastFlushed = Number(this.getMeta("last_flushed_seq") ?? "0");
-        const safePrune = Math.min(pruneBefore, lastFlushed, seq);
-        if (safePrune > 0) {
-          this.db.prepare("DELETE FROM room_ops WHERE seq <= ?").run(safePrune);
-        }
-      }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
+    const currentRow = this.db.prepare("SELECT seq FROM room_state WHERE id = 1").get() as
+      | { seq: number }
+      | undefined;
+    if (currentRow && currentRow.seq > seq) {
+      return UTF8_ENCODER.encode(JSON.stringify(document)).byteLength;
     }
+    const json = JSON.stringify(document);
+    const bytes = UTF8_ENCODER.encode(json).byteLength;
+    this.transaction(() => this.writeCheckpoint(seq, document, json, bytes));
     return bytes;
   }
 
-  /**
-   * Append a normalized op to `room_ops` in O(op size) without serializing the
-   * full document on every edit. Periodically checkpoints `room_state` so
-   * crash-recovery replay stays bounded.
-   */
-  commitOp(
-    seq: number,
-    actorId: string,
-    op: BoardOp,
-    nextDoc: BoardDocument,
-    clientOpId?: string,
-  ): { checkpointedBytes: number | null } {
-    this.assertOwned();
-    const opJson = JSON.stringify(op);
-    const now = Date.now();
-    const lastCheckpoint = Number(this.getMeta("last_local_checkpoint_seq") ?? "0");
-    const shouldCheckpoint = seq - lastCheckpoint >= LOCAL_CHECKPOINT_INTERVAL;
-
-    if (!shouldCheckpoint) {
-      this.db.prepare(
-        "INSERT INTO room_ops (seq, actor_id, client_op_id, op_json, created_at) VALUES (?, ?, ?, ?, ?)",
-      ).run(seq, actorId, clientOpId ?? null, opJson, now);
-      return { checkpointedBytes: null };
-    }
-
-    const docJson = JSON.stringify(nextDoc);
-    const bytes = UTF8_ENCODER.encode(docJson).byteLength;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.prepare(
-        "INSERT INTO room_ops (seq, actor_id, client_op_id, op_json, created_at) VALUES (?, ?, ?, ?, ?)",
-      ).run(seq, actorId, clientOpId ?? null, opJson, now);
-      this.db.prepare(
-        "INSERT OR REPLACE INTO room_state (id, seq, document_json, bytes) VALUES (1, ?, ?, ?)",
-      ).run(seq, docJson, bytes);
-      this.setMeta("last_local_checkpoint_seq", String(seq));
-      if (seq > MAX_LOCAL_OP_HISTORY) {
-        const pruneBefore = seq - MAX_LOCAL_OP_HISTORY;
-        const lastFlushed = Number(this.getMeta("last_flushed_seq") ?? "0");
-        const safePrune = Math.min(pruneBefore, lastFlushed, seq);
-        if (safePrune > 0) {
-          this.db.prepare("DELETE FROM room_ops WHERE seq <= ?").run(safePrune);
-        }
-      }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-    return { checkpointedBytes: bytes };
+  private writeCheckpoint(seq: number, document: BoardDocument, json?: string, bytes?: number): number {
+    const written = this.writeState(seq, document, json, bytes);
+    const pruneThrough = Math.min(seq - MAX_LOCAL_OP_HISTORY, Number(this.getMeta("last_flushed_seq") ?? 0));
+    if (pruneThrough > 0) this.db.prepare("DELETE FROM room_ops WHERE seq <= ?").run(pruneThrough);
+    return written;
   }
 
-  /** Replace the full document (used by seed/restore), clearing prior op delta history. */
-  replaceDocument(seq: number, nextDoc: BoardDocument): number {
-    this.assertOwned();
-    const docJson = JSON.stringify(nextDoc);
-    const bytes = UTF8_ENCODER.encode(docJson).byteLength;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+  commitOp(entry: SequencedOp, nextDoc: BoardDocument, command?: CommandReceipt): number | null {
+    const last = Number(this.getMeta("last_local_checkpoint_seq") ?? 0);
+    const checkpoint = entry.seq - last >= LOCAL_CHECKPOINT_INTERVAL;
+    const json = JSON.stringify(entry.op);
+    const append = () => {
+      this.db.query(
+        "INSERT INTO room_ops (seq, actor_id, client_op_id, op_json, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(entry.seq, entry.actorId, entry.clientOpId ?? null, json, Date.now());
+    };
+    if (!checkpoint && !command) {
+      this.assertOwned();
+      append();
+      return null;
+    }
+    let bytes: number | null = null;
+    this.transaction(() => {
+      append();
+      if (checkpoint) bytes = this.writeCheckpoint(entry.seq, nextDoc);
+      if (command) this.saveCommandResult(command.commandId, command.result);
+    });
+    return bytes;
+  }
+
+  /** The command result, document, sequence and retry window commit together. */
+  replaceDocument(
+    seq: number,
+    nextDoc: BoardDocument,
+    options: { receipts?: OperationReceipt[]; command?: CommandReceipt } = {},
+  ): number {
+    const receipts = options.receipts ?? this.readReceipts(seq);
+    let bytes = 0;
+    this.transaction(() => {
       this.db.prepare("DELETE FROM room_ops").run();
-      this.db.prepare(
-        "INSERT OR REPLACE INTO room_state (id, seq, document_json, bytes) VALUES (1, ?, ?, ?)",
-      ).run(seq, docJson, bytes);
-      this.setMeta("last_local_checkpoint_seq", String(seq));
+      bytes = this.writeState(seq, nextDoc);
+      this.setMeta("receipts", JSON.stringify(receipts));
       this.setMeta("last_flushed_seq", "0");
       this.setMeta("last_compacted_seq", "0");
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+      if (options.command) {
+        this.saveCommandResult(options.command.commandId, options.command.result);
+        this.setMeta("replacement", JSON.stringify(options.command));
+      } else {
+        this.deleteMeta("replacement");
+      }
+    });
+    this.writeEpoch += 1;
     return bytes;
   }
 
@@ -345,7 +338,7 @@ export class RoomStore {
     const rows = this.db.prepare(
       "SELECT seq, actor_id, client_op_id, op_json FROM room_ops WHERE seq > ? ORDER BY seq ASC",
     ).all(afterSeq) as unknown as StoredOpRow[];
-    if (rows.length === 0 || rows[rows.length - 1].seq !== currentSeq) {
+    if (rows.length !== currentSeq - afterSeq || rows.some((row, i) => row.seq !== afterSeq + i + 1)) {
       return null;
     }
     return rows.map((row) => ({
@@ -378,6 +371,7 @@ export class RoomStore {
     objects: ObjectStore,
     options: { forceCheckpoint?: boolean; liveState?: { seq: number; document: BoardDocument } } = {},
   ): Promise<{ flushedSeq: number }> {
+    const epochBefore = this.writeEpoch;
     const meta = this.readMeta();
     const state = options.liveState ?? this.loadState();
     const generation = meta.generation;
@@ -393,17 +387,22 @@ export class RoomStore {
         whiteboardId: meta.whiteboardId,
         navControllerUserId: meta.navControllerUserId,
         document: state.document,
+        receipts: this.readReceipts(state.seq),
+        replacement: JSON.parse(this.getMeta("replacement") ?? "null") as CommandReceipt | null,
       });
       const gz = new Uint8Array(await gzipAsync(UTF8_ENCODER.encode(payload)));
       const checkpointKey = whiteboardRoomCheckpointKey(this.roomId, generation);
       await objects.put(checkpointKey, gz, { seq: String(state.seq), generation: String(generation) });
-      if (!this.closed) {
+      // Never write an older flush back into SQLite if `replaceDocument` ran while R2 was in flight.
+      if (!this.closed && this.writeEpoch === epochBefore) {
         this.assertOwned();
         this.checkpointState(state.seq, state.document);
-        this.setMeta("last_flushed_seq", String(state.seq));
-        this.setMeta("last_compacted_seq", String(state.seq));
+        const currentFlushed = Number(this.getMeta("last_flushed_seq") ?? "0");
+        const currentCompacted = Number(this.getMeta("last_compacted_seq") ?? "0");
+        if (state.seq >= currentFlushed) this.setMeta("last_flushed_seq", String(state.seq));
+        if (state.seq >= currentCompacted) this.setMeta("last_compacted_seq", String(state.seq));
       }
-      return { flushedSeq: state.seq };
+      return { flushedSeq: this.writeEpoch === epochBefore ? state.seq : 0 };
     }
 
     if (state.seq <= meta.lastFlushedSeq) {
@@ -414,7 +413,7 @@ export class RoomStore {
       "SELECT seq, actor_id, client_op_id, op_json FROM room_ops WHERE seq > ? AND seq <= ? ORDER BY seq ASC",
     ).all(meta.lastFlushedSeq, state.seq) as unknown as StoredOpRow[];
 
-    if (rows.length === 0) {
+    if (rows.length !== state.seq - meta.lastFlushedSeq || rows.some((row, i) => row.seq !== meta.lastFlushedSeq + i + 1)) {
       return this.flushToR2(objects, { forceCheckpoint: true, liveState: state });
     }
 
@@ -433,11 +432,12 @@ export class RoomStore {
     const gz = new Uint8Array(await gzipAsync(UTF8_ENCODER.encode(ndjson)));
     const key = whiteboardRoomOpSegmentKey(this.roomId, generation, fromSeq, toSeq);
     await objects.put(key, gz, { from_seq: String(fromSeq), to_seq: String(toSeq) });
-    if (!this.closed) {
+    if (!this.closed && this.writeEpoch === epochBefore) {
       this.assertOwned();
-      this.setMeta("last_flushed_seq", String(toSeq));
+      const currentFlushed = Number(this.getMeta("last_flushed_seq") ?? "0");
+      if (toSeq >= currentFlushed) this.setMeta("last_flushed_seq", String(toSeq));
     }
-    return { flushedSeq: toSeq };
+    return { flushedSeq: this.writeEpoch === epochBefore ? toSeq : 0 };
   }
 }
 
@@ -464,6 +464,8 @@ export async function hydrateRoomFromR2(
   whiteboardId: string | null;
   navControllerUserId: string | null;
   document: BoardDocument;
+  receipts: OperationReceipt[];
+  replacement?: CommandReceipt;
 } | null> {
   const keys = await objects.list(whiteboardRoomCopiesPrefix(roomId));
   let bestGen = -1;
@@ -492,6 +494,8 @@ export async function hydrateRoomFromR2(
   let whiteboardId: string | null = null;
   let navControllerUserId: string | null = null;
   let document = createEmptyBoardDocument();
+  let receipts: OperationReceipt[] = [];
+  let replacement: CommandReceipt | undefined;
 
   const segments = (segmentsByGen.get(bestGen) ?? []).sort((a, b) => a.fromSeq - b.fromSeq);
 
@@ -506,12 +510,17 @@ export async function hydrateRoomFromR2(
       whiteboardId?: string | null;
       navControllerUserId?: string | null;
       document: unknown;
+      receipts?: OperationReceipt[];
+      replacement?: CommandReceipt;
     };
     const validated = validateBoardDocument(parsed.document);
     if (!validated.ok) {
       throw new Error(`Corrupt R2 checkpoint ${checkpointKey} for room ${roomId}: ${validated.message}`);
     }
+    if (!Number.isSafeInteger(parsed.seq) || parsed.seq < 0) throw new Error("Invalid checkpoint sequence");
     seq = parsed.seq;
+    receipts = parsed.receipts ?? [];
+    replacement = parsed.replacement ?? undefined;
     whiteboardId = parsed.whiteboardId ?? null;
     navControllerUserId = parsed.navControllerUserId ?? null;
     document = validated.document;
@@ -526,23 +535,23 @@ export async function hydrateRoomFromR2(
       throw new Error(`Missing R2 op segment ${seg.key} for room ${roomId}`);
     }
     const text = UTF8_DECODER.decode(await gunzipAsync(obj.body));
+    let expected = seg.fromSeq;
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
-      const entry = JSON.parse(line) as { seq: number; actorId: string; op: BoardOp };
+      const entry = JSON.parse(line) as SequencedOp;
+      if (entry.seq !== expected++) throw new Error("Invalid sequence in " + seg.key);
       if (entry.seq <= seq) continue;
-      const applied = applyBoardOp(document, entry.op, {
-        userId: entry.actorId,
-        userName: "",
-        trustAuthorship: true,
-      });
-      if (applied.ok) {
-        document = applied.doc;
-        seq = entry.seq;
-      }
+      document = replay(document, seq, entry);
+      seq = entry.seq;
+      if (entry.clientOpId) receipts.push({ seq, actorId: entry.actorId, clientOpId: entry.clientOpId });
     }
+    if (expected !== seg.toSeq + 1) throw new Error("Truncated whiteboard segment " + seg.key);
   }
 
-  return { seq, generation: bestGen, whiteboardId, navControllerUserId, document };
+  return {
+    seq, generation: bestGen, whiteboardId, navControllerUserId, document,
+    receipts: receipts.slice(-MAX_LOCAL_OP_HISTORY), replacement,
+  };
 }
 
 /** Delete every R2 checkpoint & op-segment under `whiteboardRoomCopiesPrefix(roomId)`. */

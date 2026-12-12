@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from "react";
 import type { TableElement } from "@orbmeet/whiteboard-core/document";
+import type { AtomicBoardOp } from "@orbmeet/whiteboard-core/ops";
 import { parseDelimitedMathSpans } from "@orbmeet/whiteboard-core/math";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import * as stylex from "@stylexjs/stylex";
@@ -105,7 +105,7 @@ interface TableBlockProps {
   isSelected: boolean;
   isEditing: boolean;
   canEdit: boolean;
-  onPatch: (patch: Partial<TableElement>) => void;
+  onEdit: (op: Extract<AtomicBoardOp, { op: "table.cell" | "table.resize" | "element.patch" }>) => void;
   onExitEdit: () => void;
 }
 
@@ -115,66 +115,27 @@ export function TableBlock({
   isSelected,
   isEditing,
   canEdit,
-  onPatch,
+  onEdit,
   onExitEdit,
 }: TableBlockProps) {
-  const [dirtyCells, setDirtyCells] = useState<Map<string, string>>(() => new Map());
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // BoardStore already applies edits optimistically. Keeping a second draft grid
+  // here would allow a delayed keystroke to overwrite a peer's newer cells.
+  const { cells } = element;
 
-  const cells = useMemo(() => {
-    if (dirtyCells.size === 0) return element.cells;
-    return element.cells.map((row, r) =>
-      row.map((val, c) => dirtyCells.get(`${r}:${c}`) ?? val),
-    );
-  }, [element.cells, dirtyCells]);
-
-  const flushCells = (nextDirty: Map<string, string>) => {
-    if (nextDirty.size === 0) return;
-    const nextGrid = element.cells.map((row, r) =>
-      row.map((val, c) => (nextDirty.get(`${r}:${c}`) ?? val).slice(0, WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH)),
-    );
-    setDirtyCells(new Map());
-    onPatch({ cells: nextGrid });
-  };
-
-  const updateCell = (r: number, c: number, value: string) => {
-    const next = new Map(dirtyCells);
-    next.set(`${r}:${c}`, value);
-    setDirtyCells(next);
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => flushCells(next), 150);
-  };
-
-  const addRow = () => {
-    if (cells.length >= WHITEBOARD_CONFIG.MAX_TABLE_ROWS) return;
-    const cols = cells[0]?.length ?? 2;
-    onPatch({
-      cells: [...cells, Array.from({ length: cols }, () => "")],
-      h: element.h + 36,
-    });
-  };
-
-  const removeRow = () => {
-    if (cells.length <= 1) return;
-    onPatch({ cells: cells.slice(0, -1), h: Math.max(48, element.h - 36) });
-  };
-
-  const addCol = () => {
-    const cols = cells[0]?.length ?? 1;
-    if (cols >= WHITEBOARD_CONFIG.MAX_TABLE_COLS) return;
-    onPatch({
-      cells: cells.map((row) => [...row, ""]),
-      w: element.w + 90,
-    });
-  };
-
-  const removeCol = () => {
-    const cols = cells[0]?.length ?? 1;
-    if (cols <= 1) return;
-    onPatch({
-      cells: cells.map((row) => row.slice(0, -1)),
-      w: Math.max(120, element.w - 90),
-    });
+  const resize = (axis: "row" | "column", action: "append" | "remove") => {
+    const row = axis === "row";
+    const size = row ? cells.length : cells[0].length;
+    const limit = row ? WHITEBOARD_CONFIG.MAX_TABLE_ROWS : WHITEBOARD_CONFIG.MAX_TABLE_COLS;
+    const append = action === "append";
+    if (append ? size >= limit : size <= 1) return;
+    const index = append ? size : size - 1;
+    const values = append
+      ? Array<string>(row ? cells[0].length : cells.length).fill("")
+      : row ? cells[index] : cells.map(line => line[index]);
+    const extent = row
+      ? Math.max(48, element.h + (append ? 36 : -36))
+      : Math.max(120, element.w + (append ? 90 : -90));
+    onEdit({ op: "table.resize", elementId: element.id, axis, action, index, values, extent });
   };
 
   return (
@@ -200,11 +161,13 @@ export function TableBlock({
                     <input
                       {...stylex.props(styles.input)}
                       value={val}
-                      onChange={(e) => updateCell(r, c, e.target.value)}
+                      maxLength={WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH}
+                      onChange={(e) => onEdit({
+                        op: "table.cell", elementId: element.id, row: r, column: c, value: e.target.value,
+                      })}
                       onKeyDown={(e) => {
                         e.stopPropagation();
                         if (e.key === "Escape") {
-                          flushCells(dirtyCells);
                           onExitEdit();
                         }
                       }}
@@ -223,14 +186,16 @@ export function TableBlock({
           {...stylex.props(styles.bar)}
           onPointerDown={(e) => e.stopPropagation()}
         >
-          <button type="button" {...stylex.props(styles.btn)} onClick={addRow}>+Row</button>
-          <button type="button" {...stylex.props(styles.btn)} onClick={removeRow}>-Row</button>
-          <button type="button" {...stylex.props(styles.btn)} onClick={addCol}>+Col</button>
-          <button type="button" {...stylex.props(styles.btn)} onClick={removeCol}>-Col</button>
+          <button type="button" {...stylex.props(styles.btn)} onClick={() => resize("row", "append")}>+Row</button>
+          <button type="button" {...stylex.props(styles.btn)} onClick={() => resize("row", "remove")}>-Row</button>
+          <button type="button" {...stylex.props(styles.btn)} onClick={() => resize("column", "append")}>+Col</button>
+          <button type="button" {...stylex.props(styles.btn)} onClick={() => resize("column", "remove")}>-Col</button>
           <button
             type="button"
             {...stylex.props(styles.btn)}
-            onClick={() => onPatch({ headerRow: !element.headerRow })}
+            onClick={() => onEdit({
+              op: "element.patch", elementId: element.id, patch: { headerRow: !element.headerRow },
+            })}
           >
             {element.headerRow ? "Header ✓" : "Header"}
           </button>

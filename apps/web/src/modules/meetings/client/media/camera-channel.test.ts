@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { deferred } from "@/test/deferred";
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalVideoTrack, Track, type Room } from "livekit-client";
@@ -66,7 +67,7 @@ function makeStream(track: MediaStreamTrack): MediaStream {
   } as unknown as MediaStream;
 }
 
-function makeFakeRoom() {
+function makeFakeRoom(beforePublish?: () => Promise<void>) {
   const room = Object.assign(new EventEmitter(), {
     localParticipant: {
       publications: new Map<Track.Source, { track: LocalVideoTrack }>(),
@@ -74,6 +75,7 @@ function makeFakeRoom() {
         return this.publications.get(source);
       },
       publishTrack: vi.fn(async (track: LocalVideoTrack) => {
+        await beforePublish?.();
         room.localParticipant.publications.set(Track.Source.Camera, { track });
         return { track };
       }),
@@ -82,13 +84,14 @@ function makeFakeRoom() {
       }),
     },
   });
-  return room as unknown as Room & EventEmitter & {
-    localParticipant: {
-      publications: Map<Track.Source, { track: LocalVideoTrack }>;
-      publishTrack: ReturnType<typeof vi.fn>;
-      unpublishTrack: ReturnType<typeof vi.fn>;
+  return room as unknown as Room &
+    EventEmitter & {
+      localParticipant: {
+        publications: Map<Track.Source, { track: LocalVideoTrack }>;
+        publishTrack: ReturnType<typeof vi.fn>;
+        unpublishTrack: ReturnType<typeof vi.fn>;
+      };
     };
-  };
 }
 
 describe("CameraChannel", () => {
@@ -116,9 +119,7 @@ describe("CameraChannel", () => {
     ) {
       processors.set(this, processor);
     });
-    vi.spyOn(LocalVideoTrack.prototype, "getProcessor").mockImplementation(function (
-      this: LocalVideoTrack,
-    ) {
+    vi.spyOn(LocalVideoTrack.prototype, "getProcessor").mockImplementation(function (this: LocalVideoTrack) {
       return processors.get(this) as ReturnType<LocalVideoTrack["getProcessor"]>;
     });
     vi.spyOn(LocalVideoTrack.prototype, "stopProcessor").mockImplementation(async function (
@@ -158,10 +159,7 @@ describe("CameraChannel", () => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
-        getUserMedia: vi
-          .fn()
-          .mockResolvedValueOnce(makeStream(raw1))
-          .mockResolvedValueOnce(makeStream(raw2)),
+        getUserMedia: vi.fn().mockResolvedValueOnce(makeStream(raw1)).mockResolvedValueOnce(makeStream(raw2)),
       },
     });
 
@@ -194,10 +192,7 @@ describe("CameraChannel", () => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
-        getUserMedia: vi
-          .fn()
-          .mockResolvedValueOnce(makeStream(raw1))
-          .mockResolvedValueOnce(makeStream(raw2)),
+        getUserMedia: vi.fn().mockResolvedValueOnce(makeStream(raw1)).mockResolvedValueOnce(makeStream(raw2)),
       },
     });
 
@@ -232,10 +227,7 @@ describe("CameraChannel", () => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
-        getUserMedia: vi
-          .fn()
-          .mockResolvedValueOnce(makeStream(raw1))
-          .mockResolvedValueOnce(makeStream(raw2)),
+        getUserMedia: vi.fn().mockResolvedValueOnce(makeStream(raw1)).mockResolvedValueOnce(makeStream(raw2)),
       },
     });
 
@@ -262,6 +254,144 @@ describe("CameraChannel", () => {
     await cam.setBackground("none", null);
     expect(cam.getSnapshot().bgError).toBeNull();
     expect(cam.getSnapshot().bgMode).toBe("none");
+    cam.dispose();
+  });
+
+  function setup(beforePublish?: () => Promise<void>) {
+    const first = makeRawVideoTrack("first"),
+      second = makeRawVideoTrack("second");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValueOnce(makeStream(first)).mockResolvedValueOnce(makeStream(second)),
+      },
+    });
+    const onFailure = vi.fn();
+    return { cam: new CameraChannel({ onFailure }), room: makeFakeRoom(beforePublish), first, second, onFailure };
+  }
+  it("releases prejoin camera if joining fails to publish it", async () => {
+    const { cam, room, first } = setup();
+    try {
+      await cam.setEnabled(true);
+      room.localParticipant.publishTrack.mockRejectedValueOnce(new Error("publish"));
+      await cam.attachRoom(room);
+      expect(cam.getSnapshot().isOn).toBe(false);
+      expect(first.readyState).toBe("ended");
+    } finally {
+      cam.dispose();
+    }
+  });
+  it("releases replacement when replaceTrack rejects", async () => {
+    const { cam, room, second, onFailure } = setup();
+    try {
+      await cam.attachRoom(room);
+      vi.spyOn(cam.getSnapshot().localTrack!, "replaceTrack").mockRejectedValueOnce(new Error("replace"));
+      await cam.selectDevice("rear-camera");
+      expect(onFailure).toHaveBeenCalled();
+      cam.dispose();
+      expect(second.readyState).toBe("ended");
+    } finally {
+      cam.dispose();
+    }
+  });
+  it("keeps the original camera published if a processed switch reports restored", async () => {
+    const { cam, room, onFailure } = setup();
+    try {
+      await cam.attachRoom(room);
+      await cam.setBackground("blur", null);
+      const old = cam.getSnapshot().localTrack;
+      room.localParticipant.publishTrack.mockRejectedValueOnce(new Error("publish"));
+      await cam.selectDevice("rear-camera");
+      expect(onFailure).toHaveBeenCalledWith("switch", expect.any(Error), { restored: true });
+      expect(room.localParticipant.getTrackPublication(Track.Source.Camera)?.track === old).toBe(true);
+    } finally {
+      cam.dispose();
+    }
+  });
+  it("does not bring camera back after disconnect while publish is pending", async () => {
+    const pending = deferred<void>();
+    const started = deferred<void>();
+    const { cam, room, first } = setup(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    try {
+      const op = cam.attachRoom(room);
+      await started.promise;
+      cam.stopHardwareNow();
+      expect(first.readyState).toBe("ended");
+      cam.detachRoom(room);
+      pending.resolve();
+      await op;
+      expect(room.localParticipant.publications.size).toBe(0);
+      expect(first.readyState).toBe("ended");
+    } finally {
+      cam.dispose();
+    }
+  });
+
+  it("turns off immediately during a device switch even when the user then changes blur", async () => {
+    const { cam, room, first, second } = setup();
+    await cam.attachRoom(room);
+    const gate = deferred<MediaStream>();
+    const started = deferred<void>();
+    vi.mocked(navigator.mediaDevices.getUserMedia)
+      .mockReset()
+      .mockImplementation(() => {
+        started.resolve();
+        return gate.promise;
+      });
+    const switching = cam.selectDevice("rear-camera");
+    await started.promise;
+    const off = cam.toggle();
+    expect(first.readyState).toBe("ended");
+    await cam.setBackground("blur", null);
+    gate.resolve(makeStream(second));
+    await Promise.all([switching, off]);
+    expect(cam.getSnapshot().isOn).toBe(false);
+    expect(second.readyState).toBe("ended");
+    expect(room.localParticipant.publications.size).toBe(0);
+    cam.dispose();
+  });
+
+  it("can reopen before the cancelled device prompt resolves", async () => {
+    const { cam, room, second } = setup();
+    const prompt = deferred<MediaStream>();
+    const started = deferred<void>();
+    const current = makeRawVideoTrack("current");
+    try {
+      await cam.attachRoom(room);
+      vi.mocked(navigator.mediaDevices.getUserMedia)
+        .mockReset()
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return prompt.promise;
+        })
+        .mockResolvedValueOnce(makeStream(current));
+      const switching = cam.selectDevice("rear-camera");
+      await started.promise;
+      await cam.setEnabled(false);
+      await cam.setEnabled(true);
+      await switching;
+      expect(current.readyState).toBe("live");
+      prompt.resolve(makeStream(second));
+      await prompt.promise;
+      expect(second.readyState).toBe("ended");
+      expect(cam.getSnapshot().isOn).toBe(true);
+    } finally {
+      cam.dispose();
+    }
+  });
+
+  it("closes both cameras if the replacement and rollback publications fail", async () => {
+    const { cam, room, first, second, onFailure } = setup();
+    await cam.attachRoom(room);
+    await cam.setBackground("blur", null);
+    room.localParticipant.publishTrack.mockRejectedValue(new Error("offline"));
+    await cam.selectDevice("rear-camera");
+    expect(onFailure).toHaveBeenCalledWith("switch", expect.any(Error), { restored: false });
+    expect(cam.getSnapshot().isOn).toBe(false);
+    expect([first.readyState, second.readyState]).toEqual(["ended", "ended"]);
     cam.dispose();
   });
 });

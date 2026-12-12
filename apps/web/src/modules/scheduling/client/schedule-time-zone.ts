@@ -48,35 +48,22 @@ export function wallClockToIso(value: string, timeZone: string): string {
 
 const QUARTER_HOUR_MS = 15 * 60_000;
 
-/** A new meeting's default start: the next quarter hour at or past `MIN_START_LEAD_MS`. */
-export function defaultStart(timeZone: string, nowMs = Date.now()): string {
-  // Round in epoch milliseconds rather than device-local Date fields so
-  // non-zero seconds never round backward and a device DST fall-back never
-  // pulls the suggested start an hour earlier.
-  const roundedMs = Math.ceil((nowMs + MIN_START_LEAD_MS) / QUARTER_HOUR_MS) * QUARTER_HOUR_MS;
-  return isoToWallClock(new Date(roundedMs).toISOString(), timeZone);
+/** Keep the instant until display. A repeated wall-clock minute has two possible instants. */
+export function defaultStartIso(nowMs = Date.now()): string {
+  const rounded = Math.ceil((nowMs + MIN_START_LEAD_MS) / QUARTER_HOUR_MS) * QUARTER_HOUR_MS;
+  return new Date(rounded).toISOString();
 }
 
-/**
- * Resolve the start instant to submit from the schedule dialog.
- *
- * When rescheduling and neither the wall-clock start nor the time zone was
- * changed, keep the saved instant verbatim so a DST fall-back occurrence or
- * sub-minute API timestamp is never shifted by a minute-only round trip.
- */
+/** Only interpret wall-clock text when the user edits the time or changes its zone. */
 export function resolveSubmittedStartIso(input: {
   startsAt: string;
-  defaultStartsAt: string;
   timeZone: string;
-  schedule: { startsAt: string; timeZone: string } | null | undefined;
+  original: { startsAt: string; timeZone: string };
 }): string {
-  const timeZone = input.timeZone.trim();
-  if (
-    input.schedule &&
-    input.startsAt === input.defaultStartsAt &&
-    timeZone === input.schedule.timeZone
-  ) {
-    return input.schedule.startsAt;
+  const { original, startsAt } = input;
+  const zone = input.timeZone.trim();
+  if (original.timeZone === zone && startsAt === isoToWallClock(original.startsAt, zone)) {
+    return original.startsAt;
   }
-  return wallClockToIso(input.startsAt, timeZone);
+  return wallClockToIso(startsAt, zone);
 }

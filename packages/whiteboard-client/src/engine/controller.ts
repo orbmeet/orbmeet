@@ -260,6 +260,17 @@ export class BoardController {
       toasts: [],
       progressTasks: [],
     };
+    // Reconcile both local and remote removals at the document transition.
+    let previousPages = store.document.pages;
+    store.subscribe(({ pages }) => {
+      if (pages === previousPages) return;
+      const before = previousPages;
+      previousPages = pages;
+      const active = this.state.activePageId;
+      if (!pages.length || pages.some(page => page.id === active)) return;
+      const index = Math.max(0, before.findIndex(page => page.id === active));
+      this.patchUi({ activePageId: pages[Math.min(index, pages.length - 1)].id });
+    });
   }
 
   setHostCallbacks(callbacks: {

@@ -11,18 +11,14 @@ import {
   type MediaKindStatus,
 } from "@/modules/meetings/client/pre-join-device-status";
 import { canSelectAudioOutput } from "@/modules/meetings/client/speaker-test";
+import { probeDevices, type ProbeKind } from "./device-probe";
 import { MeetingAudioSession } from "./audio-session";
 import { BackgroundProcessorError, type BackgroundMode } from "./background";
 import { CameraChannel, type CameraFailureKind } from "./camera-channel";
 import { buildInteractiveRoomOptions } from "./constraints";
 import {
   DeviceInventory,
-  getConcreteTrackDeviceId,
   isConcreteMediaDeviceId,
-  isMediaPermissionFailure,
-  isSystemPermissionDenial,
-  queryMediaPermission,
-  withProbeTimeout,
   type DeviceInventorySnapshot,
 } from "./devices";
 import {
@@ -31,20 +27,7 @@ import {
   type MicrophoneInterruptionCause,
 } from "./mic-channel";
 
-const PROBE_TIMEOUT_MS = 8_000;
-
 export type MediaToastAdd = ReturnType<typeof useToast>["add"];
-
-function stopStream(stream: MediaStream | null | undefined): void {
-  if (!stream) return;
-  for (const track of stream.getTracks()) {
-    try {
-      track.stop();
-    } catch {
-      // Ignore already-stopped track errors.
-    }
-  }
-}
 
 export interface MeetingMediaSnapshot {
   // ── Probe & availability ──
@@ -114,7 +97,7 @@ export class MeetingMedia {
   private microphoneStatus: MediaKindStatus = { state: "pending" };
   private deviceNote: string | null = null;
   private probedVideoDeviceId: string | undefined = undefined;
-  private probeAbort: AbortController | null = null;
+  private readonly probes = new Map<ProbeKind, AbortController>();
   private initialProbeStarted = false;
 
   // Speaker output state
@@ -188,8 +171,7 @@ export class MeetingMedia {
   prepareForJoin(): void {
     // Stop any still-pending pre-join probe so it cannot resolve into an
     // active call later and flip camera/mic state behind the user's back.
-    this.probeAbort?.abort();
-    this.probeAbort = null;
+    this.cancelProbes();
     if (this.initialProbeStarted) {
       if (this.cameraStatus.state !== "ready") {
         void this.camera.setEnabled(false).catch(() => undefined);
@@ -213,8 +195,7 @@ export class MeetingMedia {
   attachRoom(room: Room): void {
     if (this.disposed) return;
     if (this.room === room) return;
-    this.probeAbort?.abort();
-    this.probeAbort = null;
+    this.cancelProbes();
     this.detachRoom(this.room);
     this.room = room;
     this.inventory.startListening();
@@ -255,6 +236,7 @@ export class MeetingMedia {
    */
   async disconnectAndStopAll(): Promise<void> {
     const activeRoom = this.room;
+    this.cancelProbes();
     this.mic.stopHardwareNow();
     this.camera.stopHardwareNow();
     this.detachRoom(activeRoom);
@@ -267,8 +249,7 @@ export class MeetingMedia {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.probeAbort?.abort();
-    this.probeAbort = null;
+    this.cancelProbes();
     this.unbindRoomError?.();
     this.unbindRoomError = null;
     this.unsubInventory?.();
@@ -287,7 +268,7 @@ export class MeetingMedia {
     if (this.disposed || this.initialProbeStarted) return;
     this.initialProbeStarted = true;
     this.inventory.startListening();
-    void this.probeInitial();
+    void this.probe("audio_video");
   }
 
   /** Re-probes only the kind(s) currently unavailable — never tears down a working preview. */
@@ -296,332 +277,73 @@ export class MeetingMedia {
     const videoDown = this.cameraStatus.state !== "ready";
     const audioDown = this.microphoneStatus.state !== "ready";
     if (videoDown && audioDown) {
-      void this.probeInitial();
+      void this.probe("audio_video");
     } else if (videoDown) {
-      void this.probeSingleKind("video");
+      void this.probe("video");
     } else if (audioDown) {
-      void this.probeSingleKind("audio");
+      void this.probe("audio");
     } else {
       void this.inventory.refresh();
     }
   };
 
-  private async probeInitial({ answered = false }: { answered?: boolean } = {}): Promise<void> {
-    this.probeAbort?.abort();
-    const abort = new AbortController();
-    this.probeAbort = abort;
-    const { signal } = abort;
+  private cancelProbes(): void {
+    for (const probe of this.probes.values()) probe.abort();
+    this.probes.clear();
+  }
 
-    this.isLoadingDevices = true;
-    this.cameraStatus = { state: "pending" };
-    this.microphoneStatus = { state: "pending" };
+  private async probe(kind: ProbeKind, answered = false): Promise<void> {
+    if (this.disposed || this.room) return;
+    if (kind === "audio_video") {
+      this.cancelProbes();
+    } else {
+      // A joint prompt already covers this request. Independent retries can overlap.
+      if (this.isLoadingDevices && this.probes.has("audio_video")) return;
+      this.probes.get("audio_video")?.abort();
+      this.probes.get(kind)?.abort();
+    }
+    const abort = new AbortController();
+    this.probes.set(kind, abort);
+    const { signal } = abort;
+    const video = kind !== "audio";
+    const audio = kind !== "video";
+    this.isLoadingDevices = video && audio;
+    if (video) this.cameraStatus = { state: "pending" };
+    if (audio) this.microphoneStatus = { state: "pending" };
     this.deviceNote = null;
     this.notify();
 
-    if (typeof window !== "undefined" && !window.isSecureContext) {
-      this.cameraStatus = { state: "unavailable", reason: "insecure-context" };
-      this.microphoneStatus = { state: "unavailable", reason: "insecure-context" };
-      this.isLoadingDevices = false;
-      this.notify();
-      return;
-    }
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.mediaDevices?.getUserMedia ||
-      !navigator.mediaDevices?.enumerateDevices
-    ) {
-      this.cameraStatus = { state: "unavailable", reason: "unsupported" };
-      this.microphoneStatus = { state: "unavailable", reason: "unsupported" };
-      this.isLoadingDevices = false;
-      this.notify();
-      return;
-    }
-
-    const probeStreams: MediaStream[] = [];
-    const cleanupProbeStreams = () => {
-      for (const s of probeStreams.splice(0)) stopStream(s);
-    };
-
     try {
-      let videoTimedOut = false;
-      let audioTimedOut = false;
-      let usedSeparate = false;
-
-      const request = (constraints: MediaStreamConstraints, kind: "audio_video" | "video" | "audio") =>
-        withProbeTimeout(
-          navigator.mediaDevices.getUserMedia(constraints),
-          PROBE_TIMEOUT_MS,
-          () => {
-            if (kind === "video" || kind === "audio_video") videoTimedOut = true;
-            if (kind === "audio" || kind === "audio_video") audioTimedOut = true;
-            emitMeetingEntryDiagnostic("device_probe_timeout", { kind, timeoutMs: PROBE_TIMEOUT_MS });
-          },
-          (late) => {
-            if (late.status === "fulfilled" && late.value) stopStream(late.value);
-            if (!signal.aborted && !answered && !this.disposed) {
-              void this.probeInitial({ answered: true });
-            }
-          },
-        );
-
-      let videoStream: MediaStream | null = null;
-      let audioStream: MediaStream | null = null;
-      let videoError: unknown = null;
-      let audioError: unknown = null;
-
-      let shouldFallbackSeparate = false;
-      let retryKinds = { video: true, audio: true };
-      let refusal: unknown = null;
-
-      try {
-        const combined = await request({ audio: true, video: true }, "audio_video");
-        if (signal.aborted) {
-          stopStream(combined);
-          return;
-        }
-        if (combined) {
-          probeStreams.push(combined);
-          videoStream = combined;
-          audioStream = combined;
-        } else {
-          // Timed out: if both permissions are already granted, a single wedged device hung the combined call.
-          const [camPerm, micPerm] = await Promise.all([
-            queryMediaPermission("camera"),
-            queryMediaPermission("microphone"),
-          ]);
-          if (signal.aborted) return;
-          if (camPerm === "granted" && micPerm === "granted") {
-            shouldFallbackSeparate = true;
-          }
-        }
-      } catch (err) {
-        if (signal.aborted) return;
-        if (!isMediaPermissionFailure(err)) {
-          shouldFallbackSeparate = true;
-        } else if (isSystemPermissionDenial(err)) {
-          shouldFallbackSeparate = true;
-          refusal = err;
-        } else {
-          const [camPerm, micPerm] = await Promise.all([
-            queryMediaPermission("camera"),
-            queryMediaPermission("microphone"),
-          ]);
-          if (signal.aborted) return;
-          if ((camPerm === "denied") !== (micPerm === "denied")) {
-            shouldFallbackSeparate = true;
-            retryKinds = { video: camPerm !== "denied", audio: micPerm !== "denied" };
-            refusal = err;
-          } else {
-            videoError = err;
-            audioError = err;
-          }
-        }
-      }
-
-      if (shouldFallbackSeparate) {
-        usedSeparate = true;
-        const [vRes, aRes] = await Promise.allSettled([
-          retryKinds.video ? request({ video: true }, "video") : Promise.reject(refusal),
-          retryKinds.audio ? request({ audio: true }, "audio") : Promise.reject(refusal),
-        ]);
-        videoStream = vRes.status === "fulfilled" ? vRes.value : null;
-        audioStream = aRes.status === "fulfilled" ? aRes.value : null;
-        videoError = vRes.status === "rejected" ? vRes.reason : null;
-        audioError = aRes.status === "rejected" ? aRes.reason : null;
-        if (signal.aborted) {
-          stopStream(videoStream);
-          stopStream(audioStream);
-          return;
-        }
-        if (videoStream) probeStreams.push(videoStream);
-        if (audioStream) probeStreams.push(audioStream);
-      }
-
-      const vTrack = videoStream?.getVideoTracks()[0];
-      const aTrack = audioStream?.getAudioTracks()[0];
-      const videoGranted = Boolean(vTrack);
-      const audioGranted = Boolean(aTrack);
-      const probedVideoId = getConcreteTrackDeviceId(vTrack);
-
-      // Enumerate while probe streams are live so browsers expose device labels & IDs.
-      let enumerateTimedOut = false;
-      const inv = await this.inventory.refresh({
-        onTimeout: () => {
-          enumerateTimedOut = true;
-          emitMeetingEntryDiagnostic("device_probe_timeout", {
-            kind: "enumerate",
-            timeoutMs: PROBE_TIMEOUT_MS,
-          });
-        },
+      const result = await probeDevices(kind, this.inventory, signal, () => {
+        if (!answered && kind === "audio_video") void this.probe(kind, true);
       });
-      cleanupProbeStreams();
       if (signal.aborted) return;
-
-      const rawVideoCount = inv ? inv.rawVideoCount : null;
-      const rawAudioCount = inv ? inv.rawAudioCount : null;
-
-      this.cameraStatus = videoGranted
-        ? { state: "ready" }
-        : {
-            state: "unavailable",
-            reason: classifyDeviceFailure({
-              error: videoError,
-              enumeratedCount: rawVideoCount,
-              timedOut: videoTimedOut,
-            }),
-          };
-      this.microphoneStatus = audioGranted
-        ? { state: "ready" }
-        : {
-            state: "unavailable",
-            reason: classifyDeviceFailure({
-              error: audioError,
-              enumeratedCount: rawAudioCount,
-              timedOut: audioTimedOut,
-            }),
-          };
-
-      this.probedVideoDeviceId =
-        probedVideoId && inv?.videoInputs.some((d) => d.deviceId === probedVideoId)
-          ? probedVideoId
+      if (video) {
+        this.cameraStatus = result.camera;
+        this.probedVideoDeviceId = result.inventory?.videoInputs.some(d => d.deviceId === result.videoId)
+          ? result.videoId
           : undefined;
-
-      this.updateDeviceNote(videoGranted, audioGranted, inv);
-      this.isLoadingDevices = false;
-      this.notify();
-
-      // Open previews for granted & desired kinds (keeping user's off choices respected!).
-      if (this.room) return;
-      if (videoGranted && this.camera.getSnapshot().desiredEnabled) {
-        void this.camera.setEnabled(true).catch(() => undefined);
       }
-      if (audioGranted && this.mic.getSnapshot().desiredEnabled) {
-        void this.mic.setEnabled(true).catch(() => undefined);
+      if (audio) this.microphoneStatus = result.microphone;
+      this.updateDeviceNote(this.cameraStatus.state === "ready", this.microphoneStatus.state === "ready", result.inventory);
+      if (video && result.camera.state === "ready" && this.camera.getSnapshot().desiredEnabled) {
+        void this.camera.setEnabled(true);
       }
-
-      emitMeetingEntryDiagnostic("device_probe_completed", {
-        ...(inv
-          ? {
-              videoDevices: inv.videoInputs.length,
-              audioDevices: inv.audioInputs.length,
-              rawVideoCount: inv.rawVideoCount ?? 0,
-              rawAudioCount: inv.rawAudioCount ?? 0,
-            }
-          : {}),
-        videoGranted,
-        audioGranted,
-        videoErrorName: videoError instanceof Error ? videoError.name : null,
-        audioErrorName: audioError instanceof Error ? audioError.name : null,
-        usedSeparateProbes: usedSeparate,
-        videoProbeTimedOut: videoTimedOut,
-        audioProbeTimedOut: audioTimedOut,
-        enumerateTimedOut,
-      });
-    } catch (err) {
+      if (audio && result.microphone.state === "ready" && this.mic.getSnapshot().desiredEnabled) {
+        void this.mic.setEnabled(true);
+      }
+    } catch (error) {
       if (signal.aborted) return;
-      logError("[MeetingMedia] Device probe failed:", err);
+      logError("[MeetingMedia] Device probe failed", error);
       emitMeetingEntryDiagnostic("device_probe_failed");
-      this.cameraStatus = { state: "unavailable", reason: "unknown" };
-      this.microphoneStatus = { state: "unavailable", reason: "unknown" };
-      this.isLoadingDevices = false;
-      this.notify();
+      if (video) this.cameraStatus = { state: "unavailable", reason: "unknown" };
+      if (audio) this.microphoneStatus = { state: "unavailable", reason: "unknown" };
     } finally {
-      cleanupProbeStreams();
-      if (this.probeAbort === abort) {
+      if (!signal.aborted) {
         this.isLoadingDevices = false;
         this.notify();
       }
     }
-  }
-
-  /**
-   * Probes ONLY a single kind (`"audio"` or `"video"`).
-   * Does NOT set global `isLoadingDevices`, does NOT disturb the other kind's
-   * live preview or MediaPipe processor, and never activates an off camera.
-   */
-  private async probeSingleKind(kind: "audio" | "video"): Promise<void> {
-    if (this.disposed) return;
-    if (typeof window !== "undefined" && !window.isSecureContext) {
-      if (kind === "video") this.cameraStatus = { state: "unavailable", reason: "insecure-context" };
-      else this.microphoneStatus = { state: "unavailable", reason: "insecure-context" };
-      this.notify();
-      return;
-    }
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      if (kind === "video") this.cameraStatus = { state: "unavailable", reason: "unsupported" };
-      else this.microphoneStatus = { state: "unavailable", reason: "unsupported" };
-      this.notify();
-      return;
-    }
-
-    if (kind === "video") this.cameraStatus = { state: "pending" };
-    else this.microphoneStatus = { state: "pending" };
-    this.notify();
-
-    let timedOut = false;
-    let stream: MediaStream | null = null;
-    let error: unknown = null;
-    try {
-      stream = await withProbeTimeout(
-        navigator.mediaDevices.getUserMedia(kind === "video" ? { video: true } : { audio: true }),
-        PROBE_TIMEOUT_MS,
-        () => {
-          timedOut = true;
-        },
-        (late) => {
-          if (late.status === "fulfilled" && late.value) stopStream(late.value);
-        },
-      );
-    } catch (err) {
-      error = err;
-    }
-
-    if (this.disposed) {
-      stopStream(stream);
-      return;
-    }
-
-    const granted =
-      kind === "video"
-        ? Boolean(stream?.getVideoTracks()[0])
-        : Boolean(stream?.getAudioTracks()[0]);
-    const trackId = getConcreteTrackDeviceId(
-      kind === "video" ? stream?.getVideoTracks()[0] : stream?.getAudioTracks()[0],
-    );
-
-    const inv = await this.inventory.refresh();
-    stopStream(stream);
-    if (this.disposed) return;
-
-    const rawCount = inv ? (kind === "video" ? inv.rawVideoCount : inv.rawAudioCount) : null;
-    const status: MediaKindStatus = granted
-      ? { state: "ready" }
-      : {
-          state: "unavailable",
-          reason: classifyDeviceFailure({ error, enumeratedCount: rawCount, timedOut }),
-        };
-
-    if (kind === "video") {
-      this.cameraStatus = status;
-      if (trackId && inv?.videoInputs.some((d) => d.deviceId === trackId)) {
-        this.probedVideoDeviceId = trackId;
-      }
-      if (granted && this.camera.getSnapshot().desiredEnabled) {
-        void this.camera.setEnabled(true).catch(() => undefined);
-      }
-    } else {
-      this.microphoneStatus = status;
-      if (granted && this.mic.getSnapshot().desiredEnabled) {
-        void this.mic.setEnabled(true).catch(() => undefined);
-      }
-    }
-
-    this.updateDeviceNote(
-      this.cameraStatus.state === "ready",
-      this.microphoneStatus.state === "ready",
-      inv,
-    );
-    this.notify();
   }
 
   private updateDeviceNote(
@@ -653,7 +375,7 @@ export class MeetingMedia {
     if (this.disposed) return;
     if (!this.room && this.microphoneStatus.state !== "ready") {
       this.mic.setDesiredWithoutCapture(true);
-      void this.probeSingleKind("audio");
+      void this.probe("audio");
       return;
     }
     void this.mic.toggle();
@@ -663,7 +385,7 @@ export class MeetingMedia {
     if (this.disposed) return;
     if (!this.room && this.cameraStatus.state !== "ready") {
       this.camera.setDesiredWithoutCapture(true);
-      void this.probeSingleKind("video");
+      void this.probe("video");
       return;
     }
     void this.camera.toggle();

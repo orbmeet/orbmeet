@@ -11,7 +11,7 @@ import {
 } from "livekit-client";
 import { logWarn } from "@/lib/logger";
 import { emitMeetingEntryDiagnostic } from "@/modules/meetings/client/entry/diagnostics";
-import { MediaOperationQueue } from "@/modules/meetings/client/media-operation-queue";
+import { CaptureQueue, published, stopTrack, unpublish, withTimeout, type CaptureOperation } from "./capture";
 import { isPageVisible, whenPageVisible } from "@/modules/meetings/client/page-visibility";
 import { AUDIO_PUBLISH_OPTIONS, buildAudioTrackConstraints } from "./constraints";
 import { isConcreteMediaDeviceId } from "./devices";
@@ -43,34 +43,6 @@ function applySpeechContentHint(track: MediaStreamTrack): void {
   }
 }
 
-function stopStream(stream: MediaStream | null | undefined): void {
-  if (!stream) return;
-  for (const track of stream.getTracks()) {
-    try {
-      track.stop();
-    } catch {
-      // Ignore already-stopped tracks.
-    }
-  }
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return new Promise<T>((resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(label)), timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
-}
-
 export interface MicChannelSnapshot {
   /** User's desired on/off state. Always reflects the latest choice (and rollback on failure). */
   desiredEnabled: boolean;
@@ -100,6 +72,7 @@ export interface MicChannelCallbacks {
 
 const DEFAULT_CAPTURE_TIMEOUT_MS = 10_000;
 const REPLACE_TIMEOUT_MS = 5_000;
+const micOptions = { ...AUDIO_PUBLISH_OPTIONS, source: Track.Source.Microphone };
 
 /**
  * Single owner of local microphone capture, mute/unmute, device switching,
@@ -110,14 +83,12 @@ const REPLACE_TIMEOUT_MS = 5_000;
  * zero `trackChangeLock`/`muteLock` deadlocks, zero Bluetooth HFP flaps).
  */
 export class MicChannel {
-  private readonly queue = new MediaOperationQueue();
+  private readonly queue = new CaptureQueue();
   private desiredEnabled = true;
   private deviceId: string | undefined = undefined;
   private localTrack: LocalAudioTrack | null = null;
   private rawTrack: MediaStreamTrack | null = null;
   private room: Room | null = null;
-  private pendingCount = 0;
-  private generation = 0;
   private lostToDevice = false;
   private disposed = false;
 
@@ -148,81 +119,44 @@ export class MicChannel {
 
   getSnapshot = (): MicChannelSnapshot => this.snapshot;
 
-  /**
-   * Capture a microphone stream synchronously inside a click handler so WebKit
-   * preserves `UserGestureIndicator::currentUserGesture()`. Always attaches a
-   * suppression handler so fast rejections never surface as unhandled.
-   */
-  private startRawCapture(deviceId: string | undefined, exact: boolean): Promise<MediaStream> {
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      return Promise.reject(new Error("Microphone capture is unavailable in this browser."));
-    }
-    const streamPromise = navigator.mediaDevices.getUserMedia({
-      audio: buildAudioTrackConstraints(deviceId, exact),
+  private run(
+    work: (op: CaptureOperation, started?: Promise<MediaStreamTrack>) => Promise<void>,
+    audio?: MediaTrackConstraints,
+  ): Promise<void> {
+    const pending = this.queue.run(work, audio && { input: { audio }, timeout: this.captureTimeoutMs });
+    this.emit();
+    return pending.finally(() => {
+      if (this.disposed) return;
+      this.emit();
+      this.checkInterruption();
     });
-    // Prevent unhandled rejections if the caller is superseded or queued behind work.
-    streamPromise.catch(() => undefined);
-    return streamPromise;
   }
 
-  /**
-   * Sets whether the user wants the microphone on or off.
-   *
-   * - Before joining (`!room`): off stops the raw track immediately so the OS
-   *   mic indicator turns off on pre-join.
-   * - In a room (`room`): off flips `localTrack.mute()` (`enabled = false`)
-   *   keeping capture alive for 0ms unmute without WebKit permission wipes.
-   * - Turning on when no live track exists kicks off `getUserMedia`
-   *   synchronously in the caller's turn (preserving WebKit user activation).
-   */
   setEnabled(enabled: boolean, options: { fromUserGesture?: boolean } = {}): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    this.lostToDevice = false;
     this.cancelHiddenRetry?.();
     this.cancelHiddenRetry = null;
-
-    const gen = ++this.generation;
-    const prevDesired = this.desiredEnabled;
+    this.lostToDevice = false;
     this.desiredEnabled = enabled;
-    this.emit();
+    if (enabled) return this.enable("enable", options.fromUserGesture);
 
-    const needsCapture =
-      enabled && (!this.rawTrack || this.rawTrack.readyState !== "live");
-    const gestureStream =
-      needsCapture && options.fromUserGesture
-        ? this.startRawCapture(this.deviceId, false)
-        : null;
-
-    if (enabled === prevDesired && !needsCapture && (!this.room || this.isPublishedAndUnmuted())) {
-      if (gestureStream) void gestureStream.then(stopStream, () => undefined);
+    this.queue.cancel();
+    this.clearInterruption("muted", null);
+    if (!this.room || !this.localTrack) {
+      this.teardownOwnedTracks();
+      this.emit();
       return Promise.resolve();
     }
-
-    return this.runQueued(async () => {
-      if (this.disposed || gen !== this.generation) {
-        if (gestureStream) void gestureStream.then(stopStream, () => undefined);
-        return;
-      }
-
-      if (!enabled) {
-        if (gestureStream) void gestureStream.then(stopStream, () => undefined);
-        await this.applyDisable();
-        return;
-      }
-
+    // In a call keep the device warm, but silence it before waiting for any SDK work.
+    if (this.rawTrack) this.rawTrack.enabled = false;
+    return this.run(async op => {
+      if (!this.localTrack) return;
       try {
-        await this.applyEnable(gen, gestureStream);
+        await this.setMuted(this.localTrack, true);
       } catch (error) {
-        if (this.disposed || gen !== this.generation) return;
-        this.desiredEnabled = false;
-        this.emit();
-        this.callbacks.onFailure?.("enable", error);
-        emitMeetingEntryDiagnostic("local_mic_failure", {
-          code: this.callbacks.code?.(),
-          failure: "enable",
-          errorName: error instanceof Error ? error.name : undefined,
-          errorMessage: error instanceof Error ? error.message : undefined,
-        });
+        if (op.signal.aborted) return;
+        this.teardownOwnedTracks();
+        this.callbacks.onFailure?.("disable", error);
       }
     });
   }
@@ -231,73 +165,36 @@ export class MicChannel {
     return this.setEnabled(!this.desiredEnabled, { fromUserGesture: true });
   }
 
-  /** Sets desired state without capturing yet (used while pre-join probe is pending). */
   setDesiredWithoutCapture(enabled: boolean): void {
-    if (this.disposed || this.desiredEnabled === enabled) return;
-    this.desiredEnabled = enabled;
-    if (!enabled && !this.room) {
-      this.generation += 1;
-      this.teardownOwnedTracks();
+    if (this.disposed) return;
+    if (!enabled) {
+      void this.setEnabled(false);
+      return;
     }
+    this.desiredEnabled = true;
     this.emit();
   }
 
-  /**
-   * Switches the active microphone (or `undefined` for System default).
-   * Preserves the previous capture if acquiring the new device fails.
-   */
   selectDevice(deviceId: string | undefined, options: { silent?: boolean } = {}): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    const normalized = isConcreteMediaDeviceId(deviceId) ? deviceId : undefined;
-    const previousDeviceId = this.deviceId;
-    if (normalized === previousDeviceId) return Promise.resolve();
-
-    const gen = ++this.generation;
-    const hasLiveTrack = Boolean(this.rawTrack && this.rawTrack.readyState === "live");
-    // Only capture synchronously if we already need an active mic track.
-    const shouldReacquire = hasLiveTrack || (this.desiredEnabled && Boolean(this.room));
-    const capturePromise = shouldReacquire
-      ? this.startRawCapture(normalized, Boolean(normalized))
-      : null;
-
-    return this.runQueued(async () => {
-      if (this.disposed || gen !== this.generation) {
-        if (capturePromise) void capturePromise.then(stopStream, () => undefined);
-        return;
-      }
-
-      if (!shouldReacquire || !capturePromise) {
-        this.deviceId = normalized;
-        this.emit();
-        return;
-      }
-
+    const next = isConcreteMediaDeviceId(deviceId) ? deviceId : undefined;
+    if (next === this.deviceId && !this.queue.pending) return Promise.resolve();
+    const needsInput = this.rawTrack?.readyState === "live" || (this.desiredEnabled && this.room);
+    const constraints = buildAudioTrackConstraints(next, Boolean(next));
+    return this.run(async (op, started) => {
       try {
-        const stream = await withTimeout(
-          capturePromise,
-          this.captureTimeoutMs,
-          "Microphone switch timed out",
-        );
-        if (this.disposed || gen !== this.generation) {
-          stopStream(stream);
-          return;
-        }
-        const nextRaw = this.extractAudioTrack(stream);
-        this.deviceId = normalized;
-        await this.installRawTrack(nextRaw, { muted: !this.desiredEnabled });
-        this.checkInterruption();
+        if (started) await this.install(op, await started, constraints);
+        if (!op.signal.aborted) this.deviceId = next;
       } catch (error) {
-        if (this.disposed || gen !== this.generation) return;
-        this.deviceId = previousDeviceId;
-        this.emit();
-        if (!options.silent) {
-          this.callbacks.onFailure?.("switch", error, {
-            restored: Boolean(this.rawTrack && this.rawTrack.readyState === "live"),
-          });
+        if (op.signal.aborted) return;
+        const restored = this.rawTrack?.readyState === "live" && (!this.desiredEnabled || this.isPublishedAndUnmuted());
+        if (!restored) {
+          this.desiredEnabled = false;
+          this.teardownOwnedTracks();
         }
-        this.checkInterruption();
+        if (!options.silent) this.callbacks.onFailure?.("switch", error, { restored });
       }
-    });
+    }, needsInput ? constraints : undefined);
   }
 
   /**
@@ -341,94 +238,56 @@ export class MicChannel {
     }
   }
 
-  /** Explicit Resume button click: starts `getUserMedia` synchronously inside the gesture. */
   resume(): Promise<void> {
-    if (this.disposed || !this.desiredEnabled) return Promise.resolve();
-    const gen = ++this.generation;
-    const capturePromise = this.startRawCapture(this.deviceId, false);
-    this.resumeAttempts += 1;
-    const attempt = this.resumeAttempts;
-
-    return this.runQueued(async () => {
-      if (this.disposed || gen !== this.generation || !this.desiredEnabled) {
-        void capturePromise.then(stopStream, () => undefined);
-        return;
-      }
-      try {
-        const stream = await withTimeout(
-          capturePromise,
-          this.captureTimeoutMs,
-          "Microphone resume timed out",
-        );
-        if (this.disposed || gen !== this.generation || !this.desiredEnabled) {
-          stopStream(stream);
-          return;
-        }
-        const nextRaw = this.extractAudioTrack(stream);
-        await this.installRawTrack(nextRaw, { muted: false });
-        this.clearInterruption("restart", "explicit");
-      } catch (error) {
-        if (this.disposed || gen !== this.generation) return;
-        emitMeetingEntryDiagnostic("local_mic_resume_failed", {
-          code: this.callbacks.code?.(),
-          trigger: "explicit",
-          attempts: attempt,
-          errorName: error instanceof Error ? error.name : undefined,
-          errorMessage: error instanceof Error ? error.message : undefined,
-        });
-      }
-    });
+    return this.reacquireActive("explicit");
   }
 
-  /**
-   * Attaches a newly connected LiveKit `Room` and publishes the microphone if
-   * `desiredEnabled` is true (using any already-live pre-join or failover track
-   * directly with zero cold-start gap).
-   */
   attachRoom(room: Room): Promise<void> {
-    if (this.disposed) return Promise.resolve();
-    if (this.room === room) return Promise.resolve();
+    if (this.disposed || this.room === room) return Promise.resolve();
     this.detachRoom(this.room);
     this.room = room;
     this.bindRoomListeners(room);
+    return this.desiredEnabled ? this.enable("initial") : Promise.resolve();
+  }
 
-    const gen = ++this.generation;
-    const hiddenAtStart = !isPageVisible();
-
-    return this.runQueued(async () => {
-      if (this.disposed || this.room !== room || gen !== this.generation) return;
+  private enable(kind: "initial" | "enable", gesture = false): Promise<void> {
+    const hidden = !isPageVisible();
+    const startNow = gesture && this.rawTrack?.readyState !== "live";
+    return this.run(async (op, started) => {
       if (!this.desiredEnabled) return;
-
       try {
-        await this.applyEnable(gen, null);
+        if (this.rawTrack?.readyState === "live" && this.localTrack) {
+          await this.setMuted(this.localTrack, false);
+          if (this.room && this.localTrack) await op.publish(this.room, this.localTrack, micOptions);
+        } else {
+          const audio = buildAudioTrackConstraints(this.deviceId);
+          const raw = await (started ?? op.capture({ audio }, this.captureTimeoutMs));
+          await this.install(op, raw, audio);
+        }
       } catch (error) {
-        if (this.disposed || this.room !== room || gen !== this.generation) return;
-        const wasHidden = hiddenAtStart || !isPageVisible();
+        if (op.signal.aborted) return;
+        this.teardownOwnedTracks();
         const failure = error instanceof Error ? MediaDeviceFailure.getFailure(error) : undefined;
-        emitMeetingEntryDiagnostic("initial_microphone_publish_failed", {
+        const wasHidden = hidden || !isPageVisible();
+        emitMeetingEntryDiagnostic(kind === "initial" ? "initial_microphone_publish_failed" : "local_mic_failure", {
           code: this.callbacks.code?.(),
           failure,
           errorName: error instanceof Error ? error.name : undefined,
           errorMessage: error instanceof Error ? error.message : undefined,
           pageVisible: !wasHidden,
         });
-
-        if (failure === MediaDeviceFailure.PermissionDenied && wasHidden) {
-          this.cancelHiddenRetry?.();
+        if (kind === "initial" && wasHidden && failure === MediaDeviceFailure.PermissionDenied) {
           this.cancelHiddenRetry = whenPageVisible(() => {
-            this.cancelHiddenRetry = null;
-            if (this.disposed || this.room !== room || !this.desiredEnabled) return;
+            if (!this.room || !this.desiredEnabled || this.disposed) return;
             emitMeetingEntryDiagnostic("initial_microphone_retry", { code: this.callbacks.code?.() });
             void this.setEnabled(true);
           });
           return;
         }
-
         this.desiredEnabled = false;
-        this.emit();
-        this.callbacks.onFailure?.("initial", error);
+        this.callbacks.onFailure?.(kind, error);
       }
-    });
+    }, startNow ? buildAudioTrackConstraints(this.deviceId) : undefined);
   }
 
   /**
@@ -442,6 +301,7 @@ export class MicChannel {
     this.unbindRoom?.();
     this.unbindRoom = null;
     this.room = null;
+    this.queue.cancel();
     this.emit();
   }
 
@@ -450,7 +310,7 @@ export class MicChannel {
    * waiting on any LiveKit lock or queued operation.
    */
   stopHardwareNow(): void {
-    this.generation += 1;
+    this.queue.cancel();
     this.cancelHiddenRetry?.();
     this.cancelHiddenRetry = null;
     this.teardownOwnedTracks();
@@ -461,240 +321,106 @@ export class MicChannel {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.queue.dispose();
     this.stopHardwareNow();
     this.detachRoom(this.room);
     this.unbindGlobal?.();
     this.unbindGlobal = null;
   }
 
-  // ── Internal operations ──────────────────────────────────────────────────
-
-  private async applyEnable(gen: number, preStartedStream: Promise<MediaStream> | null): Promise<void> {
-    // 1. If we already have a live rawTrack, reuse it directly!
-    if (this.rawTrack && this.rawTrack.readyState === "live" && this.localTrack) {
-      if (preStartedStream) void preStartedStream.then(stopStream, () => undefined);
-      await this.ensurePublishedAndUnmuted(this.localTrack);
-      this.checkInterruption();
-      return;
-    }
-
-    // 2. Otherwise acquire a fresh raw track (reusing synchronous gesture stream if available).
-    const streamPromise = preStartedStream ?? this.startRawCapture(this.deviceId, false);
-    const stream = await withTimeout(
-      streamPromise,
-      this.captureTimeoutMs,
-      "Microphone capture timed out",
-    );
-    if (this.disposed || gen !== this.generation || !this.desiredEnabled) {
-      stopStream(stream);
-      return;
-    }
-    const nextRaw = this.extractAudioTrack(stream);
-    await this.installRawTrack(nextRaw, { muted: false });
-    this.checkInterruption();
-  }
-
-  private async applyDisable(): Promise<void> {
-    this.clearInterruption("muted", null);
-
-    // Pre-join / not attached to a room: stop hardware immediately so OS indicator turns off.
-    if (!this.room) {
-      this.teardownOwnedTracks();
-      this.emit();
-      return;
-    }
-
-    // In-call: keep capture live and flip track.enabled = false (0ms, no WebKit re-prompt).
-    if (!this.localTrack) {
-      this.emit();
-      return;
-    }
-    this.expectedRoomMute = true;
+  private async setMuted(track: LocalAudioTrack, muted: boolean): Promise<void> {
+    this.expectedRoomMute = muted;
     try {
-      await this.localTrack.mute();
-    } catch (error) {
-      // Adopt actual observed state instead of blindly assuming the mic is still live.
-      const stillLive = Boolean(this.localTrack && !this.localTrack.isMuted);
-      this.desiredEnabled = stillLive;
-      this.callbacks.onFailure?.("disable", error);
-      emitMeetingEntryDiagnostic("local_mic_failure", {
-        code: this.callbacks.code?.(),
-        failure: "disable",
-        errorName: error instanceof Error ? error.name : undefined,
-        errorMessage: error instanceof Error ? error.message : undefined,
-      });
+      if (muted) await track.mute();
+      else await track.unmute();
     } finally {
       queueMicrotask(() => {
-        if (this.expectedRoomMute === true) this.expectedRoomMute = null;
+        if (this.expectedRoomMute === muted) this.expectedRoomMute = null;
       });
     }
-    this.emit();
-  }
-
-  private async ensurePublishedAndUnmuted(track: LocalAudioTrack): Promise<void> {
-    this.expectedRoomMute = false;
-    try {
-      if (track.isMuted) {
-        await track.unmute();
-      }
-      const room = this.room;
-      if (room && !this.isTrackPublishedInRoom(room, track)) {
-        await this.publishToRoom(room, track);
-      }
-    } finally {
-      queueMicrotask(() => {
-        if (this.expectedRoomMute === false) this.expectedRoomMute = null;
-      });
-    }
-    this.emit();
-  }
-
-  private async installRawTrack(
-    nextRaw: MediaStreamTrack,
-    options: { muted: boolean },
-  ): Promise<void> {
-    applySpeechContentHint(nextRaw);
-    nextRaw.enabled = !options.muted;
-
-    const oldRaw = this.rawTrack;
-    const existingLocal = this.localTrack;
-    const room = this.room;
-
-    // If we already have a published LocalAudioTrack, try swapping its MediaStreamTrack in-place
-    // with a bounded timeout; fall back to unpublish+republish if replaceTrack is stuck/fails.
-    if (existingLocal && room && this.isTrackPublishedInRoom(room, existingLocal)) {
-      let swapped = false;
-      try {
-        await withTimeout(
-          existingLocal.replaceTrack(nextRaw, true),
-          REPLACE_TIMEOUT_MS,
-          "Microphone track swap timed out",
-        );
-        swapped = true;
-      } catch (err) {
-        logWarn("[Meeting] replaceTrack failed; republishing microphone track:", err);
-      }
-
-      if (swapped) {
-        this.bindRawTrack(nextRaw);
-        if (oldRaw && oldRaw !== nextRaw) this.stopMediaTrack(oldRaw);
-        this.expectedRoomMute = options.muted;
-        try {
-          if (options.muted && !existingLocal.isMuted) await existingLocal.mute();
-          if (!options.muted && existingLocal.isMuted) await existingLocal.unmute();
-        } finally {
-          queueMicrotask(() => {
-            if (this.expectedRoomMute === options.muted) this.expectedRoomMute = null;
-          });
-        }
-        this.emit();
-        return;
-      }
-
-      // Fallback: unpublish old track and publish a fresh LocalAudioTrack.
-      await room.localParticipant.unpublishTrack(existingLocal, false).catch(() => undefined);
-    }
-
-    // Create a fresh LocalAudioTrack with userProvidedTrack = true.
-    const constraints = buildAudioTrackConstraints(this.deviceId, false);
-    const nextLocal = new LocalAudioTrack(nextRaw, constraints, true);
-    if (options.muted) {
-      await nextLocal.mute();
-    }
-
-    this.unbindLocalTrack?.();
-    this.localTrack = nextLocal;
-    this.bindLocalTrack(nextLocal);
-    this.bindRawTrack(nextRaw);
-
-    if (oldRaw && oldRaw !== nextRaw) this.stopMediaTrack(oldRaw);
-    if (existingLocal && existingLocal !== nextLocal) {
-      try {
-        existingLocal.stop();
-      } catch {
-        // Ignore cleanup errors on superseded track.
-      }
-    }
-
-    if (room && !options.muted) {
-      await this.publishToRoom(room, nextLocal);
-    }
-    this.emit();
-  }
-
-  private async publishToRoom(room: Room, track: LocalAudioTrack): Promise<void> {
-    // Unpublish any stale microphone publication on this room first so we never double-publish.
-    const existingPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    if (existingPub?.track && existingPub.track !== track) {
-      await room.localParticipant.unpublishTrack(existingPub.track, false).catch(() => undefined);
-    }
-    await room.localParticipant.publishTrack(track, {
-      ...AUDIO_PUBLISH_OPTIONS,
-      source: Track.Source.Microphone,
-    });
-  }
-
-  private isTrackPublishedInRoom(room: Room, track: LocalAudioTrack): boolean {
-    return room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track === track;
   }
 
   private isPublishedAndUnmuted(): boolean {
-    if (!this.room || !this.localTrack) return false;
-    return this.isTrackPublishedInRoom(this.room, this.localTrack) && !this.localTrack.isMuted;
+    return Boolean(this.localTrack && !this.localTrack.isMuted && (!this.room || published(this.room, this.localTrack)));
   }
 
-  private extractAudioTrack(stream: MediaStream): MediaStreamTrack {
-    const audioTracks = stream.getAudioTracks();
-    const primary = audioTracks[0];
-    for (const track of stream.getTracks()) {
-      if (track !== primary) this.stopMediaTrack(track);
-    }
-    if (!primary) {
-      throw new Error("Microphone stream returned no audio track.");
-    }
-    return primary;
-  }
-
-  private reacquireActive(reason: "auto-session" | "system-default-changed" | "reconnected"): Promise<void> {
-    if (this.disposed || !this.desiredEnabled) return Promise.resolve();
-    const gen = ++this.generation;
-    return this.runQueued(async () => {
-      if (this.disposed || gen !== this.generation || !this.desiredEnabled) return;
-      if (reason === "auto-session") {
-        this.autoResuming = true;
-        this.resumeAttempts += 1;
-      }
-      const attempt = this.resumeAttempts;
+  private async install(op: CaptureOperation, raw: MediaStreamTrack, constraints: MediaTrackConstraints): Promise<void> {
+    op.signal.throwIfAborted();
+    applySpeechContentHint(raw);
+    const muted = !this.desiredEnabled;
+    raw.enabled = !muted;
+    const oldRaw = this.rawTrack;
+    const previous = this.localTrack;
+    const room = this.room;
+    if (previous && room && published(room, previous)) {
       try {
-        const stream = await withTimeout(
-          this.startRawCapture(this.deviceId, false),
-          this.captureTimeoutMs,
-          "Microphone reacquire timed out",
-        );
-        if (this.disposed || gen !== this.generation || !this.desiredEnabled) {
-          stopStream(stream);
-          return;
-        }
-        const nextRaw = this.extractAudioTrack(stream);
-        await this.installRawTrack(nextRaw, { muted: false });
-        if (reason === "auto-session") {
-          this.clearInterruption("restart", "auto");
-        }
+        await withTimeout(previous.replaceTrack(raw, true), REPLACE_TIMEOUT_MS, "Microphone swap timed out");
+        op.signal.throwIfAborted();
+        if (previous.isMuted !== muted) await this.setMuted(previous, muted);
+        op.take(raw);
+        this.bindRawTrack(raw);
+        if (oldRaw && oldRaw !== raw) stopTrack(oldRaw);
+        return;
       } catch (error) {
-        if (reason === "auto-session" && !this.disposed) {
-          emitMeetingEntryDiagnostic("local_mic_resume_failed", {
-            code: this.callbacks.code?.(),
-            trigger: "auto",
-            attempts: attempt,
-            errorName: error instanceof Error ? error.name : undefined,
-            errorMessage: error instanceof Error ? error.message : undefined,
-          });
+        // LiveKit can finish changing the sender after cancellation has
+        // stopped its candidate. That wrapper can no longer be kept warm.
+        if (this.localTrack === previous && previous.mediaStreamTrack !== oldRaw) {
+          this.teardownOwnedTracks();
+          await unpublish(room, previous).catch(() => undefined);
         }
+        op.signal.throwIfAborted();
+        logWarn("[Meeting] Microphone swap failed, republishing", error);
+      }
+    }
+
+    const local = new LocalAudioTrack(raw, constraints, true);
+    try {
+      if (muted) {
+        await this.setMuted(local, true);
+        if (previous) await unpublish(room, previous);
+      } else if (room) {
+        await op.publish(room, local, micOptions, previous);
+      }
+      op.take(raw);
+    } catch (error) {
+      local.stop();
+      throw error;
+    }
+    this.unbindLocalTrack?.();
+    this.localTrack = local;
+    this.bindLocalTrack(local);
+    this.bindRawTrack(raw);
+    if (oldRaw && oldRaw !== raw) stopTrack(oldRaw);
+    previous?.stop();
+  }
+
+  private reacquireActive(reason: "explicit" | "auto-session" | "system-default-changed" | "reconnected"): Promise<void> {
+    if (this.disposed || !this.desiredEnabled) return Promise.resolve();
+    const trigger = reason === "explicit" ? "explicit" : "auto";
+    const audio = buildAudioTrackConstraints(this.deviceId);
+    return this.run(async (op, started) => {
+      if (reason === "auto-session") this.autoResuming = true;
+      this.resumeAttempts += 1;
+      try {
+        const raw = await (started ?? op.capture({ audio }, this.captureTimeoutMs));
+        await this.install(op, raw, audio);
+        if (!op.signal.aborted) this.clearInterruption("restart", trigger);
+      } catch (error) {
+        if (op.signal.aborted) return;
+        if (!this.isPublishedAndUnmuted()) {
+          this.desiredEnabled = false;
+          this.teardownOwnedTracks();
+        }
+        emitMeetingEntryDiagnostic("local_mic_resume_failed", {
+          code: this.callbacks.code?.(),
+          trigger,
+          attempts: this.resumeAttempts,
+          errorName: error instanceof Error ? error.name : undefined,
+          errorMessage: error instanceof Error ? error.message : undefined,
+        });
       } finally {
         if (reason === "auto-session") this.autoResuming = false;
       }
-    });
+    }, reason === "explicit" ? audio : undefined);
   }
 
   // ── Listeners & Interruption Detection ───────────────────────────────────
@@ -769,7 +495,8 @@ export class MicChannel {
       }
       // Adopt server/external mute cleanly even if a restart/operation is in flight.
       if (this.desiredEnabled && !this.lostToDevice) {
-        this.generation += 1;
+        this.queue.cancel();
+        if (this.rawTrack) this.rawTrack.enabled = false;
         this.desiredEnabled = false;
         this.clearInterruption("muted", null);
         this.emit();
@@ -820,7 +547,7 @@ export class MicChannel {
 
   private isBusyForInterruption(): boolean {
     return (
-      this.pendingCount > 0 ||
+      this.queue.pending ||
       !this.room ||
       this.room.state !== ConnectionState.Connected
     );
@@ -914,7 +641,7 @@ export class MicChannel {
     this.unbindLocalTrack = null;
 
     if (this.rawTrack) {
-      this.stopMediaTrack(this.rawTrack);
+      stopTrack(this.rawTrack);
       this.rawTrack = null;
     }
     if (this.localTrack) {
@@ -927,38 +654,13 @@ export class MicChannel {
     }
   }
 
-  private stopMediaTrack(track: MediaStreamTrack): void {
-    try {
-      track.stop();
-    } catch {
-      // Ignore already-stopped track errors.
-    }
-  }
-
-  private runQueued(operation: () => Promise<void>): Promise<void> {
-    this.pendingCount += 1;
-    this.emit();
-    return this.queue
-      .enqueue(async () => {
-        if (this.disposed) return;
-        await operation();
-      })
-      .finally(() => {
-        this.pendingCount = Math.max(0, this.pendingCount - 1);
-        if (!this.disposed) {
-          this.emit();
-          this.checkInterruption();
-        }
-      });
-  }
-
   private buildSnapshot(): MicChannelSnapshot {
     const raw = this.rawTrack;
     const liveTrack = raw && raw.readyState === "live" ? raw : null;
     return {
       desiredEnabled: this.desiredEnabled,
       isOn: this.desiredEnabled,
-      pending: this.pendingCount > 0,
+      pending: this.queue.pending,
       deviceId: this.deviceId,
       mediaTrack: this.desiredEnabled ? liveTrack : null,
       localTrack: this.localTrack,

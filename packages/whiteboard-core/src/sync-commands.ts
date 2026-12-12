@@ -75,6 +75,7 @@ export interface SyncCommands {
   updatePermissions: {
     request: RoomTarget & {
       principalKey: string;
+      service?: "meeting" | "solo";
       capabilities: WhiteboardCapabilities;
     };
     result: { status: "updated" | "not_resident"; updatedSessions: number };
@@ -177,7 +178,12 @@ const documentTarget = { ...roomTarget, whiteboardId, commandId, startBefore: v.
 export const SYNC_COMMAND_REQUESTS = {
   open: v.object(documentTarget),
   drain: v.object({ ...roomTarget, whiteboardId }),
-  updatePermissions: v.object({ ...roomTarget, principalKey, capabilities: capabilitiesSchema }),
+  updatePermissions: v.object({
+    ...roomTarget,
+    principalKey,
+    capabilities: capabilitiesSchema,
+    service: v.optional(v.picklist(["meeting", "solo"])),
+  }),
   capture: v.object({ ...documentTarget, toKey: objectKey }),
   restore: v.object({ ...documentTarget, sourceKey: objectKey, restorePointKey: objectKey }),
   seed: v.object({

@@ -6,6 +6,7 @@ import {
   hasUnsafeObjectKeyDeep,
   isValidId,
   pageRecordSchema,
+  tableElementSchema,
   type BoardAsset,
   type BoardDocument,
   type BoardElement,
@@ -82,6 +83,31 @@ export const elementUpsertOpSchema = v.strictObject({
   element: boardElementSchema,
 });
 
+const cellText = v.pipe(v.string(), v.maxLength(WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH));
+
+const tableCellOpSchema = v.strictObject({
+  op: v.literal("table.cell"),
+  elementId: idSchema,
+  row: nonNegInt,
+  column: nonNegInt,
+  value: cellText,
+});
+
+// Resize at the bottom or right edge. Guard removals against an intervening
+// resize or a new edit in the row or column being removed.
+const tableResizeOpSchema = v.strictObject({
+  op: v.literal("table.resize"),
+  elementId: idSchema,
+  axis: v.picklist(["row", "column"]),
+  action: v.picklist(["append", "remove"]),
+  index: nonNegInt,
+  values: v.pipe(
+    v.array(cellText),
+    v.maxLength(Math.max(WHITEBOARD_CONFIG.MAX_TABLE_ROWS, WHITEBOARD_CONFIG.MAX_TABLE_COLS)),
+  ),
+  extent: v.pipe(v.number(), v.finite(), v.minValue(0), v.maxValue(WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION * 2)),
+});
+
 export const elementPatchOpSchema = v.strictObject({
   op: v.literal("element.patch"),
   elementId: idSchema,
@@ -109,7 +135,7 @@ export const navSetOpSchema = v.strictObject({
   roam: v.optional(v.boolean()),
 });
 
-export const atomicBoardOpSchema = v.variant("op", [
+const atomicOpSchemas = [
   pageInsertOpSchema,
   pageUpdateOpSchema,
   pageDeleteOpSchema,
@@ -117,11 +143,14 @@ export const atomicBoardOpSchema = v.variant("op", [
   pageClearOpSchema,
   elementUpsertOpSchema,
   elementPatchOpSchema,
+  tableCellOpSchema,
+  tableResizeOpSchema,
   elementDeleteOpSchema,
   assetUpsertOpSchema,
   navSetOpSchema,
-]);
+] as const;
 
+export const atomicBoardOpSchema = v.variant("op", atomicOpSchemas);
 export type AtomicBoardOp = v.InferOutput<typeof atomicBoardOpSchema>;
 
 export const batchBoardOpSchema = v.strictObject({
@@ -129,19 +158,7 @@ export const batchBoardOpSchema = v.strictObject({
   ops: v.pipe(v.array(atomicBoardOpSchema), v.minLength(1), v.maxLength(WHITEBOARD_CONFIG.MAX_BATCH_OPS)),
 });
 
-export const boardOpSchema = v.variant("op", [
-  pageInsertOpSchema,
-  pageUpdateOpSchema,
-  pageDeleteOpSchema,
-  pageReorderOpSchema,
-  pageClearOpSchema,
-  elementUpsertOpSchema,
-  elementPatchOpSchema,
-  elementDeleteOpSchema,
-  assetUpsertOpSchema,
-  navSetOpSchema,
-  batchBoardOpSchema,
-]);
+export const boardOpSchema = v.variant("op", [...atomicOpSchemas, batchBoardOpSchema]);
 
 export type BoardOp = v.InferOutput<typeof boardOpSchema>;
 
@@ -153,6 +170,7 @@ export type OpRejectReason =
   | "not_found"
   | "conflict"
   | "limit_exceeded"
+  | "storage_error"
   | "room_too_large";
 
 export interface OpActor {
@@ -331,6 +349,46 @@ function applyAtomicOp(
         ? op
         : { op: "element.upsert", element: nextElement };
       return { ok: true, doc: { ...doc, elements }, normalizedOp };
+    }
+
+    case "table.resize": {
+      const table = getOwnElement(doc.elements, op.elementId);
+      if (table?.type !== "table") return fail("not_found", "Table no longer exists");
+      const { cells } = table;
+      const row = op.axis === "row";
+      const append = op.action === "append";
+      const size = row ? cells.length : cells[0].length;
+      const length = row ? cells[0].length : cells.length;
+      if (op.index !== (append ? size : size - 1) || op.values.length !== length) {
+        return fail("invalid", "Table dimensions changed");
+      }
+      if (!append && op.values.some((value, i) => value !== (row ? cells[op.index][i] : cells[i][op.index]))) {
+        return fail("invalid", "Table contents changed before removal");
+      }
+      const resized = row
+        ? { h: op.extent, cells: append ? [...cells, op.values] : cells.slice(0, -1) }
+        : { w: op.extent, cells: cells.map((line, i) => append ? [...line, op.values[i]] : line.slice(0, -1)) };
+      const next = v.safeParse(tableElementSchema, { ...table, ...resized });
+      if (!next.success) return fail("invalid", "Invalid table size");
+      const elements = { ...doc.elements, [table.id]: next.output };
+      changedPages.add(table.pageId);
+      return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
+    }
+
+    case "table.cell": {
+      const table = getOwnElement(doc.elements, op.elementId);
+      if (table?.type !== "table" || table.cells[op.row]?.[op.column] === undefined) {
+        return fail("not_found", "Table cell no longer exists");
+      }
+      if (op.value.length > WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH) {
+        return fail("limit_exceeded", "Table cell is too long");
+      }
+      const cells = table.cells.slice();
+      cells[op.row] = cells[op.row].slice();
+      cells[op.row][op.column] = op.value;
+      const elements = { ...doc.elements, [table.id]: { ...table, cells } };
+      changedPages.add(table.pageId);
+      return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
     }
 
     case "element.patch": {
@@ -523,6 +581,20 @@ function invertAtomicOps(before: BoardDocument, op: AtomicBoardOp): AtomicBoardO
           ? { op: "element.upsert", element: existing }
           : { op: "element.delete", elementIds: [op.element.id] },
       ];
+    }
+    case "table.resize": {
+      const table = getOwnElement(before.elements, op.elementId);
+      if (table?.type !== "table") return [];
+      return [{
+        ...op,
+        action: op.action === "append" ? "remove" : "append",
+        extent: op.axis === "row" ? table.h : table.w,
+      }];
+    }
+    case "table.cell": {
+      const table = getOwnElement(before.elements, op.elementId);
+      const value = table?.type === "table" ? table.cells[op.row]?.[op.column] : undefined;
+      return value === undefined ? [] : [{ ...op, value }];
     }
     case "element.patch": {
       const existing = getOwnElement(before.elements, op.elementId);

@@ -1348,9 +1348,7 @@ export function PageView({
             isSelected={ui.selectedIds.has(el.id)}
             isEditing={ui.editingElementId === el.id}
             canEdit={canEdit}
-            onPatch={(patch) => {
-              controller.dispatchOp({ op: "element.patch", elementId: el.id, patch });
-            }}
+            onEdit={(op) => controller.dispatchOp(op)}
             onExitEdit={() => controller.patchUi({ editingElementId: null })}
           />
         ))}

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  defaultStart,
+  defaultStartIso,
   isoToWallClock,
   MIN_START_LEAD_MS,
   resolveSubmittedStartIso,
@@ -74,6 +74,8 @@ describe("wallClockToIso", () => {
   );
 });
 
+const defaultStart = (zone: string, now: number) => isoToWallClock(defaultStartIso(now), zone);
+
 describe("defaultStart", () => {
   const at = (iso: string) => Date.parse(iso);
 
@@ -113,6 +115,16 @@ describe("defaultStart", () => {
 });
 
 describe("resolveSubmittedStartIso", () => {
+  it("keeps the second repeated minute for the default one-hour reminder", () => {
+    const timeZone = "America/New_York";
+    const startsAt = defaultStartIso(Date.parse("2027-11-07T05:01:00Z"));
+    expect(resolveSubmittedStartIso({
+      startsAt: isoToWallClock(startsAt, timeZone),
+      original: { startsAt, timeZone },
+      timeZone,
+    })).toBe("2027-11-07T06:15:00.000Z");
+  });
+
   it("preserves the saved instant when rescheduling without changing start or time zone", () => {
     // Second 01:30 during New York fall-back (EST = UTC-5 -> 06:30Z).
     const savedFallBack = { startsAt: "2027-11-07T06:30:00.000Z", timeZone: "America/New_York" };
@@ -120,9 +132,8 @@ describe("resolveSubmittedStartIso", () => {
     expect(wallClock).toBe("2027-11-07T01:30");
     expect(resolveSubmittedStartIso({
       startsAt: wallClock,
-      defaultStartsAt: wallClock,
       timeZone: savedFallBack.timeZone,
-      schedule: savedFallBack,
+      original: savedFallBack,
     })).toBe("2027-11-07T06:30:00.000Z");
 
     // API-created schedule with non-zero seconds.
@@ -130,18 +141,16 @@ describe("resolveSubmittedStartIso", () => {
     const secWallClock = isoToWallClock(savedWithSeconds.startsAt, savedWithSeconds.timeZone);
     expect(resolveSubmittedStartIso({
       startsAt: secWallClock,
-      defaultStartsAt: secWallClock,
       timeZone: "UTC",
-      schedule: savedWithSeconds,
+      original: savedWithSeconds,
     })).toBe("2026-10-10T10:15:30.000Z");
   });
 
   it("parses the submitted wall clock when creating or when start or time zone changed", () => {
     expect(resolveSubmittedStartIso({
       startsAt: "2026-07-21T15:30",
-      defaultStartsAt: "2026-07-21T15:30",
       timeZone: "UTC",
-      schedule: null,
+      original: { startsAt: "2026-07-21T15:00:00.000Z", timeZone: "UTC" },
     })).toBe("2026-07-21T15:30:00.000Z");
   });
 });

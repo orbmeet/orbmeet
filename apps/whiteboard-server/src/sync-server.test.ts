@@ -321,11 +321,11 @@ describe("WhiteboardSyncApp end-to-end", () => {
         autoHeight: true,
       },
     };
-    const committed = store1.commitOp(1, "u1", op, {
+    const committed = store1.commitOp({ seq: 1, actorId: "u1", op }, {
       ...initial.document,
       elements: { t_wal: op.element },
     });
-    expect(committed.checkpointedBytes).toBeNull();
+    expect(committed).toBeNull();
     store1.close(); // Abrupt close without calling checkpointState!
 
     // 2. Cold reopen replays WAL tail op cleanly
@@ -533,6 +533,12 @@ describe("WhiteboardSyncApp end-to-end", () => {
     room.disconnect(host.session.sessionId);
     expect(room.navControllerUserId).toBeNull();
     expect(editor.msgs.some((m) => m.type === "peer.left" && m.sessionId === host.session.sessionId)).toBe(true);
+    const beforeNav = room.seq;
+    room.handleMessage(editor.session.sessionId, JSON.stringify({
+      type: "op", clientOpId: "nav_1", op: { op: "nav.set", pageId: "page_2", roam: true },
+    }));
+    expect(room.seq).toBe(beforeNav);
+    expect(editor.msgs.at(-1)).toMatchObject({ type: "nack", clientOpId: "nav_1", reason: "forbidden" });
     room.disconnect(editor.session.sessionId);
     expect(room.isIdle()).toBe(true);
     room.close();

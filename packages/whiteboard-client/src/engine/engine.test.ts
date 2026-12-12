@@ -503,4 +503,103 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     expect(landscapeInsets.top).toBe(WHITEBOARD_CONTROLS_BAND_PX);
     expect(landscapeInsets.bottom).toBeGreaterThanOrEqual(landscapeChrome.toolbarHeightPx);
   });
+
+  it("preserves pending ops when reconnecting to an empty board", () => {
+    const store = new BoardStore({ onLocalOp() {} });
+    expect(store.hydrated).toBe(false);
+    store.hydrate(0, createEmptyBoardDocument("page_1"));
+    expect(store.hydrated).toBe(true);
+    expect(store.dispatch({ op: "page.insert", page: createPageRecord({ id: "page_2" }) })).toBe(true);
+    const resend = store.hydrate(0, createEmptyBoardDocument("page_1"), { preservePending: store.hydrated });
+    expect(resend).toHaveLength(1);
+    expect(store.document.pages.map(page => page.id)).toEqual(["page_1", "page_2"]);
+  });
+
+  it.each(["local", "remote"])("chooses the adjacent page after %s deletion", origin => {
+    const doc = createEmptyBoardDocument("p1");
+    doc.pages.push(createPageRecord({ id: "p2" }), createPageRecord({ id: "p3" }));
+    const store = new BoardStore({ initialDocument: doc });
+    const controller = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    controller.navigateToPage("p2");
+    if (origin === "local") controller.deletePage("p2");
+    else store.applyRemoteOp(1, "peer", { op: "page.delete", pageId: "p2" });
+    expect(controller.ui.activePageId).toBe("p3");
+    expect(controller.deletePage("p3")).toBe(true);
+    expect(controller.ui.activePageId).toBe("p1");
+  });
+
+  it("reverts rejected history moves and keeps redo after a rejected edit", () => {
+    const store = new BoardStore({ onLocalOp() {} });
+    const ack = () => {
+      const [item] = store.getPendingOps();
+      store.applyRemoteOp(store.seq + 1, "me", item.op, item.clientOpId);
+    };
+    const reject = () => store.handleNack(store.getPendingOps()[0].clientOpId);
+    const edit = () => store.dispatch({ op: "page.update", pageId: "page_1", patch: { background: "dark" } });
+    edit();
+    ack();
+    expect(store.undo()).toBe(true);
+    reject();
+    expect(store.document.pages[0].background).toBe("dark");
+    expect([store.canUndo, store.canRedo]).toEqual([true, false]);
+    store.undo();
+    ack();
+    expect(store.redo()).toBe(true);
+    reject();
+    expect([store.canUndo, store.canRedo]).toEqual([false, true]);
+    edit();
+    reject();
+    expect(store.redo()).toBe(true);
+    ack();
+    expect(store.document.pages[0].background).toBe("dark");
+  });
+
+  function tableStore() {
+    const doc = createEmptyBoardDocument();
+    doc.elements.grid = {
+      id: "grid", pageId: "page_1", zIndex: "a0", type: "table", x: 0, y: 0, w: 300, h: 80,
+      rotation: 0, locked: false, headerRow: false, color: "#000000", cells: [["", ""]],
+    };
+    return new BoardStore({ initialDocument: doc, onLocalOp() {} });
+  }
+
+  it("preserves peer edits during a pending row append and undo", () => {
+    const store = tableStore();
+    const append = {
+      op: "table.resize" as const, elementId: "grid", axis: "row" as const, action: "append" as const,
+      index: 1, values: ["", ""], extent: 116,
+    };
+    expect(store.dispatch(append)).toBe(true);
+    store.applyRemoteOp(1, "peer", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "peer" });
+    expect(store.document.elements.grid).toMatchObject({ cells: [["peer", ""], ["", ""]], h: 116 });
+    store.applyRemoteOp(2, "me", append, store.getPendingOps()[0].clientOpId);
+    expect(store.undo()).toBe(true);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["peer", ""]], h: 80 });
+    expect(store.redo()).toBe(true);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["peer", ""], ["", ""]], h: 116 });
+  });
+
+  it("drops a pending column removal when a peer changes that column", () => {
+    const store = tableStore();
+    expect(store.dispatch({
+      op: "table.resize", elementId: "grid", axis: "column", action: "remove", index: 1, values: [""], extent: 210,
+    })).toBe(true);
+    expect(store.document.elements.grid).toMatchObject({ cells: [[""]], w: 210 });
+    store.applyRemoteOp(1, "peer", { op: "table.cell", elementId: "grid", row: 0, column: 1, value: "peer" });
+    expect(store.document.elements.grid).toMatchObject({ cells: [["", "peer"]], w: 300 });
+    expect(store.canUndo).toBe(false);
+  });
+
+  it("merges and undoes a cell without reverting another writer's cell", () => {
+    const store = tableStore();
+    const cell = { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "mine" } as const;
+    expect(store.dispatch(cell)).toBe(true);
+    store.applyRemoteOp(1, "peer", { ...cell, column: 1, value: "theirs" });
+    expect(store.document.elements.grid).toMatchObject({ cells: [["mine", "theirs"]] });
+    store.applyRemoteOp(2, "me", cell, store.getPendingOps()[0].clientOpId);
+    expect(store.undo()).toBe(true);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["", "theirs"]] });
+  });
 });

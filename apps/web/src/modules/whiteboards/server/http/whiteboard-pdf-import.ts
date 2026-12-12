@@ -12,7 +12,7 @@ import {
 } from "@/modules/whiteboards/server/assets";
 import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
 import { rasterizePdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
-import { newCommandId, runSyncCommand } from "@/modules/whiteboards/server/sync-commands.server";
+import { expectSyncCommand, newCommandId, sendSyncCommand } from "@/modules/whiteboards/server/sync-commands.server";
 import { verifyActiveWhiteboardBearer } from "./active-whiteboard-auth";
 import { noStoreJsonResponse } from "./json-proxy-helpers";
 
@@ -148,8 +148,7 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
   }
 
   let uploadedPageKeys: string[] = [];
-  let assetsCommitted = false;
-  let pagesInserted = false;
+  let cleanup: "unregistered" | "retire" | "keep" = "unregistered";
   try {
     await env.R2_BUCKET.put(sourceKey, pdfBytes, {
       httpMetadata: { contentType: "application/pdf" },
@@ -188,9 +187,9 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
       pages: rasterized.pages.map((p) => ({ r2Key: p.assetKey, size: p.bytes })),
       uploader,
     });
-    assetsCommitted = true;
-
-    const inserted = await runSyncCommand(
+    // Once registered, an ambiguous transport failure must leave the images available.
+    cleanup = "keep";
+    const placementResult = await sendSyncCommand(
       env,
       "insertPdfPages",
       {
@@ -210,7 +209,8 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
       },
       { target: placement },
     );
-    pagesInserted = true;
+    if (!placementResult.ok && placementResult.reason !== "unavailable") cleanup = "retire";
+    const inserted = expectSyncCommand(placementResult);
 
     return noStoreJsonResponse(
       {
@@ -222,27 +222,24 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
       200,
     );
   } finally {
-    if (!pagesInserted) {
-      if (assetsCommitted) {
-        // Retire committed D1 asset rows into the durable deletion saga so failed
-        // room placement never leaves orphaned assets or permanently consumed quota.
-        await retireUnplacedPdfImportAssets(db, {
-          whiteboardId,
-          importId,
-          placedKeys: [],
-        }).catch((err) => {
-          logWarn("[whiteboard-pdf] failed retiring unplaced PDF import assets", { whiteboardId, importId }, err);
-        });
-      } else if (uploadedPageKeys.length > 0) {
-        // Rendered PNGs were uploaded to R2 before D1 registration succeeded; delete directly.
-        await Promise.all(
-          uploadedPageKeys.map((key) =>
-            env.R2_BUCKET.delete(key).catch((err) => {
-              logWarn("[whiteboard-pdf] failed deleting uncommitted PDF page asset", { key }, err);
-            }),
-          ),
-        );
-      }
+    if (cleanup === "retire") {
+      // Retire committed D1 asset rows ONLY when the sync node definitively rejected placement.
+      await retireUnplacedPdfImportAssets(db, {
+        whiteboardId,
+        importId,
+        placedKeys: [],
+      }).catch((err) => {
+        logWarn("[whiteboard-pdf] failed retiring unplaced PDF import assets", { whiteboardId, importId }, err);
+      });
+    } else if (cleanup === "unregistered" && uploadedPageKeys.length > 0) {
+      // Rendered PNGs were uploaded to R2 before D1 registration succeeded; delete directly.
+      await Promise.all(
+        uploadedPageKeys.map((key) =>
+          env.R2_BUCKET.delete(key).catch((err) => {
+            logWarn("[whiteboard-pdf] failed deleting uncommitted PDF page asset", { key }, err);
+          }),
+        ),
+      );
     }
     await env.R2_BUCKET.delete(sourceKey).catch((err) => {
       logWarn("[whiteboard-pdf] failed deleting staged PDF source", { sourceKey }, err);

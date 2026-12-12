@@ -12,6 +12,7 @@ import { Errors } from "@/lib/app-errors";
 import { runSerially } from "@/app/serial/serial";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { stagingWhiteboardPdfKey } from "@/platform/storage/r2-keys";
+import { assertPastMeetingManager } from "@/modules/meetings/server/access/access-assertions";
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { nodeForNewBoard } from "@/modules/whiteboards/server/board-placement.server";
 import { exportBoardPdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
@@ -87,7 +88,7 @@ export async function saveMeetingWhiteboardCopyImpl({
     )
     .limit(1);
   if (!captured?.revisionId) throw Errors.NOT_FOUND("Meeting Whiteboard version");
-  if (!captured.allowParticipantCopy) throw Errors.FORBIDDEN();
+  if (!captured.allowParticipantCopy) await assertPastMeetingManager(db, data.meetingId, user.id);
 
   const personalSpaceId = await ensurePersonalSpace(db, user);
   return duplicateWhiteboard(env, {
@@ -212,7 +213,10 @@ export async function exportMeetingWhiteboardPdfImpl({
   data: HistoryRequestInput;
   context: AuthFnContext;
 }) {
-  await assertExportAccess(db, data.meetingId, user.id);
+  const meeting = await assertPastMeetingManager(db, data.meetingId, user.id);
+  if (meeting.status !== "ended") {
+    throw Errors.VALIDATION("Whiteboard PDF can only be exported after the meeting ends");
+  }
   const captured = await findCapturedWhiteboardRevisions(db, data.meetingId, data.whiteboardId);
   if (captured.length === 0) throw Errors.NOT_FOUND("Captured whiteboard");
 
