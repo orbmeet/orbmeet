@@ -24,7 +24,8 @@ import {
   filterAuthorizedWhiteboardAssetKeys,
   insertAssetReferencesForBoard,
 } from "./revision-assets";
-import { loadAuthorizedCapturedDocument, newCommandId, runSyncCommand } from "./sync-commands.server";
+import { loadAuthorizedCapturedDocument } from "./handouts.server";
+import { newCommandId, runSyncCommand } from "./sync-commands.server";
 
 /**
  * Duplicates a Whiteboard inside its Space, or into another one. The copy is
@@ -97,7 +98,6 @@ export async function copyWhiteboard(
         r2Key: revision.snapshotR2Key,
         recordedPageIds: input.handout.recordedPageIds,
         assetManifest: revision.assetManifest,
-        enforceAssetManifest: true,
       });
       if (!selected.document) throw Errors.NOT_FOUND("Meeting Whiteboard version");
       handoutAllowedAssetKeys = new Set(selected.allowedAssetKeys);

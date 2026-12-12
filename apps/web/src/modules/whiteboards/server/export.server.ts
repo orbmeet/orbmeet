@@ -5,12 +5,11 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { meetingWhiteboardPages, meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
+import { meetingWhiteboards } from "@orbmeet/db/schema";
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { runSerially } from "@/app/serial/serial";
-import { boundedStatements } from "@/platform/database/db-batching";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { stagingWhiteboardPdfKey } from "@/platform/storage/r2-keys";
 import { assertPastMeetingManager } from "@/modules/meetings/server/access/access-assertions";
@@ -18,7 +17,7 @@ import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resour
 import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { nodeForNewBoard } from "@/modules/whiteboards/server/board-placement.server";
 import { exportBoardPdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
-import { loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/sync-commands.server";
+import { findCapturedWhiteboardRevisions, findMeetingHandoutPages, loadAuthorizedCapturedDocument } from "./handouts.server";
 import { duplicateWhiteboard } from "@/modules/whiteboards/server/document-revisions";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import type { ExportMeetingPdfInput, HistoryRequestInput, SaveMeetingCopyInput } from "./export.functions";
@@ -28,39 +27,6 @@ async function assertExportAccess(db: Database, meetingId: string, userId: strin
   if (!(await canAccessMeetingHistory(db, meetingId, userId))) {
     throw Errors.FORBIDDEN();
   }
-}
-
-async function findCapturedWhiteboardRevisions(
-  db: Database,
-  meetingId: string,
-  whiteboardId?: string,
-) {
-  return db
-    .select({
-      meetingWhiteboardId: meetingWhiteboards.id,
-      whiteboardId: whiteboards.id,
-      title: sql<string>`coalesce(${meetingWhiteboards.titleAtEnd}, ${whiteboards.title}, 'Whiteboard')`,
-      revisionId: whiteboardRevisions.id,
-      capturedAt: meetingWhiteboards.capturedAt,
-      r2Key: whiteboardRevisions.snapshotR2Key,
-      assetManifest: whiteboardRevisions.assetManifest,
-      snapshotSize: whiteboardRevisions.snapshotSize,
-      allowParticipantCopy: meetingWhiteboards.allowParticipantCopy,
-      attachedAt: meetingWhiteboards.attachedAt,
-    })
-    .from(meetingWhiteboards)
-    .innerJoin(whiteboards, eq(whiteboards.id, meetingWhiteboards.whiteboardId))
-    .innerJoin(
-      whiteboardRevisions,
-      eq(whiteboardRevisions.id, meetingWhiteboards.capturedRevisionId),
-    )
-    .where(
-      and(
-        eq(meetingWhiteboards.meetingId, meetingId),
-        whiteboardId ? eq(meetingWhiteboards.whiteboardId, whiteboardId) : undefined,
-      ),
-    )
-    .orderBy(asc(meetingWhiteboards.attachedAt), asc(meetingWhiteboards.id));
 }
 
 /** Save an independent living Whiteboard from the exact Meeting capture. */
@@ -104,44 +70,6 @@ export async function saveMeetingWhiteboardCopyImpl({
   });
 }
 
-/**
- * Load recorded handout page IDs for one or more `meeting_whiteboards` attachments,
- * ordered consistently with SQLite `NULLS LAST` semantics so presented pages
- * always precede edited-only pages.
- */
-export async function findMeetingHandoutPages(
-  db: Database,
-  meetingWhiteboardIds: string[],
-): Promise<Map<string, string[]>> {
-  if (meetingWhiteboardIds.length === 0) return new Map();
-  const lookups = boundedStatements(meetingWhiteboardIds, (ids) =>
-    db
-      .select({
-        meetingWhiteboardId: meetingWhiteboardPages.meetingWhiteboardId,
-        pageId: meetingWhiteboardPages.pageId,
-      })
-      .from(meetingWhiteboardPages)
-      .where(inArray(meetingWhiteboardPages.meetingWhiteboardId, ids))
-      .orderBy(
-        asc(meetingWhiteboardPages.meetingWhiteboardId),
-        sql`${meetingWhiteboardPages.handoutOrder} IS NULL ASC`,
-        asc(meetingWhiteboardPages.handoutOrder),
-        sql`${meetingWhiteboardPages.firstPresentedAt} IS NULL ASC`,
-        asc(meetingWhiteboardPages.firstPresentedAt),
-        sql`${meetingWhiteboardPages.firstEditedAt} IS NULL ASC`,
-        asc(meetingWhiteboardPages.firstEditedAt),
-        asc(meetingWhiteboardPages.pageId),
-      ));
-  const rows = (await Promise.all(lookups)).flat();
-  const pages = new Map<string, string[]>();
-  for (const row of rows) {
-    const ids = pages.get(row.meetingWhiteboardId) ?? [];
-    ids.push(row.pageId);
-    pages.set(row.meetingWhiteboardId, ids);
-  }
-  return pages;
-}
-
 export async function getWhiteboardSnapshotImpl({
   data,
   context: { user, db, env },
@@ -162,7 +90,6 @@ export async function getWhiteboardSnapshotImpl({
     r2Key: captured.r2Key,
     recordedPageIds,
     assetManifest: captured.assetManifest,
-    enforceAssetManifest: true,
   });
   if (!selected.document) return { snapshot: null, whiteboard: null, pageIds: [] };
   return {
@@ -251,7 +178,6 @@ export async function exportMeetingWhiteboardPdfImpl({
         r2Key: item.r2Key,
         recordedPageIds: handoutMap.get(item.meetingWhiteboardId) ?? [],
         assetManifest: item.assetManifest,
-        enforceAssetManifest: true,
       }),
     ),
   );

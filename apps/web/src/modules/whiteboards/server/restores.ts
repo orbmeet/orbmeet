@@ -24,7 +24,8 @@ import { jobStepWindowMs, startJob, waitForJob, type Job, type JobStep, type Job
 import { recordRestorePointInHistory } from "./document-revisions";
 import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { runSerially } from "@/app/serial/serial";
-import { expectSyncCommand, newCommandId, readStoredSnapshotWithMeta, sendSyncCommand } from "./sync-commands.server";
+import { readStoredSnapshotMeta } from "./snapshots.server";
+import { expectSyncCommand, newCommandId, sendSyncCommand } from "./sync-commands.server";
 
 /** How long the sync server may take to start a restore once it is asked. */
 const START_WINDOW_MS = 2 * 60_000;
@@ -269,12 +270,12 @@ async function recordHistory(
   const key = whiteboardRevisionKey(board.id, job.restorePointRevisionId);
   try {
     return await step.do("record the restore point in history", HISTORY_STEP, async () => {
-      const stored = await readStoredSnapshotWithMeta(env, key);
+      const stored = await readStoredSnapshotMeta(env, key);
       if (!stored) return null;
       await recordRestorePointInHistory(db, env, {
         board,
         revisionId: job.restorePointRevisionId,
-        stored: stored.meta,
+        stored,
         userId: job.userId,
         now: new Date(job.requestedAt),
       });

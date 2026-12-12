@@ -3,8 +3,7 @@ import { meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/d
 import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 
 import { logError } from "@/lib/logger";
-import { findMeetingHandoutPages } from "@/modules/whiteboards/server/export.server";
-import { loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/sync-commands.server";
+import { findMeetingHandoutPages, loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/handouts.server";
 import { joinBoardOutlines, outlineFromSnapshot } from "./board-outline";
 
 /**
@@ -29,6 +28,7 @@ export async function boardOutlineForMeeting(db: Database, env: Env, meetingId: 
         title: sql<string>`coalesce(${meetingWhiteboards.titleAtEnd}, ${whiteboards.title}, 'Whiteboard')`,
         r2Key: snapshotKey,
         snapshotSize,
+        assetManifest: whiteboardRevisions.assetManifest,
       })
       .from(meetingWhiteboards)
       .innerJoin(whiteboards, eq(whiteboards.id, meetingWhiteboards.whiteboardId))
@@ -48,6 +48,7 @@ export async function boardOutlineForMeeting(db: Database, env: Env, meetingId: 
       if (board.snapshotSize !== null && board.snapshotSize > remaining) break;
       const loaded = await loadAuthorizedCapturedDocument(env, {
         r2Key: board.r2Key,
+        assetManifest: board.assetManifest,
         recordedPageIds: handoutPagesByUsage.get(board.meetingWhiteboardId) ?? [],
       });
       if (loaded.document) {

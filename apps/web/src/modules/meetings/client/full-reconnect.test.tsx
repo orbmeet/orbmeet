@@ -20,6 +20,7 @@ import {
   RoomEvent,
   Track,
   type LocalTrack,
+  type TrackPublishOptions,
 } from "livekit-client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -110,15 +111,17 @@ function connectedRoom() {
   (room as unknown as { setupLocalParticipantEvents(): void }).setupLocalParticipantEvents();
   const participant = room.localParticipant as unknown as {
     permissions: unknown;
-    publishOrRepublishTrack: (track: LocalTrack) => Promise<unknown>;
+    publishOrRepublishTrack: (track: LocalTrack, options?: TrackPublishOptions) => Promise<unknown>;
   };
   participant.permissions = {
     canPublish: true,
     canPublishSources: [1, 2, 3, 4],
   };
-  vi.spyOn(participant, "publishOrRepublishTrack").mockImplementation(async (track: LocalTrack) =>
-    addPublication(room, track),
-  );
+  vi.spyOn(participant, "publishOrRepublishTrack").mockImplementation(async (track, options) => {
+    // LiveKit applies the publish source before registering the publication.
+    if (options?.source) track.source = options.source;
+    return addPublication(room, track);
+  });
   return room;
 }
 
@@ -218,7 +221,8 @@ describe("a LiveKit full reconnect and the microphone", () => {
     await room.localParticipant.republishAllTracks(undefined, true);
     room.emit(RoomEvent.Reconnected);
 
-    expect(mic.getSnapshot().isOn).toBe(true);
+    expect(mic.getSnapshot()).toMatchObject({ isOn: true, pending: false });
+    expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBe(mic.getSnapshot().localTrack);
     expect(raw.stop).not.toHaveBeenCalled();
     mic.dispose();
   });

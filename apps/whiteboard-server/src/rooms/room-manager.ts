@@ -177,7 +177,9 @@ export class RoomManager {
           if (hydrated.whiteboardId) store.setWhiteboardId(hydrated.whiteboardId);
           store.setNavController(hydrated.navControllerUserId);
           store.replaceDocument(hydrated.seq, hydrated.document, {
-            receipts: hydrated.receipts, command: hydrated.replacement,
+            receipts: hydrated.receipts,
+            command: hydrated.replacement,
+            restoreReceipts: hydrated.restoreReceipts,
           });
           store.setGeneration(generation ?? hydrated.generation);
         } else if (generation !== undefined) {
@@ -421,8 +423,9 @@ export class RoomManager {
     return this.withPreparedRoom(req.whiteboardRoomId, req.generation, req.whiteboardId, async (room) => {
       const cached = room.store.getCommandResult<SyncCommandResult<"restore">>(req.commandId);
       if (cached) {
-        // The local commit may have outlived a failed checkpoint upload.
-        await this.runFlushNow(room);
+        // A failed checkpoint leaves the board dirty, except when only the
+        // receipt changed. In that case there is no operation to flush.
+        await this.runFlushNow(room, { forceCheckpoint: cached.ok && cached.restorePoint === null });
         return cached;
       }
       if (req.startBefore !== undefined && Date.now() > req.startBefore) {
@@ -446,6 +449,7 @@ export class RoomManager {
         if (same) {
           const result = { ok: true, restorePoint: null } as const;
           room.store.saveCommandResult(req.commandId, result);
+          await this.runFlushNow(room, { forceCheckpoint: true });
           return result;
         }
         const restorePoint = await this.writeSnapshotObject(req.restorePointKey, document, seq, { overwrite: true });

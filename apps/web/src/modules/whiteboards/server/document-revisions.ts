@@ -34,7 +34,8 @@ import {
   r2ObjectCleanupStatements,
 } from "@/modules/assets/server/r2-cleanup.server";
 import { loadSpaceEntitlement } from "@/modules/billing/server/entitlements.server";
-import { copyStoredSnapshot, expectSyncCommand, sendSyncCommand } from "./sync-commands.server";
+import { copyStoredSnapshot } from "./snapshots.server";
+import { expectSyncCommand, sendSyncCommand } from "./sync-commands.server";
 import {
   insertPreparedRevisionAssetReferences,
   prepareStoredRevision,
@@ -467,7 +468,7 @@ export async function captureMeetingWhiteboardUsageRevision(
   // that commits the revision: a copy that never commits (a failure here, a
   // retry under a fresh revision id, a pin that moved the slot) is garbage.
   await enqueueR2ObjectCleanup(db, [destinationKey], now);
-  const { copy } = await copyStoredSnapshot(env, capturedSnapshotR2Key, destinationKey);
+  const copy = await copyStoredSnapshot(env, capturedSnapshotR2Key, destinationKey);
   const prepared = await prepareStoredRevision(db, env, {
     revisionId,
     whiteboardId: usage.whiteboardId,

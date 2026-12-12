@@ -104,6 +104,55 @@ it("retries a failed checkpoint without replacing twice, including after handoff
   expect(next.room.seq).toBe(1);
 });
 
+it("retries a failed checkpoint for a no-op restore on an untouched board", async () => {
+  const { room, manager, objects } = await open();
+  const same = { ...request, sourceKey: "unchanged" };
+  await objects.put(same.sourceKey, new TextEncoder().encode(JSON.stringify(room.document)), {});
+  const put = objects.put;
+  objects.put = async () => { throw new Error("offline"); };
+  await expect(manager.executeCommand("restore", same)).rejects.toThrow("offline");
+  objects.put = put;
+  const result = await manager.executeCommand("restore", same);
+  expect(result).toEqual({ ok: true, restorePoint: null });
+
+  const next = await open(objects, 2);
+  expect(next.room.store.getCommandResult(same.commandId)).toEqual(result);
+  expect(next.room.seq).toBe(0);
+});
+
+it("remembers a no-op restore across failover even after a later edit", async () => {
+  const { room, manager, objects } = await open();
+  const edit = editor(room);
+  edit("before");
+  await manager.flushDirtyRooms();
+  const same = { ...request, sourceKey: "unchanged" };
+  await objects.put(same.sourceKey, new TextEncoder().encode(JSON.stringify(room.document)), {});
+  const result = await manager.executeCommand("restore", same);
+  expect(result).toEqual({ ok: true, restorePoint: null });
+  edit("later");
+  await manager.flushDirtyRooms();
+
+  const next = await open(objects, 2);
+  expect(await next.manager.executeCommand("restore", { ...same, generation: 2 })).toEqual(result);
+  expect(next.room.document.pages[0].name).toBe("later");
+  expect(next.room.seq).toBe(2);
+});
+
+it("keeps both restore results when the first request retries on a new node", async () => {
+  const { manager, objects, restore } = await open();
+  const first = await restore();
+  const second = { ...request, commandId: "restore2", sourceKey: "second", restorePointKey: "backup2" };
+  await objects.put(second.sourceKey, new TextEncoder().encode(JSON.stringify(createEmptyBoardDocument("second"))), {});
+  const latest = await manager.executeCommand("restore", second);
+  expect(latest.ok).toBe(true);
+
+  const next = await open(objects, 2);
+  expect(await next.restore()).toEqual(first);
+  expect(await next.manager.executeCommand("restore", { ...second, generation: 2 })).toEqual(latest);
+  expect(next.room.document.pages[0].id).toBe("second");
+  expect(next.room.seq).toBe(2);
+});
+
 it("deduplicates both checkpoint and segment edits on a new node", async () => {
   const { room, objects } = await open();
   const alice = editor(room);

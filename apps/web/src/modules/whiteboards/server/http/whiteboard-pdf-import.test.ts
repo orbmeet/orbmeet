@@ -1,6 +1,10 @@
-import { it, expect, vi } from "vitest";
+import { beforeEach, it, expect, vi } from "vitest";
 import { handlePdfImport } from "./whiteboard-pdf-import";
 const mocks = vi.hoisted(() => ({
+  rasterize: vi.fn(async () => ({
+    totalPages: 1,
+    pages: [{ pageNumber: 1, assetKey: "page-1.png", width: 400, height: 500, bytes: 1000 }],
+  })),
   commit: vi.fn(),
   retire: vi.fn(async () => {}),
   enqueueCleanup: vi.fn(async () => {}),
@@ -33,20 +37,41 @@ vi.mock("@/modules/billing/server/entitlements.server", () => ({
 }));
 vi.mock("../assets", () => ({ commitPdfImportAssets: mocks.commit, retireUnplacedPdfImportAssets: mocks.retire }));
 vi.mock("../board-placement.server", () => ({ placeBoard: async () => ({ node: {}, generation: 1 }) }));
-vi.mock("../pdf-sidecar.server", () => ({
-  rasterizePdfOnNode: async () => ({
-    totalPages: 1,
-    pages: [{ pageNumber: 1, assetKey: "page-1.png", width: 400, height: 500, bytes: 1000 }],
-  }),
-}));
+vi.mock("../pdf-sidecar.server", () => ({ rasterizePdfOnNode: mocks.rasterize }));
 vi.mock("../config.server", () => ({ isWhiteboardConfigured: () => true }));
 vi.mock("../sync-command-transport.server", () => ({ postSyncCommand: mocks.sync }));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+it.each([
+  [100, 0, 413],
+  [100, 99, 413],
+  [2, 1, 502],
+])("rejects a %i-page PDF with %i pages rendered before registering assets", async (totalPages, rendered, status) => {
+  mocks.rasterize.mockResolvedValueOnce({
+    totalPages,
+    pages: Array.from({ length: rendered }, (_, i) => ({
+      pageNumber: i + 1, assetKey: `page-${i + 1}.png`, width: 400, height: 500, bytes: 1000,
+    })),
+  });
+  const remove = vi.fn(async () => {});
+  const env = { R2_BUCKET: { put: vi.fn(), delete: remove, list: async () => ({ objects: [] }) } };
+  const req = new Request("https://example.test/api/whiteboard/pdf-import?whiteboardId=board", {
+    method: "POST", body: "%PDF-test",
+  });
+  const response = await handlePdfImport(req, env as unknown as Env);
+  expect(response.status).toBe(status);
+  expect(mocks.commit).not.toHaveBeenCalled();
+  expect(mocks.sync).not.toHaveBeenCalled();
+  expect(remove).toHaveBeenCalledTimes(rendered + 1); // Rendered pages plus the staged source.
+});
+
 it.each([
   ["too_large", 413, 1],
   ["unavailable", 503, 0],
 ])("retirement on %s", async (reason, statusCode, calls) => {
-  mocks.retire.mockClear();
-  mocks.commit.mockClear();
   mocks.sync.mockResolvedValueOnce({ ok: false, reason, message: "test" });
   const env = { R2_BUCKET: { put: vi.fn(), delete: async () => {} } };
   const req = new Request("https://example.test/api/whiteboard/pdf-import?whiteboardId=board", {
@@ -59,8 +84,6 @@ it.each([
 });
 
 it("retires partially committed rows when commitPdfImportAssets fails", async () => {
-  mocks.retire.mockClear();
-  mocks.enqueueCleanup.mockClear();
   mocks.commit.mockRejectedValueOnce(new Error("chunk 2 failed"));
   const env = { R2_BUCKET: { put: vi.fn(), delete: async () => {} } };
   const req = new Request("https://example.test/api/whiteboard/pdf-import?whiteboardId=board", {

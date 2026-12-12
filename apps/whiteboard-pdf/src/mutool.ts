@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PDF_MAX_RENDER_PAGES } from "@orbmeet/whiteboard-core/pdf-geometry";
+import { PDF_MAX_IMPORT_PAGES, PDF_MAX_RENDER_PAGES } from "@orbmeet/whiteboard-core/pdf-geometry";
 
 export interface RasterizedPage {
   pageNumber: number;
@@ -55,8 +55,14 @@ export async function rasterizePdfPages(
     await writeFile(inputPath, pdfBytes);
 
     const info = await runMutool(["show", inputPath, "trailer/Root/Pages/Count"], 15_000);
-    const parsedCount = Number.parseInt(info.stdout.trim(), 10);
-    const totalPages = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 1;
+    const totalPages = Number(info.stdout.trim());
+    if (info.code !== 0 || !Number.isSafeInteger(totalPages) || totalPages < 1) {
+      throw new Error("Could not determine PDF page count");
+    }
+    // Whole-document imports must fit before rendering or uploading any page.
+    if (options.startPage === undefined && options.endPage === undefined && totalPages > PDF_MAX_IMPORT_PAGES) {
+      return { totalPages, pages: [] };
+    }
 
     const start = Math.max(1, options.startPage ?? 1);
     const end = Math.min(totalPages, options.endPage ?? totalPages, start + PDF_MAX_RENDER_PAGES - 1);

@@ -152,6 +152,38 @@ describe("MeetingMedia", () => {
     }
   });
 
+  it("joins with the working microphone after a failed pre-join switch", async () => {
+    const getUserMedia = vi.fn(async (input: MediaStreamConstraints) => {
+      const audio = input.audio ? [makeTrack("audio", "mic")] : [];
+      const video = input.video ? [makeTrack("video", "cam")] : [];
+      return {
+        getAudioTracks: () => audio,
+        getVideoTracks: () => video,
+        getTracks: () => [...audio, ...video],
+      };
+    });
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia, enumerateDevices: async () => [], addEventListener: vi.fn(), removeEventListener: vi.fn() },
+    });
+    const media = new MeetingMedia();
+    vi.spyOn(media.audioSession, "prepareForJoin").mockImplementation(() => {});
+    try {
+      media.startPreJoin();
+      await vi.waitFor(() => expect(media.getSnapshot().micMediaTrack?.readyState).toBe("live"));
+      const original = media.mic.getSnapshot().localTrack;
+      getUserMedia.mockRejectedValueOnce(new DOMException("Device busy", "NotReadableError"));
+      await media.selectAudioDevice("busy");
+      expect(media.getSnapshot().microphoneStatus.state).toBe("ready");
+      media.prepareForJoin();
+      const room = makeRoom();
+      media.attachRoom(room);
+      await vi.waitFor(() => expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBe(original));
+    } finally {
+      media.dispose();
+    }
+  });
+
   it("toggling mic/camera off while joining prevents attachRoom from reopening them", async () => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,

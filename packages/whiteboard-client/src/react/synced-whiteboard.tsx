@@ -21,7 +21,6 @@ import {
 } from "@orbmeet/whiteboard-core/document";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
 import { buildWhiteboardConnectUrl } from "@orbmeet/whiteboard-core/protocol";
-import { buildWhiteboardAssetViewerUrl } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { decodeUnverifiedWhiteboardJwtPayload } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import * as stylex from "@stylexjs/stylex";
 import {
@@ -33,7 +32,6 @@ import {
   visiblePageRange,
   zoomCameraAtPoint,
   type CameraState,
-  type ViewportBox,
 } from "../camera/camera.ts";
 import {
   WHITEBOARD_PAGE_RAIL_BAND_PX,
@@ -47,6 +45,8 @@ import {
 } from "../engine/controller.ts";
 import { selectionBounds } from "../engine/hit-test.ts";
 import { BoardStore } from "../engine/store.ts";
+import { useBoardImages } from "./use-board-images.ts";
+import { useBoardViewport } from "./use-board-viewport.ts";
 import {
   WhiteboardSyncClient,
   type WhiteboardConnectAttempt,
@@ -219,18 +219,11 @@ export function SyncedWhiteboard({
   surfaceOverlay,
 }: SyncedWhiteboardProps) {
   const chrome = chromeProp ?? DEFAULT_WHITEBOARD_CHROME;
-  const rootRef = useRef<HTMLDivElement | null>(null);
+  const { rootRef, viewport, viewportRef } = useBoardViewport({ width: 1280, height: 800 });
+  const resolveImage = useBoardImages(whiteboardId);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const surfaceMapRef = useRef<Map<string, PageSurfaceNodes>>(new Map());
-  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
-
-  const [viewport, setViewport] = useState<ViewportBox>({ width: 1280, height: 800 });
-  const viewportRef = useRef<ViewportBox>(viewport);
-  useEffect(() => {
-    viewportRef.current = viewport;
-  }, [viewport]);
-
   const [camera, setCamera] = useState<CameraState>({ panX: 40, panY: 56, zoom: 1 });
   const cameraRef = useRef<CameraState>(camera);
   useEffect(() => {
@@ -240,9 +233,7 @@ export function SyncedWhiteboard({
   const [hydrated, setHydrated] = useState(false);
   const [spacePanActive, setSpacePanActive] = useState(false);
   const [, setRenderTick] = useState(0);
-  const [imageTick, setImageTick] = useState(0);
   const bumpRender = useCallback(() => setRenderTick((n) => n + 1), []);
-  const bumpImageRender = useCallback(() => setImageTick((n) => n + 1), []);
 
   const identity = useMemo(() => {
     const claims = decodeUnverifiedWhiteboardJwtPayload(token);
@@ -445,23 +436,7 @@ export function SyncedWhiteboard({
       client.dispose();
       syncClientRef.current = null;
     };
-  }, [store, controller, readOnlySurface, presents]);
-
-  // Measure viewport via ResizeObserver
-  useEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-    const update = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setViewport({ width: rect.width, height: rect.height });
-      }
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  }, [store, controller, readOnlySurface, presents, viewportRef]);
 
   const doc = store.document;
   const ui = controller.ui;
@@ -610,41 +585,9 @@ export function SyncedWhiteboard({
         controller.patchUi({ following: false });
       }
     },
-    [store, controller, presents, identity.userId, onPagePresented],
+    [store, controller, presents, identity.userId, onPagePresented, viewportRef],
   );
 
-  // Image cache + automatic retry for /api/wb-assets/.
-  // Depending on `imageTick` gives `resolveImage` a fresh reference whenever an image finishes
-  // loading so `PageView` and `PageThumbnail` static canvases repaint immediately.
-  const resolveImage = useCallback(
-    (src: string): HTMLImageElement | null => {
-      void imageTick;
-      const viewerUrl = buildWhiteboardAssetViewerUrl(src, whiteboardId);
-      if (!viewerUrl) return null;
-      const cached = imageCacheRef.current.get(viewerUrl);
-      if (cached) return cached;
-      const img = new Image();
-      img.decoding = "async";
-      let attempts = 0;
-      img.onload = () => bumpImageRender();
-      img.onerror = () => {
-        if (attempts < 4) {
-          attempts += 1;
-          const delay = 500 * Math.pow(2, attempts - 1);
-          setTimeout(() => {
-            const sep = viewerUrl.includes("?") ? "&" : "?";
-            img.src = `${viewerUrl}${sep}attempt=${attempts}`;
-          }, delay);
-        }
-      };
-      img.src = viewerUrl;
-      imageCacheRef.current.set(viewerUrl, img);
-      return img;
-    },
-    [whiteboardId, imageTick, bumpImageRender],
-  );
-
-  // Wire BoardController canvas hooks (composite capture includes KaTeX text & tables!)
   useEffect(() => {
     controller.setCanvasHooks({
       navigateToPage: (pageId) => {
@@ -746,7 +689,7 @@ export function SyncedWhiteboard({
     };
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
-  }, [store, controller, presents]);
+  }, [store, controller, presents, rootRef, viewportRef]);
 
   // Multi-touch pinch-to-zoom & pan + Hand/Middle-click/Space pan on the stage
   const panDragRef = useRef<{ pointerId: number; startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);

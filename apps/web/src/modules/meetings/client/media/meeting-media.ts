@@ -553,14 +553,10 @@ export class MeetingMedia {
     ctx?: { restored?: boolean },
   ): void {
     if (!this.room) {
-      const inv = this.inventory.getSnapshot();
-      // Pass raw count (or null when unlisted) so an unlisted mic isn't misclassified as "not-found".
+      if (failure === "switch" && ctx?.restored) return;
       this.microphoneStatus = {
         state: "unavailable",
-        reason: classifyDeviceFailure({
-          error,
-          enumeratedCount: inv.rawAudioCount,
-        }),
+        reason: classifyDeviceFailure({ error, enumeratedCount: this.inventory.getSnapshot().rawAudioCount }),
       };
       this.notify();
       return;
@@ -607,19 +603,13 @@ export class MeetingMedia {
     ctx?: { restored?: boolean; reason?: "rotation" | "foreground" | "reconnect" },
   ): void {
     if (!this.room) {
-      // A failed pre-join switch that restored the previous working camera must
-      // not mark cameraStatus unavailable and disable the camera on join.
-      if (!(error instanceof BackgroundProcessorError) && !(kind === "switch" && ctx?.restored)) {
-        const inv = this.inventory.getSnapshot();
-        this.cameraStatus = {
-          state: "unavailable",
-          reason: classifyDeviceFailure({
-            error,
-            enumeratedCount: inv.rawVideoCount,
-          }),
-        };
-        this.notify();
-      }
+      if (kind === "switch" && ctx?.restored) return;
+      if (error instanceof BackgroundProcessorError) return;
+      this.cameraStatus = {
+        state: "unavailable",
+        reason: classifyDeviceFailure({ error, enumeratedCount: this.inventory.getSnapshot().rawVideoCount }),
+      };
+      this.notify();
       return;
     }
 

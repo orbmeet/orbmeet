@@ -1,3 +1,5 @@
+import { WHITEBOARD_CONFIG } from "./config.ts";
+
 export const PDF_A4_WIDTH_PT = 595.28;
 
 export const PDF_MAX_IMPORT_SIZE = 50 * 1024 * 1024; // 50 MB
@@ -5,6 +7,8 @@ export const PDF_MAX_IMPORT_SIZE = 50 * 1024 * 1024; // 50 MB
 // source PDF may be longer when the caller selects a range within this limit.
 // The whiteboard layer separately limits the document's total page count.
 export const PDF_MAX_RENDER_PAGES = 100;
+// Even an empty board already has one page.
+export const PDF_MAX_IMPORT_PAGES = Math.min(PDF_MAX_RENDER_PAGES, WHITEBOARD_CONFIG.MAX_PAGES - 1);
 export const PDF_SOURCE_FILE_ID_MAX_LENGTH = 128;
 
 export function isPdfSourceFileId(value: unknown): value is string {

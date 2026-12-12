@@ -175,6 +175,52 @@ describe("MicChannel", () => {
     mic.dispose();
   });
 
+  it("republishes a missing microphone on reconnect without reopening a live device", async () => {
+    const raw = makeRawAudioTrack();
+    const getUserMedia = vi.fn().mockResolvedValue(makeStream(raw));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    const room = makeFakeRoom();
+    const mic = new MicChannel();
+    try {
+      await mic.attachRoom(room);
+      const track = mic.getSnapshot().localTrack;
+      room.localParticipant.publications.clear();
+      room.emit(RoomEvent.Reconnected);
+      await vi.waitFor(() => expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBe(track));
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      expect(mic.getSnapshot().isOn).toBe(true);
+
+      await mic.setEnabled(false);
+      room.localParticipant.publications.clear();
+      room.emit(RoomEvent.Reconnected);
+      expect(mic.getSnapshot()).toMatchObject({ isOn: false, pending: false });
+      expect(room.localParticipant.publishTrack).toHaveBeenCalledTimes(2);
+    } finally {
+      mic.dispose();
+    }
+  });
+
+  it("reports the mic as off if publishing again fails after reconnect", async () => {
+    const raw = makeRawAudioTrack();
+    const getUserMedia = vi.fn().mockResolvedValue(makeStream(raw));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    const room = makeFakeRoom();
+    const onFailure = vi.fn();
+    const mic = new MicChannel({ onFailure });
+    try {
+      await mic.attachRoom(room);
+      room.localParticipant.publications.clear();
+      const error = new Error("Publish failed");
+      room.localParticipant.publishTrack.mockRejectedValueOnce(error);
+      room.emit(RoomEvent.Reconnected);
+      await vi.waitFor(() => expect(mic.getSnapshot()).toMatchObject({ isOn: false, pending: false }));
+      expect(onFailure).toHaveBeenCalledWith("enable", error);
+      expect(raw.stop).toHaveBeenCalled();
+    } finally {
+      mic.dispose();
+    }
+  });
+
   it("adopts external server mute even while an operation is queued", async () => {
     const raw = makeRawAudioTrack("mic-1");
     Object.defineProperty(navigator, "mediaDevices", {

@@ -508,13 +508,17 @@ export class MicChannel {
     const handleReconnected = () => {
       this.checkInterruption();
       if (!this.desiredEnabled || this.disposed) return;
-      if (!this.rawTrack || this.rawTrack.readyState !== "live") {
-        whenPageVisible(() => {
-          if (!this.disposed && this.room === room && this.desiredEnabled) {
-            void this.reacquireActive("reconnected");
-          }
-        });
+      // LiveKit can reconnect successfully even if republishing the track failed.
+      if (this.rawTrack?.readyState === "live" && this.localTrack) {
+        if (!this.localTrack.isMuted && !published(room, this.localTrack)) void this.enable("enable");
+        return;
       }
+      this.cancelHiddenRetry?.();
+      this.cancelHiddenRetry = whenPageVisible(() => {
+        if (!this.disposed && this.room === room && this.desiredEnabled) {
+          void this.reacquireActive("reconnected");
+        }
+      });
     };
 
     const handleSilence = () => {
@@ -661,7 +665,7 @@ export class MicChannel {
     const liveTrack = raw && raw.readyState === "live" ? raw : null;
     return {
       desiredEnabled: this.desiredEnabled,
-      isOn: this.desiredEnabled,
+      isOn: this.desiredEnabled && (this.queue.pending || (liveTrack !== null && this.isPublishedAndUnmuted())),
       pending: this.queue.pending,
       deviceId: this.deviceId,
       mediaTrack: this.desiredEnabled ? liveTrack : null,

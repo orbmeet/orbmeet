@@ -30,6 +30,8 @@ export const MAX_LOCAL_OP_HISTORY = 2_000;
 const LOCAL_CHECKPOINT_INTERVAL = 100;
 /** Compact a full R2 checkpoint after this many ops since last compaction. */
 const COMPACT_AFTER_OPS = 250;
+/** Covers the restore job's 39-minute retry window, including after a handoff. */
+const RESTORE_RECEIPT_TTL_MS = 60 * 60_000;
 
 export interface RoomMetaSnapshot {
   whiteboardId: string | null;
@@ -56,6 +58,10 @@ export interface OperationReceipt {
 export interface CommandReceipt {
   commandId: string;
   result: unknown;
+}
+
+interface RestoreReceipt extends CommandReceipt {
+  createdAt: number;
 }
 
 function replay(document: BoardDocument, seq: number, entry: SequencedOp): BoardDocument {
@@ -120,6 +126,7 @@ export class RoomStore {
         result_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS room_commands_created_at ON room_commands(created_at);
     `);
 
     // Upgrade existing local DBs created before `client_op_id` was added
@@ -301,7 +308,7 @@ export class RoomStore {
   replaceDocument(
     seq: number,
     nextDoc: BoardDocument,
-    options: { receipts?: OperationReceipt[]; command?: CommandReceipt } = {},
+    options: { receipts?: OperationReceipt[]; command?: CommandReceipt; restoreReceipts?: RestoreReceipt[] } = {},
   ): number {
     const receipts = options.receipts ?? this.readReceipts(seq);
     let bytes = 0;
@@ -311,6 +318,9 @@ export class RoomStore {
       this.setMeta("receipts", JSON.stringify(receipts));
       this.setMeta("last_flushed_seq", "0");
       this.setMeta("last_compacted_seq", "0");
+      for (const receipt of options.restoreReceipts ?? []) {
+        this.saveCommandResult(receipt.commandId, receipt.result, receipt.createdAt);
+      }
       if (options.command) {
         this.saveCommandResult(options.command.commandId, options.command.result);
         this.setMeta("replacement", JSON.stringify(options.command));
@@ -356,11 +366,25 @@ export class RoomStore {
     return row ? (JSON.parse(row.result_json) as T) : null;
   }
 
-  saveCommandResult(commandId: string, result: unknown): void {
+  saveCommandResult(commandId: string, result: unknown, createdAt = Date.now()): void {
     this.assertOwned();
     this.db.prepare(
       "INSERT OR REPLACE INTO room_commands (command_id, result_json, created_at) VALUES (?, ?, ?)",
-    ).run(commandId, JSON.stringify(result), Date.now());
+    ).run(commandId, JSON.stringify(result), createdAt);
+  }
+
+  private readRestoreReceipts(replacement: CommandReceipt | null): RestoreReceipt[] {
+    // The latest replacement already travels in the checkpoint. json_type also
+    // matches an explicit JSON null, the receipt for a restore with no changes.
+    const rows = this.db.prepare(`
+      SELECT command_id, result_json, created_at FROM room_commands
+      WHERE created_at >= ? AND command_id <> ? AND json_type(result_json, '$.restorePoint') IS NOT NULL
+    `).all(Date.now() - RESTORE_RECEIPT_TTL_MS, replacement?.commandId ?? "") as Array<{
+      command_id: string; result_json: string; created_at: number;
+    }>;
+    return rows.map(row => ({
+      commandId: row.command_id, result: JSON.parse(row.result_json), createdAt: row.created_at,
+    }));
   }
 
   /**
@@ -382,13 +406,15 @@ export class RoomStore {
       || (state.seq - meta.lastCompactedSeq >= COMPACT_AFTER_OPS);
 
     if (needsCheckpoint) {
+      const replacement = JSON.parse(this.getMeta("replacement") ?? "null") as CommandReceipt | null;
       const payload = JSON.stringify({
         seq: state.seq,
         whiteboardId: meta.whiteboardId,
         navControllerUserId: meta.navControllerUserId,
         document: state.document,
         receipts: this.readReceipts(state.seq),
-        replacement: JSON.parse(this.getMeta("replacement") ?? "null") as CommandReceipt | null,
+        replacement,
+        restoreReceipts: this.readRestoreReceipts(replacement),
       });
       const gz = new Uint8Array(await gzipAsync(UTF8_ENCODER.encode(payload)));
       const checkpointKey = whiteboardRoomCheckpointKey(this.roomId, generation);
@@ -466,6 +492,7 @@ export async function hydrateRoomFromR2(
   document: BoardDocument;
   receipts: OperationReceipt[];
   replacement?: CommandReceipt;
+  restoreReceipts: RestoreReceipt[];
 } | null> {
   const keys = await objects.list(whiteboardRoomCopiesPrefix(roomId));
   let bestGen = -1;
@@ -496,6 +523,7 @@ export async function hydrateRoomFromR2(
   let document = createEmptyBoardDocument();
   let receipts: OperationReceipt[] = [];
   let replacement: CommandReceipt | undefined;
+  let restoreReceipts: RestoreReceipt[] = [];
 
   const segments = (segmentsByGen.get(bestGen) ?? []).sort((a, b) => a.fromSeq - b.fromSeq);
 
@@ -512,6 +540,7 @@ export async function hydrateRoomFromR2(
       document: unknown;
       receipts?: OperationReceipt[];
       replacement?: CommandReceipt;
+      restoreReceipts?: RestoreReceipt[];
     };
     const validated = validateBoardDocument(parsed.document);
     if (!validated.ok) {
@@ -521,6 +550,7 @@ export async function hydrateRoomFromR2(
     seq = parsed.seq;
     receipts = parsed.receipts ?? [];
     replacement = parsed.replacement ?? undefined;
+    restoreReceipts = parsed.restoreReceipts ?? [];
     whiteboardId = parsed.whiteboardId ?? null;
     navControllerUserId = parsed.navControllerUserId ?? null;
     document = validated.document;
@@ -550,7 +580,7 @@ export async function hydrateRoomFromR2(
 
   return {
     seq, generation: bestGen, whiteboardId, navControllerUserId, document,
-    receipts: receipts.slice(-MAX_LOCAL_OP_HISTORY), replacement,
+    receipts: receipts.slice(-MAX_LOCAL_OP_HISTORY), replacement, restoreReceipts,
   };
 }
 

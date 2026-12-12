@@ -1,6 +1,5 @@
 import { createDb } from "@orbmeet/db";
-import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
-import { estimatePdfImportReserveBytes, PDF_MAX_IMPORT_SIZE } from "@orbmeet/whiteboard-core/pdf-geometry";
+import { estimatePdfImportReserveBytes, PDF_MAX_IMPORT_PAGES, PDF_MAX_IMPORT_SIZE } from "@orbmeet/whiteboard-core/pdf-geometry";
 import { whiteboardPdfImportPrefix } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { Errors } from "@/lib/app-errors";
@@ -173,18 +172,21 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
     });
 
     rasterizeStarted = true;
-    // Every board holds at least 1 page, so rendering at most MAX_PAGES - 1 pages
-    // avoids wasting a full rasterize + R2 upload on PDFs guaranteed to exceed MAX_PAGES.
     const rasterized = await rasterizePdfOnNode(placement.node, {
       whiteboardId,
       importId,
       sourceKey,
-      endPage: WHITEBOARD_CONFIG.MAX_PAGES - 1,
     });
+    uploadedPageKeys = rasterized.pages.map((p) => p.assetKey);
+    if (rasterized.totalPages > PDF_MAX_IMPORT_PAGES) {
+      return noStoreJsonResponse({ error: `PDF exceeds the import limit of ${PDF_MAX_IMPORT_PAGES} pages` }, 413);
+    }
     if (rasterized.pages.length === 0) {
       return noStoreJsonResponse({ error: "PDF contained no renderable pages" }, 400);
     }
-    uploadedPageKeys = rasterized.pages.map((p) => p.assetKey);
+    if (rasterized.pages.length !== rasterized.totalPages || rasterized.pages.some((p, i) => p.pageNumber !== i + 1)) {
+      return noStoreJsonResponse({ error: "Could not render every page of the PDF" }, 502);
+    }
 
     // Re-verify edit access after the potentially slow rasterization step so a
     // participant revoked or removed mid-import cannot commit pages to the board.

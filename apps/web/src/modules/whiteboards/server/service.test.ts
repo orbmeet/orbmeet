@@ -207,14 +207,4 @@ describe("sync command channel", () => {
       reason: "unavailable",
     });
   });
-
-  it("reads a missing stored snapshot as null", async () => {
-    const { readStoredSnapshot } = await import("@/modules/whiteboards/server/sync-commands.server");
-    const r2Env = {
-      ...env,
-      R2_BUCKET: { get: vi.fn(async () => null) },
-    } as unknown as Env;
-
-    await expect(readStoredSnapshot(r2Env, "whiteboards/wb_1/revisions/r1.json")).resolves.toBeNull();
-  });
 });

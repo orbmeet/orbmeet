@@ -1,26 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { createEmptyBoardDocument, createPageRecord } from "@orbmeet/whiteboard-core/document";
 import { applyBoardOp } from "@orbmeet/whiteboard-core/ops";
-import { filterCapturedHandoutPageIds, selectCapturedHandoutDocument } from "./handout-pages";
-
-describe("filterCapturedHandoutPageIds", () => {
-  it("keeps only page IDs present in the captured BoardDocument", () => {
-    const doc = createEmptyBoardDocument();
-    const firstPageId = doc.pages[0].id;
-
-    expect(filterCapturedHandoutPageIds(doc, [
-      "page_deleted",
-      firstPageId,
-      "el_not_a_page",
-    ])).toEqual([firstPageId]);
-  });
-
-  it("fails closed for a malformed Snapshot", () => {
-    expect(filterCapturedHandoutPageIds({}, ["page_1"])).toEqual([]);
-  });
-});
+import { selectCapturedHandoutDocument } from "./handout-pages";
 
 describe("selectCapturedHandoutDocument", () => {
+  it("keeps shared pages in recorded order, skipping stale and duplicate markers", () => {
+    const doc = createEmptyBoardDocument("one");
+    doc.pages.push(createPageRecord({ id: "two" }), createPageRecord({ id: "private" }));
+    const selected = selectCapturedHandoutDocument(doc, ["two", "deleted", "one", "two"]);
+    expect(selected.pageIds).toEqual(["two", "one"]);
+    expect(selected.document?.pages.map(page => page.id)).toEqual(selected.pageIds);
+  });
+
   it("returns the full snapshot only when no handout page markers were recorded", () => {
     const doc0 = createEmptyBoardDocument("page_1");
     const applied = applyBoardOp(doc0, { op: "page.insert", page: createPageRecord({ id: "page_2" }) });

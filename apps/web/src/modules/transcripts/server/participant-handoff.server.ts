@@ -5,17 +5,16 @@
  */
 
 import type { Database } from "@orbmeet/db";
-import { meetingSummaries, meetingWhiteboards, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
+import { meetingSummaries, meetingWhiteboards } from "@orbmeet/db/schema";
 import { Errors } from "@/lib/app-errors";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { canAccessMeetingHistory, guestCanAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
-import { findMeetingHandoutPages } from "@/modules/whiteboards/server/export.server";
+import { findCapturedWhiteboardRevisions, findMeetingHandoutPages, loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/handouts.server";
 import { summaryMatchesTranscriptSnapshot } from "./transcript-chunks";
 import type { RequestFnContext } from "@/app/bootstrap/middleware";
 import { getGuestCookieSecret } from "@/modules/meetings/server/access/guest-cookie.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { isSummaryGenerationConfigured } from "@/modules/meetings/server/history/summary-generation-policy";
-import { loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/sync-commands.server";
 import type { ParticipantHandoffInput } from "./participant-handoff.functions";
 import type { ParticipantHandoffWhiteboardInput } from "./participant-handoff.functions";
 import { NO_SPEECH_GRACE_MS, summaryStateOf, type SummarySkipReason, type SummaryState } from "./summary-state";
@@ -189,33 +188,13 @@ export async function getParticipantHandoffWhiteboardImpl({
 }) {
   await enforceRateLimit(env, `whiteboard:get:${clientNetwork}`);
   await assertParticipantHandoffAccess(db, user, data.meetingId, data.admissionId);
-  const [captured] = await db
-    .select({
-      meetingWhiteboardId: meetingWhiteboards.id,
-      revisionId: whiteboardRevisions.id,
-      r2Key: whiteboardRevisions.snapshotR2Key,
-      assetManifest: whiteboardRevisions.assetManifest,
-    })
-    .from(meetingWhiteboards)
-    .innerJoin(
-      whiteboardRevisions,
-      eq(whiteboardRevisions.id, meetingWhiteboards.capturedRevisionId),
-    )
-    .innerJoin(whiteboards, eq(whiteboards.id, meetingWhiteboards.whiteboardId))
-    .where(
-      and(
-        eq(meetingWhiteboards.meetingId, data.meetingId),
-        eq(meetingWhiteboards.whiteboardId, data.whiteboardId),
-      ),
-    )
-    .limit(1);
+  const [captured] = await findCapturedWhiteboardRevisions(db, data.meetingId, data.whiteboardId);
   if (!captured) throw Errors.NOT_FOUND("Meeting Whiteboard version");
   const handoutPages = await findMeetingHandoutPages(db, [captured.meetingWhiteboardId]);
   const selected = await loadAuthorizedCapturedDocument(env, {
     r2Key: captured.r2Key,
     recordedPageIds: handoutPages.get(captured.meetingWhiteboardId) ?? [],
     assetManifest: captured.assetManifest,
-    enforceAssetManifest: true,
   });
   if (!selected.document) throw Errors.NOT_FOUND("Meeting Whiteboard version");
   return {

@@ -1,8 +1,7 @@
 import "./whiteboard-canvas.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
-import { buildWhiteboardAssetViewerUrl } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import * as stylex from "@stylexjs/stylex";
 import {
   cameraForPage,
@@ -10,10 +9,11 @@ import {
   visiblePageRange,
   zoomCameraAtPoint,
   type CameraState,
-  type ViewportBox,
 } from "../camera/camera.ts";
 import { BoardController } from "../engine/controller.ts";
 import { BoardStore } from "../engine/store.ts";
+import { useBoardImages } from "./use-board-images.ts";
+import { useBoardViewport } from "./use-board-viewport.ts";
 import { PageView } from "./page-view.tsx";
 
 const styles = stylex.create({
@@ -80,36 +80,17 @@ export function ReadOnlyWhiteboard({
   initialPageIndex = 0,
   showPager = true,
 }: ReadOnlyWhiteboardProps) {
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
-  const [viewport, setViewport] = useState<ViewportBox>({ width: 960, height: 640 });
-  const viewportRef = useRef(viewport);
-  useEffect(() => {
-    viewportRef.current = viewport;
-  }, [viewport]);
+  const { rootRef, viewport, viewportRef } = useBoardViewport({ width: 960, height: 640 });
+  const resolveImage = useBoardImages(whiteboardId, resolveAssetUrl);
   const [pageIndex, setPageIndex] = useState(initialPageIndex);
   const [camera, setCamera] = useState<CameraState>({ panX: 16, panY: 16, zoom: 0.75 });
   const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
-  const [tick, setTick] = useState(0);
 
   const controller = useMemo(
     () => new BoardController(new BoardStore({ initialDocument: document })),
     [document],
   );
   const stack = useMemo(() => computePageStack(document.pages), [document.pages]);
-
-  useEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-    const update = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) setViewport({ width: r.width, height: r.height });
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   useEffect(() => {
     setCamera(cameraForPage(pageIndex, viewport, READONLY_INSETS, document.pages));
@@ -146,23 +127,7 @@ export function ReadOnlyWhiteboard({
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [document.pages]);
-
-  const resolveImage = useCallback(
-    (src: string): HTMLImageElement | null => {
-      void tick;
-      const url = resolveAssetUrl ? resolveAssetUrl(src) : buildWhiteboardAssetViewerUrl(src, whiteboardId);
-      if (!url) return null;
-      const existing = imageCacheRef.current.get(url);
-      if (existing) return existing;
-      const img = new Image();
-      img.onload = () => setTick((t) => t + 1);
-      img.src = url;
-      imageCacheRef.current.set(url, img);
-      return img;
-    },
-    [resolveAssetUrl, whiteboardId, tick],
-  );
+  }, [document.pages, rootRef, viewportRef]);
 
   const visible = useMemo(() => visiblePageRange(camera, viewport, stack, 1), [camera, viewport, stack]);
 
