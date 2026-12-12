@@ -198,6 +198,25 @@ describe("handleRoomAuthority", () => {
     expect(unconfigured.status).toBe(503);
   });
 
+  it("judges a Meeting claim that names its service, as Meeting tokens do", async () => {
+    const meetingClaim: AuthorityClaim = {
+      ...soloClaim("owner", "conn_1"),
+      service: "meeting",
+      capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    };
+    const response = await handleRoomAuthority(
+      await authorityRequest({
+        whiteboardRoomId: toWhiteboardRoomId("whiteboard_1"),
+        claims: [meetingClaim],
+      }),
+      workerEnv,
+    );
+
+    // No open Meeting backs it here, so it is judged and denied, not refused as malformed.
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ verdicts: ["denied"] });
+  });
+
   it("rejects a malformed claim list", async () => {
     const response = await handleRoomAuthority(
       await authorityRequest({
@@ -207,5 +226,14 @@ describe("handleRoomAuthority", () => {
       workerEnv,
     );
     expect(response.status).toBe(400);
+
+    const unknownService = await handleRoomAuthority(
+      await authorityRequest({
+        whiteboardRoomId: toWhiteboardRoomId("whiteboard_1"),
+        claims: [{ ...soloClaim("owner"), service: "egress" }],
+      }),
+      workerEnv,
+    );
+    expect(unknownService.status).toBe(400);
   });
 });

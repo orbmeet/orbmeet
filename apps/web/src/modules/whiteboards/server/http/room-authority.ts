@@ -82,7 +82,8 @@ function isAuthorityClaim(value: unknown): value is AuthorityClaim {
     && typeof capabilities?.canEditWhiteboard === "boolean"
     && typeof capabilities.canControlSurface === "boolean"
     && typeof capabilities.canManageWhiteboard === "boolean"
-    && (claim.service === undefined || claim.service === "recorder" || claim.service === "solo")
+    && (claim.service === undefined || claim.service === "meeting"
+      || claim.service === "recorder" || claim.service === "solo")
     && (claim.documentId === undefined || typeof claim.documentId === "string")
   );
 }
