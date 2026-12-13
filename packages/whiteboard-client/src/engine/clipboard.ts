@@ -50,7 +50,7 @@ export function pasteText(controller: BoardController, text: string, target: Pas
 
 // Render just the selected objects. Cropping the live canvas would include
 // unrelated content under the selection, such as a private PDF or other ink.
-export async function selectionPng(
+async function selectionPng(
   doc: BoardDocument,
   elements: readonly BoardElement[],
   resolveImage: (src: string) => HTMLImageElement | null,
@@ -155,8 +155,8 @@ const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 export function readPasteEvent(data: DataTransfer): ClipboardContent {
   const marker = markerFromHtml(data.getData("text/html"));
-  const image = Array.from(data.items).find(item => IMAGE_TYPES.includes(item.type))?.getAsFile()
-    ?? Array.from(data.files).find(file => IMAGE_TYPES.includes(file.type));
+  const image = Array.from(data.items ?? []).find(item => IMAGE_TYPES.includes(item.type))?.getAsFile()
+    ?? Array.from(data.files ?? []).find(file => IMAGE_TYPES.includes(file.type));
   return { marker, image, text: data.getData("text/plain") };
 }
 

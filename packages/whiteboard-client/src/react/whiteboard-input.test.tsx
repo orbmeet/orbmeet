@@ -135,6 +135,7 @@ function pasteEvent(text: string, image?: File, html = "") {
   Object.defineProperty(event, "clipboardData", {
     value: {
       items: image ? [{ type: image.type, getAsFile: () => image }] : [],
+      files: image ? [image] : [],
       getData: (type: string) => type === "text/html" ? html : text,
     },
   });
