@@ -8,7 +8,9 @@ import {
   ArrowDownToLine,
   ArrowUpToLine,
   Copy,
+  CopyPlus,
   Palette,
+  Scissors,
   Sparkles,
   Trash2,
   Type,
@@ -31,14 +33,18 @@ const styles = stylex.create({
     borderColor: "rgba(15, 23, 42, 0.12)",
     boxShadow: "0 6px 20px rgba(15, 23, 42, 0.14)",
     zIndex: 30,
-    left,
+    width: "max-content",
+    maxWidth: "calc(100% - 16px)",
+    overflowX: "auto",
+    left: `clamp(min(50%, 220px), ${left}px, max(50%, 100% - 220px))`,
     top,
   }),
   btn: {
     display: "inline-flex",
+    flexShrink: 0,
     alignItems: "center",
     gap: 5,
-    height: 28,
+    height: 34,
     paddingInline: 8,
     borderRadius: 7,
     borderWidth: 0,
@@ -129,6 +135,8 @@ interface SelectionBarProps {
   screenY: number;
   controller: BoardController;
   canEdit: boolean;
+  onCopy: () => void;
+  onCut: () => void;
   onAskOrb?: (selected: readonly BoardElement[]) => void;
 }
 
@@ -142,6 +150,8 @@ export function SelectionBar({
   screenY,
   controller,
   canEdit,
+  onCopy,
+  onCut,
   onAskOrb,
 }: SelectionBarProps) {
   if (selected.length === 0) return null;
@@ -164,7 +174,7 @@ export function SelectionBar({
   return (
     <div
       data-wb-hud="true"
-      {...stylex.props(styles.bar(Math.max(120, screenX), Math.max(56, screenY - 14)))}
+      {...stylex.props(styles.bar(screenX, Math.max(56, screenY - 14)))}
       onPointerDown={(e) => e.stopPropagation()}
     >
       {onAskOrb && (
@@ -311,6 +321,26 @@ export function SelectionBar({
 
           <button
             type="button"
+            title="Copy (⌘/Ctrl+C)"
+            aria-label="Copy selection"
+            {...stylex.props(styles.btn)}
+            onClick={onCopy}
+          >
+            <Copy size={16} />
+          </button>
+
+          <button
+            type="button"
+            title="Cut (⌘/Ctrl+X)"
+            aria-label="Cut selection"
+            {...stylex.props(styles.btn)}
+            onClick={onCut}
+          >
+            <Scissors size={16} />
+          </button>
+
+          <button
+            type="button"
             title="Bring to front"
             aria-label="Bring to front"
             {...stylex.props(styles.btn)}
@@ -336,7 +366,7 @@ export function SelectionBar({
             {...stylex.props(styles.btn)}
             onClick={() => controller.duplicateSelected()}
           >
-            <Copy size={14} />
+            <CopyPlus size={14} />
           </button>
 
           <button

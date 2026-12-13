@@ -370,7 +370,7 @@ function drawShape(
   ctx.restore();
 }
 
-function drawCanvasElement(
+export function drawCanvasElement(
   ctx: CanvasRenderingContext2D,
   doc: BoardDocument,
   el: BoardElement,

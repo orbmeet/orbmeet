@@ -19,6 +19,7 @@ import type { WhiteboardCapabilities } from "@orbmeet/whiteboard-core/whiteboard
 import type { EphemeralEvent, WhiteboardRoomState } from "@orbmeet/whiteboard-core/wire";
 import type { EraserCursor, LiveLaser, LiveStroke, RemoteCursor } from "./renderer.ts";
 import type { BoardStore } from "./store.ts";
+import { selectionBounds } from "./hit-test.ts";
 
 export type BoardTool =
   | "select"
@@ -750,30 +751,43 @@ export class BoardController {
     return this.clipboard.length;
   }
 
-  pasteClipboard(targetPageId?: PageId): boolean {
+  get copiedElements(): readonly BoardElement[] {
+    return this.clipboard;
+  }
+
+  pasteClipboard(targetPageId?: PageId, center?: { x: number; y: number }): boolean {
     if (!this.canMutate || this.clipboard.length === 0) return false;
     const pageId = targetPageId ?? this.state.activePageId;
-    const page = this.store.document.pages.find((p) => p.id === pageId) ?? this.store.document.pages[0];
+    const page = this.store.document.pages.find((p) => p.id === pageId);
     if (!page) return false;
+    const bounds = selectionBounds(this.clipboard)!;
+    const x = center ? center.x - bounds.w / 2 : bounds.x + 28;
+    const y = center ? center.y - bounds.h / 2 : bounds.y + 28;
+    const dx = Math.max(0, Math.min(page.width - bounds.w, x)) - bounds.x;
+    const dy = Math.max(0, Math.min(page.height - bounds.h, y)) - bounds.y;
     const zs = this.nextZIndices(page.id, this.clipboard.length);
+    const ids = new Map(this.clipboard.map(el => [el.id, `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`]));
     const pasted: BoardElement[] = this.clipboard.map((el, i) => {
       const clone = structuredClone(el);
-      clone.id = `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`;
+      clone.id = ids.get(el.id)!;
       clone.pageId = page.id;
       clone.zIndex = zs[i];
-      clone.x = Math.min(page.width - 24, el.x + 28);
-      clone.y = Math.min(page.height - 24, el.y + 28);
+      clone.x += dx;
+      clone.y += dy;
       if (clone.type === "shape") {
-        delete clone.startBinding;
-        delete clone.endBinding;
+        for (const key of ["startBinding", "endBinding"] as const) {
+          const binding = clone[key];
+          const target = binding && ids.get(binding.elementId);
+          if (binding && target) binding.elementId = target;
+          else delete clone[key];
+        }
       }
       return clone;
     });
     const ok = this.insertElements(pasted);
     if (ok) {
       this.select(pasted.map((e) => e.id));
-      // Offset clipboard slightly so repeated Cmd+V cascades cleanly
-      this.clipboard = pasted.map((e) => structuredClone(e));
+      if (!center) this.clipboard = pasted.map((e) => structuredClone(e));
     }
     return ok;
   }

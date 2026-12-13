@@ -13,6 +13,12 @@
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
+.om-wb-root canvas[data-wb-ink] {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .om-wb-page-shell {
   position: absolute;
   top: 0;
@@ -49,6 +55,9 @@
   padding: 4px 6px;
   border-radius: 4px;
   box-shadow: 0 0 0 2px #2563eb;
-  user-select: text;
+}
+
+.om-wb-root :is(input, textarea, [contenteditable="true"]) {
   -webkit-user-select: text;
+  user-select: text;
 }

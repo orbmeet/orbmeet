@@ -8,7 +8,7 @@ import { WhiteboardPageRail } from "./page-rail.tsx";
 import { WhiteboardToolbar } from "./toolbar.tsx";
 import { ViewportControls } from "./viewport-controls.tsx";
 
-describe("Whiteboard HUD accessibility & Pan-tool isolation", () => {
+describe("Whiteboard HUD accessibility", () => {
   it("marks WhiteboardToolbar with data-wb-hud and exposes aria-pressed on tool buttons", () => {
     const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
     const controller = new BoardController(store, {
@@ -17,13 +17,20 @@ describe("Whiteboard HUD accessibility & Pan-tool isolation", () => {
     const chrome = resolveWhiteboardChrome({ isPhone: false, isPhonePortrait: false });
 
     const html = renderToStaticMarkup(
-      <WhiteboardToolbar controller={controller} chrome={chrome} railOffsetPx={112} />,
+      <WhiteboardToolbar controller={controller} chrome={chrome} railOffsetPx={112} onPaste={() => {}} />,
     );
 
     expect(html).toContain('data-wb-hud="true"');
     expect(html).toContain('aria-label="Pen" aria-pressed="true"');
-    expect(html).toContain('aria-label="Pan" aria-pressed="false"');
+    expect(html).not.toContain('aria-label="Pan"');
     expect(html).toContain('aria-label="Select" aria-pressed="false"');
+    expect(html).toContain('aria-label="Paste"');
+  });
+
+  it("hides the drawing toolbar for viewers who drag to pan", () => {
+    const controller = new BoardController(new BoardStore());
+    const chrome = resolveWhiteboardChrome({ isPhone: false, isPhonePortrait: false });
+    expect(renderToStaticMarkup(<WhiteboardToolbar controller={controller} chrome={chrome} onPaste={() => {}} />)).toBe("");
   });
 
   it("marks ViewportControls with data-wb-hud and exposes toggle aria-pressed states for guests", () => {

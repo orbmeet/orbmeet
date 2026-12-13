@@ -8,15 +8,14 @@ import * as stylex from "@stylexjs/stylex";
 import {
   ArrowRight,
   Circle,
+  ClipboardPaste,
   Crop,
   Diamond,
   Eraser,
   Grid,
-  Hand,
   Highlighter,
   ImagePlus,
   Minus,
-  MousePointer2,
   Pen,
   Plus,
   Redo2,
@@ -263,6 +262,7 @@ interface WhiteboardToolbarProps {
   controller: BoardController;
   chrome: WhiteboardChromeConfig;
   railOffsetPx?: number;
+  onPaste: () => void;
   onTriggerImageUpload?: () => void;
   onTriggerPdfImport?: () => void;
 }
@@ -292,9 +292,13 @@ export function WhiteboardToolbar({
   controller,
   chrome,
   railOffsetPx = 0,
+  onPaste,
   onTriggerImageUpload,
   onTriggerPdfImport,
 }: WhiteboardToolbarProps) {
+  // Viewers pan by dragging the page and have no selectable board objects.
+  if (!controller.canEdit) return null;
+
   const ui = controller.ui;
   const canEdit = controller.canMutate;
   const isRegular = chrome.variant === "regular";
@@ -324,24 +328,13 @@ export function WhiteboardToolbar({
         {...stylex.props(styles.btn, ui.tool === "select" && styles.btnActive)}
         onClick={() => selectTool("select")}
       >
-        <MousePointer2 size={17} />
-      </button>
-
-      <button
-        type="button"
-        title="Pan (H)"
-        aria-label="Pan"
-        aria-pressed={ui.tool === "hand"}
-        {...stylex.props(styles.btn, ui.tool === "hand" && styles.btnActive)}
-        onClick={() => selectTool("hand")}
-      >
-        <Hand size={17} />
+        <svg width={18} height={18} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M5 2.5v17l4.5-4.25 3.5 7 3.5-1.75-3.5-7h6.5L5 2.5Z" stroke="currentColor" strokeLinejoin="round" />
+        </svg>
       </button>
 
       {canEdit && (
         <>
-          <div {...stylex.props(styles.dividerV)} />
-
           <button
             type="button"
             title="Pen (P)"
@@ -537,6 +530,16 @@ export function WhiteboardToolbar({
               </Popover.Positioner>
             </Popover.Portal>
           </Popover.Root>
+
+          <button
+            type="button"
+            title="Paste (⌘/Ctrl+V)"
+            aria-label="Paste"
+            {...stylex.props(styles.btn)}
+            onClick={onPaste}
+          >
+            <ClipboardPaste size={17} />
+          </button>
 
           {/* Insert menu (Image, PDF, Plugin actions like Mathatic!) */}
           <Popover.Root>

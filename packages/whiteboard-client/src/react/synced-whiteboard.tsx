@@ -37,6 +37,8 @@ import {
   WHITEBOARD_PAGE_RAIL_BAND_PX,
   WHITEBOARD_PAGE_RAIL_WIDTH_PX,
 } from "../camera/viewport-insets.ts";
+import { pastePosition, type PasteTarget } from "../engine/clipboard.ts";
+import { useBoardClipboard } from "./use-board-clipboard.ts";
 import { compositePageToCanvas } from "../engine/capture.ts";
 import {
   BoardController,
@@ -694,11 +696,29 @@ export function SyncedWhiteboard({
   // Multi-touch pinch-to-zoom & pan + Hand/Middle-click/Space pan on the stage
   const panDragRef = useRef<{ pointerId: number; startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
   const touchPointersRef = useRef<Map<number, TouchPoint>>(new Map());
+  const inkPenIdRef = useRef<number | null>(null);
   const pinchRef = useRef<PinchState | null>(null);
   const isMultiTouchActive = useCallback(() => touchPointersRef.current.size >= 2, []);
 
   const handleStagePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    // A hardware pen owns the page until lift. Keep palm contacts out of
+    // pinch tracking, even on long strokes that outlast the pen grace period.
+    if (
+      e.pointerType === "pen"
+      && e.button !== 1
+      && e.target instanceof HTMLCanvasElement
+      && e.target.hasAttribute("data-wb-ink")
+    ) {
+      inkPenIdRef.current = e.pointerId;
+      touchPointersRef.current.clear();
+      pinchRef.current = null;
+    }
     if (e.pointerType === "touch") {
+      if (inkPenIdRef.current !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const rect = rootRef.current?.getBoundingClientRect();
       const x = rect ? e.clientX - rect.left : e.clientX;
       const y = rect ? e.clientY - rect.top : e.clientY;
@@ -737,6 +757,8 @@ export function SyncedWhiteboard({
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Track the first finger in capture, before the canvas consumes ink moves.
+    // A second finger must start the pinch at the current distance.
     if (e.pointerType === "touch" && touchPointersRef.current.has(e.pointerId)) {
       const rect = rootRef.current?.getBoundingClientRect();
       const x = rect ? e.clientX - rect.left : e.clientX;
@@ -789,6 +811,7 @@ export function SyncedWhiteboard({
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (inkPenIdRef.current === e.pointerId) inkPenIdRef.current = null;
     if (e.pointerType === "touch") {
       touchPointersRef.current.delete(e.pointerId);
       if (touchPointersRef.current.size < 2) {
@@ -805,14 +828,14 @@ export function SyncedWhiteboard({
 
   // Image file insertion helper
   const insertUploadedImage = useCallback(
-    async (file: Blob, fileName?: string, targetPageId?: PageId) => {
+    async (file: Blob, fileName?: string, targetPageId = controller.ui.activePageId, target?: PasteTarget) => {
       if (!uploadImage || !controller.canMutate) return;
       const taskId = `img_upload_${Date.now()}`;
       controller.setProgressTask({ id: taskId, label: "Uploading image…" }, taskId);
       try {
         const uploaded = await uploadImage(file, fileName);
-        const pageId = targetPageId ?? controller.ui.activePageId;
-        const page = store.document.pages.find((p) => p.id === pageId) ?? store.document.pages[0];
+        const page = store.document.pages.find((p) => p.id === targetPageId);
+        if (!page || !controller.canMutate || !rootRef.current) return;
         const natW = uploaded.width ?? 600;
         const natH = uploaded.height ?? 450;
         const scale = Math.min(1, (page.width * 0.7) / natW, (page.height * 0.7) / natH);
@@ -820,15 +843,14 @@ export function SyncedWhiteboard({
         const h = Math.max(40, Math.round(natH * scale));
         const assetId = `asset_${crypto.randomUUID().slice(0, 12)}`;
         const elementId = `img_${crypto.randomUUID().slice(0, 12)}`;
-        controller.insertElements(
+        const inserted = controller.insertElements(
           [
             {
               id: elementId,
               type: "image",
               pageId: page.id,
               zIndex: controller.topZIndex(page.id),
-              x: Math.round((page.width - w) / 2),
-              y: Math.round((page.height - h) / 2),
+              ...pastePosition(page, target ?? { pageId: page.id, x: page.width / 2, y: page.height / 2 }, w, h),
               w,
               h,
               rotation: 0,
@@ -849,7 +871,9 @@ export function SyncedWhiteboard({
             },
           ],
         );
+        if (!inserted) throw new Error("Couldn’t insert image");
         controller.select([elementId]);
+        if (target) controller.patchUi({ tool: "select" });
       } catch (error) {
         controller.showToast(
           error instanceof Error ? error.message : "Image upload failed",
@@ -859,10 +883,41 @@ export function SyncedWhiteboard({
         controller.setProgressTask(null, taskId);
       }
     },
-    [uploadImage, controller, store],
+    [uploadImage, controller, store, rootRef],
   );
 
-  // Keyboard shortcuts + Space-to-pan + Clipboard paste
+  // Center pasted content in the visible part of the active page, excluding the tools.
+  const getPasteTarget = useCallback((): PasteTarget => {
+    const { panX, panY, zoom } = cameraRef.current;
+    const { width, height } = viewportRef.current;
+    const { left, top, right, bottom } = insetsRef.current;
+    const page = stackRef.current.find(p => p.id === controller.ui.activePageId) ?? stackRef.current[0];
+    const center = (start: number, end: number, size: number) => {
+      const from = Math.max(0, start);
+      const to = Math.min(size, end);
+      return from < to ? (from + to) / 2 : size / 2;
+    };
+    return {
+      pageId: page.id,
+      x: center((left - panX) / zoom - page.x, (width - right - panX) / zoom - page.x, page.width),
+      y: center((top - panY) / zoom - page.y, (height - bottom - panY) / zoom - page.y, page.height),
+    };
+  }, [controller, viewportRef]);
+
+  const pasteImage = useCallback(async (blob: Blob, target: PasteTarget) => {
+    if (!uploadImage) {
+      controller.showToast("Image uploads are unavailable on this board.", "error");
+      return;
+    }
+    await insertUploadedImage(blob, `pasted-image.${blob.type.split("/")[1]}`, target.pageId, target);
+  }, [controller, insertUploadedImage, uploadImage]);
+
+  const clipboard = useBoardClipboard({
+    controller, rootRef, resolveImage, readOnly: readOnlySurface,
+    getTarget: getPasteTarget, insertImage: pasteImage,
+  });
+
+  // Keyboard shortcuts + Space-to-pan
   useEffect(() => {
     if (readOnlySurface) return;
     const isInputTarget = (target: EventTarget | null) => {
@@ -898,12 +953,6 @@ export function SyncedWhiteboard({
         store.redo();
         return;
       }
-      if (mod && k === "c" && controller.ui.selectedIds.size > 0) {
-        if (controller.copySelected() > 0) {
-          e.preventDefault();
-        }
-        return;
-      }
       if (mod && k === "d" && controller.ui.selectedIds.size > 0) {
         e.preventDefault();
         controller.duplicateSelected();
@@ -933,7 +982,7 @@ export function SyncedWhiteboard({
       }
 
       if (!mod && !e.altKey) {
-        if (k === "v") {
+        if (k === "v" && controller.canMutate) {
           controller.patchUi({ tool: "select" });
           return;
         }
@@ -955,35 +1004,13 @@ export function SyncedWhiteboard({
       if (e.code === "Space") setSpacePanActive(false);
     };
 
-    const onPaste = (e: ClipboardEvent) => {
-      if (controller.ui.editingElementId || isInputTarget(e.target) || !controller.canMutate) return;
-      const items = e.clipboardData?.items;
-      if (items) {
-        for (const item of items) {
-          if (item.type.startsWith("image/")) {
-            const blob = item.getAsFile();
-            if (blob) {
-              e.preventDefault();
-              void insertUploadedImage(blob, "pasted-image.png");
-              return;
-            }
-          }
-        }
-      }
-      if (controller.pasteClipboard()) {
-        e.preventDefault();
-      }
-    };
-
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("paste", onPaste);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("paste", onPaste);
     };
-  }, [readOnlySurface, store, controller, insertUploadedImage]);
+  }, [readOnlySurface, store, controller]);
 
   // Composite Snip tool handler (includes Canvas2D ink/shapes AND KaTeX text/tables!)
   const handleSnipCapture = useCallback(
@@ -1063,9 +1090,12 @@ export function SyncedWhiteboard({
           {...stylex.props(styles.canvasLayer)}
           onPointerDownCapture={handleStagePointerDownCapture}
           onPointerDown={handleStagePointerDown}
-          onPointerMove={handleStagePointerMove}
+          onPointerMoveCapture={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
           onPointerCancel={handleStagePointerUp}
+          onLostPointerCapture={(e) => {
+            if (inkPenIdRef.current === e.pointerId) inkPenIdRef.current = null;
+          }}
         >
           <div
             {...stylex.props(
@@ -1114,6 +1144,7 @@ export function SyncedWhiteboard({
               controller={controller}
               chrome={chrome}
               railOffsetPx={showPageRail ? WHITEBOARD_PAGE_RAIL_WIDTH_PX : 0}
+              onPaste={() => void clipboard.paste()}
               onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
               onTriggerPdfImport={onTriggerPdfImport}
             />
@@ -1157,6 +1188,8 @@ export function SyncedWhiteboard({
             {selectionBarPos && (
               <SelectionBar
                 selected={selectedElements}
+                onCopy={() => void clipboard.copy()}
+                onCut={() => void clipboard.copy(true)}
                 screenX={selectionBarPos.x}
                 screenY={selectionBarPos.y}
                 controller={controller}

@@ -287,7 +287,7 @@ export function PageView({
   const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const domOverlayRef = useRef<HTMLDivElement | null>(null);
   const gestureRef = useRef<ActiveGesture | null>(null);
-  const lastPenTimeRef = useRef(0);
+  const lastPenTimeRef = useRef(-Infinity);
   const lastPresenceAtRef = useRef(0);
   const lastPreviewAtRef = useRef(0);
   const rafRef = useRef<number | null>(null);
@@ -310,6 +310,28 @@ export function PageView({
 
   const ui = controller.ui;
   const canEdit = !readOnly && controller.canMutate;
+  const inkActive = canEdit
+    && !spacePanActive
+    && (ui.tool === "pen" || ui.tool === "highlighter" || ui.tool === "eraser");
+
+  // Safari can turn repeated short strokes into a native selection. React's
+  // touch listeners are passive, so cancel the gesture on the ink canvas itself.
+  useEffect(() => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas || !inkActive) return;
+    const preventSelection = (event: Event) => {
+      if (event.cancelable) event.preventDefault();
+    };
+    canvas.addEventListener("touchstart", preventSelection, { passive: false });
+    canvas.addEventListener("selectstart", preventSelection);
+    canvas.addEventListener("contextmenu", preventSelection);
+    return () => {
+      canvas.removeEventListener("touchstart", preventSelection);
+      canvas.removeEventListener("selectstart", preventSelection);
+      canvas.removeEventListener("contextmenu", preventSelection);
+    };
+  }, [inkActive]);
+
   const elements = useMemo(() => pageElements(doc, page.id), [doc, page.id]);
   const previewOverrides = controller.getPreviewOverridesForPage(page.id);
   const hiddenStaticIds = controller.getHiddenStaticIdsForPage(page.id);
@@ -512,6 +534,7 @@ export function PageView({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 1 || ui.tool === "hand" || spacePanActive || readOnly) return;
+    if (inkActive) e.preventDefault();
     if (isMultiTouchActive?.()) {
       abortActiveGesture();
       return;
@@ -519,10 +542,10 @@ export function PageView({
 
     if (e.pointerType === "pen") {
       lastPenTimeRef.current = performance.now();
+      if (inkActive && gestureRef.current) abortActiveGesture();
     } else if (e.pointerType === "touch") {
       // Palm rejection: ignore touch drawing when pen-only mode is active or stylus recently touched
-      const drawingTool = ui.tool === "pen" || ui.tool === "highlighter" || ui.tool === "eraser";
-      if (drawingTool && (ui.penOnlyTouch || performance.now() - lastPenTimeRef.current < PALM_REJECTION_PEN_GRACE_MS)) {
+      if (inkActive && (ui.penOnlyTouch || performance.now() - lastPenTimeRef.current < PALM_REJECTION_PEN_GRACE_MS)) {
         return;
       }
     }
@@ -1275,7 +1298,7 @@ export function PageView({
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!canEdit) return;
+    if (!canEdit || inkActive) return;
     const pt = toPagePoint(e.clientX, e.clientY);
     const hit = hitTestPagePoint(doc, page.id, pt.x, pt.y);
     if (
@@ -1311,11 +1334,13 @@ export function PageView({
 
       <canvas
         ref={activeCanvasRef}
+        data-wb-ink={inkActive || undefined}
         {...stylex.props(styles.activeCanvas(canvasCursor))}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishGesture}
         onPointerCancel={(e) => {
+          if (gestureRef.current?.pointerId !== e.pointerId) return;
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }

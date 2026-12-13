@@ -65,6 +65,8 @@ export interface MeetingShellProps {
   isPhone: boolean;
   /** Top chrome. Omitted for egress/recorder renders. */
   header?: React.ReactNode;
+  /** Styles shared by the controls around the stage, excluding side panels. */
+  controlsSx?: StyleXStyles;
   /**
    * Bottom chrome. Phones only — larger viewports put controls in the header.
    * Pass `undefined` while a bottom sheet owns the screen so the stage reclaims
@@ -132,6 +134,7 @@ export interface MeetingShellProps {
 export function MeetingShell({
   isPhone,
   header,
+  controlsSx,
   dock,
   dockVisible = true,
   hasModeSwitch = false,
@@ -179,7 +182,7 @@ export function MeetingShell({
       {children}
 
       {header && (
-        <div {...stylex.props(styles.headerBand, safe.padTop, safe.padX)}>
+        <div {...stylex.props(styles.headerBand, safe.padTop, safe.padX, controlsSx)}>
           <div {...stylex.props(styles.interactive)}>{header}</div>
         </div>
       )}
@@ -194,6 +197,7 @@ export function MeetingShell({
             safe.padTop,
             safe.padBottom,
             safe.padRight,
+            controlsSx,
           )}
         >
           {rail}
@@ -210,6 +214,7 @@ export function MeetingShell({
             onBoard.spanX,
             safe.padBottom,
             dockVisible ? styles.dockShown : styles.dockHidden,
+            controlsSx,
           )}
         >
           <div {...stylex.props(dockVisible ? styles.interactive : styles.inert)}>{dock}</div>

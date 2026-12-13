@@ -26,6 +26,8 @@ import { RoomFaces, ScreenShareStage, SpeakerStage, VideoGrid } from "./video-la
 
 const styles = stylex.create({
   room: { backgroundColor: surface.canvas },
+  // On iPad a selection can extend across the canvas to the nearest selectable UI.
+  boardControls: { userSelect: "none" },
   connectingOverlay: {
     display: "flex",
     alignItems: "center",
@@ -284,6 +286,7 @@ export function MeetingStageLayout({
     !surfaceError &&
     !surfaceDisabledByConfig;
   const showSurfaceContent = surfaceReady && !showScreenShareStage;
+  const boardControls = showSurfaceContent && styles.boardControls;
   const hasContent = surfaceRequested || showScreenShareStage;
   const showSurfaceStage = showSurfaceContent || showScreenShareStage;
   const surfaceMounted = Boolean(stageSurface?.canMount);
@@ -430,6 +433,7 @@ export function MeetingStageLayout({
       ref={mediaScope}
       isPhone={isPhone}
       sx={styles.room}
+      controlsSx={boardControls}
       header={header !== undefined ? header : defaultReadOnlyHeader}
       dock={dock}
       dockVisible={dockVisible ?? !isPhone}
@@ -508,7 +512,7 @@ export function MeetingStageLayout({
                   )}
                   {hasContent && boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
                   {showFacesStrip && (
-                    <div ref={facesStripRef} {...stylex.props(styles.boardFacesStrip)}>
+                    <div ref={facesStripRef} {...stylex.props(styles.boardFacesStrip, boardControls)}>
                       <RoomFaces
                         variant="strip"
                         roomy={!isNarrow}
@@ -527,6 +531,7 @@ export function MeetingStageLayout({
                 {...stylex.props(
                   styles.contentFoot,
                   isPhone ? styles.contentFootPhone : styles.contentFootCard,
+                  boardControls,
                 )}
               >
                 <RoomFaces
