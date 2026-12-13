@@ -72,7 +72,7 @@ export async function publish(ctx: Context, drained?: string): Promise<void> {
     // Meeting summaries share the one key the whiteboard assistant uses.
     ...(c[AI_KEY] ? { [AI_KEY]: c[AI_KEY] } : {}),
   };
-  // `cf workers secrets bulk` is the API's RFC 7396 endpoint: each update is a
+  // `cf workers secrets bulk-edit` is the API's RFC 7396 endpoint: each update is a
   // complete secret binding under the top-level `secrets` member, and omitted
   // remote secrets remain unchanged.
   const bundle = JSON.stringify({
@@ -85,7 +85,7 @@ export async function publish(ctx: Context, drained?: string): Promise<void> {
   ctx.log("[publish] Worker secrets");
   const path = join(ctx.work, "worker-secrets.json");
   writePrivate(path, bundle);
-  await ctx.shell(["pnpm", "exec", "cf", "workers", "secrets", "bulk", "--worker", "orbmeet", "--file", path],
+  await ctx.shell(["pnpm", "exec", "cf", "workers", "secrets", "bulk-edit", "--worker", "orbmeet", "--file", path],
     { cwd: join(ROOT, "apps/web") });
   writePrivate(stamp, `${published}\n`);
 }

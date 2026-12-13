@@ -51,7 +51,7 @@ function fleet() {
     }
     const cwd = (options.cwd ?? ROOT).slice(ROOT.length + 1);
     state.steps.push(`${cwd ? `${cwd}: ` : ""}${args.slice(0, 6).join(" ")}`);
-    if (args.includes("bulk")) {
+    if (args.includes("bulk-edit")) {
       state.uploads.push({ args, payload: JSON.parse(readFileSync(args[args.indexOf("--file") + 1], "utf8")) });
       const weights = JSON.parse(state.uploads.at(-1)!.payload.secrets.NODES.text) as Record<string, { weight: number }>;
       state.steps.push(`publish ${Object.entries(weights).map(([name, node]) => `${name}=${node.weight}`).join(" ")}`);
@@ -85,7 +85,7 @@ describe("publish", () => {
     await publish(context);
     expect(state.uploads).toHaveLength(1);
     const [{ args, payload }] = state.uploads;
-    expect(args.slice(0, 8)).toEqual(["pnpm", "exec", "cf", "workers", "secrets", "bulk", "--worker", "orbmeet"]);
+    expect(args.slice(0, 8)).toEqual(["pnpm", "exec", "cf", "workers", "secrets", "bulk-edit", "--worker", "orbmeet"]);
     expect(Object.keys(payload.secrets).sort()).toEqual(["NODES", "TRANSCRIPTION_INTERNAL_KEYS"]);
     // The Worker accepts transcripts from every media node's agent.
     const c = fakeSecrets();
@@ -119,7 +119,7 @@ describe("deploy", () => {
     await deploy(f.ctx(), ["sg1", "my1"]);
     const steps = f.state.steps;
     const lastBuild = Math.max(steps.indexOf("sg1 build"), steps.indexOf("my1 build"));
-    const publish = steps.findIndex((step) => step.includes("secrets bulk"));
+    const publish = steps.findIndex((step) => step.includes("secrets bulk-edit"));
     expect(steps.indexOf("sg1 sync")).toBeLessThan(steps.indexOf("sg1 build"));
     expect(lastBuild).toBeLessThan(publish);
     expect(publish).toBeLessThan(steps.indexOf("my1 apply"));
@@ -133,7 +133,7 @@ describe("deploy", () => {
   it("changes nothing anywhere when one node fails to build", async () => {
     f.state.failBuild = "sg1";
     await expect(deploy(f.ctx(), ["sg1", "my1"])).rejects.toThrow("sg1: build failed");
-    expect(f.state.steps.some((step) => step.includes("apply") || step.includes("secrets bulk"))).toBe(false);
+    expect(f.state.steps.some((step) => step.includes("apply") || step.includes("secrets bulk-edit"))).toBe(false);
   });
 
   it("drains an idle node while restarting media when another media node can take traffic", async () => {
