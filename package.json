@@ -7,7 +7,7 @@
     "node": ">=24.22.1"
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter @orbmeet/web --filter @orbmeet/whiteboard-server dev",
+    "dev": "pnpm --filter @orbmeet/web dev",
     "orbmeet": "node apps/cli/bin/orbmeet.ts",
     "ops": "node infra/ops/src/main.ts",
     "build": "pnpm -r --if-present build",

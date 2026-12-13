@@ -18,13 +18,11 @@ function render(data: unknown = INVENTORY) {
 const env = (file: string) => Object.fromEntries(file.trim().split("\n").map((line) => line.split(/=(.*)/s).slice(0, 2)));
 
 describe("rendering", () => {
-  it("isolates whiteboard-pdf alongside whiteboard with its own build and config digests", () => {
+  it("isolates whiteboard-pdf with its own build and config digests", () => {
     const inv = loadInventory(INVENTORY);
     const sg1 = Object.fromEntries(renderNode(inv, fakeSecrets(), "sg1"));
     const values = env(sg1["compose.env"]);
-    expect(values.WHITEBOARD_MEMORY).toBe("1g");
     expect(values.WHITEBOARD_PDF_MEMORY).toBe("1g");
-    expect(values.WHITEBOARD_BUILD).toBeTruthy();
     expect(values.WHITEBOARD_PDF_BUILD).toBeTruthy();
     expect(values.WHITEBOARD_PDF_CONFIG).toBeTruthy();
     expect(sg1.ai_api_key).toBeUndefined();
@@ -46,7 +44,7 @@ describe("rendering", () => {
     const { c, nodes } = render();
     const media = ["Caddyfile", "livekit.json", "redis.conf", "redis.acl", "redis_password", "egress.json",
       "transcription_livekit_api_key", "transcription_livekit_api_secret", "transcription_internal_secret", "deepgram_api_key"];
-    const whiteboard = ["whiteboard_command_keys", "whiteboard_callback_keys", "whiteboard_jwt_keys", "r2_access_key_id",
+    const whiteboard = ["whiteboard_command_keys", "r2_access_key_id",
       "r2_secret_access_key", "r2_account_id", "r2_bucket_name"];
     const common = ["compose.env", "host.env", "firewall.v4", "firewall.v6"];
     expect(new Set(Object.keys(nodes.sg1))).toEqual(new Set([...common, ...media, ...whiteboard]));
@@ -61,9 +59,9 @@ describe("rendering", () => {
       sg1.LIVEKIT_TRANSCRIPTION_API_SECRET, sg1.TRANSCRIPTION_INTERNAL_SECRET]) {
       expect(my1).not.toContain(secret);
     }
-    // A whiteboard node holds its own whiteboard keyrings, and no other node's.
-    expect(JSON.parse(nodes.sg1.whiteboard_jwt_keys)).toEqual(sg1.WHITEBOARD_JWT_KEYS);
-    expect(Object.values(nodes.sg1).join("")).not.toContain(Object.values(c.nodes.my1.WHITEBOARD_JWT_KEYS)[0]);
+    // A whiteboard-pdf node holds its own command keyring, and no other node's.
+    expect(JSON.parse(nodes.sg1.whiteboard_command_keys)).toEqual(sg1.WHITEBOARD_COMMAND_KEYS);
+    expect(Object.values(nodes.sg1).join("")).not.toContain(Object.values(c.nodes.my1.WHITEBOARD_COMMAND_KEYS)[0]);
   });
 
   it("keeps media configuration node-local", () => {
@@ -98,11 +96,11 @@ describe("rendering", () => {
     expect(my1).toMatchObject({ CADDY_MEMORY: "256m", LIVEKIT_MEMORY: "2g", REDIS_MEMORY: "512m", EGRESS_MEMORY: "3g",
       TRANSCRIPTION_MEMORY: "1536m" });
     // Not run there, but defined: Compose reads every service's limit.
-    expect(my1).toMatchObject({ WHITEBOARD_MEMORY: "1g", WHITEBOARD_PDF_MEMORY: "1g" });
+    expect(my1).toMatchObject({ WHITEBOARD_PDF_MEMORY: "1g" });
     // Egress refuses work beyond a gigabyte under its limit.
     expect(JSON.parse(nodes.my1["egress.json"]).cpu_cost.max_memory).toBe(2);
     expect(JSON.parse(nodes.sg1["egress.json"]).cpu_cost.max_memory).toBe(3);
-    expect(my1).not.toHaveProperty("WHITEBOARD_BUILD");
+    expect(my1).not.toHaveProperty("WHITEBOARD_PDF_BUILD");
     expect(nodes.my1["host.env"]).toBe("NODE=my1\nSERVICES='caddy livekit redis egress transcription'\n"
       + `AXIOM_TOKEN=${fakeSecrets().AXIOM_TOKEN}\nAXIOM_DATASET=orbmeet\n`);
   });
@@ -133,7 +131,7 @@ describe("rendering", () => {
       expect(caddy).not.toContain("$");
     }
     expect(nodes.sg1.Caddyfile).toContain(
-      "sg1.whiteboard.app.example.com {\n    import site\n    handle_path /pdf/* {\n        reverse_proxy 172.30.22.4:8788\n    }\n    reverse_proxy 172.30.22.3:8787\n}",
+      "sg1.whiteboard.app.example.com {\n    import site\n    handle_path /pdf/* {\n        reverse_proxy 172.30.22.4:8788\n    }\n}",
     );
     expect(nodes.my1.Caddyfile).not.toContain("whiteboard.app.example.com");
   });
@@ -153,9 +151,7 @@ describe("rendering", () => {
         media: { url: "wss://sg1.rtc.app.example.com", capacity: 60, keys: c.nodes.sg1.LIVEKIT_KEYS },
         whiteboard: {
           url: "https://sg1.whiteboard.app.example.com",
-          jwt: c.nodes.sg1.WHITEBOARD_JWT_KEYS,
           command: c.nodes.sg1.WHITEBOARD_COMMAND_KEYS,
-          callback: c.nodes.sg1.WHITEBOARD_CALLBACK_KEYS,
         },
       },
       my1: {

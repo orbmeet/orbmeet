@@ -1,6 +1,6 @@
 import { WHITEBOARD_ORB_PATH } from "@orbmeet/whiteboard-core/assistant";
 import { MATHINK_RECOGNIZE_PATH } from "@orbmeet/whiteboard-core/mathink-contract";
-import { ROOM_AUTHORITY_PATH } from "@orbmeet/whiteboard-core/sync-commands";
+import { WHITEBOARD_SYNC_ROUTES } from "@orbmeet/whiteboard-core/protocol";
 import { WHITEBOARD_ASSET_API_PREFIX } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { AppError } from "@/lib/app-errors";
 import { logError } from "@/lib/logger";
@@ -27,7 +27,7 @@ export async function whiteboardFetchHandler(
   }
 }
 
-type RouteAuth = "bearer" | "signed" | "browser";
+type RouteAuth = "bearer" | "browser" | "websocket";
 
 interface Route {
   method: "GET" | "POST" | null;
@@ -39,12 +39,12 @@ interface Route {
 
 const ROUTES: readonly Route[] = [
   {
-    method: "POST", path: WHITEBOARD_ORB_PATH, auth: "bearer",
-    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/orb")).handleOrbPrompt(request, env),
+    method: "GET", path: WHITEBOARD_SYNC_ROUTES.connect, auth: "websocket",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/connect")).handleWhiteboardConnect(request, env),
   },
   {
-    method: "POST", path: ROOM_AUTHORITY_PATH, auth: "signed",
-    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/room-authority")).handleRoomAuthority(request, env),
+    method: "POST", path: WHITEBOARD_ORB_PATH, auth: "bearer",
+    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/orb")).handleOrbPrompt(request, env),
   },
   {
     method: "POST", path: "/api/whiteboard/pdf-upload", auth: "browser",
@@ -61,10 +61,6 @@ const ROUTES: readonly Route[] = [
   {
     method: "POST", path: "/api/whiteboard/pdf-import", auth: "bearer",
     handle: async (request, env) => (await import("@/modules/whiteboards/server/http/whiteboard-pdf-import")).handlePdfImport(request, env),
-  },
-  {
-    method: "POST", path: "/api/whiteboard/pdf-import-grant", auth: "signed",
-    handle: async (request, env) => (await import("@/modules/whiteboards/server/http/whiteboard-pdf-import-grant")).handlePdfImportGrant(request, env),
   },
   {
     method: "POST", path: "/api/whiteboard/recorder-auth", auth: "browser",

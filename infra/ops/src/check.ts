@@ -200,12 +200,12 @@ export async function check(shell: Shell, inv: Inventory, c: Secrets, { external
     const node = inv.nodes[name];
     const host = nodeHostnames(inv.domain, name).whiteboard;
     await checkDns(host, node.ipv4, node.ipv6);
-    // Through its public name and Caddy, the way clients reach it.
-    const response = await fetch(`https://${host}/health`, {
+    // Through its public name and Caddy, the way the Worker reaches whiteboard-pdf.
+    const response = await fetch(`https://${host}/pdf/health`, {
       headers: { "User-Agent": "orbmeet-ops-check" }, signal: AbortSignal.timeout(30_000),
     });
-    if (!response.ok) throw new OpsError(`${host}/health: HTTP ${response.status}`);
-    console.log(`PASS ${name}: whiteboard DNS, TLS and health at ${host}`);
+    if (!response.ok) throw new OpsError(`${host}/pdf/health: HTTP ${response.status}`);
+    console.log(`PASS ${name}: whiteboard-pdf DNS, TLS and health at ${host}`);
   }
   const own = ownIpv4();
   for (const name of Object.keys(inv.nodes)) await publicPortsClosed(shell, inv, name, own);

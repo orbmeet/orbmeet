@@ -1,8 +1,7 @@
 // Shared steps for the smoke tests. Each test signs up its own accounts and
 // starts its own meeting, so tests never share state.
-import { readFileSync } from "node:fs";
 import { test as base, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import { WEB_URL, WHITEBOARD_PID_FILE, WHITEBOARD_URL } from "./stack.ts";
+import { WEB_URL } from "./stack.ts";
 
 /** The local explorer's API over the email the dev Worker "sent". */
 const SENT_EMAIL_API = `${WEB_URL}/cdn-cgi/local/explorer/api/local/email/sending`;
@@ -151,24 +150,4 @@ export async function drawStroke(
   const resume = await canvasPoint(page, { x: offset.x + 40, y: offset.y + 25 });
   for (let step = 1; step <= 5; step++) await page.mouse.move(resume.x + step * 8, resume.y + step * 5);
   await page.mouse.up();
-}
-
-function whiteboardPid(): number {
-  return Number(readFileSync(WHITEBOARD_PID_FILE, "utf8"));
-}
-
-/** Restarts the whiteboard server as a deploy does (SIGTERM, then a fresh start). */
-export async function restartWhiteboardServer(): Promise<void> {
-  const before = whiteboardPid();
-  process.kill(before, "SIGTERM");
-  await expect
-    .poll(
-      async () => {
-        if (whiteboardPid() === before) return false;
-        const health = await fetch(`${WHITEBOARD_URL}/health`).catch(() => null);
-        return health?.ok ?? false;
-      },
-      { message: "the whiteboard server to come back", timeout: 30_000 },
-    )
-    .toBe(true);
 }

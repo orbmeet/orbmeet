@@ -4,7 +4,7 @@
 // Start and the database so the Worker entry can read it without loading
 // either.
 import { isMeetingDocumentPath } from "@/modules/meetings/contract/paths";
-import { whiteboardCspDomains, type SecurityHeadersConfig } from "@/platform/http/csp";
+import type { SecurityHeadersConfig } from "@/platform/http/csp";
 import { deploymentOf, isLocalDevelopment } from "@/platform/http/deployment";
 import { mediaNodeHosts } from "@/platform/realtime/nodes";
 
@@ -73,8 +73,8 @@ export function isCsrfExemptApiPath(pathname: string): boolean {
 
 /**
  * The security policy for an application document at `pathname`: a meeting
- * may use the camera and signal to every media node, and any document may
- * client-navigate into a Whiteboard, so each admits the sync server.
+ * may use the camera and signal to every media node. Whiteboards connect
+ * same-origin (`'self'`).
  */
 export function documentSecurityConfig(env: Env | undefined, pathname: string): SecurityHeadersConfig {
   return {
@@ -83,6 +83,5 @@ export function documentSecurityConfig(env: Env | undefined, pathname: string): 
     isMeetRoute: isMeetingDocumentPath(pathname),
     appUrl: env?.APP_URL,
     mediaNodeHosts: env ? mediaNodeHosts(env) : [],
-    addonCspDomains: whiteboardCspDomains(env?.APP_URL),
   };
 }

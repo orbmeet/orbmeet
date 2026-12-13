@@ -1,10 +1,19 @@
 import "@tanstack/react-start/server-only";
+import type { Database } from "@orbmeet/db";
+import { placeNode } from "@orbmeet/nodes";
 import { postSignedJson } from "@orbmeet/primitives";
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import * as v from "valibot";
-import { AppError } from "@/lib/app-errors";
+import { AppError, Errors } from "@/lib/app-errors";
 import { logWarn } from "@/lib/logger";
-import type { WhiteboardNode } from "./config.server";
+import {
+  isServiceDown,
+  isServiceHealthy,
+  probeWhiteboardNode,
+  readNodeHealth,
+  recordNodeProbe,
+} from "@/platform/realtime/node-health.server";
+import { whiteboardNodes, type WhiteboardNode } from "./config.server";
 
 const PDF_SIDECAR_TIMEOUT_MS = 120_000;
 
@@ -30,6 +39,38 @@ const exportPdfResponseSchema = v.object({
 
 export type RasterizedPdfResponse = v.InferOutput<typeof rasterizeResponseSchema>;
 export type ExportPdfResponse = v.InferOutput<typeof exportPdfResponseSchema>;
+
+/** Pick any healthy node running the stateless `whiteboard-pdf` sidecar. */
+export async function pickPdfSidecarNode(
+  db: Database,
+  env: Pick<Env, "NODES">,
+  spreadKey: string,
+): Promise<WhiteboardNode> {
+  const nodes = whiteboardNodes(env);
+  if (nodes.length === 0) throw Errors.CONFIG_ERROR("PDF service not configured");
+  const health = await readNodeHealth(db, "whiteboard");
+  const pick = (up: (node: WhiteboardNode) => boolean) =>
+    placeNode(nodes.filter(up), { spreadKey });
+  const node =
+    pick((candidate) => isServiceHealthy(health.get(candidate.id)) && candidate.weight > 0)
+    ?? pick((candidate) => !isServiceDown(health.get(candidate.id)) && candidate.weight > 0)
+    ?? pick((candidate) => isServiceHealthy(health.get(candidate.id)))
+    ?? pick((candidate) => !isServiceDown(health.get(candidate.id)))
+    ?? pick(() => true);
+  if (!node) throw Errors.CONFIG_ERROR("PDF service not configured");
+  return node;
+}
+
+/** Probe every node's `whiteboard-pdf` sidecar health endpoint. */
+export async function checkPdfSidecarNodes(
+  db: Database,
+  env: Pick<Env, "NODES">,
+  now = new Date(),
+): Promise<void> {
+  await Promise.all(whiteboardNodes(env).map(async (node) => {
+    await recordNodeProbe(db, node.id, "whiteboard", await probeWhiteboardNode(node), now);
+  }));
+}
 
 function sidecarUrl(node: WhiteboardNode, path: string): string {
   const base = node.whiteboardUrl.replace(/\/+$/, "");

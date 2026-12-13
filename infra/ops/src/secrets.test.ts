@@ -31,7 +31,7 @@ describe("secrets", () => {
     expect(c.R2_BUCKET_NAME).toBe("value-of-r2_bucket_name");
     expect(Object.keys(c.nodes)).toEqual(["sg1", "my1"]);
     expect(Object.keys(c.nodes.my1.LIVEKIT_KEYS)[0]).toMatch(/^my1-/);
-    expect(Object.keys(c.nodes.my1.WHITEBOARD_JWT_KEYS)[0]).toMatch(/^my1-jwt-/);
+    expect(Object.keys(c.nodes.my1.WHITEBOARD_COMMAND_KEYS)[0]).toMatch(/^my1-command-/);
     expect(store.value).toEqual(c);
   });
 
@@ -117,10 +117,7 @@ describe("secrets", () => {
     delete (c as Partial<Secrets>).EGRESS_R2_SECRET_ACCESS_KEY;
     cases.push([c, "EGRESS_R2_SECRET_ACCESS_KEY"]);
     c = fakeSecrets();
-    c.nodes.sg1.WHITEBOARD_COMMAND_KEYS = { "sg1-command": c.nodes.sg1.WHITEBOARD_JWT_KEYS["sg1-jwt"] };
-    cases.push([c, "distinct"]);
-    c = fakeSecrets();
-    c.nodes.my1.WHITEBOARD_CALLBACK_KEYS = { "sg1-callback": "c".repeat(40) };
+    c.nodes.my1.WHITEBOARD_COMMAND_KEYS = { "sg1-command": "c".repeat(40) };
     cases.push([c, "whiteboard key id must be unique"]);
     c = fakeSecrets();
     c.R2_ACCOUNT_ID = " leaked-value ";

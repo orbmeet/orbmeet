@@ -2,8 +2,7 @@ import "@tanstack/react-start/server-only";
 import type { JoinResult } from "@/modules/meetings/contract/types";
 import { buildRecorderUrl } from "@/modules/whiteboards/server/recorder-url";
 import { createRecorderBootstrapToken } from "@/modules/whiteboards/server/recorder-bootstrap-token";
-import { isWhiteboardConfigured, whiteboardNodes } from "@/modules/whiteboards/server/config.server";
-import { mediaNodes } from "@/platform/realtime/nodes";
+import { isWhiteboardConfigured } from "@/modules/whiteboards/server/config.server";
 import { logInfo } from "@/lib/logger";
 
 export interface JoinAccessHookParams {
@@ -57,20 +56,13 @@ export async function getWhiteboardRecorderCustomBaseUrl(
 ): Promise<string | undefined> {
   if (!isWhiteboardConfigured(env)) return undefined;
 
-  // Issued even before the Meeting presents a board: the recorder follows
-  // whichever one it presents, from its room state, and each exchange of
-  // this token names the node holding that board. The URL here is only where
-  // to start: the whiteboard of the node recording.
   const recorderBootstrapToken = await createRecorderBootstrapToken(env, meetingId);
-  const nodes = whiteboardNodes(env);
-  const recording = [...mediaNodes(env).values()].find((node) => node.url === options.livekitUrl);
-  const whiteboardUrl = (nodes.find((node) => node.id === recording?.id) ?? nodes[0]).whiteboardUrl;
 
   logInfo("[whiteboard] Issued recorder bootstrap token", {
     meetingId,
   });
 
-  return buildRecorderUrl(env.APP_URL, whiteboardUrl, recorderBootstrapToken, {
+  return buildRecorderUrl(env.APP_URL, env.APP_URL, recorderBootstrapToken, {
     livekitUrl: options.livekitUrl,
     livekitToken: options.livekitToken,
     egressMode: options.egressMode,

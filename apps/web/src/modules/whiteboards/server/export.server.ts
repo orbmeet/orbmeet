@@ -15,8 +15,7 @@ import { stagingWhiteboardPdfKey } from "@/platform/storage/r2-keys";
 import { assertPastMeetingManager } from "@/modules/meetings/server/access/access-assertions";
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
-import { nodeForNewBoard } from "@/modules/whiteboards/server/board-placement.server";
-import { exportBoardPdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
+import { exportBoardPdfOnNode, pickPdfSidecarNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
 import { findCapturedWhiteboardRevisions, findMeetingHandoutPages, loadAuthorizedCapturedDocument } from "./handouts.server";
 import { duplicateWhiteboard } from "@/modules/whiteboards/server/document-revisions";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
@@ -195,7 +194,7 @@ export async function exportMeetingWhiteboardPdfImpl({
   // Register cleanup debt before writing to R2 so timeouts or publish failures
   // never strand an orphaned staged PDF object.
   await enqueueR2ObjectCleanup(db, [stagedKey], new Date(), { referenceWithinMs: 5 * 60_000 });
-  const node = await nodeForNewBoard(db, env, {}, uploadId);
+  const node = await pickPdfSidecarNode(db, env, uploadId);
   const exported = await exportBoardPdfOnNode(node, {
     documents: validDocs,
     destinationKey: stagedKey,

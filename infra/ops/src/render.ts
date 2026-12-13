@@ -4,7 +4,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { nodeHostnames, parseNodes, type NodesInput } from "@orbmeet/nodes";
 import {
   AXIOM_DATASET, BRIDGE_SUBNET, BUILD_FILES, DOCKERFILES, EGRESS, EGRESS_SECCOMP_SHA256, GATEWAY,
-  MEMORY_LIMITS, NODE_DIR, PRIVATE_DESTINATIONS, PUBLIC_PORTS, REDIS, ROOT, TRANSCRIPTION, WHITEBOARD, WHITEBOARD_PDF,
+  MEMORY_LIMITS, NODE_DIR, PRIVATE_DESTINATIONS, PUBLIC_PORTS, REDIS, ROOT, TRANSCRIPTION, WHITEBOARD_PDF,
   type Container,
 } from "./catalog.ts";
 import { mebibytes, type Inventory } from "./inventory.ts";
@@ -172,13 +172,12 @@ export function firewallRules(inv: Inventory, name: string): { v4: string; v6: s
 function caddyfile(inv: Inventory, name: string): string {
   const hosts = nodeHostnames(inv.domain, name);
   const whiteboardSite = [
-    "# The whiteboard sync server and isolated PDF worker for boards on this node.",
+    "# The isolated PDF worker (`whiteboard-pdf`) on this node.",
     `${hosts.whiteboard} {`,
     "    import site",
     "    handle_path /pdf/* {",
     `        reverse_proxy ${WHITEBOARD_PDF}:8788`,
     "    }",
-    `    reverse_proxy ${WHITEBOARD}:8787`,
     "}",
     "",
   ].join("\n");
@@ -285,16 +284,10 @@ export function renderNode(inv: Inventory, c: Secrets, name: string): Map<string
     // Compose does compare, so a revendored profile recreates Egress.
     values.EGRESS_CONFIG = `${fileDigest(["egress.json"])}-${EGRESS_SECCOMP_SHA256.slice(0, 12)}`;
   }
-  if (containers.includes("whiteboard")) {
-    // The node's own keyrings: its tokens, commands and calls are its alone.
+  if (containers.includes("whiteboard-pdf")) {
     for (const key of WHITEBOARD_KEYRINGS) files.set(key.toLowerCase(), `${JSON.stringify(s[key])}\n`);
     for (const key of R2_KEYS) files.set(key.toLowerCase(), `${c[key]}\n`);
-    const keys = [...WHITEBOARD_KEYRINGS, ...R2_KEYS];
-    values.WHITEBOARD_CONFIG = fileDigest(keys.map((key) => key.toLowerCase()));
-    values.WHITEBOARD_BUILD = imageBuild("whiteboard");
-  }
-  if (containers.includes("whiteboard-pdf")) {
-    const pdfKeys = ["whiteboard_command_keys", ...R2_KEYS.map((key) => key.toLowerCase())];
+    const pdfKeys = [...WHITEBOARD_KEYRINGS, ...R2_KEYS].map((key) => key.toLowerCase());
     values.WHITEBOARD_PDF_CONFIG = fileDigest(pdfKeys);
     values.WHITEBOARD_PDF_BUILD = imageBuild("whiteboard-pdf");
   }
@@ -352,9 +345,7 @@ export function nodesSecret(inv: Inventory, c: Secrets, drained?: string | Reado
         ? {
             whiteboard: {
               url: `https://${hosts.whiteboard}`,
-              jwt: s.WHITEBOARD_JWT_KEYS,
               command: s.WHITEBOARD_COMMAND_KEYS,
-              callback: s.WHITEBOARD_CALLBACK_KEYS,
             },
           }
         : {}),

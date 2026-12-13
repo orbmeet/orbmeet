@@ -12,7 +12,7 @@ import { resumeStrandedSpacePurges } from "@/workflows/space-deletion/cleanup.se
 import { cleanupWhiteboardAssetOperations } from "@/modules/whiteboards/server/asset-maintenance";
 import { resumeStrandedAccountDeletions } from "@/workflows/account-deletion/pipeline.server";
 import { checkMediaNodes } from "@/modules/meetings/server/room/media-placement.server";
-import { checkWhiteboardNodes } from "@/modules/whiteboards/server/board-placement.server";
+import { checkPdfSidecarNodes } from "@/modules/whiteboards/server/pdf-sidecar.server";
 import { logError } from "@/lib/logger";
 import { DAILY_CRON, MINUTELY_CRON } from "./cron-schedules";
 
@@ -42,7 +42,7 @@ function tasksFor(cron: string, env: Env, now: Date): Task[] {
     case MINUTELY_CRON:
       return [
         { label: "media nodes", run: () => checkMediaNodes(createDb(env.DB), env, now) },
-        { label: "whiteboard nodes", run: () => checkWhiteboardNodes(createDb(env.DB), env, now) },
+        { label: "whiteboard pdf nodes", run: () => checkPdfSidecarNodes(createDb(env.DB), env, now) },
         { label: "quiet meetings", run: () => sweepQuietMeetings(env, now) },
         { label: "cleanup", run: () => runCleanup(env, now) },
         {

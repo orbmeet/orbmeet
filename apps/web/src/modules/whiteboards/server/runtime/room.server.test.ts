@@ -1,0 +1,518 @@
+import { DatabaseSync } from "node:sqlite";
+import { gzipSync } from "node:zlib";
+import { describe, expect, it, vi } from "vitest";
+import { createEmptyBoardDocument, type BoardDocument } from "@orbmeet/whiteboard-core/document";
+import { generateKeyBetween } from "@orbmeet/whiteboard-core/fractional-index";
+import {
+  whiteboardRoomCheckpointKey,
+  whiteboardRoomCopiesPrefix,
+  whiteboardRoomOpSegmentKey,
+} from "@orbmeet/whiteboard-core/document-keys";
+import { toWhiteboardRoomId, type WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
+import type { WhiteboardJWTClaims } from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import type { ServerWireMessage } from "@orbmeet/whiteboard-core/wire";
+import {
+  WhiteboardRoomHost,
+  type WhiteboardRoomRuntime,
+} from "./room.server";
+import {
+  MAX_STATE_CHUNK_CHARS,
+  purgeLegacyRoomFromR2,
+  type WhiteboardSqlStorage,
+} from "./room-store.server";
+
+const CF_DO_SQLITE_MAX_VALUE_BYTES = 2 * 1024 * 1024;
+const UTF8_ENCODER = new TextEncoder();
+
+/** In-memory SQLite adapter matching Cloudflare DO `ctx.storage.sql` semantics (including 2 MiB value cap). */
+function createInMemorySqlStorage(): {
+  sql: WhiteboardSqlStorage;
+  reset: () => void;
+} {
+  let db = new DatabaseSync(":memory:");
+  const sql: WhiteboardSqlStorage = {
+    exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
+      for (const value of bindings) {
+        if (typeof value === "string" && UTF8_ENCODER.encode(value).byteLength > CF_DO_SQLITE_MAX_VALUE_BYTES) {
+          throw new Error("SQLITE_TOOBIG: string exceeds 2 MiB Cloudflare DO SQLite limit");
+        }
+      }
+      const trimmed = query.trim();
+      if (bindings.length === 0 && (trimmed.includes(";") || /^(CREATE|DROP|DELETE|PRAGMA)/i.test(trimmed))) {
+        db.exec(query);
+        const empty: T[] = [];
+        return {
+          [Symbol.iterator]: () => empty[Symbol.iterator](),
+          toArray: () => empty,
+        };
+      }
+      const stmt = db.prepare(query);
+      const isRead = /^\s*(SELECT|PRAGMA|WITH)/i.test(trimmed);
+      const rows = (isRead ? stmt.all(...(bindings as never[])) : (stmt.run(...(bindings as never[])), [])) as T[];
+      return {
+        [Symbol.iterator]: () => rows[Symbol.iterator](),
+        toArray: () => rows,
+      };
+    },
+    transactionSync<T>(closure: () => T): T {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = closure();
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
+  };
+  return {
+    sql,
+    reset: () => {
+      db.close();
+      db = new DatabaseSync(":memory:");
+    },
+  };
+}
+
+class FakeServerSocket {
+  readyState = 1;
+  readonly sent: string[] = [];
+  closed: { code?: number; reason?: string } | null = null;
+  private attachment: unknown = null;
+
+  accept(): void {}
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(code?: number, reason?: string): void {
+    this.readyState = 3;
+    this.closed = { code, reason };
+  }
+  serializeAttachment(value: unknown): void {
+    this.attachment = structuredClone(value);
+  }
+  deserializeAttachment(): unknown {
+    return this.attachment ? structuredClone(this.attachment) : null;
+  }
+  messages(): ServerWireMessage[] {
+    return this.sent.map((raw) => JSON.parse(raw) as ServerWireMessage);
+  }
+}
+
+function createFakeR2Bucket(initial: Record<string, Uint8Array | string> = {}) {
+  const objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
+  const deleteBatchSizes: number[] = [];
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  for (const [key, value] of Object.entries(initial)) {
+    objects.set(key, { bytes: typeof value === "string" ? enc.encode(value) : value });
+  }
+  const bucket = {
+    async get(key: string) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return {
+        customMetadata: entry.customMetadata,
+        arrayBuffer: async () => entry.bytes.slice().buffer,
+        text: async () => dec.decode(entry.bytes),
+      };
+    },
+    async put(key: string, value: Uint8Array | ArrayBuffer | string, options?: R2PutOptions) {
+      const bytes = typeof value === "string"
+        ? enc.encode(value)
+        : value instanceof Uint8Array
+          ? value.slice()
+          : new Uint8Array(value.slice(0));
+      objects.set(key, { bytes, customMetadata: options?.customMetadata });
+    },
+    async delete(keys: string | string[]) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      if (list.length > 1_000) {
+        throw new Error(`R2 delete accepts at most 1,000 keys per call (got ${list.length})`);
+      }
+      deleteBatchSizes.push(list.length);
+      for (const key of list) objects.delete(key);
+    },
+    async list(options?: R2ListOptions) {
+      const prefix = options?.prefix ?? "";
+      const matched = [...objects.keys()]
+        .filter((k) => k.startsWith(prefix))
+        .map((key) => ({ key }));
+      return { objects: matched, truncated: false };
+    },
+  } as unknown as R2Bucket;
+  return { objects, deleteBatchSizes, bucket };
+}
+
+function createHarness(options: {
+  initialR2?: Record<string, Uint8Array | string>;
+  otherRooms?: Map<WhiteboardRoomId, BoardDocument>;
+} = {}) {
+  const { sql, reset } = createInMemorySqlStorage();
+  const r2 = createFakeR2Bucket(options.initialR2);
+  let storedRoomId: WhiteboardRoomId | null = null;
+  let alarmAt: number | null = null;
+  let setAlarmCalls = 0;
+  const sockets: FakeServerSocket[] = [];
+
+  const runtime: WhiteboardRoomRuntime = {
+    sql,
+    acceptWebSocket(ws) {
+      sockets.push(ws as unknown as FakeServerSocket);
+    },
+    getWebSockets() {
+      return sockets.filter((s) => s.readyState === 1) as unknown as WebSocket[];
+    },
+    async getAlarm() {
+      return alarmAt;
+    },
+    async setAlarm(at) {
+      alarmAt = at;
+      setAlarmCalls += 1;
+    },
+    async deleteAlarm() {
+      alarmAt = null;
+    },
+    async deleteAll() {
+      storedRoomId = null;
+      reset();
+    },
+    async getRoomId() {
+      return storedRoomId;
+    },
+    async setRoomId(roomId) {
+      storedRoomId = roomId;
+    },
+    async fetchRoomDocument(roomId) {
+      return options.otherRooms?.get(roomId) ?? createEmptyBoardDocument();
+    },
+  };
+
+  const makeHost = () => new WhiteboardRoomHost({ DB: {} as D1Database, R2_BUCKET: r2.bucket }, runtime);
+  return {
+    makeHost,
+    sql,
+    r2,
+    sockets,
+    getAlarm: () => alarmAt,
+    getSetAlarmCalls: () => setAlarmCalls,
+    async attachFakeClient(host: WhiteboardRoomHost, claims: WhiteboardJWTClaims): Promise<FakeServerSocket> {
+      const server = new FakeServerSocket();
+      const prevPair = (globalThis as Record<string, unknown>).WebSocketPair;
+      const prevResponse = globalThis.Response;
+      class FakeResponse {
+        status: number;
+        webSocket: unknown;
+        constructor(_body: unknown, init?: { status?: number; webSocket?: unknown }) {
+          this.status = init?.status ?? 200;
+          this.webSocket = init?.webSocket;
+        }
+      }
+      (globalThis as Record<string, unknown>).WebSocketPair = function () {
+        return { 0: new FakeServerSocket(), 1: server };
+      };
+      (globalThis as Record<string, unknown>).Response = FakeResponse;
+      try {
+        await host.handleWebSocketUpgrade(claims, true);
+      } finally {
+        (globalThis as Record<string, unknown>).WebSocketPair = prevPair;
+        (globalThis as Record<string, unknown>).Response = prevResponse;
+      }
+      return server;
+    },
+  };
+}
+
+function makeClaims(overrides: Partial<WhiteboardJWTClaims> = {}): WhiteboardJWTClaims {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    sub: "user_1",
+    name: "Alice",
+    role: "participant",
+    capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    sid: toWhiteboardRoomId("wb_1"),
+    connectionId: "conn_1",
+    grantPrincipal: { type: "user", id: "user_1" },
+    service: "meeting",
+    documentId: "wb_1",
+    iss: "orbmeet",
+    aud: "whiteboard",
+    iat: now,
+    exp: now + 3600,
+    ...overrides,
+  };
+}
+
+describe("WhiteboardRoomHost (SQLite DO)", () => {
+  it("hydrates legacy pre-DO beta boards once from R2 checkpoint + op segments", async () => {
+    const roomId = toWhiteboardRoomId("wb_legacy");
+    const doc = createEmptyBoardDocument();
+    doc.pages[0].name = "Beta Page 1";
+    const checkpointKey = whiteboardRoomCheckpointKey(roomId, 2);
+    const segKey = whiteboardRoomOpSegmentKey(roomId, 2, 2, 2);
+    const checkpointGz = new Uint8Array(
+      gzipSync(JSON.stringify({ seq: 1, whiteboardId: "wb_legacy", navControllerUserId: null, document: doc })),
+    );
+    const segGz = new Uint8Array(
+      gzipSync(
+        JSON.stringify({
+          seq: 2,
+          actorId: "user_1",
+          op: { op: "page.update", pageId: doc.pages[0].id, patch: { name: "Replayed Page 1" } },
+        }),
+      ),
+    );
+
+    const harness = createHarness({ initialR2: { [checkpointKey]: checkpointGz, [segKey]: segGz } });
+    const host = harness.makeHost();
+    const loaded = await host.getDocument(roomId);
+    expect(loaded.pages[0].name).toBe("Replayed Page 1");
+
+    // Survives hibernation: a brand-new host over the same SQLite reads directly without R2
+    await harness.r2.bucket.delete([checkpointKey, segKey]);
+    const woke = harness.makeHost();
+    expect((await woke.getDocument(roomId)).pages[0].name).toBe("Replayed Page 1");
+  });
+
+  it("persists ops across hibernation, captures to R2, restores, seeds, and purges cleanly", async () => {
+    const roomId = toWhiteboardRoomId("wb_1");
+    const harness = createHarness();
+    const host = harness.makeHost();
+
+    const opened = await host.executeCommand("open", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_1",
+      commandId: "cmd_open_1234",
+    });
+    expect(opened).toEqual({ ok: true, status: "initialized" });
+
+    // Add a page via RPC
+    const added = await host.executeCommand("pageAdd", {
+      whiteboardRoomId: roomId,
+      userId: "user_1",
+    });
+    expect(added.ok).toBe(true);
+    expect((await host.getDocument(roomId)).pages).toHaveLength(2);
+
+    // Capture snapshot directly to R2
+    const captureKey = "whiteboards/wb_1/revisions/rev_1.json";
+    const captured = await host.executeCommand("capture", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_1",
+      commandId: "cmd_cap_1234",
+      toKey: captureKey,
+    });
+    expect(captured.ok).toBe(true);
+    expect(harness.r2.objects.has(captureKey)).toBe(true);
+
+    // Add another page, then restore rev_1
+    await host.executeCommand("pageAdd", { whiteboardRoomId: roomId, userId: "user_1" });
+    expect((await host.getDocument(roomId)).pages).toHaveLength(3);
+
+    const restored = await host.executeCommand("restore", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_1",
+      commandId: "cmd_res_1234",
+      sourceKey: captureKey,
+      restorePointKey: "whiteboards/wb_1/revisions/undo_1.json",
+    });
+    expect(restored.ok && restored.restorePoint !== null).toBe(true);
+    expect((await host.getDocument(roomId)).pages).toHaveLength(2);
+
+    // Seed a copy DO directly from this room via DO-to-DO document fetch
+    const copyRoomId = toWhiteboardRoomId("wb_copy");
+    const copyHarness = createHarness({
+      otherRooms: new Map([[roomId, await host.getDocument(roomId)]]),
+    });
+    const copyHost = copyHarness.makeHost();
+    const seeded = await copyHost.executeCommand("seed", {
+      whiteboardRoomId: copyRoomId,
+      whiteboardId: "wb_copy",
+      commandId: "cmd_seed_1234",
+      source: { whiteboardRoomId: roomId, whiteboardId: "wb_1" },
+    });
+    expect(seeded.ok).toBe(true);
+    expect((await copyHost.getDocument(copyRoomId)).pages).toHaveLength(2);
+
+    // Purge wipes SQLite state and legacy R2 copies
+    const purged = await host.executeCommand("purge", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_1",
+    });
+    expect(purged).toEqual({ ok: true, status: "purged" });
+    expect((await host.getDocument(roomId)).pages).toHaveLength(1);
+  });
+
+  it("handles WebSocket hibernation rehydration, delta catch-up, and in-place permission updates", async () => {
+    const roomId = toWhiteboardRoomId("wb_ws");
+    const harness = createHarness();
+    const host = harness.makeHost();
+
+    const editorWs = await harness.attachFakeClient(host, makeClaims({ sid: roomId, documentId: "wb_ws" }));
+    const viewerWs = await harness.attachFakeClient(
+      host,
+      makeClaims({
+        sub: "user_2",
+        name: "Bob",
+        sid: roomId,
+        documentId: "wb_ws",
+        connectionId: "conn_2",
+        grantPrincipal: { type: "user", id: "user_2" },
+        capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+      }),
+    );
+    expect(harness.getAlarm()).not.toBeNull();
+
+    await host.webSocketMessage(editorWs as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+    await host.webSocketMessage(viewerWs as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+    expect(editorWs.messages().some((m) => m.type === "welcome")).toBe(true);
+
+    // Simulate hibernation: construct a fresh host over the same SQLite + WebSockets
+    const wokenHost = harness.makeHost();
+
+    // Viewer cannot edit until granted
+    await wokenHost.webSocketMessage(
+      viewerWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_denied",
+        op: { op: "page.update", pageId: "page_1", patch: { name: "Blocked" } },
+      }),
+    );
+    expect(viewerWs.messages().some((m) => m.type === "nack" && m.clientOpId === "op_denied")).toBe(true);
+
+    // Grant edit in-place without reconnecting
+    const updated = await wokenHost.executeCommand("updatePermissions", {
+      whiteboardRoomId: roomId,
+      principalKey: "user:user_2",
+      service: "meeting",
+      capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+    });
+    expect(updated).toEqual({ ok: true, status: "updated", updatedSessions: 1 });
+    expect(viewerWs.messages().some((m) => m.type === "permissions" && m.capabilities.canEditWhiteboard)).toBe(true);
+
+    // Disconnect both sockets clears the periodic authority alarm
+    await wokenHost.webSocketClose(editorWs as unknown as WebSocket);
+    await wokenHost.webSocketClose(viewerWs as unknown as WebSocket);
+    expect(harness.getAlarm()).toBeNull();
+  });
+
+  it("stores >9 MiB whiteboards across chunked SQLite rows and preserves surrogate pairs on boundaries", async () => {
+    const roomId = toWhiteboardRoomId("wb_large");
+    const doc = createEmptyBoardDocument();
+    const pageId = doc.pages[0].id;
+    // Build a valid ~9.5 MiB board (above Cloudflare's 2 MiB / 8 MiB single-row limits)
+    // with surrogate-pair emoji embedded throughout so chunk boundaries are exercised.
+    const payload = `${"a".repeat(9_950)}🚀🎨🧪${"b".repeat(40)}`;
+    let prevZ: string | null = null;
+    for (let i = 0; i < 950; i += 1) {
+      const id = `txt_${i}`;
+      prevZ = generateKeyBetween(prevZ, null);
+      doc.elements[id] = {
+        id,
+        type: "text",
+        pageId,
+        zIndex: prevZ,
+        x: i,
+        y: 0,
+        w: 200,
+        h: 40,
+        rotation: 0,
+        locked: false,
+        content: {
+          type: "doc",
+          content: [{ type: "paragraph", content: [{ type: "text", text: payload }] }],
+        },
+        fontSize: 16,
+        color: "#000000",
+        align: "left",
+        autoHeight: true,
+      };
+    }
+    const serializedBytes = UTF8_ENCODER.encode(JSON.stringify(doc)).byteLength;
+    expect(serializedBytes).toBeGreaterThan(9 * 1024 * 1024);
+
+    const checkpointKey = whiteboardRoomCheckpointKey(roomId, 1);
+    const checkpointGz = new Uint8Array(
+      gzipSync(JSON.stringify({ seq: 5, whiteboardId: "wb_large", navControllerUserId: null, document: doc })),
+    );
+    const harness = createHarness({ initialR2: { [checkpointKey]: checkpointGz } });
+
+    const host = harness.makeHost();
+    const hydrated = await host.getDocument(roomId);
+    expect(Object.keys(hydrated.elements)).toHaveLength(950);
+    expect((hydrated.elements.txt_0 as { content: { content: Array<{ content: Array<{ text: string }> }> } }).content.content[0].content[0].text).toBe(payload);
+
+    // Every stored chunk must stay within the chunk ceiling and inline column must stay empty.
+    const chunks = harness.sql.exec<{ chunk_index: number; chunk: string }>(
+      "SELECT chunk_index, chunk FROM room_state_chunks ORDER BY chunk_index ASC",
+    ).toArray();
+    expect(chunks.length).toBeGreaterThan(30);
+    for (const row of chunks) {
+      expect(row.chunk.length).toBeLessThanOrEqual(MAX_STATE_CHUNK_CHARS);
+    }
+
+    // Reopen from cold hibernation without R2 and verify exact fidelity.
+    await harness.r2.bucket.delete(checkpointKey);
+    const woken = harness.makeHost();
+    const reopened = await woken.getDocument(roomId);
+    expect(Object.keys(reopened.elements)).toHaveLength(950);
+    expect((reopened.elements.txt_949 as { content: { content: Array<{ content: Array<{ text: string }> }> } }).content.content[0].content[0].text).toBe(payload);
+  });
+
+  it("preserves the earliest authority alarm deadline under connect/disconnect churn", async () => {
+    const roomId = toWhiteboardRoomId("wb_churn");
+    const harness = createHarness();
+    const host = harness.makeHost();
+    const nowSpy = vi.spyOn(Date, "now");
+    try {
+      nowSpy.mockReturnValue(1_000_000);
+      const firstWs = await harness.attachFakeClient(host, makeClaims({ sid: roomId, documentId: "wb_churn" }));
+      expect(harness.getAlarm()).toBe(1_015_000);
+      expect(harness.getSetAlarmCalls()).toBe(1);
+
+      // Another participant joins 10s later: must NOT postpone the 1_015_000 deadline.
+      nowSpy.mockReturnValue(1_010_000);
+      const secondWs = await harness.attachFakeClient(
+        host,
+        makeClaims({
+          sub: "user_2",
+          name: "Bob",
+          sid: roomId,
+          documentId: "wb_churn",
+          connectionId: "conn_2",
+          grantPrincipal: { type: "user", id: "user_2" },
+        }),
+      );
+      expect(harness.getAlarm()).toBe(1_015_000);
+      expect(harness.getSetAlarmCalls()).toBe(1);
+
+      // Participant leaves 14s in while room stays non-empty: must STILL keep 1_015_000.
+      nowSpy.mockReturnValue(1_014_000);
+      await host.webSocketClose(secondWs as unknown as WebSocket);
+      expect(harness.getAlarm()).toBe(1_015_000);
+      expect(harness.getSetAlarmCalls()).toBe(1);
+
+      // Last participant leaves: alarm is cleared.
+      await host.webSocketClose(firstWs as unknown as WebSocket);
+      expect(harness.getAlarm()).toBeNull();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("batches legacy R2 cleanup in chunks of at most 1,000 keys", async () => {
+    const roomId = toWhiteboardRoomId("wb_many_r2");
+    const prefix = whiteboardRoomCopiesPrefix(roomId);
+    const initialR2: Record<string, string> = {};
+    for (let i = 0; i < 1_250; i += 1) {
+      initialR2[`${prefix}g000001/ops_${String(i).padStart(6, "0")}.jsonl.gz`] = "x";
+    }
+    const r2 = createFakeR2Bucket(initialR2);
+
+    await purgeLegacyRoomFromR2(r2.bucket, roomId);
+    expect(r2.objects.size).toBe(0);
+    expect(r2.deleteBatchSizes).toEqual([1_000, 250]);
+  });
+});

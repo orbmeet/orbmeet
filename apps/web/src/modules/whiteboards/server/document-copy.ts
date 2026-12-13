@@ -1,7 +1,6 @@
 import type { Database } from "@orbmeet/db";
 import { whiteboardAssetReferences, whiteboardAssets } from "@orbmeet/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
-import type { NodeLatencies } from "@orbmeet/nodes";
 import { mapWithConcurrency } from "@orbmeet/primitives";
 import type { SyncCommandRequest } from "@orbmeet/whiteboard-core/sync-commands";
 import { extractWhiteboardDocumentAssetIdentity } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
@@ -12,8 +11,6 @@ import { generateId } from "@/lib/ids";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { isLiveSpaceMember } from "@/modules/spaces/server/helpers";
-import { nodeForNewBoard, placeBoard } from "./board-placement.server";
-import type { WhiteboardNode } from "./config.server";
 import {
   attachExistingWhiteboardToMeeting,
   cleanupFailedWhiteboardCopy,
@@ -48,8 +45,6 @@ export interface DuplicateWhiteboardInput {
    * so unpresented Space pages and private assets are never leaked.
    */
   handout?: { recordedPageIds: readonly string[] };
-  /** Each node's latency for whoever asked for the copy: a copy of a revision is created on a node fast for them. */
-  nodeLatencies?: NodeLatencies;
 }
 
 /**
@@ -84,9 +79,6 @@ export async function copyWhiteboard(
   let source: SyncCommandRequest<"seed">["source"];
   let stagedSeedKey: string | null = null;
   let handoutAllowedAssetKeys: Set<string> | null = null;
-  // The copy is created where it is seeded from: a live board's own node,
-  // which reads its current state there.
-  let node: WhiteboardNode;
   if (input.revisionId) {
     const revision = await db.query.whiteboardRevisions.findFirst({
       where: { id: input.revisionId, whiteboardId: board.id },
@@ -110,18 +102,12 @@ export async function copyWhiteboard(
     } else {
       source = { key: revision.snapshotR2Key };
     }
-    node = await nodeForNewBoard(db, env, input.nodeLatencies ?? {}, `${board.id}/${input.revisionId}`);
   } else {
-    const placement = await placeBoard(db, env, board.syncRoomId, { kind: "service" });
-    if (!placement) throw Errors.NOT_FOUND("Whiteboard");
     source = {
       whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
       whiteboardId: board.id,
-      generation: placement.generation,
     };
-    node = placement.node;
   }
-  const copyPlacement = { node, generation: 1 };
 
   // The source board's serial scope keeps a board purge from deleting a live
   // source mid-seed. A purge of some other namespace that removes what the
@@ -133,7 +119,7 @@ export async function copyWhiteboard(
       whiteboardId,
       commandId: newCommandId(),
       source,
-    }, { target: copyPlacement }));
+    }));
   } catch (error) {
     // The seed may have created the new board's room before failing.
     await cleanupFailedWhiteboardCopy(db, env, whiteboardId);
@@ -207,8 +193,6 @@ export async function copyWhiteboard(
       {
         id: whiteboardId,
         syncRoomId: whiteboardId,
-        syncNodeId: copyPlacement.node.id,
-        syncGeneration: copyPlacement.generation,
         spaceId: destinationSpaceId,
         title,
         status: "active",

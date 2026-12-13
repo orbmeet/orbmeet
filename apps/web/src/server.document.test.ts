@@ -52,9 +52,9 @@ describe("document responses", () => {
     expect(response.headers.get("X-Robots-Tag")).toBe("noindex");
     expect(response.headers.get("Permissions-Policy")).toContain("camera=()");
     const csp = response.headers.get("Content-Security-Policy");
-    // The app can client-navigate from /meetings into a live Whiteboard
-    // without another document response, so its policy already covers it.
-    expect(csp).toContain("wss://*.whiteboard.orbmeet.com");
+    // Whiteboards connect same-origin (`'self'`), so no wildcard host is needed.
+    expect(csp).toContain("connect-src 'self'");
+    expect(csp).not.toContain("whiteboard.orbmeet.com");
     expect(csp).not.toContain("'unsafe-eval'");
     expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
     expect(csp).toContain("font-src 'self' data:");
@@ -70,7 +70,7 @@ describe("document responses", () => {
     const csp = response.headers.get("Content-Security-Policy");
     expect(csp).toContain("wss://sg1.rtc.orbmeet.com");
     expect(csp).toContain("wss://my1.rtc.orbmeet.com");
-    expect(csp).toContain("wss://*.whiteboard.orbmeet.com");
+    expect(csp).not.toContain("whiteboard.orbmeet.com");
   });
 
   it("leaves a public page indexable", async () => {

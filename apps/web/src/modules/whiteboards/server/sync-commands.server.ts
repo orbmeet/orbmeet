@@ -1,5 +1,4 @@
 import "@tanstack/react-start/server-only";
-import { createDb } from "@orbmeet/db";
 import {
   syncCommandFailure,
   type SyncCommandName,
@@ -7,47 +6,33 @@ import {
   type SyncCommandResult,
   type SyncCommandSuccess,
 } from "@orbmeet/whiteboard-core/sync-commands";
-import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { AppError, Errors } from "@/lib/app-errors";
 import { generateId } from "@/lib/ids";
-import { nodeForNewBoard, placeBoard, type BoardPlacement } from "./board-placement.server";
-import { isWhiteboardConfigured, whiteboardNodes, type WhiteboardNode } from "./config.server";
-import { postSyncCommand } from "./sync-command-transport.server";
+import { logWarn } from "@/lib/logger";
 
 export function newCommandId(): string {
   return generateId("SYNC_COMMAND");
 }
 
-export type SyncCommandTarget = { node: WhiteboardNode; generation?: number } | BoardPlacement;
-
-async function commandTarget(env: Env, request: object): Promise<SyncCommandTarget> {
-  const db = createDb(env.DB);
-  const roomId = (request as { whiteboardRoomId?: unknown }).whiteboardRoomId;
-  if (typeof roomId === "string") {
-    const syncRoomId = syncRoomIdFromWhiteboardRoomId(roomId);
-    const placement = syncRoomId ? await placeBoard(db, env, syncRoomId, { kind: "service" }) : null;
-    if (placement) return placement;
-  }
-  return { node: await nodeForNewBoard(db, env, {}, crypto.randomUUID()) };
-}
-
+/**
+ * Send a typed command directly to the `WhiteboardRoom` Durable Object owning
+ * `request.whiteboardRoomId`.
+ */
 export async function sendSyncCommand<C extends SyncCommandName>(
-  env: Env,
+  env: Pick<Env, "WHITEBOARD_ROOM">,
   name: C,
   request: SyncCommandRequest<C>,
-  options: { timeoutMs?: number; target?: SyncCommandTarget } = {},
 ): Promise<SyncCommandResult<C>> {
-  if (!isWhiteboardConfigured(env)) throw Errors.CONFIG_ERROR("Whiteboard not configured");
-  if (name === "purge" && !options.target) {
-    const nodes = whiteboardNodes(env);
-    const results = await Promise.all(nodes.map((node) => postSyncCommand(node, name, request, options.timeoutMs)));
-    return results.find((result) => !result.ok)
-      ?? results[0]
-      ?? syncCommandFailure("unavailable", "Whiteboard service unavailable");
+  if (!env.WHITEBOARD_ROOM) {
+    throw Errors.CONFIG_ERROR("Whiteboard not configured");
   }
-  const target = options.target ?? await commandTarget(env, request);
-  const body = target.generation === undefined ? request : { ...request, generation: target.generation };
-  return postSyncCommand(target.node, name, body, options.timeoutMs);
+  const stub = env.WHITEBOARD_ROOM.get(env.WHITEBOARD_ROOM.idFromName(request.whiteboardRoomId));
+  try {
+    return await stub.executeCommand(name, request);
+  } catch (error) {
+    logWarn("[whiteboard] Durable Object command failed", { name, room: request.whiteboardRoomId }, error);
+    return syncCommandFailure("unavailable", "Whiteboard service unavailable");
+  }
 }
 
 export function expectSyncCommand<C extends SyncCommandName>(
@@ -75,10 +60,9 @@ export function expectSyncCommand<C extends SyncCommandName>(
 }
 
 export async function runSyncCommand<C extends SyncCommandName>(
-  env: Env,
+  env: Pick<Env, "WHITEBOARD_ROOM">,
   name: C,
   request: SyncCommandRequest<C>,
-  options: { target?: SyncCommandTarget } = {},
 ): Promise<SyncCommandSuccess<C>> {
-  return expectSyncCommand(await sendSyncCommand(env, name, request, options));
+  return expectSyncCommand(await sendSyncCommand(env, name, request));
 }

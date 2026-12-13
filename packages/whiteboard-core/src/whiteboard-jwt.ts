@@ -94,16 +94,6 @@ const claimsSchema = v.object(
     service: v.optional(v.picklist(WHITEBOARD_SERVICES, "Invalid JWT service claim")),
     /** Durable document identity used to bind storage-backed asset writes. */
     documentId: v.optional(text(1, 128, "Invalid JWT document id")),
-    /**
-     * The board's generation when the token was minted: the node it was minted
-     * for holds this generation, and a token from before the board moved on
-     * is refreshed rather than served from a stale copy.
-     */
-    generation: v.optional(v.pipe(
-      v.number(),
-      v.safeInteger("JWT generation must be a safe integer"),
-      v.minValue(0, "JWT generation must not be negative"),
-    )),
     exp: v.pipe(v.number(), v.safeInteger("JWT timestamps must be safe integers")),
     iat: v.pipe(v.number(), v.safeInteger("JWT timestamps must be safe integers")),
     iss: v.string(),

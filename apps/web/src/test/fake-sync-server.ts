@@ -1,12 +1,5 @@
-// A stand-in for the whiteboard sync server's command channel. Never used
+// A stand-in for the WhiteboardRoom Durable Object command channel. Never used
 // outside tests.
-import { vi } from "vitest";
-import {
-  parseKeyring,
-  SIGNATURE_HEADER,
-  signatureTarget,
-  verifySignedRequest,
-} from "@orbmeet/primitives";
 import { createEmptyBoardDocument } from "@orbmeet/whiteboard-core/document";
 import {
   computeBoardContentHash,
@@ -15,44 +8,29 @@ import {
   validateBoardDocument,
 } from "@orbmeet/whiteboard-core/snapshot";
 import {
-  parseSyncCommandPath,
   syncCommandFailure,
   type SnapshotMeta,
   type SyncCommandName,
   type SyncCommandRequest,
   type SyncCommandResult,
 } from "@orbmeet/whiteboard-core/sync-commands";
-
+import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { TEST_MEDIA_NODE, TEST_MEDIA_NODE_ENTRY } from "./nodes";
 
 const TEST_WHITEBOARD_URL = "https://whiteboard.test";
-const TEST_JWT_KEYS = JSON.stringify({ jwt1: "j".repeat(40) });
-export const TEST_COMMAND_KEYS = JSON.stringify({ cmd1: "c".repeat(40) });
-export const TEST_CALLBACK_KEYS = JSON.stringify({ cb1: "b".repeat(40) });
-/** Signs and verifies the tokens the Worker mints for TEST_MEDIA_NODE's whiteboard. */
-export const TEST_JWT_KEYRING = parseKeyring(TEST_JWT_KEYS)!;
+const TEST_AUTH_SECRET = "test-auth-secret-at-least-32-chars-long!!";
+const TEST_COMMAND_KEYS = JSON.stringify({ cmd1: "c".repeat(40) });
+/** Signs and verifies whiteboard JWTs derived from TEST_AUTH_SECRET. */
+export const TEST_JWT_KEYRING = await whiteboardJwtKeyring({ AUTH_SECRET: TEST_AUTH_SECRET });
 
-/** TEST_MEDIA_NODE's entry in NODES, running the whiteboard at TEST_WHITEBOARD_URL. */
+/** TEST_MEDIA_NODE's entry in NODES, running `whiteboard-pdf` at TEST_WHITEBOARD_URL. */
 const TEST_WHITEBOARD_NODE_ENTRY = {
   ...TEST_MEDIA_NODE_ENTRY,
   whiteboard: {
     url: TEST_WHITEBOARD_URL,
-    jwt: JSON.parse(TEST_JWT_KEYS) as Record<string, string>,
     command: JSON.parse(TEST_COMMAND_KEYS) as Record<string, string>,
-    callback: JSON.parse(TEST_CALLBACK_KEYS) as Record<string, string>,
   },
 };
-
-/**
- * The env fields that make the whiteboard configured: TEST_MEDIA_NODE running
- * the whiteboard at TEST_WHITEBOARD_URL. Spread after TEST_MEDIA_ENV, it
- * replaces that node's NODES entry with this one.
- */
-export const TEST_WHITEBOARD_ENV = {
-  NODES: JSON.stringify({ [TEST_MEDIA_NODE.id]: TEST_WHITEBOARD_NODE_ENTRY }),
-} as const;
-
-const COMMAND_KEYRING = parseKeyring(TEST_COMMAND_KEYS)!;
 
 export interface ReceivedCommand {
   name: SyncCommandName;
@@ -62,6 +40,43 @@ export interface ReceivedCommand {
 type Handler<C extends SyncCommandName> = (
   request: SyncCommandRequest<C>,
 ) => SyncCommandResult<C> | Promise<SyncCommandResult<C>>;
+
+type HandlerMap = { [C in SyncCommandName]?: Handler<C> };
+
+let activeHandlers: HandlerMap = {};
+let activeCommands: ReceivedCommand[] = [];
+
+/** Fake `WHITEBOARD_ROOM` Durable Object namespace routed to `installFakeSyncServer` handlers. */
+const TEST_WHITEBOARD_ROOM_NAMESPACE = {
+  idFromName(name: string) {
+    return { toString: () => name } as DurableObjectId;
+  },
+  get() {
+    return {
+      async executeCommand<C extends SyncCommandName>(
+        name: C,
+        request: SyncCommandRequest<C>,
+      ): Promise<SyncCommandResult<C>> {
+        activeCommands.push({ name, request: request as unknown as Record<string, unknown> });
+        const handler = activeHandlers[name];
+        if (!handler) {
+          return { ok: false, reason: "not_found", message: `no handler for ${name}` };
+        }
+        return handler(request);
+      },
+    };
+  },
+} as unknown as Env["WHITEBOARD_ROOM"];
+
+/**
+ * The env fields that make whiteboards configured: `AUTH_SECRET`, the fake
+ * `WHITEBOARD_ROOM` Durable Object namespace, and `NODES` with `whiteboard-pdf`.
+ */
+export const TEST_WHITEBOARD_ENV = {
+  AUTH_SECRET: TEST_AUTH_SECRET,
+  WHITEBOARD_ROOM: TEST_WHITEBOARD_ROOM_NAMESPACE,
+  NODES: JSON.stringify({ [TEST_MEDIA_NODE.id]: TEST_WHITEBOARD_NODE_ENTRY }),
+} as const;
 
 /** A stable 32-character hash for `seed`, the shape D1's CHECK constraints require. */
 export function fakeSnapshotHash(seed: string): string {
@@ -82,47 +97,22 @@ export function snapshotMeta(key: string, overrides: Partial<SnapshotMeta> = {})
 }
 
 /**
- * Stub `fetch` with a sync server that verifies each command's signature and
- * answers from `handlers`. A command without a handler answers `not_found`.
+ * Install command handlers on `TEST_WHITEBOARD_ROOM_NAMESPACE`. A command
+ * without a handler answers `not_found`.
  */
 export function installFakeSyncServer(
-  handlers: { [C in SyncCommandName]?: Handler<C> } = {},
+  handlers: HandlerMap = {},
 ): { commands: ReceivedCommand[] } {
   const commands: ReceivedCommand[] = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
-      const name = parseSyncCommandPath(url.pathname);
-      if (url.origin !== TEST_WHITEBOARD_URL || !name) {
-        return new Response("Not found", { status: 404 });
-      }
-      const body = String(init?.body ?? "");
-      const verification = await verifySignedRequest({
-        header: new Headers(init?.headers).get(SIGNATURE_HEADER),
-        method: init?.method ?? "GET",
-        target: signatureTarget(url),
-        body,
-        keyring: COMMAND_KEYRING,
-      });
-      if (!verification.ok) return new Response("Unauthorized", { status: 401 });
-      const request = JSON.parse(body) as Record<string, unknown>;
-      commands.push({ name, request });
-      const handler = handlers[name] as Handler<typeof name> | undefined;
-      const result = handler
-        ? await handler(request as never)
-        : { ok: false, reason: "not_found", message: `no handler for ${name}` };
-      return Response.json(result);
-    }),
-  );
+  activeHandlers = handlers;
+  activeCommands = commands;
   return { commands };
 }
 
 /**
- * Handlers that behave like the sync server over `objects` (a test bucket's
- * key → body map) and `rooms` (each board's live state, whiteboard id → body;
- * an absent board is empty). As on the sync server, a board's state is only
- * ever its room: R2 holds captures, revisions and restore points.
+ * Handlers that behave like `WhiteboardRoom` over `objects` (a test bucket's
+ * key -> body map) and `rooms` (each board's live state, whiteboard id -> body;
+ * an absent board is empty).
  */
 export function emulatedSyncServer(
   objects: Map<string, string>,
@@ -150,6 +140,7 @@ export function emulatedSyncServer(
   const roomBody = (whiteboardId: string) => rooms.get(whiteboardId) ?? JSON.stringify(createEmptyBoardDocument());
 
   return {
+    open: async () => ({ ok: true as const, status: "initialized" as const }),
     capture: async ({ whiteboardId, toKey, startBefore }) => {
       const copied = objects.get(toKey);
       if (copied !== undefined) return { ok: true, copy: await meta(toKey, copied) };
@@ -181,7 +172,6 @@ export function emulatedSyncServer(
       return { ok: true, status: "purged" };
     },
     updatePermissions: async () => ({ ok: true, status: "updated", updatedSessions: 1 }),
-    drain: async () => ({ ok: true, status: "drained", seq: documentClock }),
     restore: async ({ commandId, startBefore, whiteboardId, sourceKey, restorePointKey }) => {
       const finished = restoreResults.get(commandId);
       if (finished) return finished;
@@ -210,5 +200,5 @@ export function emulatedSyncServer(
       restoreResults.set(commandId, result);
       return result;
     },
-  } satisfies { [C in SyncCommandName]?: Handler<C> };
+  } satisfies HandlerMap;
 }

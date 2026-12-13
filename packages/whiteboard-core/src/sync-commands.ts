@@ -1,13 +1,9 @@
 /**
- * The signed Worker -> Sync Server command channel (`/commands/<name>`).
+ * The Worker -> `WhiteboardRoom` Durable Object command contract.
  *
- * Compared to v1:
- * - Cold R2 snapshot operations (`copySnapshot`, `readSnapshot`) moved to the Worker.
- * - Edit requests (`editRequest`, `editResolve`) moved to `MeetingRoom` DO.
- * - `updatePermissions` flips a live session's capabilities in-place without WS reconnect.
- * - `drain` flushes tail ops to R2 and cleanly hands off a board before node migration.
- * - `insertPdfPages` and `applyOps` let the isolated PDF worker and Orb AI commit
- *   validated ops through the single authoritative room writer.
+ * Commands run via typed Durable Object RPC against the room owning
+ * `whiteboardRoomId` — no signed HTTP transport, no node placement, and no
+ * generation fencing.
  */
 
 import * as v from "valibot";
@@ -16,8 +12,6 @@ import { boardOpSchema, type BoardOp } from "./ops.ts";
 import { parseWhiteboardGrantPrincipalKey } from "./whiteboard-grant-principal.ts";
 import type { WhiteboardCapabilities } from "./whiteboard-jwt.ts";
 import { isWhiteboardRoomId, type WhiteboardRoomId } from "./whiteboard-room-id.ts";
-
-export const SYNC_COMMAND_PATH_PREFIX = "/commands/";
 
 /** Where one stored snapshot landed, and what it references. */
 export type SnapshotMeta = {
@@ -30,7 +24,6 @@ export type SnapshotMeta = {
 
 interface RoomTarget {
   whiteboardRoomId: WhiteboardRoomId;
-  generation?: number;
 }
 
 interface DocumentTarget extends RoomTarget {
@@ -66,11 +59,6 @@ export interface SyncCommands {
     request: DocumentTarget;
     result: { status: "initialized" | "already_initialized" };
   };
-  /** Flush pending ops to R2, freeze writes, and tell connected clients to reconnect to the next generation. */
-  drain: {
-    request: RoomTarget & { whiteboardId: string };
-    result: { status: "drained" | "not_resident"; seq: number };
-  };
   /** Update a connected principal's capabilities in-place over their live WebSocket (zero reconnect). */
   updatePermissions: {
     request: RoomTarget & {
@@ -92,7 +80,7 @@ export interface SyncCommands {
     request: DocumentTarget & {
       source:
         | { key: string }
-        | { whiteboardRoomId: WhiteboardRoomId; whiteboardId: string; generation?: number };
+        | { whiteboardRoomId: WhiteboardRoomId; whiteboardId: string };
     };
     result: { assetKeys: string[] };
   };
@@ -172,12 +160,11 @@ const importedPdfPageSchema = v.strictObject({
   importId: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(128))),
 });
 
-const roomTarget = { whiteboardRoomId, generation: v.optional(nonNegativeInteger) };
+const roomTarget = { whiteboardRoomId };
 const documentTarget = { ...roomTarget, whiteboardId, commandId, startBefore: v.optional(nonNegativeInteger) };
 
 export const SYNC_COMMAND_REQUESTS = {
   open: v.object(documentTarget),
-  drain: v.object({ ...roomTarget, whiteboardId }),
   updatePermissions: v.object({
     ...roomTarget,
     principalKey,
@@ -191,7 +178,7 @@ export const SYNC_COMMAND_REQUESTS = {
     source: v.union(
       [
         v.object({ key: objectKey }),
-        v.object({ whiteboardRoomId, whiteboardId, generation: v.optional(nonNegativeInteger) }),
+        v.object({ whiteboardRoomId, whiteboardId }),
       ],
       "Invalid seed source",
     ),
@@ -258,54 +245,7 @@ export function parseSyncCommandRequest<C extends SyncCommandName>(
   return syncCommandFailure("invalid", path ? `Invalid ${path}: ${issue.message}` : issue.message);
 }
 
-export function parseSyncCommandResult(value: unknown): SyncCommandResult<SyncCommandName> | null {
-  if (typeof value !== "object" || value === null) return null;
-  const candidate = value as { ok?: unknown; reason?: unknown; message?: unknown };
-  if (candidate.ok === true) return value as SyncCommandResult<SyncCommandName>;
-  if (
-    candidate.ok === false
-    && typeof candidate.reason === "string"
-    && Object.hasOwn(SYNC_COMMAND_FAILURES, candidate.reason)
-    && typeof candidate.message === "string"
-  ) {
-    return value as SyncCommandFailure;
-  }
-  return null;
-}
-
-export function syncCommandPath(name: SyncCommandName): string {
-  return `${SYNC_COMMAND_PATH_PREFIX}${name}`;
-}
-
-const COMMAND_NAMES: Record<SyncCommandName, true> = {
-  open: true,
-  drain: true,
-  updatePermissions: true,
-  capture: true,
-  restore: true,
-  seed: true,
-  purge: true,
-  refreshAuthority: true,
-  pageAdd: true,
-  insertPdfPages: true,
-  applyOps: true,
-  navigationControllerSet: true,
-  navigationControllerRelease: true,
-};
-
-export function parseSyncCommandPath(pathname: string): SyncCommandName | null {
-  if (!pathname.startsWith(SYNC_COMMAND_PATH_PREFIX)) return null;
-  const name = pathname.slice(SYNC_COMMAND_PATH_PREFIX.length);
-  return Object.hasOwn(COMMAND_NAMES, name) ? (name as SyncCommandName) : null;
-}
-
-export type DocumentCommandName = {
-  [C in SyncCommandName]: SyncCommandRequest<C> extends { commandId: string } ? C : never;
-}[SyncCommandName];
-
-// --- Authority: sync server -> Worker ---------------------------------------
-
-export const ROOM_AUTHORITY_PATH = "/api/whiteboard/room-authority";
+// --- Authority claims (checked in-process against D1 by WhiteboardRoom) -----
 
 export interface AuthorityClaim {
   sub: string;
@@ -317,17 +257,7 @@ export interface AuthorityClaim {
   documentId?: string;
 }
 
-export interface RoomAuthorityRequest {
-  whiteboardRoomId: WhiteboardRoomId;
-  generation?: number;
-  claims: AuthorityClaim[];
-}
-
 export type AuthorityVerdict = "active" | "refresh" | "denied";
-
-export interface RoomAuthorityResponse {
-  verdicts: AuthorityVerdict[];
-}
 
 export function authorityClaimKey(claim: AuthorityClaim): string {
   const capabilities = [
@@ -345,5 +275,3 @@ export function authorityClaimKey(claim: AuthorityClaim): string {
     claim.documentId ?? "",
   ]);
 }
-
-export const MAX_AUTHORITY_CLAIMS = 1_000;

@@ -107,8 +107,8 @@ install -d -m 700 /etc/orbmeet /etc/orbmeet/runtime /var/lib/orbmeet
 install -m 600 .runtime/host.env /etc/orbmeet/host.env
 rsync -rpc --delete --chmod=D700,F444 --exclude=compose.env --exclude=host.env .runtime/ /etc/orbmeet/runtime/
 # Data directories owned by the user each image runs as.
-declare -A owners=([caddy]=10000:10000 [whiteboard]=10001:10001)
-for service in caddy whiteboard egress transcription; do
+declare -A owners=([caddy]=10000:10000)
+for service in caddy egress transcription; do
   assigned "$service" || continue
   owner=${owners[$service]:-}
   if [[ -z $owner ]]; then
@@ -130,24 +130,31 @@ trap 'systemctl enable --now orbmeet-health.timer' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-# --remove-orphans: a service deleted from compose.yaml has no name left to
-# retire it by below.
+# Retire any legacy whiteboard sync container before `--remove-orphans` can
+# delete it unverified. Give it a full grace period to flush dirty rooms to R2,
+# verify a clean exit 0, and never delete `/var/lib/orbmeet/whiteboard`.
+mapfile -t legacy_whiteboard < <(docker ps -aq \
+  --filter "label=com.docker.compose.project=$project" \
+  --filter "label=com.docker.compose.service=whiteboard")
+for container in "${legacy_whiteboard[@]}"; do
+  [[ -n "$container" ]] || continue
+  if [[ $(docker inspect --format '{{.State.Running}}' "$container") == "true" ]]; then
+    docker stop -t 60 "$container" >/dev/null
+  fi
+  if [[ $(docker inspect --format '{{.State.ExitCode}}' "$container") != 0 ]]; then
+    echo 'Legacy whiteboard container did not shut down cleanly; retain the container and /var/lib/orbmeet/whiteboard, and recover on this host before removing it.' >&2
+    exit 1
+  fi
+  docker rm "$container" >/dev/null
+done
+# --remove-orphans: any other service deleted from compose.yaml has no name left
+# to retire it by below.
 "${compose[@]}" up -d --wait --wait-timeout 240 --remove-orphans
 # A service the node no longer runs is removed. Data directories stay;
-# /var/lib/orbmeet/whiteboard is never deleted: its rooms are saved to R2 as
-# they change, but a room whose last save failed is recovered from here.
+# /var/lib/orbmeet/whiteboard is never deleted so any unrecovered room stays on disk.
 mapfile -t retired < <("${base[@]}" --profile '*' config --services | grep -vxF -f <(printf '%s\n' $SERVICES))
 if (( ${#retired[@]} )); then
   "${base[@]}" --profile '*' stop "${retired[@]}"
-  if [[ " ${retired[*]} " == *" whiteboard "* ]]; then
-    while read -r container; do
-      [[ -n "$container" ]] || continue
-      if [[ $(docker inspect --format '{{.State.ExitCode}}' "$container") != 0 ]]; then
-        echo 'Whiteboard did not shut down cleanly; retain the container and /var/lib/orbmeet/whiteboard, and recover on this host before moving the boards.' >&2
-        exit 1
-      fi
-    done < <("${base[@]}" --profile '*' ps -aq whiteboard)
-  fi
   "${base[@]}" --profile '*' rm --force "${retired[@]}"
 fi
 # So is a network compose.yaml no longer has, now that nothing uses it.

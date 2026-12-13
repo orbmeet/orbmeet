@@ -23,7 +23,7 @@ import {
   canActiveParticipantReadWhiteboardAsset,
 } from "@/modules/whiteboards/server/meeting/asset-access";
 import { canUserReadWhiteboardDocument } from "@/modules/whiteboards/server/documents";
-import { classifyWhiteboardAccessValidation } from "@/modules/whiteboards/server/http/room-authority";
+import { classifyWhiteboardAccessValidation } from "@/modules/whiteboards/server/runtime/authority.server";
 import { resolveWhiteboardCapabilities } from "@/modules/whiteboards/server/meeting/grants";
 import { whiteboardCapabilitiesForMeetingRole } from "@/modules/whiteboards/server/meeting/role";
 

@@ -23,7 +23,7 @@ import { isWhiteboardCaptureConfigured, retryFailedWhiteboardCaptures } from "@/
 import { callCoordinator, requestSubject } from "@/modules/meetings/server/runtime/client.server";
 import { newCommandId, runSyncCommand, sendSyncCommand } from "@/modules/whiteboards/server/sync-commands.server";
 import { resolveActiveWhiteboardCallerIdentity } from "@/modules/whiteboards/server/service.server";
-import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
+import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { isWhiteboardConfigured } from "./config.server";
 import { setMeetingSurface } from "@/modules/whiteboards/server/surface-state.server";
 import type { AddWhiteboardPageInput, DenyWhiteboardEditAccessInput, GetWhiteboardTokenInput, GrantWhiteboardEditAccessInput, RecordWhiteboardPageEditInput, RetryWhiteboardCaptureInput, RevokeWhiteboardEditAccessInput, SetWhiteboardSurfaceStateInput, RecordWhiteboardPagePresentedInput } from "./meeting-actions.functions";
@@ -134,9 +134,6 @@ export async function recordMeetingWhiteboardPage(
     });
 }
 
-/** How long a token mint waits for the board to open; see getWhiteboardTokenImpl. */
-const OPEN_ON_TOKEN_TIMEOUT_MS = 5_000;
-
 export async function getWhiteboardTokenImpl({
   data,
   context,
@@ -154,10 +151,6 @@ export async function getWhiteboardTokenImpl({
     data.connectionId,
     "whiteboard:token",
   );
-  // Deliberately no live /health probe here. This handler is also the whiteboard
-  // reconnect path; refusing to mint a JWT because /health briefly timed out
-  // strands an otherwise recoverable board. Actual server down/version skew is
-  // handled by the WebSocket adapter and sync protocol after the token exists.
   const document = await findMeetingWhiteboardDocument(db, meeting.id);
   if (!document || document.status !== "active") {
     throw Errors.CONFLICT("The shared Whiteboard surface is closed");
@@ -165,39 +158,26 @@ export async function getWhiteboardTokenImpl({
   return mintMeetingWhiteboardAccess(context, meeting, callerIdentity, document);
 }
 
-/** A token for `document`, with its room placed and open. */
+/** A token for `document`, with its room open. */
 async function mintMeetingWhiteboardAccess(
-  { env, db, user }: RequestFnContext,
+  { env, user }: RequestFnContext,
   meeting: WhiteboardCaller["meeting"],
   callerIdentity: WhiteboardCaller["callerIdentity"],
   document: MeetingWhiteboardDocument,
 ) {
-  // The board goes where the Meeting's media is, unless another live Meeting
-  // has it on its own node.
-  const placement = await placeBoard(db, env, document.syncRoomId, {
-    kind: "meeting",
-    meetingId: meeting.id,
-    mediaNodeId: meeting.mediaNodeId,
-  });
-  if (!placement) throw Errors.CONFLICT("The shared Whiteboard surface is closed");
   const whiteboardRoomId = toWhiteboardRoomId(document.syncRoomId);
-  // Give a new board its first page before any token exposes it, as the
-  // standalone document page does; otherwise the host's browser creates it,
-  // racing anything the server adds meanwhile. Best effort and brief: this is
-  // also the reconnect path, and a board the server cannot open now is one
-  // the socket will not reach either, so the client's own retry covers it.
   const opened = await sendSyncCommand(env, "open", {
     whiteboardRoomId,
     whiteboardId: document.whiteboardId,
     commandId: newCommandId(),
-  }, { timeoutMs: OPEN_ON_TOKEN_TIMEOUT_MS, target: placement });
+  });
   if (!opened.ok) {
     logWarn("[whiteboard] could not open the meeting board before minting its token", {
       meetingId: meeting.id,
       reason: opened.reason,
     });
   }
-  const token = await createWhiteboardJWT(placement.node.jwtKeyring, {
+  const token = await createWhiteboardJWT(await whiteboardJwtKeyring(env), {
     sub: callerIdentity.identity,
     name: callerIdentity.displayName || (user ? user.name || user.email : null) || "User",
     role: callerIdentity.role,
@@ -207,7 +187,6 @@ async function mintMeetingWhiteboardAccess(
     grantPrincipal: callerIdentity.grantPrincipal,
     service: "meeting",
     documentId: document.whiteboardId,
-    generation: placement.generation,
   });
 
   setWhiteboardAssetCookies([document.syncRoomId, document.whiteboardId], token, {
@@ -217,7 +196,7 @@ async function mintMeetingWhiteboardAccess(
 
   return {
     token,
-    whiteboardUrl: placement.node.whiteboardUrl,
+    whiteboardUrl: env.APP_URL,
     documentId: document.whiteboardId,
     documentTitle: document.title,
   };

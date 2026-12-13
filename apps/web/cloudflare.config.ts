@@ -97,6 +97,10 @@ export default defineConfig({
 			// timers and provider calls
 			// (src/modules/meetings/server/runtime/meeting-room.ts).
 			MeetingRoom: exports.durableObject({ storage: "sqlite" }),
+			// WHITEBOARD_ROOM: each collaborative whiteboard's single writer —
+			// SQLite op-log, hibernated WebSockets, and R2 snapshot captures
+			// (src/app/durable-objects/whiteboard-room.ts).
+			WhiteboardRoom: exports.durableObject({ storage: "sqlite" }),
 			// SERIAL_SCOPES: one queue per Organization, user, Whiteboard or
 			// Meeting for work that must not overlap
 			// (src/app/serial/tasks.ts). Holds nothing in storage.
@@ -137,6 +141,10 @@ export default defineConfig({
 			MEETING_ROOM: bindings.durableObject({
 				worker: workerName,
 				exportName: "MeetingRoom",
+			}),
+			WHITEBOARD_ROOM: bindings.durableObject({
+				worker: workerName,
+				exportName: "WhiteboardRoom",
 			}),
 			SERIAL_SCOPES: bindings.durableObject({
 				worker: workerName,
@@ -195,14 +203,6 @@ export default defineConfig({
 			ASSET_RATE_LIMITER: bindings.rateLimit({
 				namespace: "1007",
 				simple: { limit: 1200, period: 60 },
-			}),
-			// Whiteboard code-cell runs. Far tighter than the general budget
-			// because each run costs container seconds, not just a Worker
-			// invocation. Keyed per participant rather than per IP — everyone in
-			// one meeting room can share a NAT.
-			CODE_RUN_RATE_LIMITER: bindings.rateLimit({
-				namespace: "1008",
-				simple: { limit: 20, period: 60 },
 			}),
 			// Polar delivery and retries are independent of LiveKit. Keep its
 			// pre-authentication verification capacity in a separate namespace.

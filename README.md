@@ -27,21 +27,21 @@ everything that runs it is in this repository, under the MIT license.
   Cloudflare Worker        self-hosted nodes (Docker)
   apps/web                 ├─ LiveKit + Egress   video, recordings
   ├─ D1    accounts,       ├─ transcription      speech to text (Deepgram)
-  │        meetings        ├─ whiteboard         board sync (v2), saved to R2
-  ├─ R2    files, boards   ├─ whiteboard-pdf     isolated PDF raster/export
-  ├─ Durable Objects       └─ Caddy              TLS in front of all of them
-  │        one per live meeting
+  │        meetings        ├─ whiteboard-pdf     isolated PDF raster/export
+  ├─ R2    files, boards   └─ Caddy              TLS in front of all of them
+  ├─ Durable Objects
+  │        MeetingRoom, WhiteboardRoom
   └─ Workflows        summaries, cleanup
 ```
 
-The Worker owns accounts, meetings, and where each one runs. Media and
-whiteboards run on nodes you host yourself; the Worker places each meeting on
-the closest healthy node and moves it if that node goes down.
+The Worker owns accounts, meetings, and collaborative whiteboards (each board
+runs in its own SQLite-backed Durable Object with WebSocket Hibernation). Media
+and isolated PDF rendering run on nodes you host yourself; the Worker places
+each meeting on the closest healthy node and moves it if that node goes down.
 
 | Path | What it is |
 |---|---|
-| `apps/web` | The app and its API: TanStack Start on Cloudflare Workers, with D1 (Drizzle), R2, Durable Objects and Workflows |
-| `apps/whiteboard-server` | The whiteboard sync server that runs on each node |
+| `apps/web` | The app and its API: TanStack Start on Cloudflare Workers, with D1 (Drizzle), R2, Durable Objects (`MeetingRoom`, `WhiteboardRoom`) and Workflows |
 | `apps/whiteboard-pdf` | Isolated stateless PDF rasterizer and board PDF/SVG exporter |
 | `apps/transcription-agent` | The LiveKit agent that transcribes each participant |
 | `apps/cli` | `@orbmeet/cli`, the command line client |
@@ -69,11 +69,10 @@ pnpm exec cf d1 migrations apply "$(node -p "require('./cloudflare.deploy.json')
   --pattern '../../packages/db/drizzle/migrations/*/migration.sql'
 cd ../..
 
-# The app on http://localhost:3000, its whiteboard server, and LiveKit in Docker
+# The app on http://localhost:3000 (with Durable Object whiteboards) and LiveKit in Docker
 pnpm dev
 ```
 
-The whiteboard server creates its own `.env` from its example on first run.
 Sign-in with Google, email, AI summaries and stored recordings each need their
 keys in `apps/web/.dev.vars`; each one is described there.
 

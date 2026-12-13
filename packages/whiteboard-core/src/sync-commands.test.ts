@@ -1,20 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   authorityClaimKey,
-  parseSyncCommandPath,
   parseSyncCommandRequest,
   readPageTarget,
-  syncCommandPath,
 } from "./sync-commands.ts";
 
 describe("sync-commands", () => {
-  it("routes and validates clean v2 commands", () => {
-    expect(parseSyncCommandPath(syncCommandPath("updatePermissions"))).toBe("updatePermissions");
-    expect(parseSyncCommandPath(syncCommandPath("drain"))).toBe("drain");
-    expect(parseSyncCommandPath(syncCommandPath("insertPdfPages"))).toBe("insertPdfPages");
-    expect(parseSyncCommandPath(syncCommandPath("applyOps"))).toBe("applyOps");
-    expect(parseSyncCommandPath("/commands/copySnapshot")).toBeNull();
-
+  it("validates Durable Object whiteboard commands", () => {
     const ok = parseSyncCommandRequest("updatePermissions", {
       whiteboardRoomId: "meet-wb_123",
       principalKey: "user:u_1",

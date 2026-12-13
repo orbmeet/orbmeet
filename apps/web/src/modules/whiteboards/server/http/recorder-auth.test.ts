@@ -50,14 +50,6 @@ vi.mock("@/modules/whiteboards/server/documents", () => ({
   findMeetingWhiteboardDocument: findMeetingWhiteboardDocumentMock,
 }));
 
-// The board is wherever D1 says (board-placement.d1.test.ts): here, on sg1 at generation 3.
-vi.mock("@/modules/whiteboards/server/board-placement.server", () => ({
-  placeBoard: async () => ({
-    node: { id: "sg1", whiteboardUrl: "https://sg1.whiteboard.example", jwtKeyring: TEST_JWT_KEYRING },
-    generation: 3,
-  }),
-}));
-
 const AUTH_SECRET = "test-auth-secret-at-least-32-chars-long!!";
 const MEETING_ID = "mtg_123";
 
@@ -67,11 +59,11 @@ function presentedBoard(whiteboardId: string) {
 
 function env(): Env {
   return {
+    ...TEST_WHITEBOARD_ENV,
     APP_URL: "https://app.example",
     DB: {},
     ENVIRONMENT: "production",
     AUTH_SECRET,
-    ...TEST_WHITEBOARD_ENV,
   } as unknown as Env;
 }
 
@@ -114,7 +106,7 @@ describe("handleRecorderAuth", () => {
       documentId: string;
       expiresIn: number;
     }>();
-    expect(payload.whiteboardUrl).toBe("https://sg1.whiteboard.example");
+    expect(payload.whiteboardUrl).toBe("https://app.example");
     expect(payload.documentId).toBe("whiteboard_123");
     expect(payload.expiresIn).toBe(3600);
     const claims = await verifyWhiteboardJWT(payload.token, TEST_JWT_KEYRING);
@@ -125,7 +117,6 @@ describe("handleRecorderAuth", () => {
       connectionId: "recorder",
       service: "recorder",
       documentId: "whiteboard_123",
-      generation: 3,
     });
     expect(response.headers.get("Set-Cookie")).toContain("__Secure-wb_asset_mtg_123=");
     expect(response.headers.get("Set-Cookie")).toContain("__Secure-wb_asset_whiteboard_123=");

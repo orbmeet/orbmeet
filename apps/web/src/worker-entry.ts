@@ -94,6 +94,8 @@ async function route(
 
 /** Each open meeting's single writer; see app/durable-objects/meeting-room.ts. */
 export { MeetingRoom } from "@/app/durable-objects/meeting-room";
+/** Each collaborative whiteboard's single writer; see app/durable-objects/whiteboard-room.ts. */
+export { WhiteboardRoom } from "@/app/durable-objects/whiteboard-room";
 /** The Workflow background jobs run in; see platform/jobs/jobs.ts. */
 export { DurableJobWorkflow } from "@/app/jobs/durable-job-workflow";
 /** One queue per scope for work that must not overlap; see app/serial/tasks.ts. */

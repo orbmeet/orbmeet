@@ -94,7 +94,7 @@ export async function cleanupFailedWhiteboardCopy(
 
 type DurableWhiteboardInsert = Pick<
   typeof whiteboards.$inferInsert,
-  | "id" | "syncRoomId" | "syncNodeId" | "syncGeneration" | "spaceId" | "title" | "status" | "createdByUserId"
+  | "id" | "syncRoomId" | "spaceId" | "title" | "status" | "createdByUserId"
   | "createdAt" | "updatedAt"
 >;
 
@@ -139,11 +139,11 @@ export async function insertDurableWhiteboard(
     () => db.batch([
       db.run(sql`
         insert into ${whiteboards} (
-          id, sync_room_id, sync_node_id, sync_generation, space_id, title, status, created_by_user_id,
+          id, sync_room_id, space_id, title, status, created_by_user_id,
           archived_at, created_at, updated_at
         )
         select
-          ${input.id}, ${input.syncRoomId}, ${input.syncNodeId ?? null}, ${input.syncGeneration ?? 0},
+          ${input.id}, ${input.syncRoomId},
           ${input.spaceId}, ${input.title}, 'active', ${input.createdByUserId ?? null}, null,
           ${createdAtSeconds}, ${updatedAtSeconds}
         where ${insertCondition}
@@ -491,64 +491,6 @@ export async function attachExistingWhiteboardToMeeting(
   const document = await findMeetingWhiteboardUsage(db, input.meetingId, usageId);
   if (!document) throw new Error("Whiteboard attachment was not persisted");
   return document;
-}
-
-/**
- * Resolve the open Meeting behind a participant connection. This is the only
- * Meeting lookup the whiteboard authorization path still needs: a Meeting is
- * never derived from a document, only from the connection that claims one.
- */
-async function resolveActiveMeetingIdForWhiteboardConnection(
-  db: Database,
-  connectionId: string,
-): Promise<string | null> {
-  const [connection] = await db
-    .select({ meetingId: meetingConnections.meetingId })
-    .from(meetingConnections)
-    .innerJoin(meetings, eq(meetings.id, meetingConnections.meetingId))
-    .where(and(
-      eq(meetingConnections.id, connectionId),
-      connectionIsUnfinished(),
-      and(eq(meetings.status, "open"), sql`${meetings.closingAt} is null`),
-    ))
-    .limit(1);
-  return connection?.meetingId ?? null;
-}
-
-/**
- * The Meeting a participant's whiteboard token belongs to.
- *
- * The lookup runs connection → Meeting → "is this board presented there",
- * never document → Meeting. A Whiteboard has no owning Meeting to resolve: it
- * is a Space document that any number of Meetings may present.
- */
-export async function resolveMeetingIdForWhiteboardConnection(
-  db: Database,
-  syncRoomId: string,
-  connectionId: string | null | undefined,
-): Promise<string | null> {
-  if (!connectionId) return null;
-  const meetingId = await resolveActiveMeetingIdForWhiteboardConnection(db, connectionId);
-  if (!meetingId) return null;
-  return (await isMeetingWhiteboardRoom(db, meetingId, syncRoomId)) ? meetingId : null;
-}
-
-async function isMeetingWhiteboardRoom(
-  db: Database,
-  meetingId: string,
-  syncRoomId: string,
-): Promise<boolean> {
-  const [row] = await db
-    .select({ id: meetingWhiteboards.id })
-    .from(meetingWhiteboards)
-    .innerJoin(whiteboards, eq(whiteboards.id, meetingWhiteboards.whiteboardId))
-    .where(and(
-      eq(meetingWhiteboards.meetingId, meetingId),
-      eq(whiteboards.syncRoomId, syncRoomId),
-      eq(whiteboards.status, "active"),
-    ))
-    .limit(1);
-  return Boolean(row);
 }
 
 export async function findWhiteboardIdForSyncRoom(

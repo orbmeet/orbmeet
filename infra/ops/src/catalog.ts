@@ -30,7 +30,6 @@ export const AXIOM_DATASET = "orbmeet";
 // the transcription agent on the bridge.
 export const BRIDGE_SUBNET = "172.30.22.0/28";
 export const GATEWAY = "172.30.22.1";
-export const WHITEBOARD = "172.30.22.3";
 export const WHITEBOARD_PDF = "172.30.22.4";
 export const REDIS = "172.30.22.10";
 export const EGRESS = "172.30.22.11";
@@ -52,9 +51,9 @@ export const SERVICES = {
   // Every media node transcribes its own rooms: an agent registers with one
   // LiveKit server, and nodes share nothing.
   media: ["caddy", "livekit", "redis", "egress", "transcription"],
-  // Served by the node's Caddy at its whiteboard name, beside its media: the
-  // Worker sends each board to one node, and its clients to that node's name.
-  whiteboard: ["caddy", "whiteboard", "whiteboard-pdf"],
+  // Served by the node's Caddy at its whiteboard name: isolated stateless PDF
+  // rasterization and board PDF export (`whiteboard-pdf`).
+  whiteboard: ["caddy", "whiteboard-pdf"],
 } as const;
 export type Service = keyof typeof SERVICES;
 export type Container = (typeof SERVICES)[Service][number];
@@ -71,7 +70,7 @@ export const PUBLIC_PORTS: Record<Service, { tcp: string[]; udp: string[] }> = {
  * must fit in its memory, so no container can starve LiveKit of it.
  */
 export const MEMORY_LIMITS = {
-  caddy: "256m", livekit: "4g", redis: "512m", egress: "4g", transcription: "2g", whiteboard: "1g", "whiteboard-pdf": "1g",
+  caddy: "256m", livekit: "4g", redis: "512m", egress: "4g", transcription: "2g", "whiteboard-pdf": "1g",
 } as const satisfies Record<Container, string>;
 
 /** What the host keeps for itself, Docker and the page cache. */
@@ -82,7 +81,6 @@ export const INTERNAL_PORTS = [111, 2019, 5350, 6379, 6789, 7880, 8787, 8788, 90
 
 /** Images built on the nodes, by Compose service. */
 export const DOCKERFILES = {
-  whiteboard: "apps/whiteboard-server/Dockerfile",
   "whiteboard-pdf": "apps/whiteboard-pdf/Dockerfile",
   transcription: "apps/transcription-agent/Dockerfile",
 } as const;

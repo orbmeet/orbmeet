@@ -3,7 +3,8 @@ import type { Keyring } from "@orbmeet/primitives";
 
 // The self-hosted nodes, from the NODES secret the deploy tool publishes; see
 // @orbmeet/nodes, whose schema both sides read it with. Each service has its
-// own view of a node: a Meeting needs its LiveKit, a board its sync server.
+// own view of a node: a Meeting needs its LiveKit, PDF rasterization/export
+// uses a node's isolated `whiteboard-pdf` sidecar.
 
 /** A node's LiveKit: where a Meeting's room is. */
 export interface MediaNode {
@@ -20,16 +21,14 @@ export interface MediaNode {
   apiSecret: string;
 }
 
-/** A node's whiteboard sync server: where a board is. */
+/** A node's isolated `whiteboard-pdf` sidecar: stateless PDF rasterization & export. */
 export interface WhiteboardNode {
   id: string;
   region: string;
   weight: number;
-  /** The sync server's origin: https:// in production, http:// locally. */
+  /** The sidecar's public origin: https:// in production, http:// locally. */
   whiteboardUrl: string;
-  /** Signs the tokens minted for this node. */
-  jwtKeyring: Keyring;
-  /** Signs the Worker's commands to this node. */
+  /** Signs the Worker's requests to this node's `whiteboard-pdf` sidecar. */
   commandKeyring: Keyring;
 }
 
@@ -39,8 +38,6 @@ interface Views {
   whiteboard: ReadonlyMap<string, WhiteboardNode>;
   /** A public name of each node's machine, by node id: where its latency is measured to. */
   hosts: ReadonlyMap<string, string>;
-  /** Every node's token keys as one keyring, which verifies a token minted for any node. */
-  whiteboardJwtKeyring: Keyring;
 }
 
 let cached: { serialized: string; views: Views } | null = null;
@@ -56,13 +53,12 @@ function views(env: Pick<Env, "NODES">): Views {
     if (m) media.set(id, { id, region, weight, url: m.url, capacity: m.capacity, apiKey: m.apiKey, apiSecret: m.apiSecret });
     if (w) {
       whiteboard.set(id, {
-        id, region, weight, whiteboardUrl: w.url, jwtKeyring: w.jwtKeyring, commandKeyring: w.commandKeyring,
+        id, region, weight, whiteboardUrl: w.url, commandKeyring: w.commandKeyring,
       });
     }
     hosts.set(id, new URL((m ?? w)!.url).hostname);
   }
-  const whiteboardJwtKeyring = new Map([...config.whiteboardJwtKeys].map(([keyId, { secret }]) => [keyId, secret]));
-  const built = { config, media, whiteboard, hosts, whiteboardJwtKeyring };
+  const built = { config, media, whiteboard, hosts };
   cached = { serialized, views: built };
   return built;
 }
@@ -75,7 +71,7 @@ export function mediaNodes(env: Pick<Env, "NODES">): ReadonlyMap<string, MediaNo
   return views(env).media;
 }
 
-/** The nodes running a whiteboard sync server, keyed by id. Throws as `mediaNodes` does. */
+/** The nodes running `whiteboard-pdf`, keyed by id. Throws as `mediaNodes` does. */
 export function whiteboardNodes(env: Pick<Env, "NODES">): ReadonlyMap<string, WhiteboardNode> {
   return views(env).whiteboard;
 }
@@ -96,21 +92,6 @@ export function mediaNodeKey(
   const key = views(env).config.liveKitKeys.get(keyId);
   const node = key && views(env).media.get(key.node.id);
   return key && node ? { node, secret: key.secret } : null;
-}
-
-/** Every node's whiteboard token keys: verifies a token the Worker minted for any node. */
-export function whiteboardJwtKeyring(env: Pick<Env, "NODES">): Keyring {
-  return views(env).whiteboardJwtKeyring;
-}
-
-/** Every node's callback keys: verifies a call from any node's sync server. */
-export function whiteboardCallbackKeyring(env: Pick<Env, "NODES">): Keyring {
-  return views(env).config.whiteboardCallbackKeyring;
-}
-
-/** The node whose sync server signs with this callback key. */
-export function whiteboardCallbackNodeId(env: Pick<Env, "NODES">, keyId: string): string | null {
-  return views(env).config.whiteboardCallbackNodes.get(keyId)?.id ?? null;
 }
 
 /**

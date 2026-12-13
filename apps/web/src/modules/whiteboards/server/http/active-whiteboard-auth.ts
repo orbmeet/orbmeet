@@ -3,7 +3,7 @@ import {
   isStandaloneWhiteboardConnectionId,
   verifyWhiteboardJWT,
 } from "@orbmeet/whiteboard-core/whiteboard-jwt";
-import { whiteboardJwtKeyring } from "@/platform/realtime/nodes";
+import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import {
   lookupWhiteboardSocketAccesses,
@@ -39,8 +39,7 @@ export async function verifyActiveWhiteboardBearer(
 
   let claims: Awaited<ReturnType<typeof verifyWhiteboardJWT>>;
   try {
-    // Minted for whichever node held the board; its key names that node.
-    claims = await verifyWhiteboardJWT(token, whiteboardJwtKeyring(env));
+    claims = await verifyWhiteboardJWT(token, await whiteboardJwtKeyring(env));
   } catch {
     return new Response("Unauthorized", { status: 401 });
   }

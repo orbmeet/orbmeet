@@ -14,8 +14,8 @@ import {
   canUserEditWhiteboardDocument,
 } from "@/modules/whiteboards/server/documents";
 import { isWhiteboardConfigured } from "@/modules/whiteboards/server/config.server";
+import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { newCommandId, runSyncCommand } from "@/modules/whiteboards/server/sync-commands.server";
-import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
 
 /**
  * Editing a Whiteboard with no Meeting anywhere in sight.
@@ -54,16 +54,13 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
     });
     if (!board) throw Errors.NOT_FOUND("Whiteboard");
 
-    // Near its editor, once no one is using it where it is.
-    const placement = await placeBoard(db, env, board.syncRoomId, { kind: "editor", latencies: {} });
-    if (!placement) throw Errors.NOT_FOUND("Whiteboard");
     // This authenticated document-open boundary gives a new or legacy blank
     // board its first page before any token can expose it to the editor.
     await runSyncCommand(env, "open", {
       whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
       whiteboardId: board.id,
       commandId: newCommandId(),
-    }, { target: placement });
+    });
     const stillActive = await db.query.whiteboards.findFirst({
       where: { id: board.id, status: "active" },
       columns: { id: true },
@@ -73,7 +70,7 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
     const whiteboardRoomId = toWhiteboardRoomId(board.syncRoomId);
     const connectionId = data.connectionId ?? createStandaloneWhiteboardConnectionId();
     const token = await createWhiteboardJWT(
-      placement.node.jwtKeyring,
+      await whiteboardJwtKeyring(env),
       {
         sub: user.id,
         name: user.name,
@@ -90,7 +87,6 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
         grantPrincipal: { type: "user", id: user.id },
         service: "solo",
         documentId: board.id,
-        generation: placement.generation,
       },
       STANDALONE_TOKEN_TTL_SECONDS,
     );
@@ -106,7 +102,7 @@ export const getStandaloneWhiteboardAccess = createServerFn({ method: "POST" })
     return {
       token,
       connectionId,
-      whiteboardUrl: placement.node.whiteboardUrl,
+      whiteboardUrl: env.APP_URL,
       documentId: board.id,
       documentTitle: board.title,
     };

@@ -13,13 +13,11 @@ import { OpsError, type Shell } from "./shell.ts";
  * Whoever holds one of those private keys can release from any machine.
  */
 
-// Each node's whiteboard keyrings (see packages/primitives/src/signed-request.ts):
-// key ids to secrets; the first key signs, every key verifies. JWT signs the
-// tokens the Worker mints for the node, COMMAND the Worker's calls to it,
-// CALLBACK its calls to the Worker. Key ids name the node, so the Worker
-// knows which node a token or a call belongs to.
-export const WHITEBOARD_KEYRINGS = ["WHITEBOARD_JWT_KEYS", "WHITEBOARD_COMMAND_KEYS", "WHITEBOARD_CALLBACK_KEYS"] as const;
+// Each node's `whiteboard-pdf` command keyring (see packages/primitives/src/signed-request.ts):
+// key ids to secrets; the first key signs, every key verifies.
+export const WHITEBOARD_KEYRINGS = ["WHITEBOARD_COMMAND_KEYS"] as const;
 type WhiteboardKeyring = (typeof WHITEBOARD_KEYRINGS)[number];
+const RETIRED_NODE_KEYS = ["WHITEBOARD_JWT_KEYS", "WHITEBOARD_CALLBACK_KEYS"] as const;
 export const R2_KEYS = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ACCOUNT_ID", "R2_BUCKET_NAME"] as const;
 // Egress's own R2 token, held by every media node: recordings are uploaded
 // with it, so the Worker never sends a storage credential to a node.
@@ -80,9 +78,7 @@ function newNodeSecrets(name: string): NodeSecrets {
     LIVEKIT_TRANSCRIPTION_API_SECRET: hex(32),
     TRANSCRIPTION_INTERNAL_KEY_ID: `${name}-${hex(8)}`,
     TRANSCRIPTION_INTERNAL_SECRET: hex(32),
-    WHITEBOARD_JWT_KEYS: { [`${name}-jwt-${hex(8)}`]: hex(32) },
     WHITEBOARD_COMMAND_KEYS: { [`${name}-command-${hex(8)}`]: hex(32) },
-    WHITEBOARD_CALLBACK_KEYS: { [`${name}-callback-${hex(8)}`]: hex(32) },
   };
 }
 
@@ -178,9 +174,17 @@ export function fillSecrets(inv: Inventory, current: Partial<Secrets>): { secret
     }
   }
   for (const name of Object.keys(inv.nodes)) {
-    const existing = c.nodes[name] ?? {};
+    const raw = { ...c.nodes[name] } as Record<string, unknown>;
+    let removedRetired = false;
+    for (const retired of RETIRED_NODE_KEYS) {
+      if (retired in raw) {
+        delete raw[retired];
+        removedRetired = true;
+      }
+    }
+    const existing = raw as Partial<NodeSecrets>;
     const filled = { ...newNodeSecrets(name), ...existing };
-    if (Object.keys(filled).length !== Object.keys(existing).length) {
+    if (removedRetired || Object.keys(filled).length !== Object.keys(existing).length) {
       c.nodes[name] = filled;
       changed = true;
     }

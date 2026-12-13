@@ -2,17 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   buildWhiteboardConnectUrl,
   reconcileEditAccessRequestPending,
-  WHITEBOARD_SYNC_ROUTES,
-  whiteboardSyncUrl,
 } from "./protocol.ts";
 
 describe("protocol", () => {
   it("builds websocket connect url with token in fragment", () => {
-    const url = buildWhiteboardConnectUrl("https://wb.example.com", "jwt-token");
-    expect(url).toBe("wss://wb.example.com/connect#token=jwt-token");
-    expect(whiteboardSyncUrl("http://127.0.0.1:8787", WHITEBOARD_SYNC_ROUTES.health)).toBe(
-      "http://127.0.0.1:8787/health",
-    );
+    const url = buildWhiteboardConnectUrl("https://app.example.com", "jwt-token");
+    expect(url).toBe("wss://app.example.com/api/whiteboard/connect#token=jwt-token");
   });
 
   it("reconciles pending edit access requests", () => {

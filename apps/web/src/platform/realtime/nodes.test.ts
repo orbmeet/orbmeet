@@ -4,9 +4,6 @@ import {
   mediaNodeKey,
   mediaNodes,
   nodeHosts,
-  whiteboardCallbackKeyring,
-  whiteboardCallbackNodeId,
-  whiteboardJwtKeyring,
   whiteboardNodes,
 } from "./nodes";
 
@@ -21,9 +18,7 @@ const NODES = env({
     media: { url: "wss://sg1.rtc.example.com/", capacity: 60, keys: { "sg1-new": "s-new", "sg1-old": "s-old" } },
     whiteboard: {
       url: "https://sg1.whiteboard.example.com",
-      jwt: { "sg1-jwt": key("sg1-jwt") },
       command: { "sg1-cmd": key("sg1-cmd") },
-      callback: { "sg1-cb": key("sg1-cb") },
     },
   },
   // A node running only media, retiring.
@@ -59,13 +54,6 @@ describe("node views", () => {
     expect(mediaNodeKey(NODES, "sg1-old")).toMatchObject({ node: { id: "sg1" }, secret: "s-old" });
     expect(mediaNodeKey(NODES, "my1-key")?.node.id).toBe("my1");
     expect(mediaNodeKey(NODES, "other")).toBeNull();
-  });
-
-  it("verifies tokens and calls with every node's keys, and names the node by its key", () => {
-    expect([...whiteboardJwtKeyring(NODES).keys()]).toEqual(["sg1-jwt"]);
-    expect([...whiteboardCallbackKeyring(NODES).keys()]).toEqual(["sg1-cb"]);
-    expect(whiteboardCallbackNodeId(NODES, "sg1-cb")).toBe("sg1");
-    expect(whiteboardCallbackNodeId(NODES, "sg1-cmd")).toBeNull();
   });
 
   it("names each node's machine by a host of its own, where its latency is measured to", () => {

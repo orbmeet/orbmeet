@@ -8,9 +8,7 @@ function node(overrides: Record<string, unknown> = {}) {
     media: { url: "wss://sg1.rtc.example.com", capacity: 60, keys: { "sg1-a": "secret" } },
     whiteboard: {
       url: "https://sg1.whiteboard.example.com/",
-      jwt: { "sg1-jwt": key("jwt") },
       command: { "sg1-cmd": key("cmd") },
-      callback: { "sg1-cb": key("cb") },
     },
     ...overrides,
   };
@@ -34,16 +32,14 @@ describe("parseNodes", () => {
     expect(sg1.whiteboard!.url).toBe("https://sg1.whiteboard.example.com");
     expect(config.nodes.get("ams1")!.whiteboard).toBeNull();
     expect(config.liveKitKeys.get("ams1-b")).toEqual({ node: config.nodes.get("ams1"), secret: "s2" });
-    expect(config.whiteboardJwtKeys.get("sg1-jwt")?.node).toBe(sg1);
-    expect(config.whiteboardCallbackNodes.get("sg1-cb")).toBe(sg1);
-    expect([...config.whiteboardCallbackKeyring.keys()]).toEqual(["sg1-cb"]);
+    expect([...sg1.whiteboard!.commandKeyring.keys()]).toEqual(["sg1-cmd"]);
   });
 
   it.each([
     ["an unknown field", { sg1: node({ location: [1.29, 103.85] }) }, "NODES is invalid at sg1.location"],
     ["a region that is not a name", { sg1: node({ region: "South East Asia" }) }, "NODES is invalid at sg1.region"],
     ["a node running nothing", { sg1: node({ media: undefined, whiteboard: undefined }) }, "must run media, the whiteboard or both"],
-    ["a short whiteboard secret", { sg1: node({ whiteboard: { ...node().whiteboard, jwt: { j: "short" } } }) }, "secrets of 32-512"],
+    ["a short whiteboard secret", { sg1: node({ whiteboard: { ...node().whiteboard, command: { c: "short" } } }) }, "secrets of 32-512"],
     ["a numeric key id", { sg1: node({ media: { ...node().media, keys: { 1: "s" } } }) }, "plain numbers"],
     ["a shared token key id", { sg1: node(), my1: node() }, "LiveKit key id must be unique"],
     ["no nodes", {}, "between 1 and 16 nodes"],

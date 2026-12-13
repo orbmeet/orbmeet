@@ -62,19 +62,6 @@ export const whiteboards = sqliteTable(
       onDelete: "set null",
     }),
     archivedAt: integer("archived_at", { mode: "timestamp" }),
-    /**
-     * The node holding the board, which every command and token for it is
-     * sent to: its room database there is the working copy, saved to R2 as
-     * it changes. Null until the board is first used, and a node that leaves
-     * the configuration is replaced on the board's next use.
-     */
-    syncNodeId: text("sync_node_id"),
-    /**
-     * Raised each time the board moves to another node. Commands and tokens
-     * carry it, so a node holding an older copy loads the newest saved one,
-     * and one the board has moved on from serves nothing more of it.
-     */
-    syncGeneration: integer("sync_generation").notNull().default(0),
     createdAt: integer("created_at", { mode: "timestamp" })
       .notNull()
       .$defaultFn(() => new Date()),
@@ -99,7 +86,6 @@ export const whiteboards = sqliteTable(
     ),
     check("whiteboards_archived_after_created_check", sql`${table.archivedAt} IS NULL OR ${table.archivedAt} >= ${table.createdAt}`),
     check("whiteboards_updated_after_created_check", sql`${table.updatedAt} >= ${table.createdAt}`),
-    check("whiteboards_sync_generation_nonnegative_check", sql`${table.syncGeneration} >= 0`),
   ],
 );
 

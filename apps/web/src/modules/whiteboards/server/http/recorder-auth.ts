@@ -10,7 +10,7 @@ import { verifyRecorderBootstrapToken } from "@/modules/whiteboards/server/recor
 import { canAccessWhiteboardAsRecorder } from "@/modules/whiteboards/server/meeting/access";
 import { createWhiteboardAssetCookieString } from "@/platform/http/whiteboard-cookies.server";
 import { findMeetingWhiteboardDocument } from "@/modules/whiteboards/server/documents";
-import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
+import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { isWhiteboardConfigured } from "@/modules/whiteboards/server/config.server";
 
 const MAX_RECORDER_AUTH_BODY_BYTES = 4096;
@@ -69,14 +69,9 @@ export async function handleRecorderAuth(request: Request, env: Env): Promise<Re
   const whiteboardRoomId = toWhiteboardRoomId(document.syncRoomId);
   const whiteboardId = document.whiteboardId;
   const syncRoomId = document.syncRoomId;
-  // Wherever the board is: the recorder follows the Meeting, it never moves it.
-  const placement = await placeBoard(db, env, syncRoomId, { kind: "service" });
-  if (!placement) {
-    return new Response("No whiteboard is presented", { status: 404 });
-  }
 
   const token = await createWhiteboardJWT(
-    placement.node.jwtKeyring,
+    await whiteboardJwtKeyring(env),
     {
       sub: "recorder",
       name: "Recorder",
@@ -87,14 +82,13 @@ export async function handleRecorderAuth(request: Request, env: Env): Promise<Re
       grantPrincipal: { type: "guest_admission", id: "recorder" },
       service: "recorder",
       documentId: whiteboardId,
-      generation: placement.generation,
     },
     RECORDER_WHITEBOARD_TOKEN_TTL_SECONDS,
   );
 
   const response = Response.json({
     token,
-    whiteboardUrl: placement.node.whiteboardUrl,
+    whiteboardUrl: env.APP_URL,
     documentId: whiteboardId,
     expiresIn: RECORDER_WHITEBOARD_TOKEN_TTL_SECONDS,
   });

@@ -95,13 +95,11 @@ describe("lockfileSlice", () => {
 
   it("reads this repository's lockfile", () => {
     const text = readFileSync(join(ROOT, "pnpm-lock.yaml"), "utf8");
-    const found = (JSON.parse(lockfileSlice(text, ["apps/whiteboard-server"], { prod: true })) as [string][])
+    const found = (JSON.parse(lockfileSlice(text, ["apps/whiteboard-pdf"], { prod: true })) as [string][])
       .map(([key]) => key);
-    expect(found).toContain("importer apps/whiteboard-server");
+    expect(found).toContain("importer apps/whiteboard-pdf");
     expect(found).toContain("importer packages/whiteboard-core");
-    expect(found.some((key) => key.startsWith("ws@"))).toBe(true);
     expect(found.some((key) => key.startsWith("valibot@"))).toBe(true);
-    expect(found.some((key) => key.startsWith("@tldraw/"))).toBe(false);
     expect(found.some((key) => key.startsWith("@tanstack/react-start@"))).toBe(false);
   });
 });

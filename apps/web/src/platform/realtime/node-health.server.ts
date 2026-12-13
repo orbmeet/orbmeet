@@ -51,10 +51,10 @@ export async function probeMediaNode(node: MediaNode): Promise<string[] | null> 
   }
 }
 
-/** Whether the node's sync server answers its health check at its public URL. */
+/** Whether the node's `whiteboard-pdf` sidecar answers its health check at its public URL. */
 export async function probeWhiteboardNode(node: WhiteboardNode): Promise<boolean> {
   try {
-    const response = await fetch(`${node.whiteboardUrl}/health`, {
+    const response = await fetch(`${node.whiteboardUrl}/pdf/health`, {
       signal: AbortSignal.timeout(PROBE_TIMEOUT_SECONDS * 1000),
     });
     if (response.ok) {

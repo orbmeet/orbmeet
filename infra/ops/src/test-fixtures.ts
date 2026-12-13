@@ -40,9 +40,7 @@ export function fakeSecrets(names = ["sg1", "my1"]): Secrets {
       LIVEKIT_TRANSCRIPTION_API_SECRET: `${name}-transcription-${"s".repeat(40)}`,
       TRANSCRIPTION_INTERNAL_KEY_ID: `${name}-ingest`,
       TRANSCRIPTION_INTERNAL_SECRET: `${name}-ingest-${"s".repeat(40)}`,
-      WHITEBOARD_JWT_KEYS: { [`${name}-jwt`]: `${name}-jwt-${"s".repeat(40)}` },
       WHITEBOARD_COMMAND_KEYS: { [`${name}-command`]: `${name}-command-${"s".repeat(40)}` },
-      WHITEBOARD_CALLBACK_KEYS: { [`${name}-callback`]: `${name}-callback-${"s".repeat(40)}` },
     }])),
   };
 }

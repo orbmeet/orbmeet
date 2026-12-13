@@ -7,8 +7,7 @@
 // is built with (build/config/worker-target.ts). The file is a build output,
 // emitted into the client bundle by the plugin below; nothing is committed.
 import type { Plugin } from "vite";
-import { buildSecurityHeaders, whiteboardCspDomains } from "../../src/platform/http/csp.ts";
-import { deployVars } from "../config/worker-target.ts";
+import { buildSecurityHeaders } from "../../src/platform/http/csp.ts";
 
 // Static cache-control rules — not security-derived, so they are authored here.
 //
@@ -45,17 +44,14 @@ const CACHE_RULES = `# Vite-generated assets have content hashes in their filena
   Cache-Control: public, max-age=86400, stale-while-revalidate=604800`;
 
 /**
- * Render `_headers` for the deployment at `appUrl`, whose whiteboard sync
- * servers are named under its domain. A prerendered page can client-navigate into a
- * Whiteboard without loading a new document, so its policy must already
- * admit those hosts.
+ * Render `_headers` for prerendered pages and static assets served by
+ * Cloudflare Assets.
  */
-export function renderHeadersFile(appUrl: string): string {
+export function renderHeadersFile(): string {
   // Served by Cloudflare Assets over HTTPS in production, so HSTS is on and the
   // non-meet (camera/mic disabled) policy applies.
   const headers = buildSecurityHeaders({
     enableHSTS: true,
-    addonCspDomains: whiteboardCspDomains(appUrl),
   });
 
   const securityBlock = [
@@ -78,7 +74,7 @@ export function staticAssetHeaders(): Plugin {
       this.emitFile({
         type: "asset",
         fileName: "_headers",
-        source: renderHeadersFile(deployVars.APP_URL),
+        source: renderHeadersFile(),
       });
     },
   };

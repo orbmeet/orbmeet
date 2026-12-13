@@ -2,7 +2,7 @@ import { createDb } from "@orbmeet/db";
 import { meetingWhiteboards, whiteboardRevisions } from "@orbmeet/db/schema";
 import { and, eq } from "drizzle-orm";
 import { verifyWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
-import { whiteboardJwtKeyring } from "@/platform/realtime/nodes";
+import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { extractWhiteboardDocumentAssetIdentity } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { getWhiteboardAssetTokenFromCookie } from "@/platform/http/whiteboard-cookies.server";
@@ -174,7 +174,7 @@ async function verifyWhiteboardAssetToken(
   }
 
   try {
-    const claims = await verifyWhiteboardJWT(assetToken, whiteboardJwtKeyring(env));
+    const claims = await verifyWhiteboardJWT(assetToken, await whiteboardJwtKeyring(env));
     if (claims.service === "solo") return "forbidden";
     const syncRoomId = syncRoomIdFromWhiteboardRoomId(claims.sid);
     if (!syncRoomId) return "forbidden";

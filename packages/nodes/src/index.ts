@@ -41,11 +41,6 @@ export function nodeHostnames(domain: string, id: string): { rtc: string; turn: 
   return { rtc: `${id}.rtc.${domain}`, turn: `${id}.turn.${domain}`, whiteboard: `${id}.whiteboard.${domain}` };
 }
 
-/** Every node's whiteboard name at once: the CSP source that admits them all, including nodes added later. */
-export function whiteboardHostWildcard(domain: string): string {
-  return `*.whiteboard.${domain}`;
-}
-
 // ---------------------------------------------------------------------------
 // Placement
 // ---------------------------------------------------------------------------
@@ -148,14 +143,10 @@ export interface MediaService {
 }
 
 export interface WhiteboardService {
-  /** The sync server's origin: https:// in production, http:// locally. */
+  /** The node's isolated PDF worker origin (`https://<id>.whiteboard.<domain>`). */
   url: string;
-  /** Signs the whiteboard tokens the Worker mints for this node; the first key signs. */
-  jwtKeyring: Keyring;
-  /** Signs the Worker's commands to this node; the first key signs. */
+  /** Signs the Worker's requests to this node's `whiteboard-pdf` sidecar; the first key signs. */
   commandKeyring: Keyring;
-  /** Verifies this node's calls to the Worker. */
-  callbackKeyring: Keyring;
 }
 
 export interface Node {
@@ -172,12 +163,6 @@ export interface NodeConfig {
   nodes: ReadonlyMap<string, Node>;
   /** Every node's LiveKit keys, by key id: a webhook names its node by the key it is signed with. */
   liveKitKeys: ReadonlyMap<string, { node: Node; secret: string }>;
-  /** Every node's whiteboard token keys, by key id: a token names the node it was minted for. */
-  whiteboardJwtKeys: ReadonlyMap<string, { node: Node; secret: string }>;
-  /** Every node's callback keys as one keyring, which verifies any node's call to the Worker. */
-  whiteboardCallbackKeyring: Keyring;
-  /** The node each callback key belongs to: a call names its node by the key it is signed with. */
-  whiteboardCallbackNodes: ReadonlyMap<string, Node>;
 }
 
 const NODE_ID = /^[a-z][a-z0-9-]{0,30}$/;
@@ -229,11 +214,10 @@ const NodeSchema = v.pipe(
       capacity: v.pipe(v.number(), v.integer(), v.minValue(1)),
       keys: LiveKitKeyringSchema,
     })),
-    whiteboard: v.optional(v.strictObject({
+    // Tolerates legacy `jwt` / `callback` keys in NODES during cutover.
+    whiteboard: v.optional(v.object({
       url: origin("https?", "must be an http:// or https:// origin"),
-      jwt: WhiteboardKeyringSchema,
       command: WhiteboardKeyringSchema,
-      callback: WhiteboardKeyringSchema,
     })),
   }),
   v.check((node) => node.media !== undefined || node.whiteboard !== undefined, "must run media, the whiteboard or both"),
@@ -253,16 +237,9 @@ const NodesSchema = v.pipe(
   }, `must list between 1 and ${MAX_NODES} nodes`),
   v.check((nodes) => distinctKeyIds(Object.values(nodes).map((node) => Object.keys(node.media?.keys ?? {}))),
     "every LiveKit key id must be unique across nodes"),
-  v.check((nodes) => distinctKeyIds(Object.values(nodes).map((node) => node.whiteboard?.jwt.keys() ?? [])),
-    "every whiteboard token key id must be unique across nodes"),
-  v.check((nodes) => distinctKeyIds(Object.values(nodes).map((node) => node.whiteboard?.callback.keys() ?? [])),
-    "every whiteboard callback key id must be unique across nodes"),
   v.transform((config): NodeConfig => {
     const nodes = new Map<string, Node>();
     const liveKitKeys = new Map<string, { node: Node; secret: string }>();
-    const whiteboardJwtKeys = new Map<string, { node: Node; secret: string }>();
-    const whiteboardCallbackKeyring = new Map<string, string>();
-    const whiteboardCallbackNodes = new Map<string, Node>();
     for (const [id, { region, weight, media, whiteboard }] of Object.entries(config)) {
       const keys = media ? Object.entries(media.keys) : [];
       const node: Node = {
@@ -275,21 +252,14 @@ const NodesSchema = v.pipe(
         whiteboard: whiteboard
           ? {
               url: whiteboard.url,
-              jwtKeyring: whiteboard.jwt,
               commandKeyring: whiteboard.command,
-              callbackKeyring: whiteboard.callback,
             }
           : null,
       };
       nodes.set(id, node);
       for (const [keyId, secret] of keys) liveKitKeys.set(keyId, { node, secret });
-      for (const [keyId, secret] of whiteboard?.jwt ?? []) whiteboardJwtKeys.set(keyId, { node, secret });
-      for (const [keyId, secret] of whiteboard?.callback ?? []) {
-        whiteboardCallbackKeyring.set(keyId, secret);
-        whiteboardCallbackNodes.set(keyId, node);
-      }
     }
-    return { nodes, liveKitKeys, whiteboardJwtKeys, whiteboardCallbackKeyring, whiteboardCallbackNodes };
+    return { nodes, liveKitKeys };
   }),
 );
 
@@ -297,7 +267,7 @@ const NodesSchema = v.pipe(
  * What the deploy tool publishes:
  * `{"sg1": {"region": "sin", "weight": 1,
  *   "media": {"url": "wss://…", "capacity": 60, "keys": {"<id>": "<secret>"}},
- *   "whiteboard": {"url": "https://…", "jwt": {…}, "command": {…}, "callback": {…}}}}`.
+ *   "whiteboard": {"url": "https://…", "command": {…}}}}`.
  */
 export type NodesInput = v.InferInput<typeof NodesSchema>;
 

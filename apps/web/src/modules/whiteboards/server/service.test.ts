@@ -5,43 +5,18 @@ import {
   TEST_WHITEBOARD_ENV,
 } from "@/test/fake-sync-server";
 
-// Where each board lives is D1's (board-placement.d1.test.ts); here every
-// board is on the test node, at generation 4, and a board with no row is null.
-const placement = vi.hoisted(() => ({
-  // TEST_WHITEBOARD_ENV's node, with the keys installFakeSyncServer verifies.
-  node: {
-    id: "test-node",
-    weight: 1,
-    whiteboardUrl: "https://whiteboard.test",
-    jwtKeyring: new Map([["jwt1", "j".repeat(40)]]),
-    commandKeyring: new Map([["cmd1", "c".repeat(40)]]),
-  },
-  missing: new Set<string>(),
-}));
-vi.mock("@/modules/whiteboards/server/board-placement.server", () => ({
-  placeBoard: vi.fn(async (_db: unknown, _env: unknown, syncRoomId: string) =>
-    placement.missing.has(syncRoomId) ? null : { node: placement.node, generation: 4 }),
-  nodeForNewBoard: vi.fn(async () => placement.node),
-}));
-
-// The cookie helper transitively imports the web app's auth helpers (which reach
-// `@/modules/identity/server/crypto` — not resolvable in the whiteboard test env). It is also
-// a no-op outside a response context, so stubbing it loses nothing here.
 vi.mock("@/platform/http/whiteboard-cookies.server", () => ({
   setWhiteboardAssetCookies: vi.fn(),
   clearWhiteboardAssetCookie: vi.fn(),
 }));
-
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
 describe("buildWhiteboardJoinAccessExtras", () => {
-  it("reports an open document directly from D1 without placing the board or minting a token", async () => {
+  it("reports an open document directly from D1 without minting a token", async () => {
     const { buildWhiteboardJoinAccessExtras } = await import("@/modules/whiteboards/server/orchestration.server");
-    const { placeBoard } = await import("@/modules/whiteboards/server/board-placement.server");
-    vi.mocked(placeBoard).mockClear();
 
     const result = buildWhiteboardJoinAccessExtras(
       {
@@ -58,7 +33,6 @@ describe("buildWhiteboardJoinAccessExtras", () => {
       },
     );
 
-    expect(placeBoard).not.toHaveBeenCalled();
     expect(result.surface).toEqual({
       availability: "available",
       surfaceOpen: true,
@@ -113,12 +87,12 @@ describe("buildWhiteboardJoinAccessExtras", () => {
     });
   });
 
-  it("returns disabled when the URL is not configured", async () => {
+  it("returns disabled when AUTH_SECRET is not configured", async () => {
     const { buildWhiteboardJoinAccessExtras } = await import("@/modules/whiteboards/server/orchestration.server");
 
     const result = buildWhiteboardJoinAccessExtras(
       {
-        NODES: "",
+        AUTH_SECRET: "",
         APP_URL: "",
         ENVIRONMENT: "test",
       } as unknown as Env,
@@ -127,19 +101,14 @@ describe("buildWhiteboardJoinAccessExtras", () => {
 
     expect(result.surface?.availability).toBe("unavailable");
   });
-
 });
 
-describe("sync command channel", () => {
+describe("sync command channel (WhiteboardRoom DO RPC)", () => {
   const env = {
     ...TEST_WHITEBOARD_ENV,
   } as unknown as Env;
 
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("sends each command to the board's node, at its generation, signed, and returns its typed result", async () => {
+  it("sends each command directly to the board's Durable Object and returns its typed result", async () => {
     const { runSyncCommand } = await import("@/modules/whiteboards/server/sync-commands.server");
     const { commands } = installFakeSyncServer({
       open: () => ({ ok: true, status: "initialized" }),
@@ -154,23 +123,7 @@ describe("sync command channel", () => {
       ok: true,
       status: "initialized",
     });
-    expect(commands).toEqual([{ name: "open", request: { ...request, generation: 4 } }]);
-  });
-
-  it("sends a command for a board not created yet to a node, with no generation", async () => {
-    const { runSyncCommand } = await import("@/modules/whiteboards/server/sync-commands.server");
-    const { commands } = installFakeSyncServer({ seed: () => ({ ok: true, assetKeys: [] }) });
-    placement.missing.add("wb_new");
-
-    const request = {
-      whiteboardRoomId: toWhiteboardRoomId("wb_new"),
-      whiteboardId: "wb_new",
-      commandId: "cmd_seed",
-      source: { key: "whiteboards/wb_1/revisions/r1.json" },
-    };
-    await runSyncCommand(env, "seed", request);
-
-    expect(commands).toEqual([{ name: "seed", request }]);
+    expect(commands).toEqual([{ name: "open", request }]);
   });
 
   it("maps a typed failure to the matching application error", async () => {
@@ -191,18 +144,17 @@ describe("sync command channel", () => {
     ).rejects.toMatchObject({ statusCode: 409, code: "CONFLICT" });
   });
 
-  it("treats a rejected signature or an untyped answer as an outage", async () => {
+  it("treats a Durable Object RPC exception as unavailable", async () => {
     const { sendSyncCommand } = await import("@/modules/whiteboards/server/sync-commands.server");
-    const request = { whiteboardRoomId: toWhiteboardRoomId("room_1") };
-
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("Unauthorized", { status: 401 })));
-    await expect(sendSyncCommand(env, "refreshAuthority", request)).resolves.toMatchObject({
-      ok: false,
-      reason: "unavailable",
+    installFakeSyncServer({
+      refreshAuthority: () => {
+        throw new Error("DO evicted");
+      },
     });
 
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>", { status: 502 })));
-    await expect(sendSyncCommand(env, "refreshAuthority", request)).resolves.toMatchObject({
+    await expect(
+      sendSyncCommand(env, "refreshAuthority", { whiteboardRoomId: toWhiteboardRoomId("room_1") }),
+    ).resolves.toMatchObject({
       ok: false,
       reason: "unavailable",
     });

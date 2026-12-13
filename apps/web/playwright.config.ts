@@ -1,13 +1,12 @@
 // Browser smoke tests over the whole local stack: the Worker under `vite dev
-// --mode e2e`, the whiteboard server and a LiveKit. Run them with `pnpm e2e`,
-// which prepares the stack first (e2e/run.ts).
+// --mode e2e` (including Durable Object whiteboards) and LiveKit. Run them
+// with `pnpm e2e`, which prepares the stack first (e2e/run.ts).
 import { defineConfig, devices } from "@playwright/test";
 import {
   LIVEKIT_PORT,
   WEB_DIR,
   WEB_PORT,
   WEB_URL,
-  WHITEBOARD_PORT,
 } from "./e2e/stack.ts";
 
 export default defineConfig({
@@ -42,14 +41,6 @@ export default defineConfig({
       command: "node e2e/livekit.ts",
       cwd: WEB_DIR,
       url: `http://127.0.0.1:${LIVEKIT_PORT}`,
-      reuseExistingServer: false,
-      timeout: 60_000,
-    },
-    {
-      name: "whiteboard",
-      command: "node e2e/whiteboard-supervisor.ts",
-      cwd: WEB_DIR,
-      url: `http://127.0.0.1:${WHITEBOARD_PORT}/health`,
       reuseExistingServer: false,
       timeout: 60_000,
     },

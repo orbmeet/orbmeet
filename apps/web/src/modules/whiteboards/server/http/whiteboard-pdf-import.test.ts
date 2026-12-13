@@ -36,10 +36,15 @@ vi.mock("@/modules/billing/server/entitlements.server", () => ({
   }),
 }));
 vi.mock("../assets", () => ({ commitPdfImportAssets: mocks.commit, retireUnplacedPdfImportAssets: mocks.retire }));
-vi.mock("../board-placement.server", () => ({ placeBoard: async () => ({ node: {}, generation: 1 }) }));
-vi.mock("../pdf-sidecar.server", () => ({ rasterizePdfOnNode: mocks.rasterize }));
+vi.mock("../pdf-sidecar.server", () => ({
+  pickPdfSidecarNode: async () => ({}),
+  rasterizePdfOnNode: mocks.rasterize,
+}));
 vi.mock("../config.server", () => ({ isWhiteboardConfigured: () => true }));
-vi.mock("../sync-command-transport.server", () => ({ postSyncCommand: mocks.sync }));
+vi.mock("../sync-commands.server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../sync-commands.server")>()),
+  sendSyncCommand: mocks.sync,
+}));
 
 beforeEach(() => {
   vi.clearAllMocks();

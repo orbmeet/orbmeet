@@ -1,7 +1,7 @@
 # One node. deploy.sh names the project orbmeet-<node> and enables the profile
 # of each Compose service the node's inventory services need (infra/ops/src/catalog.ts SERVICES):
 # media is Caddy, LiveKit, Redis, Egress and the transcription agent;
-# whiteboard is the whiteboard sync server, which Caddy serves at the node's whiteboard name.
+# whiteboard is the isolated PDF worker (`whiteboard-pdf`), which Caddy serves at the node's whiteboard name.
 #
 # Caddy and LiveKit use the host's network: every public port is the host's,
 # and nothing is published through Docker. Everything else shares one bridge,
@@ -100,57 +100,6 @@ services:
       retries: 5
     networks:
       bridge: {ipv4_address: 172.30.22.10}
-
-  whiteboard:
-    <<: *service
-    profiles: [whiteboard]
-    image: orbmeet-whiteboard:${WHITEBOARD_BUILD:-none}
-    build:
-      context: ../../..
-      dockerfile: apps/whiteboard-server/Dockerfile
-      provenance: false
-    environment:
-      NODE_ENV: production
-      APP_URL: ${APP_URL}
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
-      TRUST_PROXY_IPS: 172.30.22.1
-      LOG_FORMAT: json
-      DATA_DIR: /data/rooms
-      WHITEBOARD_COMMAND_KEYS_FILE: /run/secrets/whiteboard_command_keys
-      WHITEBOARD_CALLBACK_KEYS_FILE: /run/secrets/whiteboard_callback_keys
-      WHITEBOARD_JWT_KEYS_FILE: /run/secrets/whiteboard_jwt_keys
-      R2_ACCESS_KEY_ID_FILE: /run/secrets/r2_access_key_id
-      R2_SECRET_ACCESS_KEY_FILE: /run/secrets/r2_secret_access_key
-      R2_ACCOUNT_ID_FILE: /run/secrets/r2_account_id
-      R2_BUCKET_NAME_FILE: /run/secrets/r2_bucket_name
-    volumes:
-      - /var/lib/orbmeet/whiteboard:/data/rooms
-      - /etc/orbmeet/runtime/whiteboard_command_keys:/run/secrets/whiteboard_command_keys:ro
-      - /etc/orbmeet/runtime/whiteboard_callback_keys:/run/secrets/whiteboard_callback_keys:ro
-      - /etc/orbmeet/runtime/whiteboard_jwt_keys:/run/secrets/whiteboard_jwt_keys:ro
-      - /etc/orbmeet/runtime/r2_access_key_id:/run/secrets/r2_access_key_id:ro
-      - /etc/orbmeet/runtime/r2_secret_access_key:/run/secrets/r2_secret_access_key:ro
-      - /etc/orbmeet/runtime/r2_account_id:/run/secrets/r2_account_id:ro
-      - /etc/orbmeet/runtime/r2_bucket_name:/run/secrets/r2_bucket_name:ro
-    labels: {org.orbmeet.config: "${WHITEBOARD_CONFIG:-}"}
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    cpus: 2
-    cpu_shares: 512
-    mem_limit: ${WHITEBOARD_MEMORY}
-    oom_score_adj: 200
-    pids_limit: 256
-    stop_grace_period: 45s
-    ulimits:
-      nofile: {soft: 65535, hard: 65535}
-    healthcheck:
-      test: [CMD, node, -e, "fetch('http://127.0.0.1:8787/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-    networks:
-      bridge: {ipv4_address: 172.30.22.3}
 
   whiteboard-pdf:
     <<: *service

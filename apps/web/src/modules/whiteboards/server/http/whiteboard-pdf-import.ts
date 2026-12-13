@@ -13,8 +13,7 @@ import {
   retireUnplacedPdfImportAssets,
   type WhiteboardAssetUploader,
 } from "@/modules/whiteboards/server/assets";
-import { placeBoard } from "@/modules/whiteboards/server/board-placement.server";
-import { rasterizePdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
+import { pickPdfSidecarNode, rasterizePdfOnNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
 import { expectSyncCommand, newCommandId, sendSyncCommand } from "@/modules/whiteboards/server/sync-commands.server";
 import { verifyActiveWhiteboardBearer } from "./active-whiteboard-auth";
 import { noStoreJsonResponse } from "./json-proxy-helpers";
@@ -123,12 +122,11 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
     return noStoreJsonResponse({ error: "File is not a valid PDF document" }, 400);
   }
 
-  const placement = await placeBoard(db, env, board.syncRoomId, { kind: "service" });
-  if (!placement) {
-    return noStoreJsonResponse({ error: "Whiteboard node unavailable" }, 503);
-  }
-
   const importId = crypto.randomUUID();
+  const pdfNode = await pickPdfSidecarNode(db, env, importId).catch(() => null);
+  if (!pdfNode) {
+    return noStoreJsonResponse({ error: "PDF service unavailable" }, 503);
+  }
   const sourceKey = `staging/whiteboard-pdf-import/${whiteboardId}/${importId}.pdf`;
   const scope = `whiteboard:${whiteboardId}:pdf-import:${importId}`;
   const entitlement = await loadSpaceEntitlement(db, board.spaceId);
@@ -172,7 +170,7 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
     });
 
     rasterizeStarted = true;
-    const rasterized = await rasterizePdfOnNode(placement.node, {
+    const rasterized = await rasterizePdfOnNode(pdfNode, {
       whiteboardId,
       importId,
       sourceKey,
@@ -246,7 +244,6 @@ export async function handlePdfImport(request: Request, env: Env): Promise<Respo
           importId,
         })),
       },
-      { target: placement },
     );
     if (!placementResult.ok && placementResult.reason !== "unavailable") cleanup = "retire";
     const inserted = expectSyncCommand(placementResult);

@@ -5,7 +5,6 @@ import {
   grantEditAccess,
   joinMeeting,
   meetingWithBoard,
-  restartWhiteboardServer,
   startMeeting,
   strokes,
   test,
@@ -55,15 +54,17 @@ test("a person removed mid-session loses the board", async ({ signUp }) => {
   await expect(guest.getByRole("toolbar", { name: "Meeting controls" })).toHaveCount(0);
 });
 
-test("the board reconnects after the whiteboard server restarts", async ({ signUp }) => {
+test("the board reconnects after a network drop", async ({ signUp }) => {
   const { host, guest } = await meetingWithBoard(signUp);
   await grantEditAccess(host, guest);
   await drawStroke(host, { x: -200, y: -60 });
   await expect(strokes(guest)).toHaveCount(1);
 
-  await restartWhiteboardServer();
+  await guest.context().setOffline(true);
+  await guest.waitForTimeout(1_000);
+  await guest.context().setOffline(false);
 
-  // Both reconnect on their own: what was drawn before survives, and new
+  // Both stay synced after reconnect: what was drawn before survives, and new
   // strokes from either side arrive at the other.
   await drawStroke(host, { x: 0, y: 0 });
   await expect(strokes(guest)).toHaveCount(2, { timeout: 45_000 });
@@ -95,7 +96,7 @@ test("strokes survive layout changes, even mid-stroke", async ({ signUp }) => {
   await expect(host.getByText("Whiteboard unavailable")).toHaveCount(0);
 });
 
-test("pages turn for everyone, and each person lands back on theirs after a restart", async ({ signUp }) => {
+test("pages turn for everyone and persist across reconnect", async ({ signUp }) => {
   const { host, guest } = await meetingWithBoard(signUp);
   await expect(pager(host)).toHaveAccessibleName(/^Page 1 of 1\./);
 
@@ -110,9 +111,11 @@ test("pages turn for everyone, and each person lands back on theirs after a rest
   await host.getByRole("button", { name: "Next page" }).click();
   await expect(pager(guest)).toHaveAccessibleName(/^Page 2 of 2\./);
 
-  await restartWhiteboardServer();
+  await guest.context().setOffline(true);
+  await guest.waitForTimeout(1_000);
+  await guest.context().setOffline(false);
 
-  // A stroke arriving proves both reconnected; neither was sent back to page 1.
+  // A stroke arriving proves guest reconnected; neither was sent back to page 1.
   await drawStroke(host, { x: 0, y: 0 });
   await expect(strokes(guest)).toHaveCount(1, { timeout: 45_000 });
   await expect(pager(host)).toHaveAccessibleName(/^Page 2 of 2\./);

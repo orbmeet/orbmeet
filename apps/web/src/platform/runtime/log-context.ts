@@ -12,6 +12,7 @@ export type LogContext = {
   path?: string;
   userId?: string;
   meetingId?: string;
+  whiteboardRoomId?: string;
   cron?: string;
   queue?: string;
   /** A serial scope's task (app/serial/tasks.ts). */

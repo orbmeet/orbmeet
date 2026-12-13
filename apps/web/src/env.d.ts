@@ -1,4 +1,5 @@
 import type { MeetingRoom } from "@/app/durable-objects/meeting-room";
+import type { WhiteboardRoom } from "@/app/durable-objects/whiteboard-room";
 import type { SerialScope } from "@/app/serial/serial-scope";
 
 // Config-derived types bind Durable Object namespaces unparameterized; these
@@ -9,6 +10,7 @@ declare global {
   namespace Cloudflare {
     interface Env {
       MEETING_ROOM: DurableObjectNamespace<MeetingRoom>;
+      WHITEBOARD_ROOM: DurableObjectNamespace<WhiteboardRoom>;
       SERIAL_SCOPES: DurableObjectNamespace<SerialScope>;
     }
   }
@@ -17,6 +19,7 @@ declare global {
 
   interface Env {
     MEETING_ROOM: DurableObjectNamespace<MeetingRoom>;
+    WHITEBOARD_ROOM: DurableObjectNamespace<WhiteboardRoom>;
     SERIAL_SCOPES: DurableObjectNamespace<SerialScope>;
     AI_API_KEY?: string;
     GOOGLE_CLIENT_ID?: string;

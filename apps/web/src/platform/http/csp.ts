@@ -14,8 +14,6 @@
 // pages would otherwise be configured in two separate places. Deriving both
 // from this module keeps them identical.
 
-import { whiteboardHostWildcard } from "@orbmeet/nodes";
-
 export interface SecurityHeadersConfig {
   contentSecurityPolicy?: string;
   enableHSTS?: boolean;
@@ -26,23 +24,6 @@ export interface SecurityHeadersConfig {
   mediaNodeHosts?: string[];
   addonCspDomains?: string[];
   cspNonce?: string;
-}
-
-/**
- * The CSP hosts a document needs for the whiteboard sync servers: every
- * node's is named under the app's domain (@orbmeet/nodes' `nodeHostnames`),
- * so one wildcard admits each node there is now and any added later, without
- * a rebuild. Nothing for an app URL without a registered domain, such as
- * localhost. The Worker and the static `_headers` both derive the hosts here.
- */
-export function whiteboardCspDomains(appUrl: string | undefined): string[] {
-  let domain: string;
-  try {
-    domain = new URL(appUrl ?? "").hostname;
-  } catch {
-    return [];
-  }
-  return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(domain) && !/^[\d.]+$/.test(domain) ? [whiteboardHostWildcard(domain)] : [];
 }
 
 const CLOUDFLARE_INSIGHTS_SCRIPT = "https://static.cloudflareinsights.com";
