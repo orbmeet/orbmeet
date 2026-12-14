@@ -33,7 +33,7 @@ import {
   MenuRoot,
   MenuTrigger,
 } from "@orbmeet/ui/react";
-import { ADMISSION_PENDING_TTL_MS } from "@/modules/meetings/contract/constants";
+import { ADMISSION_PENDING_TTL_MS, SCHEDULED_MEETING_EARLY_JOIN_MS } from "@/modules/meetings/contract/constants";
 import { BackgroundEffectPicker } from "@/modules/meetings/client/components/background-effect-picker";
 import { CopyLinkButton } from "@/modules/meetings/client/components/meeting-identity";
 import { useCopyToClipboard } from "@/lib/hooks/use-copy-to-clipboard";
@@ -651,6 +651,8 @@ export interface PreJoinScreenProps {
   onPrepareJoin?: (submission: PreJoinSubmission) => void;
   /** Device/caption changes made while waiting in the lobby or while joining. */
   onWaitingSettingsChange?: (submission: PreJoinSubmission) => void;
+  /** Fires when a scheduled meeting's early-join window opens while the user is on pre-join. */
+  onScheduledWindowOpen?: () => void;
   /** Route-scoped media engine shared with MeetingConnection and LiveMeeting. */
   media?: MeetingMedia;
 }
@@ -697,6 +699,7 @@ export function PreJoinScreen({
   onJoin,
   onPrepareJoin,
   onWaitingSettingsChange,
+  onScheduledWindowOpen,
   media,
 }: PreJoinScreenProps) {
   const devices = usePreJoinMedia(media);
@@ -790,8 +793,47 @@ export function PreJoinScreen({
   ]);
   React.useEffect(() => {
     if ((!waitingForHost && !isJoining) || currentSubmission === null) return;
+    if (!user && currentSubmission.displayName) saveStoredMeetingDisplayName(currentSubmission.displayName);
     onWaitingSettingsChange?.(currentSubmission);
-  }, [waitingForHost, isJoining, onWaitingSettingsChange, currentSubmission]);
+  }, [waitingForHost, isJoining, user, onWaitingSettingsChange, currentSubmission]);
+
+  // Unlock scheduled meetings automatically the moment the early-join window opens.
+  const earlyJoinOpensAtMs = React.useMemo(() => {
+    if (!scheduledStartsAt) return null;
+    const startsAtMs = new Date(scheduledStartsAt).getTime();
+    return Number.isNaN(startsAtMs) ? null : startsAtMs - SCHEDULED_MEETING_EARLY_JOIN_MS;
+  }, [scheduledStartsAt]);
+  const [earlyJoinWindowOpen, setEarlyJoinWindowOpen] = React.useState(
+    () => !scheduledNotOpenYet || (earlyJoinOpensAtMs !== null && Date.now() >= earlyJoinOpensAtMs),
+  );
+  const onScheduledWindowOpenRef = React.useRef(onScheduledWindowOpen);
+  React.useEffect(() => {
+    onScheduledWindowOpenRef.current = onScheduledWindowOpen;
+  }, [onScheduledWindowOpen]);
+  React.useEffect(() => {
+    if (!scheduledNotOpenYet || earlyJoinOpensAtMs === null) {
+      setEarlyJoinWindowOpen(!scheduledNotOpenYet);
+      return;
+    }
+    const MAX_TIMER_MS = 2_147_483_647;
+    let timerId: number | null = null;
+    const arm = () => {
+      const remaining = earlyJoinOpensAtMs - Date.now();
+      if (remaining <= 0) {
+        setEarlyJoinWindowOpen(true);
+        onScheduledWindowOpenRef.current?.();
+        return;
+      }
+      setEarlyJoinWindowOpen(false);
+      timerId = window.setTimeout(arm, Math.min(remaining, MAX_TIMER_MS));
+    };
+    arm();
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [scheduledNotOpenYet, earlyJoinOpensAtMs]);
+
+  const isScheduledNotOpenYet = scheduledNotOpenYet && !earlyJoinWindowOpen;
 
   const handleJoin = () => {
     // This is a synchronous ownership gate, not just button styling. React can
@@ -801,7 +843,7 @@ export function PreJoinScreen({
       submissionLockedRef.current ||
       isJoining ||
       waitingForHost ||
-      scheduledNotOpenYet ||
+      isScheduledNotOpenYet ||
       devices.isLoadingDevices
     ) {
       return;
@@ -861,7 +903,7 @@ export function PreJoinScreen({
     return formatInstant(startsAt, scheduledTimeZone, { dateStyle: "medium", timeStyle: "short" });
   }, [scheduledStartsAt, scheduledTimeZone]);
 
-  const joinLabel = scheduledNotOpenYet
+  const joinLabel = isScheduledNotOpenYet
     ? "Not open yet"
     : devices.isLoadingDevices
       ? "Checking devices"
@@ -889,7 +931,7 @@ export function PreJoinScreen({
         ? `${hostName}\u2019s meeting`
         : "Ready to join?");
   const eyebrow = spaceName && spaceName !== heading ? spaceName : null;
-  const status = scheduledNotOpenYet
+  const status = isScheduledNotOpenYet
     ? `Opens 15 minutes before ${scheduledTimeLabel ?? "it starts"}`
     : noOpenMeeting
       ? canStartMeeting
@@ -898,7 +940,7 @@ export function PreJoinScreen({
       : alreadyInMeeting
         ? "You’re in this meeting on another tab or device"
         : "In progress";
-  const statusTone: "live" | "closed" | "idle" = scheduledNotOpenYet
+  const statusTone: "live" | "closed" | "idle" = isScheduledNotOpenYet
     ? "closed"
     : noOpenMeeting
       ? "idle"
@@ -1003,7 +1045,7 @@ export function PreJoinScreen({
             </div>
           </div>
 
-          <PreJoinHardwareStrip devices={devices} />
+          <PreJoinHardwareStrip devices={devices} sheetOpen={showSettings} />
         </div>
 
         <div {...stylex.props(styles.aside)}>
@@ -1031,7 +1073,7 @@ export function PreJoinScreen({
             {meetingCode && (
               <CopyLinkButton onCopy={() => copyToClipboard(`${window.location.origin}/${meetingCode}`)} />
             )}
-            {scheduledTimeLabel && !scheduledNotOpenYet && (
+            {scheduledTimeLabel && !isScheduledNotOpenYet && (
               <>
                 <span aria-hidden="true" {...stylex.props(styles.dot)} />
                 <span>{scheduledTimeLabel}</span>
@@ -1127,7 +1169,7 @@ export function PreJoinScreen({
               size="lg"
               onClick={handleJoin}
               loading={isJoining}
-              disabled={devices.isLoadingDevices || scheduledNotOpenYet}
+              disabled={devices.isLoadingDevices || isScheduledNotOpenYet}
               sx={styles.joinButton}
             >
               <span {...stylex.props(styles.joinLabel)}>{joinLabel}</span>
@@ -1178,8 +1220,21 @@ export function PreJoinScreen({
 }
 /* oxlint-enable react/immutability, react/refs */
 
-function PreJoinHardwareStrip({ devices }: { devices: PreJoinDevicesView }) {
+const PRE_JOIN_STRIP_MEDIA_QUERY = "(min-width: 640px)";
+
+function PreJoinHardwareStrip({ devices, sheetOpen }: { devices: PreJoinDevicesView; sheetOpen: boolean }) {
   const [speakerTestPending, setSpeakerTestPending] = React.useState(false);
+  // Gate the live audio meter on the same `sm:` breakpoint that shows the strip
+  // so phones never run a hidden AudioContext / rAF loop behind `display: none`.
+  const [stripVisible, setStripVisible] = React.useState(false);
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(PRE_JOIN_STRIP_MEDIA_QUERY);
+    setStripVisible(mq.matches);
+    const onChange = (event: MediaQueryListEvent) => setStripVisible(event.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   const concreteAudioDevices = devices.audioDevices.filter((d) => d.deviceId !== "default");
   const concreteVideoDevices = devices.videoDevices.filter((d) => d.deviceId !== "default");
@@ -1368,7 +1423,7 @@ function PreJoinHardwareStrip({ devices }: { devices: PreJoinDevicesView }) {
         </div>
       </div>
 
-      {devices.audioEnabled && (
+      {devices.audioEnabled && stripVisible && !sheetOpen && (
         <div {...stylex.props(styles.hardwareMeterCard)}>
           <MicrophoneLevelMeter track={devices.audioPreviewTrack} enabled={devices.audioEnabled} />
         </div>

@@ -21,6 +21,7 @@ import type {
   PendingEditorAccessRequest,
 } from "@/modules/whiteboards/client/meeting/connected-whiteboard";
 import { useWhiteboardSession } from "@/modules/whiteboards/client/meeting/use-whiteboard-session";
+import { MAX_ORB_ENTRIES } from "@/modules/whiteboards/client/meeting/use-meeting-orb";
 import { useBoardRequests } from "@/modules/meetings/client/use-board-requests";
 import {
   loadMeetingWhiteboardPicker,
@@ -145,13 +146,14 @@ export function useMeetingWhiteboard({
         setOrbAssistant(assistant);
         if (assistant && assistant.entries.length > 0) {
           setOrbHistory((prev) => {
-            const next = prev.length === 0
+            const merged = prev.length === 0
               ? assistant.entries
               : (() => {
                   const seen = new Set(prev.map((e) => e.id));
                   const added = assistant.entries.filter((e) => !seen.has(e.id));
                   return added.length > 0 ? [...prev, ...added] : prev;
                 })();
+            const next = merged.length > MAX_ORB_ENTRIES ? merged.slice(-MAX_ORB_ENTRIES) : merged;
             orbHistoryRef.current = next;
             return next;
           });

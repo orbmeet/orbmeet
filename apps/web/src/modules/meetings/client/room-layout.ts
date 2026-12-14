@@ -16,17 +16,14 @@ export type MeetingSideColumnTab = "people" | "timeline";
  * - `stage`   Talk: the faces are the stage.
  * - `column`  on a wide screen with content on the stage and a side panel open:
  *             the top of the column beside it, over the Conversation or People.
- * - `strip`   on desktop or upright tablet with content on the stage when no
- *             full-height face panel is open: a compact horizontal face strip
- *             tucked into the empty top-right corner of the board's top header
- *             band (0px side width lost, 0px extra vertical height, no PiP).
  * - `row`     under the content, the full width, on an upright phone.
  * - `panel`   in the People panel under the content on an upright tablet,
  *             where each face has its actions.
- * - `none`    a phone on its side: the board needs every pixel of a short
- *             screen, and People is one press away in the rail.
+ * - `none`    no inline faces — desktop/tablet with content on stage and no
+ *             panel open (keeps the board unobstructed), or a phone on its side
+ *             (People is one press away in the rail).
  */
-type FacesPlacement = "stage" | "column" | "strip" | "row" | "panel" | "none";
+type FacesPlacement = "stage" | "column" | "row" | "panel" | "none";
 
 /**
  * Where the panel sits.

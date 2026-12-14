@@ -4,6 +4,7 @@ import {
   type ShapeElement,
   type StrokeElement,
 } from "@orbmeet/whiteboard-core/document";
+import { generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
 import { describe, expect, it } from "vitest";
@@ -12,6 +13,7 @@ import {
   clampCamera,
   computeFitZoom,
   followCameraTarget,
+  isFocusInsideSafeZone,
   visiblePageRange,
 } from "../camera/camera.ts";
 import { WHITEBOARD_CONTROLS_BAND_PX } from "../camera/viewport-insets.ts";
@@ -146,14 +148,60 @@ describe("asymmetric camera & presenter follow", () => {
     expect(vis.end).toBeLessThanOrEqual(2);
   });
 
-  it("keeps follower camera still inside 16% presenter safe zone and pans when outside", () => {
+  it("keeps follower camera still inside 16% presenter safe zone, pans when outside, and never snaps on null focus", () => {
     const zoomed = clampCamera({ panX: 0, panY: 0, zoom: 1.5 }, viewport, insets, pages);
     const inside = followCameraTarget(zoomed, 0, { x: 400, y: 300 }, viewport, insets, pages);
     expect(inside).toEqual(zoomed);
 
-    const farRight = followCameraTarget(zoomed, 0, { x: 1150, y: 800 }, viewport, insets, pages);
+    const farRight = followCameraTarget(zoomed, 0, { x: 1150, y: 650 }, viewport, insets, pages);
     expect(farRight.panX).toBeLessThan(zoomed.panX);
     expect(farRight.panY).toBeLessThan(zoomed.panY);
+
+    // Regression: pointerleave / pen-lift with null focus must never snap the follower back to y=0
+    const scrolledDown = clampCamera({ panX: 58, panY: -400, zoom: 1.2 }, viewport, insets, pages);
+    expect(followCameraTarget(scrolledDown, 0, null, viewport, insets, pages)).toEqual(scrolledDown);
+
+    const stack = computePageStack(pages);
+    expect(isFocusInsideSafeZone(zoomed, 0, { x: 400, y: 300 }, viewport, insets, stack)).toBe(true);
+    expect(isFocusInsideSafeZone(zoomed, 0, { x: 1150, y: 650 }, viewport, insets, stack)).toBe(false);
+  });
+
+  it("fits landscape 16:9 pages whole across Chromebooks/iPads/phones while fitting A4 portrait PDFs to width", () => {
+    const chromebookVp = { width: 1366, height: 658 };
+    const chromebookInsets = { left: 60, right: 16, top: 72, bottom: 16 };
+    const usableH = chromebookVp.height - chromebookInsets.top - chromebookInsets.bottom;
+    const usableW = chromebookVp.width - chromebookInsets.left - chromebookInsets.right;
+
+    // 1200x675 landscape page fits whole vertically on 16:9 Chromebook
+    const landscapeZoom = computeFitZoom(chromebookVp, chromebookInsets, 1200, 675);
+    expect(675 * landscapeZoom).toBeLessThanOrEqual(usableH + 0.01);
+    expect(landscapeZoom).toBeCloseTo(usableH / 675, 4);
+
+    // 1200x1697 A4 portrait PDF fits width so text stays readable instead of shrinking to ~33%
+    const a4Zoom = computeFitZoom(chromebookVp, chromebookInsets, 1200, 1697);
+    expect(a4Zoom).toBeCloseTo(usableW / 1200, 4);
+
+    // Horizontal iPad A16 fits 1200x675 full-width AND full-height
+    const ipadVp = { width: 1180, height: 750 };
+    const ipadZoom = computeFitZoom(ipadVp, chromebookInsets, 1200, 675);
+    expect(1200 * ipadZoom).toBeCloseTo(ipadVp.width - chromebookInsets.left - chromebookInsets.right, 1);
+    expect(675 * ipadZoom).toBeLessThanOrEqual(ipadVp.height - chromebookInsets.top - chromebookInsets.bottom);
+
+    // Vertical phone keeps exact width-fit scale for 1200x675
+    const phoneVp = { width: 390, height: 720 };
+    const phoneInsets = { left: 8, right: 8, top: 56, bottom: 64 };
+    const phoneZoom = computeFitZoom(phoneVp, phoneInsets, 1200, 675);
+    expect(phoneZoom).toBeCloseTo((390 - 16) / 1200, 4);
+  });
+
+  it("ignores presenter.view in remote cursor tracking", () => {
+    const ctrl = new BoardController(new BoardStore());
+    ctrl.applyRemoteEphemeral("sess_presenter", "u1", "Host", {
+      kind: "presenter.view",
+      pageId: "page_1",
+      focus: { x: 500, y: 400 },
+    });
+    expect(ctrl.getRemoteCursorsForPage("page_1")).toHaveLength(0);
   });
 
   it("registers and exposes plugins cleanly through BoardController", () => {
@@ -922,5 +970,268 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     } finally {
       (globalThis as unknown as { WebSocket: unknown }).WebSocket = OriginalWS;
     }
+  });
+
+  it("never falls through to delete a table when undoing a row removal conflicts with a collaborator's edit", () => {
+    const sent: Array<{ id: string; op: unknown }> = [];
+    const store = new BoardStore({
+      initialDocument: createEmptyBoardDocument("page_1"),
+      onLocalOp: (id, op) => sent.push({ id, op }),
+    });
+    const failures: string[] = [];
+    store.setHistoryFailureHandler((msg) => failures.push(msg));
+
+    const table = {
+      id: "grid",
+      pageId: "page_1",
+      zIndex: "a0",
+      type: "table" as const,
+      x: 40,
+      y: 40,
+      w: 300,
+      h: 80,
+      rotation: 0,
+      locked: false,
+      headerRow: false,
+      color: "#000000",
+      cells: [["", ""]],
+    };
+    expect(store.dispatch({ op: "element.upsert", element: table })).toBe(true);
+    store.applyRemoteOp(1, "alice", { op: "element.upsert", element: table }, sent[0].id);
+
+    const addRow = {
+      op: "table.resize" as const,
+      elementId: "grid",
+      axis: "row" as const,
+      action: "append" as const,
+      index: 1,
+      values: ["", ""],
+      extent: 116,
+    };
+    expect(store.dispatch(addRow)).toBe(true);
+    store.applyRemoteOp(2, "alice", addRow, sent[1].id);
+
+    // Bob writes into the newly added row
+    store.applyRemoteOp(3, "bob", { op: "table.cell", elementId: "grid", row: 1, column: 0, value: "Bob's work" });
+
+    // Alice presses Undo once -> row removal fails with conflict, table MUST survive!
+    const sentBefore = sent.length;
+    expect(store.undo()).toBe(false);
+    expect(sent).toHaveLength(sentBefore);
+    expect(store.document.elements.grid).toBeDefined();
+    expect(store.document.elements.grid?.type === "table" && store.document.elements.grid.cells[1][0]).toBe("Bob's work");
+    expect(failures.length).toBeGreaterThan(0);
+  });
+
+  it("preserves newer collaborator edits on post-ack undo, pre-ack quick undo, and redo-then-undo", () => {
+    // 1. Post-ack peer edit: Alice edits -> ack -> Bob overwrites -> Alice undoes -> Bob's value survives
+    const store1 = tableStore();
+    store1.applyRemoteOp(1, "seed", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "old" });
+    const aliceMine = { op: "table.cell" as const, elementId: "grid", row: 0, column: 0, value: "mine" };
+    expect(store1.dispatch(aliceMine)).toBe(true);
+    store1.applyRemoteOp(2, "alice", aliceMine, store1.getPendingOps()[0].clientOpId);
+    store1.applyRemoteOp(3, "bob", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "theirs" });
+    expect(store1.undo()).toBe(false);
+    expect(store1.document.elements.grid).toMatchObject({ cells: [["theirs", ""]] });
+
+    // 2. Quick undo BEFORE original edit acks: Bob commits "peer" first, then Alice's edit acks
+    const sent2: Array<{ id: string; op: unknown }> = [];
+    const doc2 = createEmptyBoardDocument("page_1");
+    doc2.elements.grid = {
+      id: "grid", pageId: "page_1", zIndex: "a0", type: "table", x: 0, y: 0, w: 300, h: 80,
+      rotation: 0, locked: false, headerRow: false, color: "#000000", cells: [["old", ""]],
+    };
+    const store2 = new BoardStore({
+      initialDocument: doc2,
+      onLocalOp: (id, op) => sent2.push({ id, op }),
+    });
+    expect(store2.dispatch(aliceMine)).toBe(true);
+    expect(sent2).toHaveLength(1);
+    // Alice hits Undo immediately before server ack -> deferred (not sent with stale "old")
+    expect(store2.undo()).toBe(true);
+    expect(sent2).toHaveLength(1);
+    expect(store2.document.elements.grid).toMatchObject({ cells: [["old", ""]] });
+    // Server commits Bob's "peer", then Alice's "mine"
+    store2.applyRemoteOp(1, "bob", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "peer" });
+    store2.applyRemoteOp(2, "alice", aliceMine, sent2[0].id);
+    // Deferred undo flushes with freshly rebased inverse ("peer"), NOT "old"
+    expect(sent2).toHaveLength(2);
+    expect(sent2[1].op).toEqual({ op: "table.cell", elementId: "grid", row: 0, column: 0, value: "peer" });
+    store2.applyRemoteOp(3, "alice", sent2[1].op as typeof aliceMine, sent2[1].id);
+    expect(store2.document.elements.grid).toMatchObject({ cells: [["peer", ""]] });
+
+    // 3. Redo followed by Undo rebases inverse so Bob's intervening edit survives
+    const store3 = tableStore();
+    store3.applyRemoteOp(1, "seed", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "old" });
+    expect(store3.dispatch(aliceMine)).toBe(true);
+    store3.applyRemoteOp(2, "alice", aliceMine, store3.getPendingOps()[0].clientOpId);
+    expect(store3.undo()).toBe(true);
+    const undo1 = store3.getPendingOps()[0];
+    store3.applyRemoteOp(3, "alice", undo1.op, undo1.clientOpId);
+    store3.applyRemoteOp(4, "bob", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "peer" });
+    expect(store3.redo()).toBe(true);
+    const redo1 = store3.getPendingOps()[0];
+    store3.applyRemoteOp(5, "alice", redo1.op, redo1.clientOpId);
+    expect(store3.undo()).toBe(true);
+    expect(store3.document.elements.grid).toMatchObject({ cells: [["peer", ""]] });
+  });
+
+  it("restores all chunks of a large multi-frame delete on undo even when chunk 1 settles via duplicate reconnect echo", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    const ids: string[] = [];
+    const zs = generateNKeysBetween(null, null, 600);
+    for (let i = 0; i < 600; i += 1) {
+      const id = `s_${i}`;
+      ids.push(id);
+      doc.elements[id] = {
+        id,
+        type: "stroke",
+        pageId: "page_1",
+        zIndex: zs[i],
+        x: i,
+        y: 10,
+        w: 10,
+        h: 10,
+        rotation: 0,
+        locked: false,
+        tool: "pen",
+        color: "#000",
+        size: 2,
+        opacity: 1,
+        points: [[0, 0, 0.5], [10, 10, 0.5]],
+      };
+    }
+    const sent: Array<{ id: string; op: unknown }> = [];
+    const store = new BoardStore({
+      initialDocument: doc,
+      onLocalOp: (id, op) => sent.push({ id, op }),
+    });
+    store.hydrate(0, doc);
+    expect(store.dispatch({ op: "element.delete", elementIds: ids })).toBe(true);
+    expect(sent).toHaveLength(2); // 500 + 100
+
+    // Server committed chunk 1 while offline, client reloads full doc at seq 1 (without first 500 strokes)
+    const afterChunk1 = createEmptyBoardDocument("page_1");
+    for (let i = 500; i < 600; i += 1) afterChunk1.elements[`s_${i}`] = doc.elements[`s_${i}`];
+    store.hydrate(1, afterChunk1, { preservePending: true });
+
+    // Chunk 1 returns as duplicate ack (seq=1 <= confirmedSeq=1), chunk 2 commits at seq=2
+    store.applyRemoteOp(1, "me", sent[0].op as never, sent[0].id);
+    store.applyRemoteOp(2, "me", sent[1].op as never, sent[1].id);
+    expect(Object.keys(store.document.elements)).toHaveLength(0);
+
+    // Undo MUST restore all 600 strokes, not just the 100 from chunk 2
+    expect(store.undo()).toBe(true);
+    expect(Object.keys(store.document.elements)).toHaveLength(600);
+  });
+
+  it("keeps attached arrows aligned when boxes move, delete, duplicate, or copy/paste, and keeps sendSelectedToBack below elements above background", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    const box: ShapeElement = {
+      id: "box_1",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a2",
+      x: 100,
+      y: 100,
+      w: 100,
+      h: 80,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#111827",
+      fillColor: "#ffffff",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const arrow: ShapeElement = {
+      id: "arr_1",
+      type: "shape",
+      kind: "arrow",
+      pageId: "page_1",
+      zIndex: "a3",
+      x: 200,
+      y: 140,
+      w: 150,
+      h: 0,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#2563eb",
+      fillColor: "transparent",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+      points: [[0, 0], [150, 0]],
+      startBinding: { elementId: "box_1", anchorX: 1, anchorY: 0.5 },
+    };
+    doc.elements.box_1 = box;
+    doc.elements.arr_1 = arrow;
+
+    const store = new BoardStore({ initialDocument: doc });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+
+    // Move box_1 by (+100, +50) via nudge -> attached arrow saved geometry updates in lockstep
+    ctrl.select(["box_1"]);
+    expect(ctrl.nudgeSelected(100, 50)).toBe(true);
+    const movedArrow = ctrl.document.elements.arr_1 as ShapeElement;
+    expect(resolveLinePagePoints(ctrl.document, movedArrow).points[0]).toEqual([300, 190]);
+    expect(movedArrow.x).toBe(300);
+
+    // Duplicate box_1 + arr_1 together -> cloned arrow keeps remapped binding to cloned box!
+    ctrl.select(["box_1", "arr_1"]);
+    expect(ctrl.duplicateSelected(24)).toBe(true);
+    const dupEls = [...ctrl.ui.selectedIds].map((id) => ctrl.document.elements[id] as ShapeElement);
+    const dupBox = dupEls.find((e) => e.kind === "rect")!;
+    const dupArrow = dupEls.find((e) => e.kind === "arrow")!;
+    expect(dupArrow.startBinding?.elementId).toBe(dupBox.id);
+    expect(resolveLinePagePoints(ctrl.document, dupArrow).points[0]).toEqual([324, 214]);
+
+    // Simulate legacy stale arrow geometry, then delete its target box -> arrow stays at resolved spot
+    store.dispatch({ op: "element.patch", elementId: "box_1", patch: { x: 500, y: 400 } });
+    ctrl.select(["box_1"]);
+    expect(ctrl.deleteSelected()).toBe(true);
+    const detached = ctrl.document.elements.arr_1 as ShapeElement;
+    expect(detached.startBinding).toBeNull();
+    expect(detached.x + detached.points![0][0]).toBe(600);
+    expect(detached.y + detached.points![0][1]).toBe(440);
+
+    // Hydrated controller stays mutable during brief offline reconnects, blocks on fatal
+    store.hydrate(1, store.document);
+    ctrl.setSyncStatus("offline");
+    expect(ctrl.canMutate).toBe(true);
+    ctrl.setSyncStatus("fatal", "ROOM_FULL");
+    expect(ctrl.canMutate).toBe(false);
+    ctrl.setSyncStatus("online");
+
+    // sendSelectedToBack never sends selection to the front when an element sits below page background
+    const zDoc = createEmptyBoardDocument("page_1");
+    zDoc.elements.under_bg = { ...box, id: "under_bg", zIndex: "a0" };
+    zDoc.elements.bg = {
+      id: "bg",
+      type: "image",
+      pageId: "page_1",
+      zIndex: "a1",
+      x: 0,
+      y: 0,
+      w: 1200,
+      h: 900,
+      rotation: 0,
+      locked: true,
+      assetId: "asset_1",
+      opacity: 1,
+      isPageBackground: true,
+    };
+    zDoc.elements.mid = { ...box, id: "mid", zIndex: "a2" };
+    zDoc.elements.top = { ...box, id: "top", zIndex: "a3" };
+    const zCtrl = new BoardController(new BoardStore({ initialDocument: zDoc }), {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    zCtrl.select(["top"]);
+    expect(zCtrl.sendSelectedToBack()).toBe(true);
+    expect(zCtrl.document.elements.top.zIndex > zCtrl.document.elements.bg.zIndex).toBe(true);
+    expect(zCtrl.document.elements.top.zIndex < zCtrl.document.elements.mid.zIndex).toBe(true);
   });
 });

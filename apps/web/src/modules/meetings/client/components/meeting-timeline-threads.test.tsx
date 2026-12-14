@@ -537,4 +537,37 @@ describe("teaching Orb", () => {
     expect(privateTrigger?.textContent?.trim()).toBe("Private");
     expect(privateTrigger?.textContent).not.toContain("Orb");
   });
+
+  it("scopes Orb's 'Open board and ask' prompt strictly to the thread where the question was asked", async () => {
+    const onOpenBoard = vi.fn();
+    const roomThreads: TimelineThreadsProps = {
+      ...privateWithFayaz(),
+      active: { kind: "room" },
+      orb: { unread: 0 },
+    };
+    const props = await mount({ orb: null, onOpenBoard, threads: roomThreads });
+    await type("@Orb help with this equation");
+    await send();
+    expect(container.textContent).toContain("Open board and ask");
+
+    // Switching to a private thread hides the room thread's pending board-ask prompt
+    await act(async () =>
+      root.render(
+        <MeetingTimeline
+          {...props}
+          orb={null}
+          onOpenBoard={onOpenBoard}
+          threads={{ ...roomThreads, active: { kind: "private", withId: "fayaz" } }}
+        />,
+      ),
+    );
+    expect(container.textContent).not.toContain("Open board and ask");
+
+    // Typing in the private thread does not clear the room thread's pending offer
+    await type("hey fayaz");
+    await act(async () =>
+      root.render(<MeetingTimeline {...props} orb={null} onOpenBoard={onOpenBoard} threads={roomThreads} />),
+    );
+    expect(container.textContent).toContain("Open board and ask");
+  });
 });

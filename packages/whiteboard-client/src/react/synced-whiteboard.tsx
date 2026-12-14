@@ -29,6 +29,7 @@ import {
   clampCamera,
   computeFitZoom,
   followCameraTarget,
+  isFocusInsideSafeZone,
   visiblePageRange,
   zoomCameraAtPoint,
   type CameraState,
@@ -228,9 +229,94 @@ export function SyncedWhiteboard({
   const surfaceMapRef = useRef<Map<string, PageSurfaceNodes>>(new Map());
   const [camera, setCamera] = useState<CameraState>({ panX: 40, panY: 56, zoom: 1 });
   const cameraRef = useRef<CameraState>(camera);
+  const cameraTargetRef = useRef<CameraState>(camera);
+  const cameraAnimRafRef = useRef<number | null>(null);
+  const isFitZoomRef = useRef(true);
+  const activePresenterSessionRef = useRef<{ sessionId: string; lastSeenAt: number } | null>(null);
+  const lastPresenterSpotRef = useRef<{ pageId: PageId; focus: { x: number; y: number } } | null>(null);
+  const hasPeekedAwayRef = useRef(false);
+  const lastPresenterEmitAtRef = useRef(0);
+  const lastPresenterActivityAtRef = useRef(0);
+  const presenterEmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingPresenterViewRef = useRef<{ pageId: PageId; focus: { x: number; y: number } } | null>(null);
+  const presenterNavSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelCameraAnimation = useCallback(() => {
+    if (cameraAnimRafRef.current !== null) {
+      cancelAnimationFrame(cameraAnimRafRef.current);
+      cameraAnimRafRef.current = null;
+    }
+  }, []);
+
+  const setCameraImmediate = useCallback(
+    (next: CameraState | ((curr: CameraState) => CameraState)) => {
+      cancelCameraAnimation();
+      setCamera((curr) => {
+        const resolved = typeof next === "function" ? next(curr) : next;
+        cameraRef.current = resolved;
+        cameraTargetRef.current = resolved;
+        return resolved;
+      });
+    },
+    [cancelCameraAnimation],
+  );
+
+  const animateCameraTo = useCallback(
+    (computeTarget: (from: CameraState) => CameraState) => {
+      const target = computeTarget(cameraTargetRef.current);
+      cameraTargetRef.current = target;
+      const start = cameraRef.current;
+      const dx = target.panX - start.panX;
+      const dy = target.panY - start.panY;
+      const dz = target.zoom - start.zoom;
+      const reducedMotion = typeof window !== "undefined"
+        && typeof window.matchMedia === "function"
+        && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (
+        reducedMotion
+        || typeof requestAnimationFrame !== "function"
+        || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(dz) < 0.001)
+      ) {
+        cancelCameraAnimation();
+        cameraRef.current = target;
+        setCamera(target);
+        return;
+      }
+      cancelCameraAnimation();
+      const durationMs = 220;
+      const startedAt = performance.now();
+      const step = (now: number) => {
+        const progress = Math.min(1, (now - startedAt) / durationMs);
+        const eased = 1 - (1 - progress) ** 3;
+        const next: CameraState = progress >= 1
+          ? target
+          : {
+            panX: start.panX + dx * eased,
+            panY: start.panY + dy * eased,
+            zoom: start.zoom + dz * eased,
+          };
+        cameraRef.current = next;
+        setCamera(next);
+        if (progress < 1) {
+          cameraAnimRafRef.current = requestAnimationFrame(step);
+        } else {
+          cameraAnimRafRef.current = null;
+        }
+      };
+      cameraAnimRafRef.current = requestAnimationFrame(step);
+    },
+    [cancelCameraAnimation],
+  );
+
   useEffect(() => {
     cameraRef.current = camera;
   }, [camera]);
+
+  useEffect(() => () => {
+    cancelCameraAnimation();
+    if (presenterEmitTimerRef.current !== null) clearTimeout(presenterEmitTimerRef.current);
+    if (presenterNavSyncTimerRef.current !== null) clearTimeout(presenterNavSyncTimerRef.current);
+  }, [cancelCameraAnimation]);
 
   const [hydrated, setHydrated] = useState(false);
   const [spacePanActive, setSpacePanActive] = useState(false);
@@ -250,6 +336,7 @@ export function SyncedWhiteboard({
   const whiteboardUrlRef = useRef(whiteboardUrl);
   const getUriPropRef = useRef(getWebSocketUri);
   const onLocalPageEditedRef = useRef(onLocalPageEdited);
+  const onPagePresentedRef = useRef(onPagePresented);
   const onStatusChangeRef = useRef(onStatusChange);
   const onConnectionStatusChangeRef = useRef(onConnectionStatusChange);
   const syncClientRef = useRef<WhiteboardSyncClient | null>(null);
@@ -269,6 +356,7 @@ export function SyncedWhiteboard({
     whiteboardUrlRef.current = whiteboardUrl;
     getUriPropRef.current = getWebSocketUri;
     onLocalPageEditedRef.current = onLocalPageEdited;
+    onPagePresentedRef.current = onPagePresented;
     onStatusChangeRef.current = onStatusChange;
     onConnectionStatusChangeRef.current = onConnectionStatusChange;
     store.setLocalOpSink((clientOpId, op) => {
@@ -287,6 +375,7 @@ export function SyncedWhiteboard({
     whiteboardUrl,
     getWebSocketUri,
     onLocalPageEdited,
+    onPagePresented,
     onStatusChange,
     onConnectionStatusChange,
     onAddPage,
@@ -334,8 +423,22 @@ export function SyncedWhiteboard({
   useEffect(() => {
     isPresenterRef.current = isPresenter;
   }, [isPresenter]);
+  const presentsRef = useRef(presents);
+  useEffect(() => {
+    presentsRef.current = presents;
+  }, [presents]);
+  const readOnlySurfaceRef = useRef(readOnlySurface);
+  const serverCapabilitiesRef = useRef(controller.ui.capabilities);
+  useEffect(() => {
+    readOnlySurfaceRef.current = readOnlySurface;
+    controller.setCapabilities(
+      readOnlySurface
+        ? { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false }
+        : serverCapabilitiesRef.current,
+    );
+  }, [controller, readOnlySurface]);
 
-  // Connect WebSocket sync client (NEVER depends on `viewport` or callback identity!)
+  // Connect WebSocket sync client (NEVER depends on `viewport`, `presents`, `readOnlySurface`, or callback identity!)
   useEffect(() => {
     const client = new WhiteboardSyncClient(
       async (attempt) => {
@@ -372,8 +475,10 @@ export function SyncedWhiteboard({
             toResend = store.applyWelcomeDelta(welcome.seq, welcome.ops);
           }
           controller.clearAllRemoteEphemeral();
+          if (isReset) controller.notifyDocumentReset();
+          serverCapabilitiesRef.current = welcome.capabilities;
           controller.setCapabilities(
-            readOnlySurface
+            readOnlySurfaceRef.current
               ? { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false }
               : welcome.capabilities,
           );
@@ -400,6 +505,9 @@ export function SyncedWhiteboard({
         },
         onPeerLeft: (sessionId) => {
           controller.clearPeerEphemeral(sessionId);
+          if (activePresenterSessionRef.current?.sessionId === sessionId) {
+            activePresenterSessionRef.current = null;
+          }
         },
         onEphemeral: (msg) => {
           controller.applyRemoteEphemeral(
@@ -409,44 +517,56 @@ export function SyncedWhiteboard({
             msg.event,
             msg.principalKey,
           );
-          // Smooth presenter follow on ephemeral cursor / viewportCenter updates
+          // Dedicated presenter camera follow (`presenter.view`), strictly decoupled from cursor presence.
+          // Also accepts legacy active `presence.viewportCenter` frames during rolling deploys, never `cursor` or `active: false`.
+          const followPayload = msg.event.kind === "presenter.view"
+            ? { pageId: msg.event.pageId, focus: msg.event.focus }
+            : (msg.event.kind === "presence" && msg.event.active && msg.event.viewportCenter != null)
+              ? { pageId: msg.event.pageId, focus: msg.event.viewportCenter }
+              : null;
+          if (!followPayload || !presentsRef.current || isPresenterRef.current) return;
+
           const activePresenterId =
             controller.ui.roomState?.navigationControllerUserId
             ?? store.document.nav.presenterId
             ?? (
               (controller.ui.roomState?.connectedUsers ?? []).find((u) => u.canManage)?.userId ?? null
             );
-          if (
-            presents
-            && !isPresenterRef.current
-            && controller.ui.following
-            && !store.document.nav.roam
-            && msg.event.kind === "presence"
-            && (activePresenterId !== null ? msg.userId === activePresenterId : msg.event.viewportCenter != null)
-          ) {
-            const presenceEvent = msg.event;
-            const pIdx = store.document.pages.findIndex((p) => p.id === presenceEvent.pageId);
-            if (pIdx >= 0) {
-              if (presenceEvent.pageId !== controller.ui.activePageId) {
-                controller.patchUi({ activePageId: presenceEvent.pageId });
-              }
-              const focus = presenceEvent.cursor ?? presenceEvent.viewportCenter ?? null;
-              setCamera((curr) =>
-                followCameraTarget(
-                  curr,
-                  pIdx,
-                  focus,
-                  viewportRef.current,
-                  insetsRef.current,
-                  store.document.pages,
-                ),
-              );
-            }
+          if (activePresenterId !== null && msg.userId !== activePresenterId) return;
+
+          // Pin follow to one active presenter session so an idle second tab/device never pulls followers.
+          const now = performance.now();
+          const currentLock = activePresenterSessionRef.current;
+          if (currentLock && currentLock.sessionId !== msg.sessionId && now - currentLock.lastSeenAt < 2500) {
+            return;
           }
+          activePresenterSessionRef.current = { sessionId: msg.sessionId, lastSeenAt: now };
+
+          const pIdx = store.document.pages.findIndex((p) => p.id === followPayload.pageId);
+          if (pIdx < 0) return;
+
+          lastPresenterSpotRef.current = { pageId: followPayload.pageId, focus: followPayload.focus };
+
+          if (!controller.ui.following || store.document.nav.roam) return;
+
+          const pageChanged = followPayload.pageId !== controller.ui.activePageId;
+          if (pageChanged) {
+            controller.patchUi({ activePageId: followPayload.pageId });
+          }
+          animateCameraTo((curr) => {
+            const pages = store.document.pages;
+            const vp = viewportRef.current;
+            const curInsets = insetsRef.current;
+            const base = pageChanged && isFitZoomRef.current
+              ? cameraForPage(pIdx, vp, curInsets, pages)
+              : curr;
+            return followCameraTarget(base, pIdx, followPayload.focus, vp, curInsets, pages);
+          });
         },
         onPermissions: (caps) => {
+          serverCapabilitiesRef.current = caps;
           controller.setCapabilities(
-            readOnlySurface
+            readOnlySurfaceRef.current
               ? { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false }
               : caps,
           );
@@ -463,7 +583,7 @@ export function SyncedWhiteboard({
       client.dispose();
       syncClientRef.current = null;
     };
-  }, [store, controller, readOnlySurface, presents, viewportRef]);
+  }, [store, controller, viewportRef, animateCameraTo]);
 
   const doc = store.document;
   const ui = controller.ui;
@@ -495,7 +615,6 @@ export function SyncedWhiteboard({
   // Deliberately does NOT depend on `doc.pages` or `doc.nav.pageId` so unrelated page edits
   // never snap scrolled users back to the top of their current page.
   const didInitialPlaceRef = useRef(false);
-  const isFitZoomRef = useRef(true);
   useEffect(() => {
     if (!hydrated || viewport.width <= 0) return;
     const currentDoc = store.document;
@@ -503,16 +622,16 @@ export function SyncedWhiteboard({
       didInitialPlaceRef.current = true;
       isFitZoomRef.current = true;
       const idx = Math.max(0, currentDoc.pages.findIndex((p) => p.id === currentDoc.nav.pageId));
-      setCamera(cameraForPage(idx, viewport, insets, currentDoc.pages));
+      setCameraImmediate(cameraForPage(idx, viewport, insets, currentDoc.pages));
       return;
     }
     const idx = Math.max(0, currentDoc.pages.findIndex((p) => p.id === controller.ui.activePageId));
     if (isFitZoomRef.current) {
-      setCamera(cameraForPage(idx, viewport, insets, currentDoc.pages));
+      setCameraImmediate(cameraForPage(idx, viewport, insets, currentDoc.pages));
     } else {
-      setCamera((curr) => clampCamera(curr, viewport, insets, currentDoc.pages));
+      setCameraImmediate((curr) => clampCamera(curr, viewport, insets, currentDoc.pages));
     }
-  }, [hydrated, viewport, insets, store, controller]);
+  }, [hydrated, viewport, insets, store, controller, setCameraImmediate]);
 
   // Keep camera inside the page stack when pages are deleted (e.g. deleting the last visible page).
   const prevPageCountRef = useRef(doc.pages.length);
@@ -521,12 +640,12 @@ export function SyncedWhiteboard({
     prevPageCountRef.current = doc.pages.length;
     if (!hydrated || viewport.width <= 0 || doc.pages.length >= prevCount) return;
     const idx = Math.max(0, doc.pages.findIndex((p) => p.id === controller.ui.activePageId));
-    setCamera((curr) =>
+    setCameraImmediate((curr) =>
       isFitZoomRef.current
         ? cameraForPage(idx, viewport, insets, doc.pages)
         : clampCamera(curr, viewport, insets, doc.pages),
     );
-  }, [hydrated, doc.pages, viewport, insets, controller]);
+  }, [hydrated, doc.pages, viewport, insets, controller, setCameraImmediate]);
 
   // Follow presenter page changes when `following && !roam` (including immediately on re-enabling follow).
   const lastNavKeyRef = useRef(`${doc.nav.pageId}:${doc.nav.roam}:${ui.following}`);
@@ -538,33 +657,129 @@ export function SyncedWhiteboard({
     const idx = doc.pages.findIndex((p) => p.id === doc.nav.pageId);
     if (idx >= 0) {
       controller.patchUi({ activePageId: doc.nav.pageId });
-      setCamera((curr) =>
-        cameraForPage(idx, viewport, insets, doc.pages, isFitZoomRef.current ? undefined : curr.zoom),
-      );
+      const spot = lastPresenterSpotRef.current;
+      animateCameraTo((curr) => {
+        const framed = cameraForPage(idx, viewport, insets, doc.pages, isFitZoomRef.current ? undefined : curr.zoom);
+        if (spot && spot.pageId === doc.nav.pageId) {
+          return followCameraTarget(framed, idx, spot.focus, viewport, insets, doc.pages);
+        }
+        return framed;
+      });
     }
-  }, [presents, isPresenter, ui.following, doc.nav.roam, doc.nav.pageId, doc.pages, viewport, insets, controller]);
+  }, [presents, isPresenter, ui.following, doc.nav.roam, doc.nav.pageId, doc.pages, viewport, insets, controller, animateCameraTo]);
 
-  // Emit presenter `viewportCenter` smoothly (throttled) when presenter pans/zooms
-  const lastPresenterBroadcastRef = useRef(0);
+  // Single unified presenter spotlight emitter (`presenter.view`, leading + trailing 100 ms throttle)
+  // so pan/zoom and active drawing/pointing never fight each other and pen lifts emit nothing.
+  const emitPresenterView = useCallback(
+    (pageId: PageId, focus: { x: number; y: number }, options?: { immediate?: boolean; fromActivity?: boolean }) => {
+      if (!presentsRef.current || !isPresenterRef.current || !store.hydrated) return;
+      const now = performance.now();
+      if (options?.fromActivity) {
+        lastPresenterActivityAtRef.current = now;
+      }
+      const sendNow = (targetPageId: PageId, targetFocus: { x: number; y: number }) => {
+        lastPresenterEmitAtRef.current = performance.now();
+        pendingPresenterViewRef.current = null;
+        syncClientRef.current?.sendEphemeral({
+          kind: "presenter.view",
+          pageId: targetPageId,
+          focus: targetFocus,
+        });
+      };
+      const elapsed = now - lastPresenterEmitAtRef.current;
+      if (options?.immediate || elapsed >= 100) {
+        if (presenterEmitTimerRef.current !== null) {
+          clearTimeout(presenterEmitTimerRef.current);
+          presenterEmitTimerRef.current = null;
+        }
+        sendNow(pageId, focus);
+        return;
+      }
+      pendingPresenterViewRef.current = { pageId, focus };
+      if (presenterEmitTimerRef.current === null) {
+        presenterEmitTimerRef.current = setTimeout(() => {
+          presenterEmitTimerRef.current = null;
+          const pending = pendingPresenterViewRef.current;
+          if (pending && presentsRef.current && isPresenterRef.current) {
+            sendNow(pending.pageId, pending.focus);
+          }
+        }, 100 - elapsed);
+      }
+    },
+    [store],
+  );
+
+  const handlePresenterFocus = useCallback(
+    (pageId: PageId, point: { x: number; y: number }) => {
+      emitPresenterView(pageId, point, { fromActivity: true });
+    },
+    [emitPresenterView],
+  );
+
+  const cancelPresenterNavSync = useCallback(() => {
+    if (presenterNavSyncTimerRef.current !== null) {
+      clearTimeout(presenterNavSyncTimerRef.current);
+      presenterNavSyncTimerRef.current = null;
+    }
+  }, []);
+
+  // Keep `doc.nav.pageId` synchronized when the presenter scrolls onto another page so
+  // late joiners, reconnects, and "Follow presenter" always land on the presenter's actual page.
+  const schedulePresenterNavSync = useCallback(
+    (pageId: PageId) => {
+      if (!presentsRef.current || !isPresenterRef.current) return;
+      cancelPresenterNavSync();
+      presenterNavSyncTimerRef.current = setTimeout(() => {
+        presenterNavSyncTimerRef.current = null;
+        if (!presentsRef.current || !isPresenterRef.current) return;
+        if (store.document.nav.pageId === pageId) return;
+        if (!store.document.pages.some((p) => p.id === pageId)) return;
+        controller.dispatchOp(
+          { op: "nav.set", pageId, presenterId: identity.userId },
+          { recordHistory: false },
+        );
+        onPagePresentedRef.current?.(pageId);
+      }, 350);
+    },
+    [cancelPresenterNavSync, store, controller, identity.userId],
+  );
+
+  // Soft rubber-band check on follower manual pan/scroll:
+  // never fights the viewer, and silently re-attaches once they scroll away and later back
+  // onto the presenter's active spotlight (only while at fit-zoom, never overriding explicit zoom-in).
+  const checkFollowerSoftReattach = useCallback(
+    (nextCam: CameraState, vp: { width: number; height: number }, curInsets: typeof insetsRef.current) => {
+      if (!presentsRef.current || isPresenterRef.current || store.document.nav.roam || !isFitZoomRef.current) {
+        return;
+      }
+      const spot = lastPresenterSpotRef.current;
+      if (!spot) return;
+      const spotIdx = store.document.pages.findIndex((p) => p.id === spot.pageId);
+      if (spotIdx < 0) return;
+      const inside = isFocusInsideSafeZone(nextCam, spotIdx, spot.focus, vp, curInsets, stackRef.current);
+      if (!inside) {
+        hasPeekedAwayRef.current = true;
+      } else if (hasPeekedAwayRef.current && !controller.ui.following) {
+        hasPeekedAwayRef.current = false;
+        controller.patchUi({ following: true });
+      }
+    },
+    [store, controller],
+  );
+
+  // Emit presenter viewport center when presenter pans/zooms/switches pages.
   useEffect(() => {
     if (!presents || !isPresenter || !hydrated) return;
-    const now = performance.now();
-    if (now - lastPresenterBroadcastRef.current < 120) return;
-    lastPresenterBroadcastRef.current = now;
+    // Skip redundant viewport emissions while an active drawing/pointing gesture is driving focus.
+    if (performance.now() - lastPresenterActivityAtRef.current < 180) return;
     const entry = stack[activePageIdx];
     if (!entry) return;
     const centerScreenX = insets.left + (viewport.width - insets.left - insets.right) / 2;
     const centerScreenY = insets.top + (viewport.height - insets.top - insets.bottom) / 2;
     const vx = (centerScreenX - camera.panX) / camera.zoom - entry.x;
     const vy = (centerScreenY - camera.panY) / camera.zoom - entry.y;
-    syncClientRef.current?.sendEphemeral({
-      kind: "presence",
-      pageId: entry.id,
-      cursor: null,
-      viewportCenter: { x: vx, y: vy },
-      active: true,
-    });
-  }, [presents, isPresenter, hydrated, camera, activePageIdx, stack, insets, viewport]);
+    emitPresenterView(entry.id, { x: vx, y: vy });
+  }, [presents, isPresenter, hydrated, camera, activePageIdx, stack, insets, viewport, emitPresenterView]);
 
   // Emit follow state to meeting host
   useEffect(() => {
@@ -598,18 +813,22 @@ export function SyncedWhiteboard({
         activePageId: target.id,
         ...(pageChanged ? { selectedIds: new Set(), editingElementId: null } : {}),
       });
-      setCamera((curr) => cameraForPage(clamped, viewportRef.current, insetsRef.current, pages, curr.zoom));
+      setCameraImmediate((curr) =>
+        cameraForPage(clamped, viewportRef.current, insetsRef.current, pages, isFitZoomRef.current ? undefined : curr.zoom),
+      );
       if (presents && isPresenterRef.current) {
+        cancelPresenterNavSync();
         controller.dispatchOp(
           { op: "nav.set", pageId: target.id, presenterId: identity.userId },
           { recordHistory: false },
         );
         onPagePresented?.(target.id);
       } else if (presents) {
+        hasPeekedAwayRef.current = true;
         controller.patchUi({ following: false });
       }
     },
-    [store, controller, presents, identity.userId, onPagePresented, viewportRef],
+    [store, controller, presents, identity.userId, onPagePresented, viewportRef, setCameraImmediate, cancelPresenterNavSync],
   );
 
   useEffect(() => {
@@ -653,6 +872,7 @@ export function SyncedWhiteboard({
         if (!isPresenterRef.current) return false;
         const pageId = controller.ui.activePageId;
         if (!pageId || !store.document.pages.some((p) => p.id === pageId)) return false;
+        cancelPresenterNavSync();
         const ok = controller.dispatchOp(
           { op: "nav.set", pageId, presenterId: identity.userId, roam: false },
           { recordHistory: false },
@@ -660,18 +880,19 @@ export function SyncedWhiteboard({
         if (!ok) return false;
         const entry = stackRef.current.find((s) => s.id === pageId);
         if (entry) {
-          syncClientRef.current?.sendEphemeral({
-            kind: "presence",
-            pageId,
-            cursor: null,
-            viewportCenter: { x: entry.width / 2, y: entry.height / 2 },
-            active: true,
-          });
+          const vp = viewportRef.current;
+          const curInsets = insetsRef.current;
+          const cam = cameraRef.current;
+          const centerScreenX = curInsets.left + (vp.width - curInsets.left - curInsets.right) / 2;
+          const centerScreenY = curInsets.top + (vp.height - curInsets.top - curInsets.bottom) / 2;
+          const vx = Math.max(0, Math.min(entry.width, (centerScreenX - cam.panX) / cam.zoom - entry.x));
+          const vy = Math.max(0, Math.min(entry.height, (centerScreenY - cam.panY) / cam.zoom - entry.y));
+          emitPresenterView(pageId, { x: vx, y: vy }, { immediate: true });
         }
         return true;
       },
     }),
-    [controller, store, identity.userId],
+    [controller, store, identity.userId, cancelPresenterNavSync, emitPresenterView, viewportRef],
   );
 
   // Non-passive native wheel listener (eliminates passive-listener preventDefault warnings)
@@ -687,12 +908,14 @@ export function SyncedWhiteboard({
       const anchorX = rect ? e.clientX - rect.left : vp.width / 2;
       const anchorY = rect ? e.clientY - rect.top : vp.height / 2;
       if (presents && !isPresenterRef.current && controller.ui.following) {
+        hasPeekedAwayRef.current = false;
         controller.patchUi({ following: false });
       }
       if (e.ctrlKey || e.metaKey) {
         isFitZoomRef.current = false;
+        hasPeekedAwayRef.current = false;
         const factor = Math.exp(-e.deltaY * 0.0045);
-        setCamera((curr) =>
+        setCameraImmediate((curr) =>
           zoomCameraAtPoint(curr, curr.zoom * factor, anchorX, anchorY, vp, curInsets, pages),
         );
       } else {
@@ -702,17 +925,18 @@ export function SyncedWhiteboard({
           curInsets,
           pages,
         );
-        cameraRef.current = next;
-        setCamera(next);
+        setCameraImmediate(next);
         const pIdx = activePageIndexForCamera(next, vp, curInsets, stackRef.current);
         if (pIdx >= 0 && pages[pIdx] && pages[pIdx].id !== controller.ui.activePageId) {
           controller.patchUi({ activePageId: pages[pIdx].id });
+          if (isPresenterRef.current) schedulePresenterNavSync(pages[pIdx].id);
         }
+        checkFollowerSoftReattach(next, vp, curInsets);
       }
     };
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
-  }, [store, controller, presents, rootRef, viewportRef]);
+  }, [store, controller, presents, rootRef, viewportRef, setCameraImmediate, schedulePresenterNavSync, checkFollowerSoftReattach]);
 
   // Multi-touch pinch-to-zoom & pan + Hand/Middle-click/Space pan on the stage
   const panDragRef = useRef<{ pointerId: number; startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
@@ -776,6 +1000,7 @@ export function SyncedWhiteboard({
           initialCamera: { ...cameraRef.current },
         };
         if (presents && !isPresenter && ui.following) {
+          hasPeekedAwayRef.current = false;
           controller.patchUi({ following: false });
         }
       }
@@ -795,6 +1020,7 @@ export function SyncedWhiteboard({
         origPanY: cameraRef.current.panY,
       };
       if (presents && !isPresenter && ui.following) {
+        hasPeekedAwayRef.current = false;
         controller.patchUi({ following: false });
       }
     }
@@ -811,6 +1037,7 @@ export function SyncedWhiteboard({
 
       if (touchPointersRef.current.size >= 2 && pinchRef.current) {
         isFitZoomRef.current = false;
+        hasPeekedAwayRef.current = false;
         const [a, b] = [...touchPointersRef.current.values()];
         const dist = Math.max(10, Math.hypot(b.x - a.x, b.y - a.y));
         const midX = (a.x + b.x) / 2;
@@ -826,10 +1053,11 @@ export function SyncedWhiteboard({
         const panX = midX - stackX * nextZoom;
         const panY = midY - stackY * nextZoom;
         const next = clampCamera({ panX, panY, zoom: nextZoom }, viewport, insets, doc.pages);
-        setCamera(next);
+        setCameraImmediate(next);
         const pIdx = activePageIndexForCamera(next, viewport, insets, stack);
         if (pIdx >= 0 && doc.pages[pIdx] && doc.pages[pIdx].id !== ui.activePageId) {
           controller.patchUi({ activePageId: doc.pages[pIdx].id });
+          if (isPresenterRef.current) schedulePresenterNavSync(doc.pages[pIdx].id);
         }
         return;
       }
@@ -847,11 +1075,13 @@ export function SyncedWhiteboard({
       insets,
       doc.pages,
     );
-    setCamera(next);
+    setCameraImmediate(next);
     const pIdx = activePageIndexForCamera(next, viewport, insets, stack);
     if (pIdx >= 0 && doc.pages[pIdx] && doc.pages[pIdx].id !== ui.activePageId) {
       controller.patchUi({ activePageId: doc.pages[pIdx].id });
+      if (isPresenterRef.current) schedulePresenterNavSync(doc.pages[pIdx].id);
     }
+    checkFollowerSoftReattach(next, viewport, insets);
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1099,7 +1329,8 @@ export function SyncedWhiteboard({
     [camera, viewport, stack],
   );
 
-  const fitZoom = computeFitZoom(viewport, insets, doc.pages[activePageIdx]?.width);
+  const activePage = doc.pages[activePageIdx];
+  const fitZoom = computeFitZoom(viewport, insets, activePage?.width, activePage?.height);
   const zoomPercent = Math.round((camera.zoom / Math.max(0.01, fitZoom)) * 100);
 
   // Compute screen position of unified selection bar
@@ -1123,12 +1354,13 @@ export function SyncedWhiteboard({
 
   const stepZoom = (dir: 1 | -1) => {
     isFitZoomRef.current = false;
+    hasPeekedAwayRef.current = false;
     const steps = WHITEBOARD_CONFIG.ZOOM_STEPS;
     const currentRatio = camera.zoom / fitZoom;
     const targetRatio = dir > 0
       ? (steps.find((s) => s > currentRatio + 0.02) ?? steps[steps.length - 1])
       : ([...steps].reverse().find((s) => s < currentRatio - 0.02) ?? steps[0]);
-    setCamera((curr) =>
+    setCameraImmediate((curr) =>
       zoomCameraAtPoint(
         curr,
         fitZoom * targetRatio,
@@ -1175,6 +1407,7 @@ export function SyncedWhiteboard({
                   controller={controller}
                   resolveImage={resolveImage}
                   onEphemeral={(ev) => syncClientRef.current?.sendEphemeral(ev)}
+                  onPresenterFocus={presents && isPresenter ? handlePresenterFocus : undefined}
                   onSnipCapture={handleSnipCapture}
                   registerSurface={registerSurface}
                   isMultiTouchActive={isMultiTouchActive}
@@ -1250,7 +1483,7 @@ export function SyncedWhiteboard({
               onZoomOut={() => stepZoom(-1)}
               onZoomReset={() => {
                 isFitZoomRef.current = true;
-                setCamera(cameraForPage(activePageIdx, viewport, insets, doc.pages));
+                setCameraImmediate(cameraForPage(activePageIdx, viewport, insets, doc.pages));
               }}
               onToggleRoam={() => {
                 controller.dispatchOp(
@@ -1259,11 +1492,23 @@ export function SyncedWhiteboard({
                 );
               }}
               onRejoinFollow={() => {
+                isFitZoomRef.current = true;
+                hasPeekedAwayRef.current = false;
                 controller.patchUi({ following: true });
-                const idx = doc.pages.findIndex((p) => p.id === doc.nav.pageId);
+                const spot = lastPresenterSpotRef.current;
+                const targetPageId = spot && doc.pages.some((p) => p.id === spot.pageId)
+                  ? spot.pageId
+                  : doc.nav.pageId;
+                const idx = doc.pages.findIndex((p) => p.id === targetPageId);
                 if (idx >= 0) {
-                  controller.patchUi({ activePageId: doc.nav.pageId });
-                  setCamera((curr) => cameraForPage(idx, viewport, insets, doc.pages, curr.zoom));
+                  controller.patchUi({ activePageId: targetPageId });
+                  animateCameraTo(() => {
+                    const framed = cameraForPage(idx, viewport, insets, doc.pages);
+                    if (spot && spot.pageId === targetPageId) {
+                      return followCameraTarget(framed, idx, spot.focus, viewport, insets, doc.pages);
+                    }
+                    return framed;
+                  });
                 }
               }}
             />

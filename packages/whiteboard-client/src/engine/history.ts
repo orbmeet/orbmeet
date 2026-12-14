@@ -2,18 +2,20 @@ import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { invertBoardOpFull, type AtomicBoardOp, type BoardOp } from "@orbmeet/whiteboard-core/ops";
 
 const LIMIT = 100;
-interface Entry {
+
+export interface HistoryEntry {
   forward: BoardOp;
   inverse: BoardOp;
 }
 
-export type HistoryChange = { kind: "edit" | "undo" | "redo" | "forget"; entry: Entry };
-interface Stacks {
-  undo: Entry[];
-  redo: Entry[];
+export type HistoryChange = { kind: "edit" | "undo" | "redo" | "forget"; entry: HistoryEntry };
+
+export interface HistoryStacks {
+  undo: HistoryEntry[];
+  redo: HistoryEntry[];
 }
 
-function apply(stacks: Stacks, { kind, entry }: HistoryChange): void {
+export function applyHistoryChange(stacks: HistoryStacks, { kind, entry }: HistoryChange): void {
   if (kind === "edit") {
     stacks.undo.push(entry);
     if (stacks.undo.length > LIMIT) stacks.undo.shift();
@@ -21,8 +23,8 @@ function apply(stacks: Stacks, { kind, entry }: HistoryChange): void {
     return;
   }
   if (kind === "forget") {
-    stacks.undo = stacks.undo.filter(item => item !== entry);
-    stacks.redo = stacks.redo.filter(item => item !== entry);
+    stacks.undo = stacks.undo.filter((item) => item !== entry);
+    stacks.redo = stacks.redo.filter((item) => item !== entry);
     return;
   }
   const from = stacks[kind];
@@ -35,71 +37,88 @@ function apply(stacks: Stacks, { kind, entry }: HistoryChange): void {
 interface PendingHistoryAction {
   change: HistoryChange;
   waiting: Set<string>;
-  size: number;
-  rebasedInverseChunks?: AtomicBoardOp[][];
+  chunkIds: string[];
+  chunkInverses: Map<string, AtomicBoardOp[]>;
 }
 
 /**
- * History has the same confirmed / pending boundary as the document. Each undo
- * or redo has its own wire IDs. Rejecting one removes just that transition,
- * then later local actions are replayed in order.
+ * History has the same confirmed / pending boundary as the document. Each edit,
+ * undo, or redo tracks its own wire chunk IDs so:
+ * - Multi-chunk ops retain per-chunk inverses even when a chunk settles via a
+ *   duplicate reconnect acknowledgement (`seq <= confirmedSeq`).
+ * - Both original edits and redos rebase their undo inverse against the
+ *   server-confirmed document immediately before commit.
+ * - Rejecting a pending action rolls back just that transition.
  */
 export class BoardHistory {
-  private readonly confirmed: Stacks = { undo: [], redo: [] };
+  private readonly confirmed: HistoryStacks = { undo: [], redo: [] };
   private readonly pending: PendingHistoryAction[] = [];
-  private visible = this.confirmed;
+  private visible: HistoryStacks = this.confirmed;
 
-  next(kind: "undo" | "redo"): Entry | undefined {
+  next(kind: "undo" | "redo"): HistoryEntry | undefined {
     return this.visible[kind].at(-1);
   }
 
-  record(change: HistoryChange, ids: string[]): void {
-    this.pending.push({ change, waiting: new Set(ids), size: ids.length });
+  snapshotVisible(): HistoryStacks {
+    return {
+      undo: this.visible.undo.slice(),
+      redo: this.visible.redo.slice(),
+    };
+  }
+
+  hasEntry(kind: "undo" | "redo", entry: HistoryEntry): boolean {
+    return this.visible[kind].includes(entry);
+  }
+
+  isEntryPending(entry: HistoryEntry): boolean {
+    return this.pending.some((item) => item.change.entry === entry && item.waiting.size > 0);
+  }
+
+  record(
+    change: HistoryChange,
+    ids: string[],
+    initialChunkInverses?: ReadonlyMap<string, AtomicBoardOp[]>,
+  ): void {
+    const chunkInverses = new Map<string, AtomicBoardOp[]>();
+    if (initialChunkInverses) {
+      for (const [id, ops] of initialChunkInverses) {
+        chunkInverses.set(id, ops);
+      }
+    }
+    this.pending.push({
+      change,
+      waiting: new Set(ids),
+      chunkIds: ids.slice(),
+      chunkInverses,
+    });
     this.refresh();
   }
 
   /**
-   * Recompute an edit's undo inverse against the server-confirmed document
-   * immediately before `confirmedOp` commits, so concurrent peer edits to the
-   * same field/cell are preserved when the local user later presses Undo.
+   * Recompute an edit or redo's undo inverse against the server-confirmed
+   * document immediately before `confirmedOp` commits, so concurrent peer edits
+   * to the same field/cell are preserved when the local user later presses Undo.
    */
   rebaseInverse(id: string, confirmedBefore: BoardDocument, confirmedOp: BoardOp): void {
-    const action = this.pending.find(item => item.waiting.has(id));
-    if (!action || action.change.kind !== "edit") return;
+    const action = this.pending.find((item) => item.waiting.has(id));
+    if (!action || (action.change.kind !== "edit" && action.change.kind !== "redo")) return;
     const chunkInverse = invertBoardOpFull(confirmedBefore, confirmedOp);
-    if (action.size === 1) {
-      if (chunkInverse) {
-        action.change.entry.inverse = chunkInverse;
-      } else {
-        action.change = { kind: "forget", entry: action.change.entry };
-      }
-      return;
-    }
-    const parts = action.rebasedInverseChunks ?? [];
-    if (chunkInverse) {
-      parts.push(chunkInverse.op === "batch" ? chunkInverse.ops : [chunkInverse]);
-    }
-    action.rebasedInverseChunks = parts;
-    if (action.waiting.size === 1) {
-      const combined: AtomicBoardOp[] = [];
-      for (let i = parts.length - 1; i >= 0; i -= 1) {
-        combined.push(...parts[i]);
-      }
-      if (combined.length > 0) {
-        action.change.entry.inverse = combined.length === 1 ? combined[0] : { op: "batch", ops: combined };
-      } else {
-        action.change = { kind: "forget", entry: action.change.entry };
-      }
-    }
+    action.chunkInverses.set(
+      id,
+      chunkInverse ? (chunkInverse.op === "batch" ? chunkInverse.ops : [chunkInverse]) : [],
+    );
   }
 
   settle(id: string, accepted: boolean): void {
-    const index = this.pending.findIndex(action => action.waiting.has(id));
+    const index = this.pending.findIndex((action) => action.waiting.has(id));
     if (index === -1) return;
     const action = this.pending[index];
     if (accepted) {
       action.waiting.delete(id);
-    } else if (action.size > 1) {
+      if (action.waiting.size === 0 && (action.change.kind === "edit" || action.change.kind === "redo")) {
+        this.finalizeRebasedInverse(action);
+      }
+    } else if (action.chunkIds.length > 1) {
       // A partially applied multi-frame edit cannot safely be inverted as a whole.
       action.change = { kind: "forget", entry: action.change.entry };
       action.waiting.clear();
@@ -109,13 +128,27 @@ export class BoardHistory {
     this.refresh();
   }
 
+  private finalizeRebasedInverse(action: PendingHistoryAction): void {
+    if (action.chunkInverses.size === 0) return;
+    const combined: AtomicBoardOp[] = [];
+    for (let i = action.chunkIds.length - 1; i >= 0; i -= 1) {
+      const part = action.chunkInverses.get(action.chunkIds[i]);
+      if (part) combined.push(...part);
+    }
+    if (combined.length > 0) {
+      action.change.entry.inverse = combined.length === 1 ? combined[0] : { op: "batch", ops: combined };
+    } else {
+      action.change = { kind: "forget", entry: action.change.entry };
+    }
+  }
+
   private refresh(): void {
     while (this.pending[0]?.waiting.size === 0) {
-      apply(this.confirmed, this.pending.shift()!.change);
+      applyHistoryChange(this.confirmed, this.pending.shift()!.change);
     }
     this.visible = this.pending.length
       ? { undo: this.confirmed.undo.slice(), redo: this.confirmed.redo.slice() }
       : this.confirmed;
-    for (const { change } of this.pending) apply(this.visible, change);
+    for (const { change } of this.pending) applyHistoryChange(this.visible, change);
   }
 }

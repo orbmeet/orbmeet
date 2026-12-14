@@ -105,4 +105,20 @@ describe("useTimelineThreads", () => {
     expect(threads.current.props.active).toEqual({ kind: "room" });
     threads.unmount();
   });
+
+  it("retains totalUnread for Everyone messages arriving while viewing a private thread and closing Conversation", () => {
+    const threads = harness({ messages: [fromFayaz], timelineOpen: true });
+    act(() => threads.current.openPrivate({ id: "fayaz", name: "Fayaz" }));
+    expect(threads.current.totalUnread).toBe(0);
+
+    // Someone messages Everyone while the viewer is on Fayaz's private thread
+    threads.render({ messages: [fromFayaz, toRoom], timelineOpen: true });
+    expect(threads.current.props.roomUnread).toBe(1);
+    expect(threads.current.totalUnread).toBe(1);
+
+    // Closing the panel keeps the unread count intact on the main Conversation badge
+    threads.render({ messages: [fromFayaz, toRoom], timelineOpen: false });
+    expect(threads.current.totalUnread).toBe(1);
+    threads.unmount();
+  });
 });

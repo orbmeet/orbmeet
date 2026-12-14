@@ -8,14 +8,22 @@ import {
   applyBoardOp,
   estimateJsonBytes,
   invertBoardOpFull,
+  resolveCollaborativeUndoOp,
   splitBoardOpForWire,
   type AtomicBoardOp,
   type BoardOp,
   type OpActor,
+  type OpRejectReason,
 } from "@orbmeet/whiteboard-core/ops";
 import type { SequencedOp } from "@orbmeet/whiteboard-core/wire";
 
-import { BoardHistory, type HistoryChange } from "./history.ts";
+import {
+  applyHistoryChange,
+  BoardHistory,
+  type HistoryChange,
+  type HistoryEntry,
+  type HistoryStacks,
+} from "./history.ts";
 
 /**
  * Convert blanket `page.clear` ops into explicit `element.delete` ops targeting
@@ -48,12 +56,20 @@ function expandPageClearOp(before: BoardDocument, op: BoardOp): BoardOp | null {
   return op;
 }
 
-const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 128;
+const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 160;
 
 export interface PendingOp {
   clientOpId: string;
   op: BoardOp;
 }
+
+type SubmitResult =
+  | { ok: true }
+  | { ok: false; reason: OpRejectReason; message: string };
+
+type DeferredAction =
+  | { kind: "edit"; op: BoardOp; recordHistory: boolean; previewEntry: HistoryEntry | null }
+  | { kind: "undo" | "redo"; entry: HistoryEntry };
 
 export type StoreListener = (doc: BoardDocument, changedPageIds: readonly PageId[], isLocal: boolean) => void;
 
@@ -61,10 +77,11 @@ export type StoreListener = (doc: BoardDocument, changedPageIds: readonly PageId
  * Authoritative + optimistic local document store (single source of truth for
  * unacknowledged pending ops).
  *
- * Keeps `confirmedDoc` (latest server-committed state at `seq`) plus an
- * ordered queue of optimistic `pending` ops. On reconnect `welcome`, confirmed
- * ops (matched by `clientOpId`) drop from `pending` and any remaining ops are
- * returned for clean idempotent resend.
+ * Keeps `confirmedDoc` (latest server-committed state at `seq`), an ordered
+ * queue of optimistic `pending` ops on the wire, and a FIFO `deferred` queue
+ * for undo/redo actions invoked before their target entry has been acknowledged
+ * by the server so inverses always rebase against server truth before going on
+ * the wire.
  */
 export class BoardStore {
   private confirmedDoc: BoardDocument;
@@ -72,24 +89,32 @@ export class BoardStore {
   private _hydrated = false;
   private effectiveDoc: BoardDocument;
   private pending: PendingOp[] = [];
+  private deferred: DeferredAction[] = [];
   private history = new BoardHistory();
   private readonly listeners = new Set<StoreListener>();
   private onLocalOp?: (clientOpId: string, op: BoardOp) => void;
+  private onHistoryFailure?: (message: string) => void;
   private actorProvider: () => OpActor | null;
 
   constructor(options: {
     initialDocument?: BoardDocument;
     onLocalOp?: (clientOpId: string, op: BoardOp) => void;
+    onHistoryFailure?: (message: string) => void;
     actorProvider?: () => OpActor | null;
   } = {}) {
     this.confirmedDoc = options.initialDocument ?? createEmptyBoardDocument();
     this.effectiveDoc = this.confirmedDoc;
     this.onLocalOp = options.onLocalOp;
+    this.onHistoryFailure = options.onHistoryFailure;
     this.actorProvider = options.actorProvider ?? (() => null);
   }
 
   setLocalOpSink(sink?: (clientOpId: string, op: BoardOp) => void): void {
     this.onLocalOp = sink;
+  }
+
+  setHistoryFailureHandler(handler?: (message: string) => void): void {
+    this.onHistoryFailure = handler;
   }
 
   setActorProvider(provider: () => OpActor | null): void {
@@ -109,11 +134,11 @@ export class BoardStore {
   }
 
   get canUndo(): boolean {
-    return Boolean(this.history.next("undo"));
+    return Boolean(this.virtualStacks().undo.at(-1));
   }
 
   get canRedo(): boolean {
-    return Boolean(this.history.next("redo"));
+    return Boolean(this.virtualStacks().redo.at(-1));
   }
 
   get pendingCount(): number {
@@ -135,7 +160,19 @@ export class BoardStore {
     }
   }
 
-  private recomputeEffective(): void {
+  private virtualStacks(): HistoryStacks {
+    const stacks = this.history.snapshotVisible();
+    for (const action of this.deferred) {
+      if (action.kind === "edit") {
+        if (action.previewEntry) applyHistoryChange(stacks, { kind: "edit", entry: action.previewEntry });
+      } else {
+        applyHistoryChange(stacks, { kind: action.kind, entry: action.entry });
+      }
+    }
+    return stacks;
+  }
+
+  private recomputePendingDoc(): BoardDocument {
     let doc = this.confirmedDoc;
     const stillValid: PendingOp[] = [];
     const actor = this.actorProvider();
@@ -149,7 +186,82 @@ export class BoardStore {
       }
     }
     this.pending = stillValid;
+    return doc;
+  }
+
+  private recomputeEffective(): void {
+    let doc = this.recomputePendingDoc();
+    const actor = this.actorProvider();
+    for (const action of this.deferred) {
+      let op: BoardOp | null = null;
+      if (action.kind === "edit") {
+        op = expandPageClearOp(doc, action.op);
+      } else if (action.kind === "undo") {
+        const resolved = resolveCollaborativeUndoOp(doc, action.entry.forward, action.entry.inverse);
+        op = resolved.kind === "apply" ? resolved.op : null;
+      } else {
+        op = action.entry.forward;
+      }
+      if (!op) continue;
+      const res = applyBoardOp(doc, op, actor);
+      if (res.ok) doc = res.doc;
+    }
     this.effectiveDoc = doc;
+  }
+
+  private flushDeferred(): PageId[] {
+    const changed = new Set<PageId>();
+    while (this.deferred.length > 0) {
+      const head = this.deferred[0];
+      if ((head.kind === "undo" || head.kind === "redo") && this.history.isEntryPending(head.entry)) {
+        break;
+      }
+      this.deferred.shift();
+      // Submit directly against `confirmedDoc + pending` (excluding later deferred items)
+      this.effectiveDoc = this.recomputePendingDoc();
+
+      if (head.kind === "edit") {
+        const res = this.submit(head.op, head.recordHistory ? "edit" : null, changed);
+        if (!res.ok) continue;
+        continue;
+      }
+
+      if (!this.history.hasEntry(head.kind, head.entry)) {
+        continue;
+      }
+
+      if (head.kind === "undo") {
+        const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, head.entry.forward, head.entry.inverse);
+        if (resolved.kind === "obsolete") {
+          this.history.record({ kind: "forget", entry: head.entry }, []);
+          continue;
+        }
+        if (resolved.kind === "conflict") {
+          this.onHistoryFailure?.(resolved.message);
+          continue;
+        }
+        const res = this.submit(resolved.op, { kind: "undo", entry: head.entry }, changed);
+        if (!res.ok) {
+          if (res.reason === "not_found") {
+            this.history.record({ kind: "forget", entry: head.entry }, []);
+          } else {
+            this.onHistoryFailure?.(res.message);
+          }
+        }
+        continue;
+      }
+
+      const res = this.submit(head.entry.forward, { kind: "redo", entry: head.entry }, changed);
+      if (!res.ok) {
+        if (res.reason === "not_found") {
+          this.history.record({ kind: "forget", entry: head.entry }, []);
+        } else {
+          this.onHistoryFailure?.(res.message);
+        }
+      }
+    }
+    this.recomputeEffective();
+    return [...changed];
   }
 
   /**
@@ -166,9 +278,10 @@ export class BoardStore {
     this.confirmedSeq = seq;
     this.confirmedDoc = doc;
     if (options.preservePending) {
-      this.recomputeEffective();
+      this.flushDeferred();
     } else {
       this.pending = [];
+      this.deferred = [];
       this.history = new BoardHistory();
       this.effectiveDoc = doc;
     }
@@ -207,7 +320,7 @@ export class BoardStore {
       }
     }
     this.confirmedSeq = Math.max(this.confirmedSeq, seq);
-    this.recomputeEffective();
+    for (const p of this.flushDeferred()) changed.add(p);
     this.emit([...changed], false);
     return this.pending;
   }
@@ -217,7 +330,7 @@ export class BoardStore {
     if (seq <= this.confirmedSeq) {
       // Idempotent dedupe echo of an already-applied op: recompute if we just cleared a pending entry
       if (clientOpId && this.settle(clientOpId, true)) {
-        this.recomputeEffective();
+        this.flushDeferred();
         this.emit(this.effectiveDoc.pages.map((p) => p.id));
       }
       return;
@@ -234,13 +347,14 @@ export class BoardStore {
     if (res.ok) {
       this.confirmedDoc = res.doc;
       this.confirmedSeq = seq;
-      this.recomputeEffective();
-      this.emit(res.changedPageIds);
+      const changed = new Set<PageId>(res.changedPageIds);
+      for (const p of this.flushDeferred()) changed.add(p);
+      this.emit([...changed]);
     }
   }
 
   private settle(id: string, accepted: boolean): boolean {
-    const index = this.pending.findIndex(item => item.clientOpId === id);
+    const index = this.pending.findIndex((item) => item.clientOpId === id);
     if (index === -1) return false;
     this.pending.splice(index, 1);
     this.history.settle(id, accepted);
@@ -249,8 +363,8 @@ export class BoardStore {
 
   handleNack(clientOpId: string): void {
     if (!this.settle(clientOpId, false)) return;
-    this.recomputeEffective();
-    this.emit(this.effectiveDoc.pages.map(page => page.id));
+    this.flushDeferred();
+    this.emit(this.effectiveDoc.pages.map((page) => page.id));
   }
 
   /**
@@ -259,13 +373,35 @@ export class BoardStore {
    * undoable, and dispatch to sync.
    */
   dispatch(op: BoardOp, options: { recordHistory?: boolean } = {}): boolean {
-    return this.submit(op, options.recordHistory === false ? null : "edit");
+    const recordHistory = options.recordHistory !== false;
+    if (this.onLocalOp && this.deferred.length > 0) {
+      const checked = this.validateForLocalApply(this.effectiveDoc, op);
+      if (!checked.ok) return false;
+      const previewInverse = recordHistory ? invertBoardOpFull(this.effectiveDoc, checked.op) : null;
+      const previewEntry = previewInverse ? { forward: checked.op, inverse: previewInverse } : null;
+      this.deferred.push({ kind: "edit", op: checked.op, recordHistory, previewEntry });
+      this.effectiveDoc = checked.doc;
+      this.emit([...checked.changed], true);
+      return true;
+    }
+    return this.submit(op, recordHistory ? "edit" : null).ok;
   }
 
-  private submit(rawOp: BoardOp, history: HistoryChange | "edit" | null): boolean {
-    const before = this.effectiveDoc;
+  private validateForLocalApply(
+    before: BoardDocument,
+    rawOp: BoardOp,
+  ):
+    | {
+        ok: true;
+        op: BoardOp;
+        chunks: BoardOp[];
+        chunkInverses: AtomicBoardOp[][];
+        doc: BoardDocument;
+        changed: Set<PageId>;
+      }
+    | { ok: false; reason: OpRejectReason; message: string } {
     const op = expandPageClearOp(before, rawOp);
-    if (!op) return false;
+    if (!op) return { ok: false, reason: "not_found", message: "Nothing to update" };
     const actor = this.actorProvider();
     const chunks = splitBoardOpForWire(op);
 
@@ -274,45 +410,119 @@ export class BoardStore {
     if (this.onLocalOp) {
       for (const chunk of chunks) {
         if (estimateJsonBytes(chunk) + OP_WIRE_ENVELOPE_OVERHEAD_BYTES > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES) {
-          return false;
+          return { ok: false, reason: "limit_exceeded", message: "Edit exceeds maximum frame size" };
         }
       }
     }
 
-    // Validate all chunks transactionally against local state first
+    // Validate all chunks transactionally against local state first and record
+    // each chunk's optimistic inverse so duplicate reconnect acks never drop chunks.
     let cursor = before;
     const changed = new Set<PageId>();
+    const chunkInverses: AtomicBoardOp[][] = [];
     for (const chunk of chunks) {
       const res = applyBoardOp(cursor, chunk, actor);
-      if (!res.ok) return false;
+      if (!res.ok) return res;
+      const inv = invertBoardOpFull(cursor, chunk);
+      chunkInverses.push(inv ? (inv.op === "batch" ? inv.ops : [inv]) : []);
       cursor = res.doc;
       for (const pid of res.changedPageIds) changed.add(pid);
     }
 
+    return { ok: true, op, chunks, chunkInverses, doc: cursor, changed };
+  }
+
+  private submit(
+    rawOp: BoardOp,
+    history: HistoryChange | "edit" | null,
+    collectChanged?: Set<PageId>,
+  ): SubmitResult {
+    const before = this.effectiveDoc;
+    const checked = this.validateForLocalApply(before, rawOp);
+    if (!checked.ok) return checked;
+
     const outgoing = this.onLocalOp
-      ? chunks.map(chunk => ({ clientOpId: "op_" + crypto.randomUUID(), op: chunk }))
+      ? checked.chunks.map((chunk) => ({ clientOpId: "op_" + crypto.randomUUID(), op: chunk }))
       : [];
-    if (history === "edit") {
-      const inverse = invertBoardOpFull(before, op);
-      history = inverse ? { kind: "edit", entry: { forward: op, inverse } } : null;
+    const initialChunkInverses = new Map<string, AtomicBoardOp[]>();
+    for (let i = 0; i < outgoing.length; i += 1) {
+      initialChunkInverses.set(outgoing[i].clientOpId, checked.chunkInverses[i]);
     }
-    if (history) this.history.record(history, outgoing.map(item => item.clientOpId));
-    if (!this.onLocalOp) this.confirmedDoc = cursor;
+
+    if (history === "edit") {
+      const inverse = invertBoardOpFull(before, checked.op);
+      history = inverse ? { kind: "edit", entry: { forward: checked.op, inverse } } : null;
+    }
+    if (history) {
+      this.history.record(
+        history,
+        outgoing.map((item) => item.clientOpId),
+        initialChunkInverses,
+      );
+    }
+    if (!this.onLocalOp) this.confirmedDoc = checked.doc;
     this.pending.push(...outgoing);
-    this.effectiveDoc = cursor;
-    this.emit([...changed], true);
+    this.effectiveDoc = checked.doc;
+    if (collectChanged) {
+      for (const p of checked.changed) collectChanged.add(p);
+    } else {
+      this.emit([...checked.changed], true);
+    }
     for (const item of outgoing) this.onLocalOp?.(item.clientOpId, item.op);
-    return true;
+    return { ok: true };
   }
 
   private move(kind: "undo" | "redo"): boolean {
-    for (let entry = this.history.next(kind); entry; entry = this.history.next(kind)) {
-      const op = kind === "undo" ? entry.inverse : entry.forward;
-      if (this.submit(op, { kind, entry })) return true;
-      // A peer deleted the target.
-      this.history.record({ kind: "forget", entry }, []);
+    for (;;) {
+      const entry = this.virtualStacks()[kind].at(-1);
+      if (!entry) return false;
+
+      let opToApply: BoardOp;
+      if (kind === "undo") {
+        const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, entry.forward, entry.inverse);
+        if (resolved.kind === "obsolete") {
+          if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+            this.history.record({ kind: "forget", entry }, []);
+            continue;
+          }
+          return false;
+        }
+        if (resolved.kind === "conflict") {
+          this.onHistoryFailure?.(resolved.message);
+          return false;
+        }
+        opToApply = resolved.op;
+      } else {
+        opToApply = entry.forward;
+      }
+
+      if (this.onLocalOp && (this.deferred.length > 0 || this.history.isEntryPending(entry))) {
+        const checked = this.validateForLocalApply(this.effectiveDoc, opToApply);
+        if (!checked.ok) {
+          if (checked.reason === "not_found" && this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+            this.history.record({ kind: "forget", entry }, []);
+            continue;
+          }
+          this.onHistoryFailure?.(checked.message);
+          return false;
+        }
+        this.deferred.push({ kind, entry });
+        this.effectiveDoc = checked.doc;
+        this.emit([...checked.changed], true);
+        return true;
+      }
+
+      const res = this.submit(opToApply, { kind, entry });
+      if (res.ok) return true;
+      if (res.reason === "not_found") {
+        // Target was deleted by a peer; drop only this obsolete entry.
+        this.history.record({ kind: "forget", entry }, []);
+        continue;
+      }
+      // Never silently skip to an earlier history entry on conflict or limit failure.
+      this.onHistoryFailure?.(res.message);
+      return false;
     }
-    return false;
   }
 
   undo(): boolean { return this.move("undo"); }

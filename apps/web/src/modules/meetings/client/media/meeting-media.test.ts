@@ -375,4 +375,45 @@ describe("MeetingMedia", () => {
     discovery.resolve([]);
     media.dispose();
   });
+
+  it("re-probes and restores camera preview on startPreJoin after stopAllHardware (failed join retry)", async () => {
+    const getUserMedia = vi.fn(async (constraints?: MediaStreamConstraints) => {
+      const tracks: MediaStreamTrack[] = [];
+      if (constraints?.video) tracks.push(makeTrack("video", "cam"));
+      if (constraints?.audio) tracks.push(makeTrack("audio", "mic"));
+      return {
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getTracks: () => tracks,
+      };
+    });
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia,
+        enumerateDevices: vi.fn(async () => [
+          { deviceId: "cam-1", kind: "videoinput", label: "Camera", groupId: "g1" },
+          { deviceId: "mic-1", kind: "audioinput", label: "Mic", groupId: "g2" },
+        ]),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    media.startPreJoin();
+    await new Promise((r) => setTimeout(r, 20));
+    const initialCalls = getUserMedia.mock.calls.length;
+    expect(initialCalls).toBeGreaterThan(0);
+
+    // Failed join stops all hardware
+    media.stopAllHardware();
+
+    // Retrying returns to pre-join and calls startPreJoin again -> MUST re-probe!
+    media.startPreJoin();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getUserMedia.mock.calls.length).toBeGreaterThan(initialCalls);
+    expect(media.getSnapshot().cameraStatus.state).toBe("ready");
+    media.dispose();
+  });
 });

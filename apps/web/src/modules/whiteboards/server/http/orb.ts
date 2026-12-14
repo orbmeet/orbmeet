@@ -1,5 +1,6 @@
 import { createDb } from "@orbmeet/db";
 import { assistantPromptRequestSchema } from "@orbmeet/whiteboard-core/assistant";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import type { BoardElement } from "@orbmeet/whiteboard-core/document";
 import { generateKeyBetween, isFractionalIndex } from "@orbmeet/whiteboard-core/fractional-index";
 import { markdownToRichText } from "@orbmeet/whiteboard-core/math";
@@ -46,7 +47,7 @@ const ORB_SYSTEM_PROMPT = [
   "  >",
   "}",
   "Only populate `draw` when the user asks you to write, solve, annotate, tabulate, or diagram on the board and drawing is allowed.",
-  "Place new elements cleanly in open space on the 1200x900 page without overlapping existing elements described in `Current page elements`.",
+  "Place new elements cleanly in open space within the given `Page dimensions` without overlapping existing elements described in `Current page elements`.",
 ].join("\n");
 
 function clampCoord(val: unknown, fallback: number, min: number, max: number): number {
@@ -97,8 +98,8 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
     return noStoreJsonResponse({ error: "Forbidden" }, 403);
   }
 
-  const pageWidth = input.pageWidth ?? 1200;
-  const pageHeight = input.pageHeight ?? 900;
+  const pageWidth = input.pageWidth ?? WHITEBOARD_CONFIG.PAGE_WIDTH;
+  const pageHeight = input.pageHeight ?? WHITEBOARD_CONFIG.PAGE_HEIGHT;
   // Private Orb threads must NEVER mutate the shared whiteboard, even if the requester can edit.
   const isRoomAudience = !input.audience || input.audience.kind === "room";
   const mayDraw = Boolean(isRoomAudience && input.canDraw && auth.access.capabilities.canEditWhiteboard);

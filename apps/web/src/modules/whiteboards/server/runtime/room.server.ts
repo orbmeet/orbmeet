@@ -30,6 +30,7 @@ import {
 } from "@orbmeet/whiteboard-core/snapshot";
 import {
   authorityClaimKey,
+  parseSyncCommandRequest,
   syncCommandFailure,
   type AuthorityClaim,
   type SnapshotMeta,
@@ -291,7 +292,6 @@ export class WhiteboardRoomHost {
 
   private readonly sessions = new Map<WebSocket, WhiteboardSessionAttachment>();
   private readonly elementBytes = new Map<string, number>();
-  private readonly seenClientOps = new Map<string, number>();
   private readonly deletedAuthors = new Map<ElementId, ShapeAuthor>();
   private readonly opLimiter = new SlidingRateLimiter(
     WHITEBOARD_CONFIG.CLIENT_INGRESS_OPS_PER_SECOND,
@@ -379,9 +379,9 @@ export class WhiteboardRoomHost {
     }
     this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
     this.rebuildElementByteIndex(this._document);
-    this.seenClientOps.clear();
-    for (const entry of store.readReceipts(state.seq)) {
-      this.recordSeenClientOp(entry.actorId, entry.clientOpId, entry.seq);
+    this.deletedAuthors.clear();
+    for (const [id, author] of store.loadDeletedAuthors()) {
+      this.deletedAuthors.set(id, author);
     }
 
     // Rehydrate live WebSocket sessions after DO hibernation.
@@ -396,44 +396,40 @@ export class WhiteboardRoomHost {
     this.store = store;
   }
 
-  private recordSeenClientOp(actorId: string, clientOpId: string, seq: number): void {
-    const key = `${actorId}\0${clientOpId}`;
-    this.seenClientOps.set(key, seq);
-    if (this.seenClientOps.size > MAX_LOCAL_OP_HISTORY) {
-      const oldest = this.seenClientOps.keys().next().value;
-      if (oldest !== undefined) this.seenClientOps.delete(oldest);
-    }
-  }
-
-  private recordDeletedAuthor(id: ElementId, author: ShapeAuthor): void {
-    this.deletedAuthors.delete(id);
-    this.deletedAuthors.set(id, author);
-    if (this.deletedAuthors.size > MAX_LOCAL_OP_HISTORY) {
-      const oldest = this.deletedAuthors.keys().next().value;
-      if (oldest !== undefined) this.deletedAuthors.delete(oldest);
-    }
-  }
-
   private captureDeletedAuthors(prevDoc: BoardDocument, nextDoc: BoardDocument, op: BoardOp): void {
+    const added: Array<{ id: ElementId; author: ShapeAuthor }> = [];
+    const removed: ElementId[] = [];
     const subs = op.op === "batch" ? op.ops : [op];
     for (const sub of subs) {
       if (sub.op === "element.delete") {
         for (const id of sub.elementIds) {
           const prev = Object.hasOwn(prevDoc.elements, id) ? prevDoc.elements[id] : undefined;
           if (prev?.createdBy && !Object.hasOwn(nextDoc.elements, id)) {
-            this.recordDeletedAuthor(id, prev.createdBy);
+            this.deletedAuthors.delete(id);
+            this.deletedAuthors.set(id, prev.createdBy);
+            added.push({ id, author: prev.createdBy });
           }
         }
       } else if (sub.op === "page.clear" || sub.op === "page.delete") {
         for (const [id, prev] of Object.entries(prevDoc.elements)) {
           if (prev.pageId === sub.pageId && prev.createdBy && !Object.hasOwn(nextDoc.elements, id)) {
-            this.recordDeletedAuthor(id, prev.createdBy);
+            this.deletedAuthors.delete(id);
+            this.deletedAuthors.set(id, prev.createdBy);
+            added.push({ id, author: prev.createdBy });
           }
         }
       } else if (sub.op === "element.upsert" && Object.hasOwn(nextDoc.elements, sub.element.id)) {
-        this.deletedAuthors.delete(sub.element.id);
+        if (this.deletedAuthors.delete(sub.element.id)) {
+          removed.push(sub.element.id);
+        }
       }
     }
+    while (this.deletedAuthors.size > MAX_LOCAL_OP_HISTORY) {
+      const oldest = this.deletedAuthors.keys().next().value;
+      if (oldest === undefined) break;
+      this.deletedAuthors.delete(oldest);
+    }
+    this.store?.syncDeletedAuthors(added, removed);
   }
 
   private rebuildElementByteIndex(doc: BoardDocument): void {
@@ -511,6 +507,7 @@ export class WhiteboardRoomHost {
             closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
             closeReason: WHITEBOARD_CLOSE_REASONS.SUPERSEDED,
             broadcast: true,
+            preserveNavController: true,
           });
         } else {
           userConnections += 1;
@@ -648,7 +645,7 @@ export class WhiteboardRoomHost {
           });
           return;
         }
-        this.handleClientOp(ws, session, msg.clientOpId, msg.op);
+        this.handleClientOp(ws, session, msg.clientOpId, msg.op, msg.documentEpoch);
         return;
       }
     }
@@ -709,6 +706,13 @@ export class WhiteboardRoomHost {
       return;
     }
 
+    if (event.kind === "presenter.view") {
+      const isNavController = this._navControllerUserId !== null
+        ? session.userId === this._navControllerUserId
+        : session.capabilities.canManageWhiteboard;
+      if (!isNavController) return;
+    }
+
     const requiresEdit =
       event.kind === "stroke.start"
       || event.kind === "stroke.points"
@@ -737,10 +741,20 @@ export class WhiteboardRoomHost {
     session: WhiteboardSessionAttachment,
     clientOpId: string,
     op: BoardOp,
+    documentEpoch?: number,
   ): void {
-    const dedupeKey = `${session.userId}\0${clientOpId}`;
-    const alreadyCommitted = this.seenClientOps.get(dedupeKey);
-    if (alreadyCommitted) {
+    if (documentEpoch !== undefined && documentEpoch !== this._documentEpoch) {
+      this.sendMessage(ws, {
+        type: "nack",
+        clientOpId,
+        reason: "conflict",
+        message: "Board was restored; edit discarded",
+      });
+      return;
+    }
+
+    const alreadyCommitted = this.store!.getOpReceipt(session.userId, clientOpId);
+    if (alreadyCommitted !== null) {
       this.sendMessage(ws, {
         type: "op",
         seq: alreadyCommitted,
@@ -832,7 +846,6 @@ export class WhiteboardRoomHost {
     this._document = result.doc;
     this.captureDeletedAuthors(prevDoc, result.doc, result.normalizedOp);
     if (client) {
-      this.recordSeenClientOp(actor.userId, client.clientOpId, seq);
       this.sendMessage(client.ws, { type: "op", ...entry, clientOpId: client.clientOpId });
     }
     const encoded = JSON.stringify({ type: "op", ...entry } satisfies ServerWireMessage);
@@ -845,10 +858,10 @@ export class WhiteboardRoomHost {
     return { ok: true, seq, changedPageIds: result.changedPageIds };
   }
 
-  private replaceIfCurrent(expectedSeq: number, nextDoc: BoardDocument, command: CommandReceipt): boolean {
+  private replaceIfCurrent(expectedSeq: number, nextDoc: BoardDocument, command?: CommandReceipt): boolean {
     if (this._seq !== expectedSeq) return false;
     const seq = expectedSeq + 1;
-    this._bytes = this.store!.replaceDocument(seq, nextDoc, { command });
+    this._bytes = this.store!.replaceDocument(seq, nextDoc, command ? { command } : {});
     this._seq = seq;
     this._documentEpoch = this.store!.readMeta().documentEpoch;
     this._document = nextDoc;
@@ -872,7 +885,7 @@ export class WhiteboardRoomHost {
 
   private evictSession(
     ws: WebSocket,
-    options: { closeCode?: number; closeReason?: string; broadcast?: boolean } = {},
+    options: { closeCode?: number; closeReason?: string; broadcast?: boolean; preserveNavController?: boolean } = {},
   ): void {
     const session = this.sessions.get(ws);
     if (!session) return;
@@ -886,7 +899,7 @@ export class WhiteboardRoomHost {
       }
     }
 
-    if (this._navControllerUserId === session.userId) {
+    if (!options.preserveNavController && this._navControllerUserId === session.userId) {
       const stillPresent = [...this.sessions.values()].some((s) => s.userId === session.userId);
       if (!stillPresent) {
         this._navControllerUserId = null;
@@ -1041,8 +1054,13 @@ export class WhiteboardRoomHost {
 
   async executeCommand<C extends SyncCommandName>(
     name: C,
-    req: SyncCommandRequest<C>,
+    rawReq: SyncCommandRequest<C>,
   ): Promise<SyncCommandResult<C>> {
+    const parsed = parseSyncCommandRequest(name, rawReq);
+    if ("ok" in parsed && parsed.ok === false) {
+      return parsed;
+    }
+    const req = parsed;
     return this.runSerialized(async (): Promise<SyncCommandResult<SyncCommandName>> => {
       switch (name) {
         case "open":
@@ -1058,7 +1076,7 @@ export class WhiteboardRoomHost {
         case "purge":
           return this.cmdPurge(req as SyncCommandRequest<"purge">);
         case "refreshAuthority":
-          return this.cmdRefreshAuthority(req);
+          return this.cmdRefreshAuthority(req as SyncCommandRequest<"refreshAuthority">);
         case "pageAdd":
           return this.cmdPageAdd(req as SyncCommandRequest<"pageAdd">);
         case "insertPdfPages":
@@ -1195,22 +1213,24 @@ export class WhiteboardRoomHost {
 
     const target = validated.document;
     const targetHash = await computeBoardContentHash(target);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const seq = this._seq;
-      const document = this._document;
-      const same = await computeBoardContentHash(document) === targetHash;
-      if (this._seq !== seq) continue;
-      if (same) {
-        const result = { ok: true, restorePoint: null } as const;
-        this.store!.saveCommandResult(req.commandId, result);
-        return result;
-      }
-      const restorePoint = await this.writeSnapshotObject(req.restorePointKey, document, seq);
-      const result = { ok: true, restorePoint } as const;
-      if (!this.replaceIfCurrent(seq, target, { commandId: req.commandId, result })) continue;
+    const checkSeq = this._seq;
+    const same = await computeBoardContentHash(this._document) === targetHash;
+    if (same && this._seq === checkSeq) {
+      const result = { ok: true, restorePoint: null } as const;
+      this.store!.saveCommandResult(req.commandId, result);
       return result;
     }
-    return syncCommandFailure("busy", "The board changed during restore. Please retry when editing pauses.");
+
+    // Snapshot and replace synchronously with zero intervening `await` so active
+    // drawing can never starve restore, then persist the immutable pre-restore
+    // copy to R2 from memory.
+    const prevSeq = this._seq;
+    const prevDocument = this._document;
+    this.replaceIfCurrent(prevSeq, target);
+    const restorePoint = await this.writeSnapshotObject(req.restorePointKey, prevDocument, prevSeq);
+    const result = { ok: true, restorePoint } as const;
+    this.store!.saveCommandResult(req.commandId, result);
+    return result;
   }
 
   private async cmdSeed(req: SyncCommandRequest<"seed">): Promise<SyncCommandResult<"seed">> {
@@ -1257,7 +1277,6 @@ export class WhiteboardRoomHost {
       }
       this.sessions.clear();
       this.elementBytes.clear();
-      this.seenClientOps.clear();
       this.deletedAuthors.clear();
       this.store = null;
       this.loadPromise = null;
@@ -1442,6 +1461,12 @@ export class WhiteboardRoomHost {
     for (const op of req.ops) {
       if (op.op === "batch") atomicOps.push(...op.ops);
       else atomicOps.push(op);
+      if (atomicOps.length > WHITEBOARD_CONFIG.MAX_BATCH_OPS) {
+        return syncCommandFailure(
+          "too_large",
+          `Cannot apply more than ${WHITEBOARD_CONFIG.MAX_BATCH_OPS} atomic operations in one command`,
+        );
+      }
     }
     const combined = atomicOps.length === 1 ? atomicOps[0] : ({ op: "batch", ops: atomicOps } as const);
     const applied = this.commit(

@@ -374,6 +374,9 @@ export class MeetingEntrySession {
     const inLobby = this.phase === "prejoin" && this.lobby !== null;
     if (!inLobby && this.phase !== "joining") return;
     this.intent.replace(intentFromPreJoin(submission));
+    if (submission.displayName) {
+      this.displayName = submission.displayName;
+    }
   }
 
   /** Back to the pre-join screen after a failure, as if the page had just loaded. */

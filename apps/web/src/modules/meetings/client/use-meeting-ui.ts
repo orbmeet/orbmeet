@@ -48,11 +48,11 @@ export interface MeetingUIState {
   openPanel: (panel: MeetingSidePanel) => void;
   togglePanel: (panel: MeetingSidePanel) => void;
   closePanel: () => void;
-  /** Chat messages that arrived while the timeline was closed. */
-  timelineUnreadCount: number;
   controlsVisible: boolean;
   /** A moderator's hand opens the timeline, where raised hands wait; anyone else's raises or lowers theirs. */
   handleHandRaiseAction: () => void;
+  /** Override the moderator hand-queue toggle (e.g. to also focus the room thread). */
+  setModeratorHandsHandler: (handler: (() => void) | null) => void;
 }
 
 export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
@@ -66,7 +66,6 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
     lowerHand,
   } = opts;
   const [panel, setPanel] = React.useState<MeetingSidePanel | null>(null);
-  const [timelineUnreadCount, setTimelineUnreadCount] = React.useState(0);
   const [controlsVisible, setControlsVisible] = React.useState(true);
   const hideTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   // The count belongs to the stay and outlives this view: what arrived before
@@ -74,6 +73,7 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
   const previousRemoteMessageCountRef = React.useRef(remoteChatMessageCount);
   const chatNotificationAudioRef = React.useRef<HTMLAudioElement | null>(null);
   const lastChatSoundAtRef = React.useRef(0);
+  const moderatorHandsHandlerRef = React.useRef<(() => void) | null>(null);
   const timelineOpen = panel === "timeline";
 
   // Auto-hide controls on phone landscape
@@ -128,7 +128,6 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
   React.useEffect(() => {
     const received = remoteChatMessageCount - previousRemoteMessageCountRef.current;
     if (!timelineOpen && received > 0) {
-      setTimelineUnreadCount((count) => count + received);
       playChatNotificationSound();
     }
     previousRemoteMessageCountRef.current = remoteChatMessageCount;
@@ -147,7 +146,6 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
 
   const openPanel = React.useCallback((next: MeetingSidePanel) => {
     setPanel(next);
-    if (next === "timeline") setTimelineUnreadCount(0);
   }, []);
   const closePanel = React.useCallback(() => setPanel(null), []);
   const togglePanel = React.useCallback(
@@ -158,9 +156,17 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
     [openPanel, panel],
   );
 
+  const setModeratorHandsHandler = React.useCallback((handler: (() => void) | null) => {
+    moderatorHandsHandlerRef.current = handler;
+  }, []);
+
   const handleHandRaiseAction = React.useCallback(() => {
     if (canModerate) {
-      togglePanel("timeline");
+      if (moderatorHandsHandlerRef.current) {
+        moderatorHandsHandlerRef.current();
+      } else {
+        togglePanel("timeline");
+      }
       return;
     }
     if (isHandRaised) {
@@ -210,8 +216,8 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
     openPanel,
     togglePanel,
     closePanel,
-    timelineUnreadCount,
     controlsVisible,
     handleHandRaiseAction,
+    setModeratorHandsHandler,
   };
 }

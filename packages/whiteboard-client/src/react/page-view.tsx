@@ -19,6 +19,7 @@ import type { EphemeralEvent } from "@orbmeet/whiteboard-core/wire";
 import * as stylex from "@stylexjs/stylex";
 import type { BoardController } from "../engine/controller.ts";
 import {
+  buildAttachedLineSyncPatches,
   findBindingTarget,
   hitTestLineHandle,
   hitTestPageMarquee,
@@ -126,6 +127,8 @@ interface PageViewProps {
   controller: BoardController;
   resolveImage: (src: string) => HTMLImageElement | null;
   onEphemeral?: (event: EphemeralEvent) => void;
+  /** Emitted only during active content interactions (strokes, lasers, drags, etc.) — never on hover or pointer-leave. */
+  onPresenterFocus?: (pageId: PageRecord["id"], point: { x: number; y: number }) => void;
   onSnipCapture?: (page: PageRecord, rect: Rect, nodes: PageSurfaceNodes) => void;
   registerSurface?: (pageId: string, nodes: PageSurfaceNodes | null) => void;
   isMultiTouchActive?: () => boolean;
@@ -282,6 +285,7 @@ export function PageView({
   controller,
   resolveImage,
   onEphemeral,
+  onPresenterFocus,
   onSnipCapture,
   registerSurface,
   isMultiTouchActive,
@@ -301,6 +305,23 @@ export function PageView({
   const [snipRect, setSnipRect] = useState<Rect | null>(null);
   const [ephemeralTick, setEphemeralTick] = useState(0);
   const [settledZoom, setSettledZoom] = useState(zoom);
+
+  // Abort any in-flight gesture if the server resets the document (e.g., snapshot restore).
+  useEffect(() => {
+    return controller.subscribeReset(() => {
+      const active = gestureRef.current;
+      gestureRef.current = null;
+      if (active && activeCanvasRef.current?.hasPointerCapture(active.pointerId)) {
+        try {
+          activeCanvasRef.current.releasePointerCapture(active.pointerId);
+        } catch {
+          // ignore pointer capture race
+        }
+      }
+      setMarqueeRect(null);
+      setSnipRect(null);
+    });
+  }, [controller]);
 
   // Debounce backing-buffer re-rasterization while zooming smoothly
   useEffect(() => {
@@ -572,6 +593,7 @@ export function PageView({
       gestureRef.current = { kind: "laser", pointerId: e.pointerId, points };
       controller.setLocalLaser({ sessionId: "local", pageId: page.id, color: "#ef4444", points });
       onEphemeral?.({ kind: "laser", pageId: page.id, points, color: "#ef4444", active: true });
+      onPresenterFocus?.(page.id, pt);
       return;
     }
 
@@ -614,6 +636,7 @@ export function PageView({
         opacity,
         point: startPt,
       });
+      onPresenterFocus?.(page.id, pt);
       return;
     }
 
@@ -661,6 +684,7 @@ export function PageView({
           selectedIds: new Set([id]),
           editingElementId: id,
         });
+        onPresenterFocus?.(page.id, pt);
       }
       return;
     }
@@ -690,6 +714,7 @@ export function PageView({
       };
       if (controller.insertElements([tableEl])) {
         controller.patchUi({ tool: "select", selectedIds: new Set([id]), editingElementId: id });
+        onPresenterFocus?.(page.id, pt);
       }
       return;
     }
@@ -858,6 +883,9 @@ export function PageView({
     }
     if (e.pointerId !== g.pointerId) return;
     e.stopPropagation();
+    if (g.kind !== "marquee" && g.kind !== "snip") {
+      onPresenterFocus?.(page.id, pt);
+    }
 
     if (g.kind === "stroke") {
       // Read coalesced pointer events for silky 120Hz / Apple Pencil curves
@@ -895,7 +923,15 @@ export function PageView({
       if (g.points.length - g.lastSentIdx >= 4) {
         const chunk = g.points.slice(g.lastSentIdx + 1);
         g.lastSentIdx = g.points.length - 1;
-        onEphemeral?.({ kind: "stroke.points", strokeId: g.strokeId, pageId: page.id, points: chunk });
+        // Ephemeral `stroke.points` frames cap at 256 points; chunk bursts under load.
+        for (let i = 0; i < chunk.length; i += 256) {
+          onEphemeral?.({
+            kind: "stroke.points",
+            strokeId: g.strokeId,
+            pageId: page.id,
+            points: chunk.slice(i, i + 256),
+          });
+        }
       }
       return;
     }
@@ -1200,7 +1236,7 @@ export function PageView({
       controller.clearLocalErasingIds();
       controller.setEraserCursor(null);
       if (ids.length > 0) {
-        controller.dispatchOp({ op: "element.delete", elementIds: ids });
+        controller.deleteElements(ids);
       }
       return;
     }
@@ -1237,14 +1273,17 @@ export function PageView({
     }
 
     if (g.kind === "drag") {
-      const previews = [...controller.getPreviewOverridesForPage(page.id).values()];
+      const previewMap = new Map(controller.getPreviewOverridesForPage(page.id));
+      const previews = [...previewMap.values()];
       controller.clearLocalPreviews();
       emitThrottledTransformPreview([], false);
       if (g.moved) {
         const ops: AtomicBoardOp[] = [];
+        const movedIds = new Set<string>();
         for (const el of previews) {
           const orig = g.originals.get(el.id);
           if (!orig) continue;
+          movedIds.add(el.id);
           if (
             el.type === "shape"
             && orig.type === "shape"
@@ -1268,6 +1307,12 @@ export function PageView({
             ops.push({ op: "element.patch", elementId: el.id, patch: { x: el.x, y: el.y } });
           }
         }
+        ops.push(
+          ...buildAttachedLineSyncPatches(doc, movedIds, {
+            overrides: previewMap,
+            skipIds: movedIds,
+          }),
+        );
         if (ops.length > 0) {
           controller.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
         }
@@ -1276,29 +1321,47 @@ export function PageView({
     }
 
     if (g.kind === "resize") {
-      const preview = controller.getPreviewOverridesForPage(page.id).get(g.element.id);
+      const previewMap = new Map(controller.getPreviewOverridesForPage(page.id));
+      const preview = previewMap.get(g.element.id);
       controller.clearLocalPreviews();
       emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
-        controller.dispatchOp({
-          op: "element.patch",
-          elementId: g.element.id,
-          patch: { x: preview.x, y: preview.y, w: preview.w, h: preview.h },
-        });
+        const affected = new Set([g.element.id]);
+        const ops: AtomicBoardOp[] = [
+          {
+            op: "element.patch",
+            elementId: g.element.id,
+            patch: { x: preview.x, y: preview.y, w: preview.w, h: preview.h },
+          },
+          ...buildAttachedLineSyncPatches(doc, affected, {
+            overrides: previewMap,
+            skipIds: affected,
+          }),
+        ];
+        controller.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
       }
       return;
     }
 
     if (g.kind === "rotate") {
-      const preview = controller.getPreviewOverridesForPage(page.id).get(g.element.id);
+      const previewMap = new Map(controller.getPreviewOverridesForPage(page.id));
+      const preview = previewMap.get(g.element.id);
       controller.clearLocalPreviews();
       emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
-        controller.dispatchOp({
-          op: "element.patch",
-          elementId: g.element.id,
-          patch: { rotation: preview.rotation ?? 0 },
-        });
+        const affected = new Set([g.element.id]);
+        const ops: AtomicBoardOp[] = [
+          {
+            op: "element.patch",
+            elementId: g.element.id,
+            patch: { rotation: preview.rotation ?? 0 },
+          },
+          ...buildAttachedLineSyncPatches(doc, affected, {
+            overrides: previewMap,
+            skipIds: affected,
+          }),
+        ];
+        controller.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
       }
       return;
     }

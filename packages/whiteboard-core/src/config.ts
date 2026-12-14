@@ -2,13 +2,14 @@
  * Canonical values shared by every Whiteboard client, sync server, and PDF
  * worker so layout, size limits, and validation stay in strict lockstep.
  *
- * Pages default to a fixed 4:3 aspect (1200x900) so spatial layout matches
- * identically across laptops, iPads, and phones while each local camera fits
- * the page into its usable viewport band.
+ * Pages default to a fixed 16:9 aspect (1200x675) so blank boards fit whole
+ * across horizontal iPads, 16:9 Chromebooks/laptops, and vertical tablets/phones
+ * at consistent ink scale, while imported PDFs preserve their own per-page aspect
+ * normalized to the same 1200px logical width.
  */
 export const WHITEBOARD_CONFIG = {
   PAGE_WIDTH: 1200,
-  PAGE_HEIGHT: 900,
+  PAGE_HEIGHT: 675,
   PAGE_SPACING: 40,
   CAMERA_PADDING: 40,
   MAX_PAGES: 100,
@@ -32,6 +33,11 @@ export const WHITEBOARD_CONFIG = {
   MAX_ROOM_WRITE_BYTES: 20 * 1024 * 1024,
   MAX_SNAPSHOT_BYTES: 25 * 1024 * 1024,
   MAX_CLIENT_FRAME_BYTES: 1 * 1024 * 1024,
+  /**
+   * Single-element serialized JSON budget, kept safely below `MAX_CLIENT_FRAME_BYTES`
+   * minus wire envelope overhead so every valid element can always be restored by Undo.
+   */
+  MAX_ELEMENT_BYTES: 768 * 1024,
   MAX_EPHEMERAL_FRAME_BYTES: 16 * 1024,
   MAX_BOOKMARK_TITLE_LENGTH: 512,
   MAX_BOOKMARK_DESCRIPTION_LENGTH: 2048,

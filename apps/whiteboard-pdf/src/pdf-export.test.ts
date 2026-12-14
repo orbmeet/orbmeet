@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createEmptyBoardDocument, createPageRecord } from "@orbmeet/whiteboard-core/document";
 import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
 import { applyBoardOp } from "@orbmeet/whiteboard-core/ops";
@@ -355,5 +359,71 @@ describe("whiteboard-pdf export & preview", () => {
 
     const svg = renderPagePreviewSvg(doc);
     expect(svg).toContain("<circle ");
+  });
+
+  it("preserves Unicode scripts (Bengali, Japanese, Greek, math) and wraps overflowing text inside narrow bounds", async () => {
+    const doc = createEmptyBoardDocument("unicode_wrap");
+    doc.elements.txt_unicode = {
+      id: "txt_unicode",
+      type: "text",
+      pageId: "unicode_wrap",
+      zIndex: "a0",
+      x: 60,
+      y: 60,
+      w: 500,
+      h: 80,
+      rotation: 0,
+      locked: false,
+      content: plainTextToRichText("Before বাংলা 日本語 α ≤ β After"),
+      color: "#111827",
+      fontSize: 20,
+      align: "left",
+      autoHeight: true,
+    };
+    doc.elements.txt_narrow = {
+      id: "txt_narrow",
+      type: "text",
+      pageId: "unicode_wrap",
+      zIndex: "a1",
+      x: 960,
+      y: 200,
+      w: 180,
+      h: 220,
+      rotation: 0,
+      locked: false,
+      content: plainTextToRichText(
+        "This is a deliberately long paragraph inside a narrow column near the right edge ending with FINAL_MARKER_OK.",
+      ),
+      color: "#111827",
+      fontSize: 18,
+      align: "left",
+      autoHeight: true,
+    };
+
+    const pdfBytes = await exportBoardDocumentToPdf(doc, async () => null);
+    const loaded = await PDFDocument.load(pdfBytes);
+    expect(loaded.getPageCount()).toBe(1);
+
+    const dir = mkdtempSync(join(tmpdir(), "orbmeet-pdf-test-"));
+    try {
+      const pdfPath = join(dir, "out.pdf");
+      writeFileSync(pdfPath, pdfBytes);
+      const extracted = execFileSync("mutool", ["draw", "-F", "txt", "-o", "-", pdfPath], { encoding: "utf8" });
+      expect(extracted).toContain("Before");
+      expect(extracted).toContain("বাংলা");
+      expect(extracted).toContain("日本語");
+      expect(extracted).toContain("α");
+      expect(extracted).toContain("≤");
+      expect(extracted).toContain("β");
+      expect(extracted).toContain("After");
+      expect(extracted).toContain("FINAL_MARKER_OK");
+      // Wrapped narrow paragraph should span multiple lines
+      const narrowLines = extracted
+        .split("\n")
+        .filter((line) => /deliberately|narrow|FINAL_MARKER_OK/.test(line));
+      expect(narrowLines.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -323,10 +323,14 @@ function applyAtomicOp(
     }
 
     case "element.upsert": {
-      const incoming = op.element;
-      if (!isValidId(incoming.id)) {
-        return fail("invalid", "Invalid element identifier");
+      if (hasUnsafeObjectKeyDeep(op.element, MAX_ELEMENT_DEPTH)) {
+        return fail("invalid", "Unsafe element key or depth");
       }
+      const parsed = v.safeParse(boardElementSchema, op.element);
+      if (!parsed.success) {
+        return fail("invalid", parsed.issues[0]?.message ?? "Invalid element");
+      }
+      const incoming = parsed.output;
       if (!doc.pages.some((p) => p.id === incoming.pageId)) {
         return fail("not_found", `Target page ${incoming.pageId} not found`);
       }
@@ -358,6 +362,9 @@ function applyAtomicOp(
       const nextElement: BoardElement = createdBy
         ? { ...incoming, createdBy }
         : incoming;
+      if (estimateJsonBytes(nextElement) > WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES) {
+        return fail("limit_exceeded", "Element exceeds maximum size limit");
+      }
 
       const elements = { ...doc.elements, [nextElement.id]: nextElement };
       changedPages.add(nextElement.pageId);
@@ -379,16 +386,19 @@ function applyAtomicOp(
       const size = row ? cells.length : cells[0].length;
       const length = row ? cells[0].length : cells.length;
       if (op.index !== (append ? size : size - 1) || op.values.length !== length) {
-        return fail("invalid", "Table dimensions changed");
+        return fail("conflict", "Table dimensions changed");
       }
       if (!append && op.values.some((value, i) => value !== (row ? cells[op.index][i] : cells[i][op.index]))) {
-        return fail("invalid", "Table contents changed before removal");
+        return fail("conflict", "Table contents changed before removal");
       }
       const resized = row
         ? { h: op.extent, cells: append ? [...cells, op.values] : cells.slice(0, -1) }
         : { w: op.extent, cells: cells.map((line, i) => append ? [...line, op.values[i]] : line.slice(0, -1)) };
       const next = v.safeParse(tableElementSchema, { ...table, ...resized });
       if (!next.success) return fail("invalid", "Invalid table size");
+      if (estimateJsonBytes(next.output) > WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES) {
+        return fail("limit_exceeded", "Table exceeds maximum size limit");
+      }
       const elements = { ...doc.elements, [table.id]: next.output };
       changedPages.add(table.pageId);
       return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
@@ -405,7 +415,11 @@ function applyAtomicOp(
       const cells = table.cells.slice();
       cells[op.row] = cells[op.row].slice();
       cells[op.row][op.column] = op.value;
-      const elements = { ...doc.elements, [table.id]: { ...table, cells } };
+      const nextTable = { ...table, cells };
+      if (estimateJsonBytes(nextTable) > WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES) {
+        return fail("limit_exceeded", "Table exceeds maximum size limit");
+      }
+      const elements = { ...doc.elements, [table.id]: nextTable };
       changedPages.add(table.pageId);
       return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
     }
@@ -433,6 +447,9 @@ function applyAtomicOp(
         return fail("invalid", parsed.issues[0]?.message ?? "Invalid element patch");
       }
       const next = parsed.output;
+      if (estimateJsonBytes(next) > WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES) {
+        return fail("limit_exceeded", "Element exceeds maximum size limit");
+      }
       if (!doc.pages.some((p) => p.id === next.pageId)) {
         return fail("not_found", `Target page ${next.pageId} not found`);
       }
@@ -702,4 +719,149 @@ export function invertBoardOpFull(before: BoardDocument, op: BoardOp): BoardOp |
   const inverseOps = invertAtomicOps(before, op);
   if (inverseOps.length === 0) return null;
   return inverseOps.length === 1 ? inverseOps[0] : { op: "batch", ops: inverseOps };
+}
+
+function deepEqualJson(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec).filter((k) => aRec[k] !== undefined);
+  const bKeys = Object.keys(bRec).filter((k) => bRec[k] !== undefined);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(bRec, key) || !deepEqualJson(aRec[key], bRec[key])) return false;
+  }
+  return true;
+}
+
+function normalizePatchedField(key: string, value: unknown): unknown {
+  if (value === null && key !== "startBinding" && key !== "endBinding") return undefined;
+  return value;
+}
+
+export type CollaborativeUndoResolution =
+  | { kind: "apply"; op: BoardOp }
+  | { kind: "conflict"; message: string }
+  | { kind: "obsolete" };
+
+/**
+ * Filter a local undo `inverse` against `currentDoc` using what `forward` wrote,
+ * so undoing a local edit never overwrites a collaborator's newer edit to the
+ * same table cell, element field, or page field.
+ */
+export function resolveCollaborativeUndoOp(
+  currentDoc: BoardDocument,
+  forward: BoardOp,
+  inverse: BoardOp,
+): CollaborativeUndoResolution {
+  const fwdOps: readonly AtomicBoardOp[] = forward.op === "batch" ? forward.ops : [forward];
+  const invOps: readonly AtomicBoardOp[] = inverse.op === "batch" ? inverse.ops : [inverse];
+
+  const expectedCells = new Map<string, string>();
+  const expectedElementPatches = new Map<ElementId, Record<string, unknown>>();
+  const expectedPagePatches = new Map<PageId, Record<string, unknown>>();
+
+  for (const sub of fwdOps) {
+    if (sub.op === "table.cell") {
+      expectedCells.set(`${sub.elementId}\0${sub.row}\0${sub.column}`, sub.value);
+    } else if (sub.op === "element.patch") {
+      const existing = expectedElementPatches.get(sub.elementId) ?? {};
+      Object.assign(existing, sub.patch);
+      expectedElementPatches.set(sub.elementId, existing);
+    } else if (sub.op === "page.update") {
+      const existing = expectedPagePatches.get(sub.pageId) ?? {};
+      Object.assign(existing, sub.patch);
+      expectedPagePatches.set(sub.pageId, existing);
+    }
+  }
+
+  const kept: AtomicBoardOp[] = [];
+  let sawConflict = false;
+
+  for (const sub of invOps) {
+    if (sub.op === "table.cell") {
+      const table = getOwnElement(currentDoc.elements, sub.elementId);
+      const currentValue = table?.type === "table" ? table.cells[sub.row]?.[sub.column] : undefined;
+      if (currentValue === undefined) continue;
+      const key = `${sub.elementId}\0${sub.row}\0${sub.column}`;
+      if (expectedCells.has(key) && currentValue !== expectedCells.get(key)) {
+        sawConflict = true;
+        continue;
+      }
+      kept.push(sub);
+      continue;
+    }
+
+    if (sub.op === "element.patch") {
+      const existing = getOwnElement(currentDoc.elements, sub.elementId);
+      if (!existing) continue;
+      const expected = expectedElementPatches.get(sub.elementId);
+      if (!expected) {
+        kept.push(sub);
+        continue;
+      }
+      const existingRec = existing as Record<string, unknown>;
+      const filtered: Record<string, unknown> = {};
+      for (const [key, invVal] of Object.entries(sub.patch)) {
+        if (Object.hasOwn(expected, key)) {
+          const expectedNorm = normalizePatchedField(key, expected[key]);
+          const currentNorm = normalizePatchedField(key, existingRec[key]);
+          if (!deepEqualJson(currentNorm, expectedNorm)) {
+            sawConflict = true;
+            continue;
+          }
+        }
+        filtered[key] = invVal;
+      }
+      if (Object.keys(filtered).length > 0) {
+        kept.push({ op: "element.patch", elementId: sub.elementId, patch: filtered });
+      }
+      continue;
+    }
+
+    if (sub.op === "page.update") {
+      const page = currentDoc.pages.find((p) => p.id === sub.pageId);
+      if (!page) continue;
+      const expected = expectedPagePatches.get(sub.pageId);
+      if (!expected) {
+        kept.push(sub);
+        continue;
+      }
+      const pageRec = page as Record<string, unknown>;
+      const filtered: Record<string, unknown> = {};
+      for (const [key, invVal] of Object.entries(sub.patch)) {
+        if (Object.hasOwn(expected, key)) {
+          const expectedNorm = expected[key] === null ? undefined : expected[key];
+          const currentNorm = pageRec[key] === null ? undefined : pageRec[key];
+          if (!deepEqualJson(currentNorm, expectedNorm)) {
+            sawConflict = true;
+            continue;
+          }
+        }
+        filtered[key] = invVal;
+      }
+      if (Object.keys(filtered).length > 0) {
+        kept.push({ op: "page.update", pageId: sub.pageId, patch: filtered });
+      }
+      continue;
+    }
+
+    kept.push(sub);
+  }
+
+  if (kept.length > 0) {
+    return { kind: "apply", op: kept.length === 1 ? kept[0] : { op: "batch", ops: kept } };
+  }
+  if (sawConflict) {
+    return { kind: "conflict", message: "Another collaborator changed this item" };
+  }
+  return { kind: "obsolete" };
 }

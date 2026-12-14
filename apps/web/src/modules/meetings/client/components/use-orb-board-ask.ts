@@ -5,12 +5,15 @@ import { ORB_NAME } from "@/modules/meetings/client/orb";
 /** How long a question waits for the board, and Orb with it, to come up. */
 const BOARD_OPEN_WAIT_MS = 20_000;
 
-export type BoardAskState = "offered" | "opening" | null;
+export interface PendingBoardAsk<TPayload> {
+  state: "offered" | "opening";
+  payload: TPayload;
+}
 
 /**
  * Coordinates asking Orb when the board is closed: captures the exact queued
- * Orb payload (never reading the live composer draft later), waits for Orb to
- * become reachable, then submits that saved payload once ready.
+ * Orb payload (including its originating thread), waits for Orb to become
+ * reachable, then submits that saved payload once ready.
  */
 export function useOrbBoardAsk<TPayload>({
   orbReady,
@@ -19,41 +22,63 @@ export function useOrbBoardAsk<TPayload>({
 }: {
   orbReady: boolean;
   onSubmitPayload: (payload: TPayload) => Promise<void>;
-  onTimeout: (message: string) => void;
+  onTimeout: (message: string, payload: TPayload) => void;
 }) {
-  const [boardAsk, setBoardAsk] = React.useState<BoardAskState>(null);
-  const pendingPayloadRef = React.useRef<TPayload | null>(null);
+  const [pending, setPending] = React.useState<PendingBoardAsk<TPayload> | null>(null);
+  const pendingRef = React.useRef<PendingBoardAsk<TPayload> | null>(null);
   const submitRef = useCommittedRef(onSubmitPayload);
   const timeoutRef = useCommittedRef(onTimeout);
 
   const offerBoardFor = React.useCallback((payload: TPayload) => {
-    pendingPayloadRef.current = payload;
-    setBoardAsk("offered");
+    const next: PendingBoardAsk<TPayload> = { state: "offered", payload };
+    pendingRef.current = next;
+    setPending(next);
   }, []);
 
-  const clearBoardAsk = React.useCallback(() => {
-    pendingPayloadRef.current = null;
-    setBoardAsk(null);
+  const startOpeningBoard = React.useCallback(() => {
+    setPending((current) => {
+      if (!current) return null;
+      const next: PendingBoardAsk<TPayload> = { ...current, state: "opening" };
+      pendingRef.current = next;
+      return next;
+    });
   }, []);
 
+  const clearBoardAsk = React.useCallback((predicate?: (payload: TPayload) => boolean) => {
+    const current = pendingRef.current;
+    if (!current) return;
+    if (predicate && !predicate(current.payload)) return;
+    pendingRef.current = null;
+    setPending(null);
+  }, []);
+
+  const pendingState = pending?.state ?? null;
   React.useEffect(() => {
-    if (boardAsk !== "opening") return;
+    if (pendingState !== "opening") return;
     if (orbReady) {
-      const payload = pendingPayloadRef.current;
-      pendingPayloadRef.current = null;
-      setBoardAsk(null);
-      if (payload !== null) {
-        void submitRef.current(payload);
+      const current = pendingRef.current;
+      pendingRef.current = null;
+      setPending(null);
+      if (current !== null) {
+        void submitRef.current(current.payload);
       }
       return;
     }
     const timer = setTimeout(() => {
-      pendingPayloadRef.current = null;
-      setBoardAsk(null);
-      timeoutRef.current(`${ORB_NAME} can't be reached right now. Try again in a moment.`);
+      const current = pendingRef.current;
+      pendingRef.current = null;
+      setPending(null);
+      if (current !== null) {
+        timeoutRef.current(`${ORB_NAME} can't be reached right now. Try again in a moment.`, current.payload);
+      }
     }, BOARD_OPEN_WAIT_MS);
     return () => clearTimeout(timer);
-  }, [boardAsk, orbReady, submitRef, timeoutRef]);
+  }, [pendingState, orbReady, submitRef, timeoutRef]);
 
-  return { boardAsk, setBoardAsk, offerBoardFor, clearBoardAsk };
+  return {
+    pendingBoardAsk: pending,
+    offerBoardFor,
+    startOpeningBoard,
+    clearBoardAsk,
+  };
 }

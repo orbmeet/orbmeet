@@ -124,6 +124,14 @@ export function validateBoardDocument(
     };
   }
 
+  if (bytes.byteLength > WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES) {
+    for (const [id, el] of Object.entries(parsed.output.elements)) {
+      if (UTF8_ENCODER.encode(JSON.stringify(el)).byteLength > WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES) {
+        return { ok: false, message: `Element ${id} exceeds maximum size of ${WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES} bytes` };
+      }
+    }
+  }
+
   return { ok: true, document: parsed.output, bytes };
 }
 

@@ -7,6 +7,7 @@ import {
   type Rect,
   type ShapeElement,
 } from "@orbmeet/whiteboard-core/document";
+import type { AtomicBoardOp } from "@orbmeet/whiteboard-core/ops";
 import { pointToSegmentDistSq } from "./ink.ts";
 
 export type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
@@ -82,6 +83,81 @@ export function resolveLinePagePoints(
   }
 
   return { points: pts, bendControl };
+}
+
+/**
+ * Materialize a line/arrow element's live resolved geometry (honoring active
+ * bindings) into normalized `(x, y, w, h, points)` in page coordinates so
+ * persisted coordinates never lag behind moved targets.
+ */
+export function materializeLineGeometry(
+  doc: BoardDocument,
+  el: ShapeElement,
+  overrides?: ReadonlyMap<string, BoardElement>,
+): { x: number; y: number; w: number; h: number; points: Array<[number, number]> } {
+  const { points } = resolveLinePagePoints(doc, el, overrides);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [px, py] of points) {
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+  }
+  const x = Number.isFinite(minX) ? minX : el.x;
+  const y = Number.isFinite(minY) ? minY : el.y;
+  const w = Number.isFinite(maxX) ? Math.max(0, maxX - x) : el.w;
+  const h = Number.isFinite(maxY) ? Math.max(0, maxY - y) : el.h;
+  return {
+    x,
+    y,
+    w,
+    h,
+    points: points.map(([px, py]) => [px - x, py - y]),
+  };
+}
+
+/**
+ * Build `element.patch` ops keeping every surviving line/arrow bound to any
+ * element in `affectedIds` synchronized with its live on-screen geometry.
+ * When `detachIds` is provided, bindings pointing to those IDs are cleared.
+ */
+export function buildAttachedLineSyncPatches(
+  doc: BoardDocument,
+  affectedIds: ReadonlySet<string>,
+  options: {
+    overrides?: ReadonlyMap<string, BoardElement>;
+    detachIds?: ReadonlySet<string>;
+    skipIds?: ReadonlySet<string>;
+  } = {},
+): AtomicBoardOp[] {
+  if (affectedIds.size === 0) return [];
+  const ops: AtomicBoardOp[] = [];
+  for (const el of Object.values(doc.elements)) {
+    if (el.type !== "shape" || (el.kind !== "line" && el.kind !== "arrow")) continue;
+    if (options.skipIds?.has(el.id)) continue;
+    const startHit = Boolean(el.startBinding && affectedIds.has(el.startBinding.elementId));
+    const endHit = Boolean(el.endBinding && affectedIds.has(el.endBinding.elementId));
+    if (!startHit && !endHit) continue;
+    const geom = materializeLineGeometry(doc, el, options.overrides);
+    const patch: Record<string, unknown> = {
+      x: geom.x,
+      y: geom.y,
+      w: geom.w,
+      h: geom.h,
+      points: geom.points,
+    };
+    if (el.startBinding && options.detachIds?.has(el.startBinding.elementId)) {
+      patch.startBinding = null;
+    }
+    if (el.endBinding && options.detachIds?.has(el.endBinding.elementId)) {
+      patch.endBinding = null;
+    }
+    ops.push({ op: "element.patch", elementId: el.id, patch });
+  }
+  return ops;
 }
 
 /** Evaluate midpoint on a straight or quadratic-bent line/arrow. */

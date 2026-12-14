@@ -19,7 +19,11 @@ import type { WhiteboardCapabilities } from "@orbmeet/whiteboard-core/whiteboard
 import type { EphemeralEvent, WhiteboardRoomState } from "@orbmeet/whiteboard-core/wire";
 import type { EraserCursor, LiveLaser, LiveStroke, RemoteCursor } from "./renderer.ts";
 import type { BoardStore } from "./store.ts";
-import { selectionBounds } from "./hit-test.ts";
+import {
+  buildAttachedLineSyncPatches,
+  materializeLineGeometry,
+  selectionBounds,
+} from "./hit-test.ts";
 
 export type BoardTool =
   | "select"
@@ -212,6 +216,7 @@ export class BoardController {
   private state: BoardUiState;
   private readonly listeners = new Set<() => void>();
   private readonly ephemeralListeners = new Set<() => void>();
+  private readonly resetListeners = new Set<() => void>();
   private readonly plugins = new Map<string, BoardPlugin>();
   private readonly remoteStrokes = new Map<string, TrackedRemoteStroke>();
   private readonly remoteLasers = new Map<string, TrackedRemoteLaser>();
@@ -243,6 +248,7 @@ export class BoardController {
     } = {},
   ) {
     this.store = store;
+    this.store.setHistoryFailureHandler((message) => this.showToast(message, "info"));
     this.onAddPageRpc = options.onAddPageRpc;
     this.onToastExternal = options.onToast;
     const caps = options.initialCapabilities ?? {
@@ -330,7 +336,29 @@ export class BoardController {
   get ui(): BoardUiState { return this.state; }
   get document(): BoardDocument { return this.store.document; }
   get canEdit(): boolean { return this.state.capabilities.canEditWhiteboard; }
-  get canMutate(): boolean { return this.state.capabilities.canEditWhiteboard && this.state.syncStatus === "online"; }
+  get canMutate(): boolean {
+    return (
+      this.state.capabilities.canEditWhiteboard
+      && this.state.syncStatus !== "fatal"
+      && (this.state.syncStatus === "online" || this.store.hydrated)
+    );
+  }
+
+  subscribeReset(listener: () => void): () => void {
+    this.resetListeners.add(listener);
+    return () => this.resetListeners.delete(listener);
+  }
+
+  /** Notify active input surfaces (e.g. `PageView`) to abort any in-flight gesture after a board reset. */
+  notifyDocumentReset(): void {
+    this.clearLocalPreviews();
+    this.clearLocalErasingIds();
+    this.setLocalLiveStroke(null);
+    this.setLocalLaser(null);
+    this.setEraserCursor(null);
+    this.setBindingHighlight(null);
+    for (const fn of this.resetListeners) fn();
+  }
 
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -604,6 +632,9 @@ export class BoardController {
   ): void {
     const now = Date.now();
     switch (event.kind) {
+      case "presenter.view":
+        // Camera follow is handled directly by SyncedWhiteboard; keep remote cursor state untouched.
+        break;
       case "presence":
         if (event.active && event.cursor) {
           this.remoteCursors.set(sessionId, {
@@ -791,7 +822,11 @@ export class BoardController {
   }
 
   replaceElements(deleteIds: readonly ElementId[], insert: readonly BoardElement[]): boolean {
-    const ops: AtomicBoardOp[] = [];
+    const deleteSet = new Set(deleteIds);
+    const ops: AtomicBoardOp[] = buildAttachedLineSyncPatches(this.store.document, deleteSet, {
+      detachIds: deleteSet,
+      skipIds: deleteSet,
+    });
     if (deleteIds.length > 0) ops.push({ op: "element.delete", elementIds: [...deleteIds] });
     for (const el of insert) ops.push({ op: "element.upsert", element: el });
     if (ops.length === 0) return false;
@@ -800,12 +835,26 @@ export class BoardController {
     return ok;
   }
 
+  deleteElements(elementIds: readonly ElementId[]): boolean {
+    const ids = [...new Set(elementIds)];
+    if (ids.length === 0) return false;
+    const deleteSet = new Set(ids);
+    const ops: AtomicBoardOp[] = [
+      ...buildAttachedLineSyncPatches(this.store.document, deleteSet, {
+        detachIds: deleteSet,
+        skipIds: deleteSet,
+      }),
+      { op: "element.delete", elementIds: ids },
+    ];
+    return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
+  }
+
   deleteSelected(): boolean {
     const ids = this.getSelectedElements()
       .filter((el) => !el.locked)
       .map((el) => el.id);
     if (ids.length === 0) return false;
-    const ok = this.dispatchOp({ op: "element.delete", elementIds: ids });
+    const ok = this.deleteElements(ids);
     if (ok) this.clearSelection();
     return ok;
   }
@@ -815,25 +864,40 @@ export class BoardController {
       .filter((el) => !el.locked)
       .sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : 0));
     if (selected.length === 0) return false;
+    const doc = this.store.document;
     const byPage = new Map<PageId, BoardElement[]>();
     for (const el of selected) {
       const list = byPage.get(el.pageId) ?? [];
       list.push(el);
       byPage.set(el.pageId, list);
     }
+    const idMap = new Map(
+      selected.map((el) => [el.id, `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`]),
+    );
     const clones: BoardElement[] = [];
     for (const [pageId, group] of byPage) {
       const zs = this.nextZIndices(pageId, group.length);
       for (let i = 0; i < group.length; i += 1) {
         const el = group[i];
         const cloned = structuredClone(el);
-        cloned.id = `${el.type.slice(0, 3)}_${crypto.randomUUID().slice(0, 12)}`;
+        cloned.id = idMap.get(el.id)!;
         cloned.zIndex = zs[i];
-        cloned.x = el.x + offset;
-        cloned.y = el.y + offset;
-        if (cloned.type === "shape") {
-          delete cloned.startBinding;
-          delete cloned.endBinding;
+        if (el.type === "shape" && cloned.type === "shape" && (cloned.kind === "line" || cloned.kind === "arrow")) {
+          const geom = materializeLineGeometry(doc, el);
+          cloned.x = geom.x + offset;
+          cloned.y = geom.y + offset;
+          cloned.w = geom.w;
+          cloned.h = geom.h;
+          cloned.points = geom.points;
+          for (const key of ["startBinding", "endBinding"] as const) {
+            const binding = cloned[key];
+            const remapped = binding && idMap.get(binding.elementId);
+            if (binding && remapped) binding.elementId = remapped;
+            else delete cloned[key];
+          }
+        } else {
+          cloned.x = el.x + offset;
+          cloned.y = el.y + offset;
         }
         clones.push(cloned);
       }
@@ -848,7 +912,19 @@ export class BoardController {
       .filter((el) => !el.locked)
       .sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : 0));
     if (selected.length === 0) return 0;
-    this.clipboard = selected.map((el) => structuredClone(el));
+    const doc = this.store.document;
+    this.clipboard = selected.map((el) => {
+      const cloned = structuredClone(el);
+      if (el.type === "shape" && cloned.type === "shape" && (cloned.kind === "line" || cloned.kind === "arrow")) {
+        const geom = materializeLineGeometry(doc, el);
+        cloned.x = geom.x;
+        cloned.y = geom.y;
+        cloned.w = geom.w;
+        cloned.h = geom.h;
+        cloned.points = geom.points;
+      }
+      return cloned;
+    });
     return this.clipboard.length;
   }
 
@@ -896,11 +972,23 @@ export class BoardController {
   nudgeSelected(dx: number, dy: number): boolean {
     const selected = this.getSelectedElements().filter((el) => !el.locked);
     if (selected.length === 0) return false;
-    const ops: AtomicBoardOp[] = selected.map((el) => ({
-      op: "element.patch",
-      elementId: el.id,
-      patch: { x: el.x + dx, y: el.y + dy },
-    }));
+    const overrides = new Map<string, BoardElement>();
+    const movedIds = new Set<string>();
+    const ops: AtomicBoardOp[] = selected.map((el) => {
+      movedIds.add(el.id);
+      overrides.set(el.id, { ...el, x: el.x + dx, y: el.y + dy });
+      return {
+        op: "element.patch",
+        elementId: el.id,
+        patch: { x: el.x + dx, y: el.y + dy },
+      };
+    });
+    ops.push(
+      ...buildAttachedLineSyncPatches(this.store.document, movedIds, {
+        overrides,
+        skipIds: movedIds,
+      }),
+    );
     return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
   }
 
@@ -983,14 +1071,14 @@ export class BoardController {
       const ordered = pageElements(this.store.document, pageId);
       // Keep PDF page background images at the very bottom
       const lastBg = [...ordered].reverse().find((el) => el.type === "image" && el.isPageBackground);
-      const firstRemaining = ordered.find(
-        (el) => !selectedSet.has(el.id) && !(el.type === "image" && el.isPageBackground),
-      );
       const lowerBound = lastBg?.zIndex ?? null;
-      let upperBound = firstRemaining?.zIndex ?? null;
-      if (lowerBound && upperBound && lowerBound >= upperBound) {
-        upperBound = null;
-      }
+      const firstRemaining = ordered.find(
+        (el) =>
+          !selectedSet.has(el.id)
+          && !(el.type === "image" && el.isPageBackground)
+          && (lowerBound === null || el.zIndex > lowerBound),
+      );
+      const upperBound = firstRemaining?.zIndex ?? null;
       const zs = generateNKeysBetween(lowerBound, upperBound, group.length);
       for (let i = 0; i < group.length; i += 1) {
         ops.push({ op: "element.patch", elementId: group[i].id, patch: { zIndex: zs[i] } });

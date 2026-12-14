@@ -14,8 +14,9 @@ import {
 } from "@orbmeet/whiteboard-core/math";
 import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import { PDF_A4_WIDTH_PT } from "@orbmeet/whiteboard-core/pdf-geometry";
-import { degrees, LineCapStyle, PDFDocument, type PDFImage, rgb, StandardFonts, type RGB } from "pdf-lib";
+import { degrees, LineCapStyle, PDFDocument, type PDFImage, rgb, type RGB } from "pdf-lib";
 import { transcodeImageToPng } from "./mutool.ts";
+import { PdfTextRenderer } from "./pdf-text.ts";
 
 function isGifBytes(bytes: Uint8Array): boolean {
   return (
@@ -210,8 +211,7 @@ export async function exportBoardDocumentsToPdf(
   resolveAssetBytes: (src: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>,
 ): Promise<Uint8Array> {
   const pdf = await PDFDocument.create();
-  const font = await pdf.embedFont(StandardFonts.Helvetica);
-  const boldFont = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const textRenderer = await PdfTextRenderer.create(pdf);
   const embeddedImages = new Map<string, Promise<PDFImage | null>>();
   const getEmbeddedImage = (src: string): Promise<PDFImage | null> => {
     const existing = embeddedImages.get(src);
@@ -267,8 +267,7 @@ export async function exportBoardDocumentsToPdf(
           pdfHeight,
           toPdfX,
           toPdfY,
-          font,
-          boldFont,
+          textRenderer,
           getEmbeddedImage,
         );
       }
@@ -367,8 +366,7 @@ async function drawElementOnPdfPage(
   pdfHeight: number,
   toPdfX: (x: number) => number,
   toPdfY: (y: number) => number,
-  font: Awaited<ReturnType<PDFDocument["embedFont"]>>,
-  boldFont: Awaited<ReturnType<PDFDocument["embedFont"]>>,
+  textRenderer: PdfTextRenderer,
   getEmbeddedImage: (src: string) => Promise<PDFImage | null>,
 ): Promise<void> {
   const cx = el.x + el.w / 2;
@@ -543,58 +541,53 @@ async function drawElementOnPdfPage(
       }
 
       if (el.label) {
-        const label = sanitizeWinAnsi(richTextToReadablePdfText(el.label));
+        const label = richTextToReadablePdfText(el.label);
         if (label) {
-          const safeLines = label.split("\n");
-          const size = Math.max(8, (el.fontSize ?? 15) * scale);
+          const fontSize = el.fontSize ?? 15;
           const textColor = el.kind === "sticky" ? rgb(0.12, 0.16, 0.22) : borderColor;
-          for (let i = 0; i < safeLines.length; i += 1) {
-            if (!safeLines[i]) continue;
-            const origin = rotatePoint(
-              el.x + 10,
-              el.y + 18 + i * ((el.fontSize ?? 15) * 1.35),
-              cx,
-              cy,
-              el.rotation,
-            );
-            pdfPage.drawText(safeLines[i], {
-              x: toPdfX(origin.x),
-              y: toPdfY(origin.y),
-              size,
-              font,
-              color: textColor,
-              ...(pdfRotate ? { rotate: pdfRotate } : {}),
-            });
-          }
+          await textRenderer.drawWrappedBox({
+            pdfPage,
+            text: label,
+            x: el.x + 10,
+            y: el.y + 4,
+            width: Math.max(24, el.w - 20),
+            maxHeight: Math.max(fontSize * 1.4, el.h - 12),
+            fontSize,
+            lineHeightPx: fontSize * 1.35,
+            color: textColor,
+            scale,
+            cx,
+            cy,
+            rotation: el.rotation,
+            toPdfX,
+            toPdfY,
+          });
         }
       }
       return;
     }
 
     case "text": {
-      const text = sanitizeWinAnsi(richTextToReadablePdfText(el.content));
+      const text = richTextToReadablePdfText(el.content);
       if (!text) return;
-      const size = Math.max(8, el.fontSize * scale);
       const color = hexToRgb(el.color);
-      const lines = text.split("\n");
-      for (let i = 0; i < lines.length; i += 1) {
-        if (!lines[i]) continue;
-        const origin = rotatePoint(
-          el.x,
-          el.y + (i + 1) * (el.fontSize * 1.35),
-          cx,
-          cy,
-          el.rotation,
-        );
-        pdfPage.drawText(lines[i], {
-          x: toPdfX(origin.x),
-          y: toPdfY(origin.y),
-          size,
-          font,
-          color,
-          ...(pdfRotate ? { rotate: pdfRotate } : {}),
-        });
-      }
+      await textRenderer.drawWrappedBox({
+        pdfPage,
+        text,
+        x: el.x,
+        y: el.y,
+        width: Math.max(24, el.w),
+        fontSize: el.fontSize,
+        lineHeightPx: el.fontSize * 1.35,
+        align: el.align,
+        color,
+        scale,
+        cx,
+        cy,
+        rotation: el.rotation,
+        toPdfX,
+        toPdfY,
+      });
       return;
     }
 
@@ -654,16 +647,25 @@ async function drawElementOnPdfPage(
 
       for (let r = 0; r < rows; r += 1) {
         for (let c = 0; c < cols; c += 1) {
-          const text = sanitizeWinAnsi(formatTableCellForPdf(el.cells[r][c] ?? ""));
+          const text = formatTableCellForPdf(el.cells[r][c] ?? "");
           if (text) {
-            const pt = rotatePoint(el.x + c * cellW + 6, el.y + r * cellH + cellH * 0.64, cx, cy, el.rotation);
-            pdfPage.drawText(text, {
-              x: toPdfX(pt.x),
-              y: toPdfY(pt.y),
-              size: Math.max(7, 13 * scale),
-              font: el.headerRow && r === 0 ? boldFont : font,
+            await textRenderer.drawWrappedBox({
+              pdfPage,
+              text,
+              x: el.x + c * cellW + 6,
+              y: el.y + r * cellH + 4,
+              width: Math.max(12, cellW - 12),
+              maxHeight: Math.max(16, cellH - 8),
+              fontSize: 13,
+              lineHeightPx: 17,
+              bold: Boolean(el.headerRow && r === 0),
               color: textColor,
-              ...(pdfRotate ? { rotate: pdfRotate } : {}),
+              scale,
+              cx,
+              cy,
+              rotation: el.rotation,
+              toPdfX,
+              toPdfY,
             });
           }
         }
@@ -750,11 +752,6 @@ function formatTableCellForPdf(cell: string): string {
   return spans
     .map((span) => (span.type === "math" ? formatReadableLatex(span.content) : span.content))
     .join("");
-}
-
-function sanitizeWinAnsi(text: string): string {
-  // Standard PDF Helvetica supports WinAnsi (0x20..0x7E, 0xA0..0xFF)
-  return text.replace(/[^\x20-\x7E\xA0-\xFF\n]/g, " ");
 }
 
 /** Render page 1 of a `BoardDocument` to a compact, crisp SVG preview thumbnail. */

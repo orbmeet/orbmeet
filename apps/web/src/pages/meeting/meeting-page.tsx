@@ -440,6 +440,9 @@ function LiveMeetingRoute() {
           onJoin={(submission) => session.submitPreJoin(submission)}
           onPrepareJoin={handlePrepareJoin}
           onWaitingSettingsChange={(submission) => session.updateLobbyChoices(submission)}
+          onScheduledWindowOpen={() => {
+            void router.invalidate();
+          }}
           waitingForHost={entry.lobby !== null}
           waitingReason={entry.lobby?.reason ?? null}
           waitingRequestId={entry.lobby?.requestId ?? null}

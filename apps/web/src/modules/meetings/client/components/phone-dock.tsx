@@ -284,7 +284,7 @@ export interface PhoneDockProps {
 
   // Everything else lives in the sheet.
   isHost: boolean;
-  panels: Pick<MeetingUIState, "panel" | "timelineUnreadCount" | "togglePanel" | "closePanel">;
+  panels: Pick<MeetingUIState, "panel" | "togglePanel" | "closePanel"> & { timelineUnreadCount: number };
   handRaise?: DockHandRaiseControls;
   /** The extension surface (e.g. whiteboard); omit when none is registered. */
   surface?: Pick<SurfaceToolbarControls, "label" | "active" | "onToggle" | "onChooseExisting" | "chooseExistingLabel">;

@@ -570,16 +570,22 @@ describe("the lobby", () => {
     expect(h.admissionIds.clear).toHaveBeenCalled();
   });
 
-  it("joins with the choices made while waiting", async () => {
+  it("joins with the choices made while waiting, including updated guest display name", async () => {
     const h = createHarness();
     h.session.submitPreJoin(submission);
     await vi.advanceTimersByTimeAsync(0);
     await h.answer(waitingForApproval());
-    h.session.updateLobbyChoices({ ...submission, videoEnabled: false, captionLanguage: "fr-FR" });
+    h.session.updateLobbyChoices({
+      ...submission,
+      displayName: "Updated Guest Name",
+      videoEnabled: false,
+      captionLanguage: "fr-FR",
+    });
     expect(h.session.intent.get()).toMatchObject({ videoEnabled: false });
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(h.requests[0].request.captionLanguage).toBe("fr-FR");
+    expect(h.requests[0].request.displayName).toBe("Updated Guest Name");
   });
 });
 

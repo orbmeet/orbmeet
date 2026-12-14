@@ -48,14 +48,16 @@ const styles = stylex.create({
     color: ink.onDark,
     boxShadow: shadows.float,
   },
-  /** Board: slim crisp studio bar above the board — sits inside the fixed-height boardCaption slot. */
+  /** Board: sleek frosted pass-through pill floated over the board — palm & stylus draw straight through. */
   board: {
-    width: "100%",
-    height: "100%",
-    justifyContent: "center",
+    maxWidth: "min(620px, calc(100% - 48px))",
+    borderRadius: radii.card,
+    backgroundColor: `color-mix(in oklab, ${surface.raised} 92%, transparent)`,
+    backdropFilter: "blur(12px)",
     paddingInline: space.s4,
-    paddingBlock: 0,
+    paddingBlock: space.s2,
     color: ink.strong,
+    boxShadow: `0 0 0 1px ${neutral.n200}, ${shadows.float}`,
   },
   /** Phone: a card above the thumb zone, two lines, with what is new. */
   card: {

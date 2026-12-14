@@ -62,6 +62,11 @@ export function useTimelineThreads({
     () => unreadByThread(messages, self, readUpTo, orbEntries),
     [self, messages, orbEntries, readUpTo],
   );
+  const totalUnread = React.useMemo(() => {
+    let total = 0;
+    for (const count of unread.values()) total += count;
+    return total;
+  }, [unread]);
 
   // What is on screen is read.
   const activeKey = threadKey(active);
@@ -106,5 +111,5 @@ export function useTimelineThreads({
     onStart: openPrivate,
   };
 
-  return { props, openPrivate, showRoom, showOrb };
+  return { props, totalUnread, openPrivate, showRoom, showOrb };
 }

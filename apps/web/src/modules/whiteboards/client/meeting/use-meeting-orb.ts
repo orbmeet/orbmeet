@@ -22,7 +22,7 @@ import { LIVEKIT_TOPICS } from "@/modules/meetings/contract/constants";
 import { participantKeyOfAttributes } from "@/modules/meetings/contract/live-state";
 
 const ORB_PACKET_MAX_BYTES = 24 * 1024;
-const MAX_ORB_ENTRIES = 200;
+export const MAX_ORB_ENTRIES = 200;
 const ORB_RUN_STALE_MS = 90_000;
 const ORB_RUN_SWEEP_MS = 15_000;
 

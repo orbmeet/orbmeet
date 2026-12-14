@@ -14,10 +14,16 @@ export const ephemeralEventSchema = v.variant("kind", [
     kind: v.literal("presence"),
     pageId: idSchema,
     cursor: v.nullable(v.strictObject({ x: finiteNumber, y: finiteNumber })),
-    /** Presenter viewport center in page-local coordinates for smooth following. */
+    /** @deprecated Legacy field kept for rolling-deploy wire compatibility; presenters now emit `presenter.view`. */
     viewportCenter: v.optional(v.nullable(v.strictObject({ x: finiteNumber, y: finiteNumber }))),
     selectedIds: v.optional(v.pipe(v.array(idSchema), v.maxLength(200))),
     active: v.boolean(),
+  }),
+  /** Dedicated presenter camera-follow spotlight, strictly decoupled from cursor presence. */
+  v.strictObject({
+    kind: v.literal("presenter.view"),
+    pageId: idSchema,
+    focus: v.strictObject({ x: finiteNumber, y: finiteNumber }),
   }),
   v.strictObject({
     kind: v.literal("laser"),
@@ -91,6 +97,7 @@ export const clientWireMessageSchema = v.variant("type", [
   v.strictObject({
     type: v.literal("op"),
     clientOpId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+    documentEpoch: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(0))),
     op: boardOpSchema,
   }),
   v.strictObject({
@@ -211,6 +218,7 @@ export type WhiteboardCloseReason = (typeof WHITEBOARD_CLOSE_REASONS)[keyof type
 export const TERMINAL_CLOSE_REASONS: ReadonlySet<string> = new Set([
   WHITEBOARD_CLOSE_REASONS.FORBIDDEN,
   WHITEBOARD_CLOSE_REASONS.NOT_FOUND,
+  WHITEBOARD_CLOSE_REASONS.ROOM_FULL,
   WHITEBOARD_CLOSE_REASONS.MESSAGE_TOO_LARGE,
 ]);
 

@@ -1,3 +1,4 @@
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import type { BoardOp, OpRejectReason } from "@orbmeet/whiteboard-core/ops";
 import { WHITEBOARD_WS_SUBPROTOCOL } from "@orbmeet/whiteboard-core/protocol";
@@ -52,6 +53,12 @@ export interface SyncClientHandlers {
 const INITIAL_BACKOFF_MS = 400;
 const MAX_BACKOFF_MS = 5_000;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
+const SEND_WINDOW_MS = 1_050;
+// Stay safely below server ingress caps (8 MiB/s, 120 ops/s) so multi-frame
+// bursts like Undo Clear Page never trigger rate-limit NACKs.
+const MAX_BURST_BYTES_PER_WINDOW = Math.floor(WHITEBOARD_CONFIG.CLIENT_INGRESS_BYTES_PER_SECOND * 0.75);
+const MAX_BURST_OPS_PER_WINDOW = Math.floor(WHITEBOARD_CONFIG.CLIENT_INGRESS_OPS_PER_SECOND * 0.75);
+const UTF8_ENCODER = new TextEncoder();
 
 function extractWsRequest(uri: string): { url: string; token: string | null; generation: number | null } {
   const parsed = new URL(uri);
@@ -93,6 +100,9 @@ export class WhiteboardSyncClient {
   private hasHydratedOnce = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private paceTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly sendQueue: Array<{ payload: string; bytes: number }> = [];
+  private readonly sentHistory: Array<{ at: number; bytes: number }> = [];
   private welcomed = false;
 
   constructor(
@@ -137,11 +147,60 @@ export class WhiteboardSyncClient {
   /**
    * Send a durable op if the socket is open & welcomed. When disconnected,
    * `BoardStore.pending` remains the single source of truth and resends on welcome.
+   * Large multi-frame bursts are paced within the server's ingress budget so
+   * chunks are never rate-limited.
    */
   sendOp(clientOpId: string, op: BoardOp): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.welcomed) return;
-    const msg: ClientWireMessage = { type: "op", clientOpId, op };
-    this.ws.send(JSON.stringify(msg));
+    const msg: ClientWireMessage = {
+      type: "op",
+      clientOpId,
+      ...(this.lastDocumentEpoch !== null ? { documentEpoch: this.lastDocumentEpoch } : {}),
+      op,
+    };
+    const payload = JSON.stringify(msg);
+    const bytes = UTF8_ENCODER.encode(payload).byteLength;
+    this.sendQueue.push({ payload, bytes });
+    this.flushSendQueue();
+  }
+
+  private pruneSentHistory(now: number): { count: number; bytes: number } {
+    const cutoff = now - SEND_WINDOW_MS;
+    while (this.sentHistory.length > 0 && this.sentHistory[0].at <= cutoff) {
+      this.sentHistory.shift();
+    }
+    let bytes = 0;
+    for (const item of this.sentHistory) bytes += item.bytes;
+    return { count: this.sentHistory.length, bytes };
+  }
+
+  private flushSendQueue(): void {
+    if (this.paceTimer !== null) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.welcomed) {
+      this.sendQueue.length = 0;
+      return;
+    }
+    while (this.sendQueue.length > 0) {
+      const now = Date.now();
+      const usage = this.pruneSentHistory(now);
+      const next = this.sendQueue[0];
+      const fitsCount = usage.count + 1 <= MAX_BURST_OPS_PER_WINDOW;
+      const fitsBytes = usage.bytes === 0 || usage.bytes + next.bytes <= MAX_BURST_BYTES_PER_WINDOW;
+      if (!fitsCount || !fitsBytes) {
+        const waitMs = Math.max(10, (this.sentHistory[0]?.at ?? now) + SEND_WINDOW_MS - now);
+        this.paceTimer = setTimeout(() => {
+          this.paceTimer = null;
+          this.flushSendQueue();
+        }, waitMs);
+        return;
+      }
+      this.sendQueue.shift();
+      this.sentHistory.push({ at: now, bytes: next.bytes });
+      this.ws.send(next.payload);
+    }
   }
 
   sendEphemeral(event: EphemeralEvent): void {
@@ -186,9 +245,14 @@ export class WhiteboardSyncClient {
       clearTimeout(this.handshakeTimer);
       this.handshakeTimer = null;
     }
+    if (this.paceTimer !== null) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
   }
 
   private closeCurrentSocket(): void {
+    this.sendQueue.length = 0;
     if (!this.ws) return;
     const old = this.ws;
     this.ws = null;
@@ -327,6 +391,7 @@ export class WhiteboardSyncClient {
         case "reconnect":
           this.tokenRejected = true;
           this.closeCurrentSocket();
+          this.handlers.onStatusChange("offline");
           this.scheduleReconnect(100);
           return;
         case "pong":
@@ -338,6 +403,7 @@ export class WhiteboardSyncClient {
       if (gen !== this.connectGen || this.disposed) return;
       this.ws = null;
       this.welcomed = false;
+      this.sendQueue.length = 0;
       this.clearTimers();
 
       if (ev.code === WHITEBOARD_CLOSE_CODES.ERROR && TERMINAL_CLOSE_REASONS.has(ev.reason)) {

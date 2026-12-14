@@ -1,12 +1,14 @@
 import {
   createEmptyBoardDocument,
   type BoardDocument,
+  type ElementId,
 } from "@orbmeet/whiteboard-core/document";
 import {
   parseWhiteboardRoomStorageKey,
   whiteboardRoomCopiesPrefix,
 } from "@orbmeet/whiteboard-core/document-keys";
 import { applyBoardOp, type BoardOp } from "@orbmeet/whiteboard-core/ops";
+import type { ShapeAuthor } from "@orbmeet/whiteboard-core/shape-author";
 import { validateBoardDocument } from "@orbmeet/whiteboard-core/snapshot";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import type { SequencedOp } from "@orbmeet/whiteboard-core/wire";
@@ -16,6 +18,8 @@ const UTF8_DECODER = new TextDecoder();
 
 /** Keep recent ops in DO SQLite for fast reconnect delta catch-up. */
 export const MAX_LOCAL_OP_HISTORY = 2_000;
+/** Keep recent deleted element authors in SQLite so undo preserves authorship across DO hibernation. */
+const MAX_DELETED_AUTHORS = 2_000;
 /** Periodically snapshot `room_state` in SQLite so cold wake replay stays short. */
 const LOCAL_CHECKPOINT_INTERVAL = 100;
 /**
@@ -142,6 +146,19 @@ export class WhiteboardRoomStore {
         op_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS room_op_receipts (
+        actor_id TEXT NOT NULL,
+        client_op_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (actor_id, client_op_id)
+      );
+      CREATE TABLE IF NOT EXISTS room_deleted_authors (
+        element_id TEXT PRIMARY KEY,
+        author_id TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        deleted_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS room_commands (
         command_id TEXT PRIMARY KEY,
         result_json TEXT NOT NULL,
@@ -149,6 +166,38 @@ export class WhiteboardRoomStore {
       );
       CREATE INDEX IF NOT EXISTS room_commands_created_at ON room_commands(created_at);
     `);
+    this.backfillLegacyReceiptsIfNeeded();
+  }
+
+  private backfillLegacyReceiptsIfNeeded(): void {
+    if (this.getMeta("receipts_table_v1") === "1") return;
+    const saved = JSON.parse(this.getMeta("receipts") ?? "[]") as OperationReceipt[];
+    const fromOps = this.storage.exec<OperationReceipt>(
+      "SELECT seq, actor_id AS actorId, client_op_id AS clientOpId FROM room_ops WHERE client_op_id IS NOT NULL ORDER BY seq ASC",
+    ).toArray();
+    const now = Date.now();
+    this.storage.transactionSync(() => {
+      for (const item of saved) {
+        this.storage.exec(
+          "INSERT OR IGNORE INTO room_op_receipts (actor_id, client_op_id, seq, created_at) VALUES (?, ?, ?, ?)",
+          item.actorId,
+          item.clientOpId,
+          item.seq,
+          now,
+        );
+      }
+      for (const item of fromOps) {
+        this.storage.exec(
+          "INSERT OR IGNORE INTO room_op_receipts (actor_id, client_op_id, seq, created_at) VALUES (?, ?, ?, ?)",
+          item.actorId,
+          item.clientOpId,
+          item.seq,
+          now,
+        );
+      }
+      this.deleteMeta("receipts");
+      this.setMeta("receipts_table_v1", "1");
+    });
   }
 
   private getMeta(key: string): string | null {
@@ -254,14 +303,53 @@ export class WhiteboardRoomStore {
     return { seq, document, bytes };
   }
 
-  readReceipts(through: number): OperationReceipt[] {
-    const recent = this.storage.exec<OperationReceipt>(
-      "SELECT seq, actor_id AS actorId, client_op_id AS clientOpId FROM room_ops WHERE client_op_id IS NOT NULL AND seq <= ? ORDER BY seq DESC LIMIT ?",
-      through,
-      MAX_LOCAL_OP_HISTORY,
+  getOpReceipt(actorId: string, clientOpId: string): number | null {
+    const rows = this.storage.exec<{ seq: number }>(
+      "SELECT seq FROM room_op_receipts WHERE actor_id = ? AND client_op_id = ?",
+      actorId,
+      clientOpId,
     ).toArray();
-    const saved = JSON.parse(this.getMeta("receipts") ?? "[]") as OperationReceipt[];
-    return saved.concat(recent.reverse()).slice(-MAX_LOCAL_OP_HISTORY);
+    return rows[0]?.seq ?? null;
+  }
+
+  loadDeletedAuthors(): Map<ElementId, ShapeAuthor> {
+    const rows = this.storage.exec<{ element_id: string; author_id: string; author_name: string }>(
+      "SELECT element_id, author_id, author_name FROM room_deleted_authors ORDER BY deleted_at ASC",
+    ).toArray();
+    const map = new Map<ElementId, ShapeAuthor>();
+    for (const row of rows) {
+      map.set(row.element_id, { id: row.author_id, name: row.author_name });
+    }
+    return map;
+  }
+
+  syncDeletedAuthors(
+    added: ReadonlyArray<{ id: ElementId; author: ShapeAuthor }>,
+    removed: readonly ElementId[],
+  ): void {
+    if (added.length === 0 && removed.length === 0) return;
+    const now = Date.now();
+    this.storage.transactionSync(() => {
+      for (const id of removed) {
+        this.storage.exec("DELETE FROM room_deleted_authors WHERE element_id = ?", id);
+      }
+      for (let i = 0; i < added.length; i += 1) {
+        const { id, author } = added[i];
+        this.storage.exec(
+          "INSERT OR REPLACE INTO room_deleted_authors (element_id, author_id, author_name, deleted_at) VALUES (?, ?, ?, ?)",
+          id,
+          author.id,
+          author.name,
+          now + i,
+        );
+      }
+      if (added.length > 0) {
+        this.storage.exec(
+          "DELETE FROM room_deleted_authors WHERE element_id IN (SELECT element_id FROM room_deleted_authors ORDER BY deleted_at DESC LIMIT -1 OFFSET ?)",
+          MAX_DELETED_AUTHORS,
+        );
+      }
+    });
   }
 
   private writeStateInTx(
@@ -316,6 +404,7 @@ export class WhiteboardRoomStore {
     const last = Number(this.getMeta("last_local_checkpoint_seq") ?? "0");
     const checkpoint = entry.seq - last >= LOCAL_CHECKPOINT_INTERVAL;
     const json = JSON.stringify(entry.op);
+    const now = Date.now();
     const append = () => {
       this.storage.exec(
         "INSERT INTO room_ops (seq, actor_id, client_op_id, op_json, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -323,10 +412,19 @@ export class WhiteboardRoomStore {
         entry.actorId,
         entry.clientOpId ?? null,
         json,
-        Date.now(),
+        now,
       );
+      if (entry.clientOpId) {
+        this.storage.exec(
+          "INSERT OR IGNORE INTO room_op_receipts (actor_id, client_op_id, seq, created_at) VALUES (?, ?, ?, ?)",
+          entry.actorId,
+          entry.clientOpId,
+          entry.seq,
+          now,
+        );
+      }
     };
-    if (!checkpoint && !command) {
+    if (!checkpoint && !command && !entry.clientOpId) {
       append();
       return null;
     }
@@ -344,13 +442,22 @@ export class WhiteboardRoomStore {
     nextDoc: BoardDocument,
     options: { receipts?: OperationReceipt[]; command?: CommandReceipt; restoreReceipts?: RestoreReceipt[] } = {},
   ): number {
-    const receipts = options.receipts ?? this.readReceipts(seq);
     const nextEpoch = Number(this.getMeta("document_epoch") ?? "0") + 1;
+    const now = Date.now();
     let bytes = 0;
     this.storage.transactionSync(() => {
       this.storage.exec("DELETE FROM room_ops");
+      this.storage.exec("DELETE FROM room_deleted_authors");
       bytes = this.writeStateInTx(seq, nextDoc);
-      this.setMeta("receipts", JSON.stringify(receipts));
+      for (const item of options.receipts ?? []) {
+        this.storage.exec(
+          "INSERT OR IGNORE INTO room_op_receipts (actor_id, client_op_id, seq, created_at) VALUES (?, ?, ?, ?)",
+          item.actorId,
+          item.clientOpId,
+          item.seq,
+          now,
+        );
+      }
       this.setMeta("document_epoch", String(nextEpoch));
       this.setMeta("initialized", "1");
       for (const receipt of options.restoreReceipts ?? []) {

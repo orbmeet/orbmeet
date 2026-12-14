@@ -661,7 +661,7 @@ function TimelineComposer({
   };
 
   const orbReady = Boolean(orb && (orb.live || !orb.available));
-  const { boardAsk, setBoardAsk, offerBoardFor, clearBoardAsk } = useOrbBoardAsk<{
+  const { pendingBoardAsk, offerBoardFor, startOpeningBoard, clearBoardAsk } = useOrbBoardAsk<{
     question: string;
     thread: TimelineThread;
     sentText: string;
@@ -669,8 +669,12 @@ function TimelineComposer({
   }>({
     orbReady,
     onSubmitPayload: submitQueuedOrb,
-    onTimeout: setSendError,
+    onTimeout: (message, payload) => {
+      setErrorsByThread((prev) => ({ ...prev, [payload.threadKey]: message }));
+      setRetryableByThread((prev) => ({ ...prev, [payload.threadKey]: false }));
+    },
   });
+  const boardAsk = pendingBoardAsk?.payload.threadKey === threadKey ? pendingBoardAsk.state : null;
 
   const submit = async () => {
     if (sendingRef.current) return;
@@ -709,7 +713,7 @@ function TimelineComposer({
     }
     setSendError(null);
     onClearExternalError();
-    clearBoardAsk();
+    clearBoardAsk((payload) => payload.threadKey === threadKey);
     // What was typed while it was sending is the next message, not this one.
     setInputValue((current) => (current === sentText ? "" : current));
     onSent();
@@ -801,7 +805,7 @@ function TimelineComposer({
               setInputValue(event.target.value);
               if (sendError) setSendError(null);
               if (externalError) onClearExternalError();
-              clearBoardAsk();
+              clearBoardAsk((payload) => payload.threadKey === threadKey);
             }}
             onInput={(event) => {
               const next = event.currentTarget.value;
@@ -809,7 +813,7 @@ function TimelineComposer({
                 setInputValue(next);
                 if (sendError) setSendError(null);
                 if (externalError) onClearExternalError();
-                clearBoardAsk();
+                clearBoardAsk((payload) => payload.threadKey === threadKey);
               }
             }}
             onKeyDown={(event) => {
@@ -861,7 +865,7 @@ function TimelineComposer({
             size="sm"
             disabled={boardAsk === "opening"}
             onClick={() => {
-              setBoardAsk("opening");
+              startOpeningBoard();
               onOpenBoard?.();
             }}
           >

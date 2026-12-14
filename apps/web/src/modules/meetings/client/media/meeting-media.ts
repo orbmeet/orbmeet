@@ -233,6 +233,7 @@ export class MeetingMedia {
   /** Immediately stops local mic/camera hardware and releases the audio session. */
   stopAllHardware(): void {
     this.cancelProbes();
+    this.initialProbeStarted = false;
     this.mic.stopHardwareNow();
     this.camera.stopHardwareNow();
     this.audioSession.release();
@@ -245,6 +246,7 @@ export class MeetingMedia {
   async disconnectAndStopAll(): Promise<void> {
     const activeRoom = this.room;
     this.cancelProbes();
+    this.initialProbeStarted = false;
     this.mic.stopHardwareNow();
     this.camera.stopHardwareNow();
     this.detachRoom(activeRoom);

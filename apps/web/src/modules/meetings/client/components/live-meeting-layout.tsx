@@ -260,20 +260,6 @@ export function LiveMeetingLayout({
   const hasContent = surfaceRequested || showScreenShareStage;
   const showSurfaceStage = showSurfaceContent || showScreenShareStage;
 
-  // A moderator's hand button opens the queue; anyone else's raises a hand.
-  const pendingHands = [...meeting.handRaiseQueue].sort((a, b) => a.raisedAt - b.raisedAt);
-  const pendingHandCount = pendingHands.length;
-  const handRaise = {
-    isHandRaised: meeting.isHandRaised,
-    queue: meeting.canModerate
-      ? {
-          open: meeting.ui.panel === "timeline",
-          pendingCount: pendingHandCount,
-        }
-      : null,
-    onToggle: meeting.ui.handleHandRaiseAction,
-  };
-
   const openPanel = meeting.ui.panel;
   const orbExtension = extensions?.orb;
   const orbAssistant = orbExtension?.assistant ?? null;
@@ -293,7 +279,46 @@ export function LiveMeetingLayout({
     markRead: meeting.markChatRead,
   });
   const { openPrivate: openPrivateThread, showRoom: showRoomThread, showOrb: showOrbThread } = timelineThreads;
+  const timelineUnreadCount = timelineThreads.totalUnread;
+  const activeThreadKind = timelineThreads.props.active.kind;
   const openTimelinePanel = meeting.ui.openPanel;
+  const closeMeetingPanel = meeting.ui.closePanel;
+  const roomThreadOpen = openPanel === "timeline" && activeThreadKind === "room";
+
+  // A moderator's hand button always opens the room thread (where the raised-hands
+  // queue lives) instead of restoring a previously viewed private thread.
+  const toggleHandsQueue = React.useCallback(() => {
+    if (roomThreadOpen) {
+      closeMeetingPanel();
+    } else {
+      showRoomThread();
+      openTimelinePanel("timeline");
+    }
+  }, [closeMeetingPanel, openTimelinePanel, roomThreadOpen, showRoomThread]);
+
+  const setModeratorHandsHandler = meeting.ui.setModeratorHandsHandler;
+  React.useEffect(() => {
+    if (!meeting.canModerate) {
+      setModeratorHandsHandler(null);
+      return;
+    }
+    setModeratorHandsHandler(toggleHandsQueue);
+    return () => setModeratorHandsHandler(null);
+  }, [meeting.canModerate, setModeratorHandsHandler, toggleHandsQueue]);
+
+  // A moderator's hand button opens the queue; anyone else's raises a hand.
+  const pendingHands = [...meeting.handRaiseQueue].sort((a, b) => a.raisedAt - b.raisedAt);
+  const pendingHandCount = pendingHands.length;
+  const handRaise = {
+    isHandRaised: meeting.isHandRaised,
+    queue: meeting.canModerate
+      ? {
+          open: roomThreadOpen,
+          pendingCount: pendingHandCount,
+        }
+      : null,
+    onToggle: meeting.canModerate ? toggleHandsQueue : meeting.ui.handleHandRaiseAction,
+  };
   // People are listed by connection; a private thread is with the person,
   // whose key outlives the connection.
   const messagePrivately = (person: { id: string; name: string }) => {
@@ -595,7 +620,12 @@ export function LiveMeetingLayout({
       onToggleCamera={() => {
         void meeting.camera.handleToggleCamera();
       }}
-      panels={meeting.ui}
+      panels={{
+        panel: meeting.ui.panel,
+        timelineUnreadCount,
+        togglePanel: meeting.ui.togglePanel,
+        closePanel: meeting.ui.closePanel,
+      }}
       handRaise={handRaise}
       surface={surfaceToolbar}
       isScreenSharing={meeting.isScreenSharing}
@@ -635,7 +665,10 @@ export function LiveMeetingLayout({
     onSync: meeting.canModerate ? surfaceToolbar.onSync : undefined,
   };
   const timelineToggle = () => meeting.ui.togglePanel("timeline");
-  const showCaption = meeting.captions.showCaptions && openPanel !== "timeline";
+  // Hide the floating caption overlay only when live speech is already visible
+  // on screen (i.e. Conversation is open on the room thread with Speech enabled).
+  const roomSpeechVisible = roomThreadOpen && meeting.captions.showSpeech;
+  const showCaption = meeting.captions.showCaptions && !roomSpeechVisible;
   const openConversation = () => {
     showRoomThread();
     openTimelinePanel("timeline");
@@ -646,7 +679,7 @@ export function LiveMeetingLayout({
       <LiveCaption
         variant={variant}
         entries={meeting.captions.captions}
-        newCount={meeting.ui.timelineUnreadCount}
+        newCount={timelineUnreadCount}
         onOpen={openConversation}
       />
     ) : undefined;
@@ -722,7 +755,7 @@ export function LiveMeetingLayout({
               open: openPanel === "timeline",
               speechArriving: meeting.captions.captions,
               speechShown: meeting.captions.showSpeech,
-              unreadCount: meeting.ui.timelineUnreadCount,
+              unreadCount: timelineUnreadCount,
               waitingHands: meeting.canModerate ? pendingHandCount : 0,
               onToggle: timelineToggle,
             }}
@@ -877,14 +910,14 @@ export function LiveMeetingLayout({
           sideColumnShown && renderPanel("side", facesColumn)
         )
       }
-      boardCaption={!meeting.isPhone && !showRequestTray ? caption("board") : undefined}
+      boardCaption={!meeting.isPhone ? caption("board") : undefined}
       stageCaption={!meeting.isPhone ? caption("stage") : undefined}
       phoneContentFootExtra={
         meeting.isPhone ? (
           <ConversationPeek
             entries={meeting.captions.captions}
             latestMessage={latestRoomMessage}
-            newCount={meeting.ui.timelineUnreadCount}
+            newCount={timelineUnreadCount}
             onOpen={openConversation}
           />
         ) : undefined

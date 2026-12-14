@@ -3,7 +3,7 @@ import { progress } from "@orbmeet/ui/styles/animations";
 import { layout } from "@orbmeet/ui/styles/atoms";
 import { surfaces } from "@orbmeet/ui/styles/surfaces";
 import { inStage } from "@orbmeet/ui/styles/stage";
-import { accent, border, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
@@ -77,20 +77,15 @@ const styles = stylex.create({
     justifyContent: "center",
     pointerEvents: "none",
   },
-  /** On the board: fixed-height slim caption band above the stage — zero collision and zero layout shift when speakers pause. */
+  /** On the board: floating pass-through caption overlay — zero layout shift and nothing painted when quiet. */
   boardCaption: {
-    flexShrink: 0,
-    height: 32,
-    boxSizing: "border-box",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: surface.raised,
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: border.subtle,
-    pointerEvents: "none",
+    position: "absolute",
+    insetInline: 0,
+    bottom: space.s4,
     zIndex: zIndex.meetingPanel,
+    display: "flex",
+    justifyContent: "center",
+    pointerEvents: "none",
   },
   /**
    * Under an upright board: the faces across, then on a phone the
@@ -311,8 +306,7 @@ export function MeetingStageLayout({
   );
   // Headless recorder (`readOnly`) keeps the side column when remote people are
   // present; interactive users only open the side column when Chat or People is
-  // open, keeping faces in the compact top-right strip otherwise so the board
-  // utilizes the full width.
+  // open, leaving the board full-width and unobstructed otherwise.
   const facesInColumn = readOnly
     ? hasContent && hasRemoteParticipants
     : roomLayout.faces === "column";
@@ -446,7 +440,6 @@ export function MeetingStageLayout({
               !hasContent && styles.hiddenLayer,
             )}
           >
-            {hasContent && boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
             <div {...stylex.props(styles.contentRow)}>
               <div
                 {...stylex.props(
@@ -478,6 +471,12 @@ export function MeetingStageLayout({
                     </div>
                   )}
                 </div>
+                {showSurfaceContent && boardCaption && (
+                  <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>
+                )}
+                {showScreenShareStage && stageCaption && (
+                  <div {...stylex.props(styles.stageCaption)}>{stageCaption}</div>
+                )}
               </div>
             </div>
 

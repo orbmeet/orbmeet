@@ -657,4 +657,170 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     expect(staleWelcome).toMatchObject({ type: "welcome", reset: true, documentEpoch: 1 });
     expect(staleWelcome?.type === "welcome" && staleWelcome.document).toBeDefined();
   });
+
+  it("deduplicates committed clientOpIds beyond 2,000 ops, rejects stale-epoch ops, preserves deleted authors across hibernation, and restores under live drawing", async () => {
+    const roomId = toWhiteboardRoomId("wb_resilience");
+    const harness = createHarness();
+    const host = harness.makeHost();
+    const aliceWs = await harness.attachFakeClient(
+      host,
+      makeClaims({ sid: roomId, documentId: "wb_resilience", sub: "u_alice", name: "Alice", connectionId: "c_a" }),
+    );
+    const bobWs = await harness.attachFakeClient(
+      host,
+      makeClaims({
+        sid: roomId,
+        documentId: "wb_resilience",
+        sub: "u_bob",
+        name: "Bob",
+        connectionId: "c_b",
+        grantPrincipal: { type: "user", id: "u_bob" },
+      }),
+    );
+    await host.webSocketMessage(aliceWs as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+    await host.webSocketMessage(bobWs as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+
+    // 1. Alice commits op_original at seq 1, then >2,000 ops prune room_ops
+    await host.webSocketMessage(
+      aliceWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_original",
+        documentEpoch: 0,
+        op: { op: "page.update", pageId: "page_1", patch: { name: "Original" } },
+      }),
+    );
+    for (let i = 0; i < 2_050; i += 1) {
+      await host.executeCommand("applyOps", {
+        whiteboardRoomId: roomId,
+        whiteboardId: "wb_resilience",
+        actorId: "u_bob",
+        actorName: "Bob",
+        ops: [{ op: "page.update", pageId: "page_1", patch: { name: `Newer ${i}` } }],
+      });
+    }
+    expect((await host.getDocument(roomId)).pages[0].name).toBe("Newer 2049");
+
+    // Wake fresh host after hibernation and resend Alice's old clientOpId -> MUST dedupe cleanly!
+    const woken = harness.makeHost();
+    await woken.webSocketMessage(
+      aliceWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_original",
+        documentEpoch: 0,
+        op: { op: "page.update", pageId: "page_1", patch: { name: "Original" } },
+      }),
+    );
+    expect((await woken.getDocument(roomId)).pages[0].name).toBe("Newer 2049");
+
+    // 2. Deleted authorship survives DO hibernation/restart
+    const shapeEl = {
+      id: "shp_persist",
+      type: "shape" as const,
+      kind: "rect" as const,
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 10,
+      y: 10,
+      w: 80,
+      h: 50,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000000",
+      fillColor: "",
+      strokeWidth: 2,
+      dash: "solid" as const,
+      opacity: 1,
+    };
+    await woken.webSocketMessage(
+      aliceWs as unknown as WebSocket,
+      JSON.stringify({ type: "op", clientOpId: "c_create_p", documentEpoch: 0, op: { op: "element.upsert", element: shapeEl } }),
+    );
+    await woken.webSocketMessage(
+      bobWs as unknown as WebSocket,
+      JSON.stringify({ type: "op", clientOpId: "c_del_p", documentEpoch: 0, op: { op: "element.delete", elementIds: ["shp_persist"] } }),
+    );
+    const wokenAgain = harness.makeHost();
+    await wokenAgain.webSocketMessage(
+      bobWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "c_undo_p",
+        documentEpoch: 0,
+        op: { op: "element.upsert", element: { ...shapeEl, createdBy: { id: "u_alice", name: "Alice" } } },
+      }),
+    );
+    expect((await wokenAgain.getDocument(roomId)).elements.shp_persist?.createdBy).toEqual({ id: "u_alice", name: "Alice" });
+
+    // 3. Restore succeeds even while strokes commit during the R2 upload, and stale-epoch ops are rejected
+    const snapKey = "whiteboards/wb_resilience/revisions/rev_base.json";
+    await wokenAgain.executeCommand("capture", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_resilience",
+      commandId: "cmd_cap_resil",
+      toKey: snapKey,
+    });
+    await wokenAgain.webSocketMessage(
+      aliceWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "c_before_restore",
+        documentEpoch: 0,
+        op: { op: "page.update", pageId: "page_1", patch: { name: "Diverged" } },
+      }),
+    );
+
+    const origPut = harness.r2.bucket.put.bind(harness.r2.bucket);
+    let injectedDuringUpload = false;
+    harness.r2.bucket.put = (async (...args: Parameters<R2Bucket["put"]>) => {
+      if (!injectedDuringUpload) {
+        injectedDuringUpload = true;
+        // Simulate a live stroke arriving concurrently during R2 upload
+        await wokenAgain.webSocketMessage(
+          bobWs as unknown as WebSocket,
+          JSON.stringify({
+            type: "op",
+            clientOpId: "c_during_restore_upload",
+            documentEpoch: 0,
+            op: { op: "page.update", pageId: "page_1", patch: { name: "Stale During Upload" } },
+          }),
+        );
+      }
+      return origPut(...args);
+    }) as R2Bucket["put"];
+
+    const restored = await wokenAgain.executeCommand("restore", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_resilience",
+      commandId: "cmd_res_resil",
+      sourceKey: snapKey,
+      restorePointKey: "whiteboards/wb_resilience/revisions/undo_resil.json",
+    });
+    expect(restored.ok).toBe(true);
+    expect((await wokenAgain.getDocument(roomId)).pages[0].name).toBe("Newer 2049");
+
+    // Delayed pre-restore op carrying documentEpoch: 0 MUST be rejected with conflict
+    await wokenAgain.webSocketMessage(
+      aliceWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "c_delayed_epoch0",
+        documentEpoch: 0,
+        op: { op: "page.update", pageId: "page_1", patch: { name: "Corrupted By Old Epoch" } },
+      }),
+    );
+    expect(aliceWs.messages().some((m) => m.type === "nack" && m.clientOpId === "c_delayed_epoch0" && m.reason === "conflict")).toBe(true);
+    expect((await wokenAgain.getDocument(roomId)).pages[0].name).toBe("Newer 2049");
+
+    // 4. executeCommand validates payloads and rejects malformed elements
+    const badCmd = await wokenAgain.executeCommand("applyOps", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_resilience",
+      actorId: "u_alice",
+      actorName: "Alice",
+      ops: [{ op: "element.upsert", element: { id: "bad", type: "unknown_type" } as never }],
+    });
+    expect(badCmd.ok).toBe(false);
+  });
 });
