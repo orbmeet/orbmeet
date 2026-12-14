@@ -325,6 +325,16 @@ export function SyncedWhiteboard({
     onPendingEditRequestsChange?.(pendingEditRequests);
   }, [pendingEditRequests, onPendingEditRequestsChange]);
 
+  // Determine presenter state
+  const navControllerId = controller.ui.roomState?.navigationControllerUserId ?? null;
+  const isPresenter = presents && !readOnlySurface && (
+    navControllerId !== null ? navControllerId === identity.userId : identity.isHost
+  );
+  const isPresenterRef = useRef(isPresenter);
+  useEffect(() => {
+    isPresenterRef.current = isPresenter;
+  }, [isPresenter]);
+
   // Connect WebSocket sync client (NEVER depends on `viewport` or callback identity!)
   useEffect(() => {
     const client = new WhiteboardSyncClient(
@@ -480,16 +490,6 @@ export function SyncedWhiteboard({
     0,
     doc.pages.findIndex((p) => p.id === ui.activePageId),
   );
-
-  // Determine presenter state
-  const navControllerId = ui.roomState?.navigationControllerUserId ?? null;
-  const isPresenter = presents && !readOnlySurface && (
-    navControllerId !== null ? navControllerId === identity.userId : identity.isHost
-  );
-  const isPresenterRef = useRef(isPresenter);
-  useEffect(() => {
-    isPresenterRef.current = isPresenter;
-  }, [isPresenter]);
 
   // Initial camera placement on hydration + smooth re-fit/re-center on viewport or inset changes.
   // Deliberately does NOT depend on `doc.pages` or `doc.nav.pageId` so unrelated page edits

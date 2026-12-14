@@ -186,11 +186,12 @@ export function WhiteboardDocumentPage() {
     },
   });
 
+  const { reset: resetRename } = renameMutation;
   const cancelTitleEdit = React.useCallback(() => {
     setTitle(document.title);
     setEditingTitle(false);
-    renameMutation.reset();
-  }, [document.title, renameMutation]);
+    resetRename();
+  }, [document.title, resetRename]);
 
   // Duplicate lives here, on the document, rather than in the in-meeting
   // picker: it is a decision about a document, not about what a class is

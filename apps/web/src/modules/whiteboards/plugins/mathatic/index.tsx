@@ -235,7 +235,9 @@ function MathaticPickerDialog({
   const [loading, setLoading] = useState(false);
 
   const getTokenRef = useRef(getToken);
-  getTokenRef.current = getToken;
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
   const abortRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
 
@@ -453,7 +455,9 @@ function MathaticPagePill({ controller }: { controller: BoardController }) {
 export function useMathaticPlugin(getToken: () => string, enabled: boolean): BoardPlugin | null {
   const [open, setOpen] = useState(false);
   const getTokenRef = useRef(getToken);
-  getTokenRef.current = getToken;
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
   const stableGetToken = useCallback(() => getTokenRef.current(), []);
 
   return useMemo<BoardPlugin | null>(() => {

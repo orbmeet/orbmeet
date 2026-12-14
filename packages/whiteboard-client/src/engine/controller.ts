@@ -52,7 +52,7 @@ export interface PendingEditRequest {
   userName: string;
 }
 
-export interface TransformPatch {
+interface TransformPatch {
   id: ElementId;
   x: number;
   y: number;
