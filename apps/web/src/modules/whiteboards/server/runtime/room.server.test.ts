@@ -12,6 +12,7 @@ import { toWhiteboardRoomId, type WhiteboardRoomId } from "@orbmeet/whiteboard-c
 import type { WhiteboardJWTClaims } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import type { ServerWireMessage } from "@orbmeet/whiteboard-core/wire";
 import {
+  WHITEBOARD_AUTHORITY_INTERVAL_MS,
   WhiteboardRoomHost,
   type WhiteboardRoomRuntime,
 } from "./room.server";
@@ -468,11 +469,12 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     const nowSpy = vi.spyOn(Date, "now");
     try {
       nowSpy.mockReturnValue(1_000_000);
+      const expectedAlarm = 1_000_000 + WHITEBOARD_AUTHORITY_INTERVAL_MS;
       const firstWs = await harness.attachFakeClient(host, makeClaims({ sid: roomId, documentId: "wb_churn" }));
-      expect(harness.getAlarm()).toBe(1_015_000);
+      expect(harness.getAlarm()).toBe(expectedAlarm);
       expect(harness.getSetAlarmCalls()).toBe(1);
 
-      // Another participant joins 10s later: must NOT postpone the 1_015_000 deadline.
+      // Another participant joins 10s later: must NOT postpone the earliest deadline.
       nowSpy.mockReturnValue(1_010_000);
       const secondWs = await harness.attachFakeClient(
         host,
@@ -485,13 +487,13 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
           grantPrincipal: { type: "user", id: "user_2" },
         }),
       );
-      expect(harness.getAlarm()).toBe(1_015_000);
+      expect(harness.getAlarm()).toBe(expectedAlarm);
       expect(harness.getSetAlarmCalls()).toBe(1);
 
-      // Participant leaves 14s in while room stays non-empty: must STILL keep 1_015_000.
+      // Participant leaves 14s in while room stays non-empty: must STILL keep earliest deadline.
       nowSpy.mockReturnValue(1_014_000);
       await host.webSocketClose(secondWs as unknown as WebSocket);
-      expect(harness.getAlarm()).toBe(1_015_000);
+      expect(harness.getAlarm()).toBe(expectedAlarm);
       expect(harness.getSetAlarmCalls()).toBe(1);
 
       // Last participant leaves: alarm is cleared.
@@ -822,5 +824,57 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
       ops: [{ op: "element.upsert", element: { id: "bad", type: "unknown_type" } as never }],
     });
     expect(badCmd.ok).toBe(false);
+  });
+
+  it("preserves the live document when R2 fails while saving the pre-restore backup", async () => {
+    const roomId = toWhiteboardRoomId("wb_restore_safe");
+    const harness = createHarness();
+    const host = harness.makeHost();
+    await host.executeCommand("open", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_restore_safe",
+      commandId: "cmd_open_rs",
+    });
+    const snapKey = "whiteboards/wb_restore_safe/revisions/snap_1.json";
+    await host.executeCommand("capture", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_restore_safe",
+      commandId: "cmd_cap_rs",
+      toKey: snapKey,
+    });
+    await host.executeCommand("pageAdd", { whiteboardRoomId: roomId, userId: "u_1" });
+    expect((await host.getDocument(roomId)).pages).toHaveLength(2);
+
+    // Simulate R2 outage during restorePoint write
+    const origPut = harness.r2.bucket.put.bind(harness.r2.bucket);
+    harness.r2.bucket.put = (async () => {
+      throw new Error("R2 transient failure");
+    }) as R2Bucket["put"];
+
+    await expect(
+      host.executeCommand("restore", {
+        whiteboardRoomId: roomId,
+        whiteboardId: "wb_restore_safe",
+        commandId: "cmd_res_rs",
+        sourceKey: snapKey,
+        restorePointKey: "whiteboards/wb_restore_safe/revisions/undo_rs.json",
+      }),
+    ).rejects.toThrow("R2 transient failure");
+
+    // Live SQLite state MUST remain intact (2 pages) so retry preserves the backup
+    expect((await host.getDocument(roomId)).pages).toHaveLength(2);
+
+    // Retry after R2 recovers succeeds and writes the backup cleanly
+    harness.r2.bucket.put = origPut;
+    const retry = await host.executeCommand("restore", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_restore_safe",
+      commandId: "cmd_res_rs",
+      sourceKey: snapKey,
+      restorePointKey: "whiteboards/wb_restore_safe/revisions/undo_rs.json",
+    });
+    expect(retry.ok && retry.restorePoint !== null).toBe(true);
+    expect((await host.getDocument(roomId)).pages).toHaveLength(1);
+    expect(harness.r2.objects.has("whiteboards/wb_restore_safe/revisions/undo_rs.json")).toBe(true);
   });
 });

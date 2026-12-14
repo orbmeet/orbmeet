@@ -164,7 +164,7 @@ export async function handleMathaticProxyRequest(
       "X-Content-Type-Options": "nosniff",
     };
     if (target.kind === "image" && contentType.toLowerCase().includes("svg")) {
-      responseHeaders["Content-Security-Policy"] = "sandbox";
+      responseHeaders["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; sandbox";
     }
 
     return new Response(body, {

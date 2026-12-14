@@ -65,15 +65,16 @@ export const MONITORS: Monitor[] = [
   },
   {
     // Every node sends a heartbeat every five minutes (ship-logs.sh), so a
-    // node heard from within the hour that has since gone quiet has stopped,
-    // or stopped shipping.
+    // node heard from within the last 24 hours that has been quiet for 15+
+    // minutes keeps alerting through extended outages instead of self-clearing
+    // once its last heartbeat falls out of a 1-hour query window.
     name: `${PREFIX}node silent`,
-    description: "A node that sent logs in the last hour has sent none for 15 minutes.",
+    description: "A node heard from in the last 24 hours has sent no logs for 15 minutes.",
     type: "Threshold",
     aplQuery: `${DATASET} | where source == "node" `
       + "| summarize silent_minutes = datetime_diff(\"minute\", now(), todatetime(max(_time))) by node",
     intervalMinutes: 5,
-    rangeMinutes: 60,
+    rangeMinutes: 1440,
     operator: "AboveOrEqual",
     threshold: 15,
     notifyByGroup: true,

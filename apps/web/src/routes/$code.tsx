@@ -78,6 +78,7 @@ export const Route = createFileRoute("/$code")({
     }
     return { lookup };
   },
+  remountDeps: ({ params }) => params.code,
   pendingComponent: MeetingPendingComponent,
   notFoundComponent: MeetingNotFoundComponent,
   head: () =>

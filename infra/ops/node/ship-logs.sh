@@ -22,9 +22,11 @@ else
   from=(--since=-15min)
 fi
 # --all: without it a field over 4096 bytes reads as null, and a long line
-# would arrive as an empty one. Cap each run at 10,000 entries so an Axiom
-# outage or log storm cannot OOM the node or wedge cursor advancement.
-journalctl "${from[@]}" -n 10000 -o json --all --no-pager > "$state/entries"
+# would arrive as an empty one. Forward-slice at most MAX_ENTRIES after the
+# cursor (never `-n`, which seeks from the tail and skips backlog entries while
+# advancing the cursor past them). Allow SIGPIPE (141) when `head` stops early.
+{ journalctl "${from[@]}" -o json --all --no-pager || [[ $? -eq 141 ]]; } \
+  | head -n "${SHIP_LOGS_MAX_ENTRIES:-10000}" > "$state/entries"
 
 # A line Docker is still writing in parts (see ship-logs.jq) is left to the
 # next run, from its first part on, with every entry after it: the cursor

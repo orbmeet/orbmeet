@@ -31,7 +31,9 @@ services:
       - /etc/orbmeet/runtime/Caddyfile:/etc/caddy/Caddyfile:ro
       - /var/lib/orbmeet/caddy:/data
     labels: {org.orbmeet.config: "${CADDY_CONFIG:-}"}
-    cap_drop: [NET_RAW]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
     mem_limit: ${CADDY_MEMORY}
     oom_score_adj: -500
     pids_limit: 256
@@ -154,6 +156,7 @@ services:
     # Upstream's version-matched policy permits Chrome's sandbox namespaces.
     security_opt:
       - seccomp=./egress-seccomp.json
+      - no-new-privileges:true
     cap_drop: [NET_RAW]
     shm_size: 1gb
     # Recording shares the node with the SFU: at most two cores, and LiveKit's

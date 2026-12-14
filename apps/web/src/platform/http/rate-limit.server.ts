@@ -185,6 +185,28 @@ export async function enforceAutomationAuthFailureRateLimit(
  * use long before it inconvenienced anyone. Keyed on the address, since these
  * requests are exactly the ones that arrive before an identity is established.
  */
+export async function enforceOrbRateLimit(env: Env, key: string): Promise<void> {
+  await limit(
+    env,
+    { binding: env.ORB_RATE_LIMITER, name: "Orb rate limiter" },
+    key,
+  );
+}
+
+/**
+ * High-headroom pre-authentication ceiling for in-meeting mixed-auth RPCs
+ * (join, heartbeat, leave, raise hand, whiteboard actions) so classrooms and
+ * offices sharing one NAT IP are not throttled at 100/min while unauthenticated
+ * cookie floods remain bounded before touching D1.
+ */
+export async function enforceMeetingPreAuthRateLimit(env: Env, key: string): Promise<void> {
+  await limit(
+    env,
+    { binding: env.MEETING_PREAUTH_RATE_LIMITER, name: "Meeting pre-auth rate limiter" },
+    key,
+  );
+}
+
 export async function enforceWhiteboardAssetRateLimit(
   env: Env,
   request?: Request,

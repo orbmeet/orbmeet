@@ -1,4 +1,4 @@
-import { check, index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { check, index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import { EMAIL_SUPPRESSION_REASONS as EMAIL_SUPPRESSION_REASON_VALUES } from "@orbmeet/domain-model";
 import { oneOf, optionalTextLength, requiredTrimmedTextLength } from "./columns.ts";
@@ -10,9 +10,9 @@ export const NODE_SERVICES = ["media", "whiteboard"] as const;
 // PLATFORM STATE
 // ============================================================================
 // Infrastructure state that belongs to no product domain: maintenance cursors
-// and cleanup candidates, webhook receipts, node health
-// and email suppressions. Background work itself runs as Workflow jobs
-// (apps/web/src/platform/jobs), which keep their own progress.
+// and cleanup candidates, node health and email suppressions. Background work
+// itself runs as Workflow jobs (apps/web/src/platform/jobs), which keep their
+// own progress.
 
 /**
  * Whether each service of each self-hosted node answers the Worker's minutely
@@ -127,55 +127,6 @@ export const r2ObjectCleanupTasks = sqliteTable(
     check("r2_object_cleanup_tasks_key_check", sql`length(${table.r2Key}) between 1 and 1000`),
     check("r2_object_cleanup_tasks_attempts_check", sql`${table.attempts} >= 0`),
     check("r2_object_cleanup_tasks_error_check", optionalTextLength(table.lastError, 1000)),
-  ],
-);
-
-/**
- * One row per provider event (LiveKit, Polar, …): deduplicates redeliveries
- * and leases processing to one worker at a time, so a crashed attempt is
- * retried once its lease expires. See platform/http/webhooks/receipts.ts.
- */
-export const webhookEventReceipts = sqliteTable(
-  "webhook_event_receipts",
-  {
-    id: text("id").notNull().primaryKey(),
-    provider: text("provider").notNull(),
-    eventId: text("event_id").notNull(),
-    eventType: text("event_type").notNull(),
-    eventCreatedAt: integer("event_created_at", { mode: "timestamp" }),
-    receivedAt: integer("received_at", { mode: "timestamp" })
-      .notNull()
-      .$defaultFn(() => new Date()),
-    processedAt: integer("processed_at", { mode: "timestamp" }),
-    processingStartedAt: integer("processing_started_at", { mode: "timestamp" }),
-    processingLeaseExpiresAt: integer("processing_lease_expires_at", { mode: "timestamp" }),
-    processingOwnerToken: text("processing_owner_token"),
-    attemptCount: integer("attempt_count").default(0).notNull(),
-  },
-  (table) => [
-    uniqueIndex("webhook_event_receipts_provider_event_unique_idx").on(table.provider, table.eventId),
-    index("webhook_event_receipts_provider_received_idx").on(table.provider, table.receivedAt),
-    index("webhook_event_receipts_provider_lease_idx").on(table.provider, table.processedAt, table.processingLeaseExpiresAt),
-    index("webhook_event_receipts_processed_idx").on(table.processedAt, table.id),
-    check("webhook_event_receipts_provider_length_check", requiredTrimmedTextLength(table.provider, 64)),
-    check("webhook_event_receipts_event_id_length_check", requiredTrimmedTextLength(table.eventId, 255)),
-    check("webhook_event_receipts_event_type_length_check", requiredTrimmedTextLength(table.eventType, 100)),
-    check(
-      "webhook_event_receipts_owner_token_length_check",
-      optionalTextLength(table.processingOwnerToken, 64),
-    ),
-    check(
-      "webhook_event_receipts_processed_after_received_check",
-      sql`${table.processedAt} IS NULL OR ${table.processedAt} >= ${table.receivedAt}`,
-    ),
-    check(
-      "webhook_event_receipts_lease_after_started_check",
-      sql`${table.processingLeaseExpiresAt} IS NULL OR ${table.processingStartedAt} IS NOT NULL`,
-    ),
-    check(
-      "webhook_event_receipts_attempt_count_check",
-      sql`${table.attemptCount} >= 0`,
-    ),
   ],
 );
 

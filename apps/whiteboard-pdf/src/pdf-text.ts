@@ -1,7 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { promisify } from "node:util";
 import fontkit from "@pdf-lib/fontkit";
 import { degrees, StandardFonts, type PDFDocument, type PDFFont, type PDFPage, type RGB } from "pdf-lib";
+
+const execFileAsync = promisify(execFile);
+const MAX_FC_CHARSET_CACHE_ENTRIES = 512;
 
 interface LoadedFont {
   font: PDFFont;
@@ -80,17 +84,22 @@ function isEmbeddableFontPath(filePath: string): boolean {
   return true;
 }
 
-function queryFontconfig(pattern: string): string[] {
+async function queryFontconfig(pattern: string): Promise<string[]> {
   const cached = FC_CHARSET_CACHE.get(pattern);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh LRU position
+    FC_CHARSET_CACHE.delete(pattern);
+    FC_CHARSET_CACHE.set(pattern, cached);
+    return cached;
+  }
   const found: string[] = [];
   try {
-    const out = execFileSync("fc-list", [pattern, "file"], {
+    const { stdout } = await execFileAsync("fc-list", [pattern, "file"], {
       encoding: "utf8",
       timeout: 2_000,
-      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 512 * 1024,
     });
-    for (const rawLine of out.split("\n")) {
+    for (const rawLine of stdout.split("\n")) {
       const idx = rawLine.indexOf(":");
       const filePath = (idx >= 0 ? rawLine.slice(0, idx) : rawLine).trim();
       if (filePath && isEmbeddableFontPath(filePath) && !found.includes(filePath)) {
@@ -102,6 +111,10 @@ function queryFontconfig(pattern: string): string[] {
   }
   // Prefer Noto / DejaVu / Arial Unicode over decorative or narrow fallback faces
   found.sort((a, b) => scoreFontPath(b) - scoreFontPath(a));
+  if (FC_CHARSET_CACHE.size >= MAX_FC_CHARSET_CACHE_ENTRIES) {
+    const oldest = FC_CHARSET_CACHE.keys().next().value;
+    if (oldest !== undefined) FC_CHARSET_CACHE.delete(oldest);
+  }
   FC_CHARSET_CACHE.set(pattern, found);
   return found;
 }
@@ -238,8 +251,9 @@ export class PdfTextRenderer {
     const primary = bold ? this.bold : this.regular;
     if (primary.charset.has(cp)) return primary;
 
-    const cached = this.resolvedCodepoint.get(cp);
-    if (cached) return cached;
+    if (this.resolvedCodepoint.has(cp)) {
+      return this.resolvedCodepoint.get(cp) ?? primary;
+    }
 
     for (const candidate of this.fallbackOrder) {
       if (candidate.charset.has(cp)) {
@@ -249,10 +263,14 @@ export class PdfTextRenderer {
     }
 
     const { category, fcQuery } = scriptBucketForCodePoint(cp);
+    const [bucketFonts, cpFonts] = await Promise.all([
+      queryFontconfig(fcQuery),
+      queryFontconfig(`:charset=${cp.toString(16)}`),
+    ]);
     const candidatePaths: string[] = [
       ...STATIC_CANDIDATE_FONTS[category],
-      ...queryFontconfig(fcQuery),
-      ...queryFontconfig(`:charset=${cp.toString(16)}`),
+      ...bucketFonts,
+      ...cpFonts,
       ...STATIC_CANDIDATE_FONTS.unicode,
     ];
     const tried = new Set<string>();

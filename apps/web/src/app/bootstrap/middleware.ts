@@ -33,22 +33,14 @@ export type AuthFnContext = RequestFnContext & {
 /**
  * Server function middleware for endpoints that serve both signed-in users
  * and guests (meeting join, heartbeat, screen-share grants, …).
- */
-function createRequestMiddleware(preAuthRateLimitPrefix?: string) {
-  return createMiddleware({ type: "function" }).server(async ({ next }) => {
-    return next({ context: await resolveRequestContext(preAuthRateLimitPrefix) });
-  });
-}
-
-export const requestMiddleware = createRequestMiddleware();
-
-/**
- * Resolve optional authentication only after applying an IP ceiling. Use this
- * on public endpoints where a crafted session cookie would otherwise spend a
- * D1 lookup before the endpoint's identity-aware limiter can run.
+ *
+ * Always enforces a pre-auth IP rate limit before resolving session cookies so
+ * an unauthenticated caller cannot force D1 lookups with crafted cookies.
  */
 export function preAuthRateLimitedRequestMiddleware(rateLimitPrefix: string) {
-  return createRequestMiddleware(rateLimitPrefix);
+  return createMiddleware({ type: "function" }).server(async ({ next }) => {
+    return next({ context: await resolveRequestContext(rateLimitPrefix) });
+  });
 }
 
 /**

@@ -18,6 +18,8 @@ const UTF8_DECODER = new TextDecoder();
 
 /** Keep recent ops in DO SQLite for fast reconnect delta catch-up. */
 export const MAX_LOCAL_OP_HISTORY = 2_000;
+/** Retain idempotent RPC command receipts for 7 days (exceeds max Workflow retry span). */
+const COMMAND_RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
 /** Keep recent deleted element authors in SQLite so undo preserves authorship across DO hibernation. */
 const MAX_DELETED_AUTHORS = 2_000;
 /** Periodically snapshot `room_state` in SQLite so cold wake replay stays short. */
@@ -250,6 +252,13 @@ export class WhiteboardRoomStore {
     else this.setMeta("nav_controller", userId);
   }
 
+  readStateBytes(): number {
+    const row = this.storage.exec<{ bytes: number }>(
+      "SELECT bytes FROM room_state WHERE id = 1",
+    ).toArray()[0];
+    return row?.bytes ?? 0;
+  }
+
   private readStateJson(inlineJson: string): string {
     const chunkRows = this.storage.exec<{ chunk: string }>(
       "SELECT chunk FROM room_state_chunks ORDER BY chunk_index ASC",
@@ -393,10 +402,14 @@ export class WhiteboardRoomStore {
 
   private writeCheckpoint(seq: number, document: BoardDocument, json?: string, bytes?: number): number {
     const written = this.writeStateInTx(seq, document, json, bytes);
-    const pruneThrough = seq - MAX_LOCAL_OP_HISTORY;
-    if (pruneThrough > 0) {
-      this.storage.exec("DELETE FROM room_ops WHERE seq <= ?", pruneThrough);
+    const pruneOpsThrough = seq - MAX_LOCAL_OP_HISTORY;
+    if (pruneOpsThrough > 0) {
+      this.storage.exec("DELETE FROM room_ops WHERE seq <= ?", pruneOpsThrough);
     }
+    // Keep `room_op_receipts` for the entire document epoch (cleared on
+    // `replaceDocument`) so offline clients reconnecting after >4,000 ops
+    // cannot re-apply an already-committed destructive op like `page.clear`.
+    this.storage.exec("DELETE FROM room_commands WHERE created_at < ?", Date.now() - COMMAND_RECEIPT_TTL_MS);
     return written;
   }
 
@@ -447,7 +460,9 @@ export class WhiteboardRoomStore {
     let bytes = 0;
     this.storage.transactionSync(() => {
       this.storage.exec("DELETE FROM room_ops");
+      this.storage.exec("DELETE FROM room_op_receipts");
       this.storage.exec("DELETE FROM room_deleted_authors");
+      this.storage.exec("DELETE FROM room_commands WHERE created_at < ?", now - COMMAND_RECEIPT_TTL_MS);
       bytes = this.writeStateInTx(seq, nextDoc);
       for (const item of options.receipts ?? []) {
         this.storage.exec(

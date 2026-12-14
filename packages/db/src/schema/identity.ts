@@ -54,6 +54,9 @@ export const users = sqliteTable(
       .$onUpdate(() => new Date()),
   },
   (table) => [
+    index("users_deletion_started_at_id_idx")
+      .on(table.deletionStartedAt, table.id)
+      .where(sql`${table.deletionStartedAt} IS NOT NULL`),
     check("users_name_length_check", requiredTrimmedTextLength(table.name, 100)),
     check("users_email_length_check", sql`length(${table.email}) <= 320`),
     check("users_normalized_email_length_check", sql`length(${table.normalizedEmail}) <= 320`),

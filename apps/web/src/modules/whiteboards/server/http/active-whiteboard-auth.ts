@@ -11,6 +11,10 @@ import {
   type ActiveWhiteboardParticipantAccess,
 } from "@/modules/whiteboards/server/meeting/access";
 import { loadSpaceEntitlement } from "@/modules/billing/server/entitlements.server";
+import {
+  enforceWhiteboardAssetRateLimit,
+  rateLimitErrorResponse,
+} from "@/platform/http/rate-limit.server";
 
 type WhiteboardBearerAccess = Omit<ActiveWhiteboardParticipantAccess, "meetingId"> & {
   meetingId: string | null;
@@ -27,7 +31,16 @@ export async function verifyActiveWhiteboardBearer(
   request: Request,
   env: Env,
   db: Database,
+  options: { skipRateLimit?: boolean } = {},
 ): Promise<ActiveWhiteboardAuth | Response> {
+  if (!options.skipRateLimit) {
+    try {
+      await enforceWhiteboardAssetRateLimit(env, request);
+    } catch (error) {
+      return rateLimitErrorResponse(error, "whiteboard-bearer");
+    }
+  }
+
   const authHeader = request.headers.get("Authorization");
   const token = authHeader?.startsWith("Bearer ")
     ? authHeader.slice("Bearer ".length).trim()

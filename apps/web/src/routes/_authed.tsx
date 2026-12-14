@@ -1,9 +1,8 @@
 import { createFileRoute, lazyRouteComponent } from "@tanstack/react-router";
 import { resolveSessionGate } from "@/modules/identity/client/auth-gate";
-import { lazy } from "react";
+import { AuthedErrorComponent } from "@/app/shell/authed-error";
 
 const AuthedLayout = import.meta.env.SSR ? () => null : lazyRouteComponent(() => import("@/app/shell/authed-layout"), "AuthedLayout");
-const AuthedErrorComponent = import.meta.env.SSR ? () => null : lazy(() => import("@/app/shell/authed-layout").then((page) => ({ default: page.AuthedErrorComponent })));
 
 export const Route = createFileRoute("/_authed")({
   ssr: "data-only",
@@ -11,6 +10,6 @@ export const Route = createFileRoute("/_authed")({
     return resolveSessionGate(context, location);
   },
   component: AuthedLayout,
-  codeSplitGroupings: [["errorComponent"], ["notFoundComponent"]],
+  codeSplitGroupings: [["notFoundComponent"]],
   errorComponent: AuthedErrorComponent,
 });

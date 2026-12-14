@@ -237,10 +237,13 @@ describe("firewall", () => {
     }
   });
 
-  it.each([["egress", "172.30.22.11"], ["the transcription agent", "172.30.22.12"]])("lets %s join its own node", (_, client) => {
+  it.each([
+    ["egress", "172.30.22.11", "443,7881"],
+    ["the transcription agent", "172.30.22.12", "443,7880,7881"],
+  ])("lets %s join its own node", (_, client, tcpPorts) => {
     const { v4 } = rules("my1");
     // Signalling and media at the host's own addresses, before the rule that stops containers reaching the host.
-    for (const rule of [`-A ORBMEET-INPUT -i om-bridge -s ${client} -p tcp -m multiport --dports 443,7880,7881 -j ACCEPT`,
+    for (const rule of [`-A ORBMEET-INPUT -i om-bridge -s ${client} -p tcp -m multiport --dports ${tcpPorts} -j ACCEPT`,
       `-A ORBMEET-INPUT -i om-bridge -s ${client} -p udp -m multiport --dports 443,7882:7885 -j ACCEPT`]) {
       expect(v4.indexOf(rule)).toBeGreaterThan(-1);
       expect(v4.indexOf(rule)).toBeLessThan(v4.indexOf("-A ORBMEET-INPUT -i om-+ -j DROP"));

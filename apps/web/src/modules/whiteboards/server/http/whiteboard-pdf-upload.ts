@@ -3,7 +3,7 @@ import { meetingHandoutPublishes } from "@orbmeet/db/schema";
 import { verifySessionFromRawRequest } from "@/modules/identity/server/session";
 import { canManagePastMeeting } from "@/modules/meetings/server/access/access-assertions";
 import { replaceMeetingWhiteboardPdfMetadata } from "@/modules/assets/server/register";
-import { enqueueR2ObjectCleanup, keepR2ObjectStatement } from "@/modules/assets/server/r2-cleanup.server";
+import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import {
   buildR2Client,
   PRESIGNED_R2_UPLOAD_SIGN_OPTIONS,
@@ -15,7 +15,6 @@ import {
 import { RequestBodyTooLargeError, readRequestBodyBytes } from "@/platform/http/request-body";
 import { buildPresignedUploadHeaders } from "@/modules/assets/server/upload-headers";
 import { runSerially, type SerialResults, type SerialTask } from "@/app/serial/serial";
-import { logWarn } from "@/lib/logger";
 import { resolveMeetingEntitlement } from "@/modules/billing/server/entitlements.server";
 import {
   releaseUploadReservation,
@@ -246,7 +245,9 @@ export async function publishMeetingWhiteboardPdf(
     // staging copy is no longer needed even if metadata commit becomes
     // ambiguous; a retry finds the owner-tagged final object.
     stagingCleanupReady = true;
-    const previousR2Key = await replaceMeetingWhiteboardPdfMetadata(db, {
+    // Atomically commits the new handout row, settles its cleanup debt, and
+    // queues any superseded handout key for deletion in one D1 transaction.
+    await replaceMeetingWhiteboardPdfMetadata(db, {
       meetingId: meeting.id,
       revisionId: null,
       type: "whiteboard_pdf",
@@ -257,23 +258,6 @@ export async function publishMeetingWhiteboardPdf(
       uploadedByUserId: userId,
       uploadId,
     });
-    await keepR2ObjectStatement(db, r2Key).catch(() => undefined);
-    if (previousR2Key && previousR2Key !== r2Key) {
-      await enqueueR2ObjectCleanup(db, [previousR2Key]).catch(async (error) => {
-        logWarn("[whiteboard-pdf] Failed to enqueue superseded handout cleanup", {
-          meetingId,
-          r2Key: previousR2Key,
-          error,
-        });
-        await env.R2_BUCKET.delete(previousR2Key).catch((deleteError) => {
-          logWarn("[whiteboard-pdf] Failed to delete superseded handout", {
-            meetingId,
-            r2Key: previousR2Key,
-            error: deleteError,
-          });
-        });
-      });
-    }
     return { kind: "published", r2Key };
   } catch (error) {
     if (error instanceof Error && error.message === "upload_quota_exceeded") {

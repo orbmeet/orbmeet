@@ -4,7 +4,7 @@ import { resolveRequestContext } from "@/app/bootstrap/middleware.server";
 import { AppError } from "@/lib/app-errors";
 import { ownConnectionSchema } from "@/modules/meetings/contract/schemas";
 import { leaveMeeting } from "@/modules/meetings/server/runtime/live.server";
-import { RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
+import { RequestBodyTimeoutError, RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
 
 const MAX_LEAVE_BODY_BYTES = 4 * 1024;
 
@@ -25,6 +25,9 @@ export const Route = createFileRoute("/api/meetings/leave")({
           if (error instanceof RequestBodyTooLargeError) {
             return new Response("Payload too large", { status: 413 });
           }
+          if (error instanceof RequestBodyTimeoutError) {
+            return new Response("Request timeout", { status: 408 });
+          }
           throw error;
         }
         let body: unknown;
@@ -39,7 +42,7 @@ export const Route = createFileRoute("/api/meetings/leave")({
         }
 
         try {
-          const context = await resolveRequestContext();
+          const context = await resolveRequestContext("meeting:leave-preauth");
           // Skip clearing shared wb_asset_* cookies on keepalive unload: a slow
           // pagehide response arriving after reload or while another tab is open
           // would delete the active tab's image cookies, and leaving already ends

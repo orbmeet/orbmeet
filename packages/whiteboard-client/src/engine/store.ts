@@ -290,67 +290,111 @@ export class BoardStore {
   }
 
   /**
-   * Apply fast delta catch-up ops received in `welcome`. Drops any pending ops
-   * whose `clientOpId` was already committed in the delta for the local actor
-   * and returns remaining unacknowledged pending ops for resend.
+   * Apply fast delta catch-up ops received in `welcome` transactionally.
+   * Validates contiguous sequence numbers and applies every op to a staging
+   * document first; if any op is missing or rejected, confirmed state is left
+   * untouched and `{ ok: false }` signals the sync client to request full
+   * hydration instead of silently diverging.
    */
-  applyWelcomeDelta(seq: number, ops: readonly SequencedOp[]): readonly PendingOp[] {
-    this._hydrated = true;
+  applyWelcomeDelta(
+    seq: number,
+    ops: readonly SequencedOp[],
+  ): { ok: true; pending: readonly PendingOp[] } | { ok: false; reason: string } {
     const localActorId = this.actorProvider()?.userId ?? null;
     const changed = new Set<PageId>();
+    let workingDoc = this.confirmedDoc;
+    let workingSeq = this.confirmedSeq;
+    const settledLocal: Array<{ clientOpId: string; prevDoc?: BoardDocument; op?: BoardOp }> = [];
+
     for (const entry of ops) {
       const isLocalEntry = Boolean(entry.clientOpId && (localActorId === null || entry.actorId === localActorId));
-      if (entry.seq <= this.confirmedSeq) {
-        if (isLocalEntry && entry.clientOpId) this.settle(entry.clientOpId, true);
+      if (entry.seq <= workingSeq) {
+        if (isLocalEntry && entry.clientOpId) {
+          settledLocal.push({ clientOpId: entry.clientOpId });
+        }
         continue;
       }
-      if (isLocalEntry && entry.clientOpId) {
-        this.history.rebaseInverse(entry.clientOpId, this.confirmedDoc, entry.op);
-        this.settle(entry.clientOpId, true);
+      if (entry.seq !== workingSeq + 1) {
+        return {
+          ok: false,
+          reason: `Non-contiguous delta sequence: expected ${workingSeq + 1}, got ${entry.seq}`,
+        };
       }
-      const res = applyBoardOp(this.confirmedDoc, entry.op, {
+      const res = applyBoardOp(workingDoc, entry.op, {
         userId: entry.actorId,
         userName: "",
         trustAuthorship: true,
       });
-      if (res.ok) {
-        this.confirmedDoc = res.doc;
-        this.confirmedSeq = entry.seq;
-        for (const p of res.changedPageIds) changed.add(p);
+      if (!res.ok) {
+        return {
+          ok: false,
+          reason: `Delta op ${entry.seq} rejected: ${res.message}`,
+        };
       }
+      if (isLocalEntry && entry.clientOpId) {
+        settledLocal.push({ clientOpId: entry.clientOpId, prevDoc: workingDoc, op: entry.op });
+      }
+      workingDoc = res.doc;
+      workingSeq = entry.seq;
+      for (const p of res.changedPageIds) changed.add(p);
     }
-    this.confirmedSeq = Math.max(this.confirmedSeq, seq);
+
+    if (workingSeq !== seq) {
+      return {
+        ok: false,
+        reason: `Incomplete delta sequence: expected ${seq}, reached ${workingSeq}`,
+      };
+    }
+
+    this._hydrated = true;
+    for (const item of settledLocal) {
+      if (item.prevDoc && item.op) {
+        this.history.rebaseInverse(item.clientOpId, item.prevDoc, item.op);
+      }
+      this.settle(item.clientOpId, true);
+    }
+    this.confirmedDoc = workingDoc;
+    this.confirmedSeq = workingSeq;
     for (const p of this.flushDeferred()) changed.add(p);
     this.emit([...changed], false);
-    return this.pending;
+    return { ok: true, pending: this.pending };
   }
 
-  /** Reconcile a single broadcast server op (including idempotent reconnect echoes). */
-  applyRemoteOp(seq: number, actorId: string, op: BoardOp, clientOpId?: string): void {
+  /**
+   * Reconcile a single broadcast server op (including idempotent reconnect echoes).
+   * Returns `false` if a forward sequence gap or rejected op indicates local
+   * divergence and the caller must request full hydration.
+   */
+  applyRemoteOp(seq: number, actorId: string, op: BoardOp, clientOpId?: string): boolean {
     if (seq <= this.confirmedSeq) {
       // Idempotent dedupe echo of an already-applied op: recompute if we just cleared a pending entry
       if (clientOpId && this.settle(clientOpId, true)) {
         this.flushDeferred();
         this.emit(this.effectiveDoc.pages.map((p) => p.id));
       }
-      return;
+      return true;
     }
-    if (clientOpId) {
-      this.history.rebaseInverse(clientOpId, this.confirmedDoc, op);
-      this.settle(clientOpId, true);
+    if (seq !== this.confirmedSeq + 1) {
+      return false;
     }
     const res = applyBoardOp(this.confirmedDoc, op, {
       userId: actorId,
       userName: "",
       trustAuthorship: true,
     });
-    if (res.ok) {
-      this.confirmedDoc = res.doc;
-      this.confirmedSeq = seq;
-      const changed = new Set<PageId>(res.changedPageIds);
-      for (const p of this.flushDeferred()) changed.add(p);
-      this.emit([...changed]);
+    if (!res.ok) {
+      return false;
     }
+    if (clientOpId) {
+      this.history.rebaseInverse(clientOpId, this.confirmedDoc, op);
+      this.settle(clientOpId, true);
+    }
+    this.confirmedDoc = res.doc;
+    this.confirmedSeq = seq;
+    const changed = new Set<PageId>(res.changedPageIds);
+    for (const p of this.flushDeferred()) changed.add(p);
+    this.emit([...changed]);
+    return true;
   }
 
   private settle(id: string, accepted: boolean): boolean {

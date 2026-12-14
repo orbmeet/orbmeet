@@ -70,6 +70,13 @@ export interface PlacementOptions<T> {
 function hash(text: string): number {
   let value = 0x811c9dc5;
   for (let index = 0; index < text.length; index++) value = Math.imul(value ^ text.charCodeAt(index), 0x01000193);
+  // Murmur3 fmix32 finalizer so sequential node IDs (e.g. "sg1" vs "sg2")
+  // produce independent hash values rather than correlated linear offsets.
+  value ^= value >>> 16;
+  value = Math.imul(value, 0x85ebca6b);
+  value ^= value >>> 13;
+  value = Math.imul(value, 0xc2b2ae35);
+  value ^= value >>> 16;
   return value >>> 0;
 }
 
@@ -93,6 +100,13 @@ export function nearestByLatency<T extends { id: string; region?: string }>(
   return measured.filter((node) => regionOf(node) === region || latency(node)! <= latency(fastest)! + NEAR_MS);
 }
 
+function weightedHashScore(spreadKey: string, nodeId: string, weight: number): number {
+  // Exponential-order weighted rendezvous hashing: deterministic, order-independent,
+  // and distributes ties proportionally to `weight` instead of sending 100% to the heaviest node.
+  const u = (hash(`${spreadKey}/${nodeId}`) + 1) / 0x1_0000_0001;
+  return -Math.log(u) / Math.max(weight, 1);
+}
+
 function regionOf(node: { id: string; region?: string }): string {
   return node.region ?? node.id;
 }
@@ -103,8 +117,8 @@ function regionOf(node: { id: string; region?: string }): string {
  * Candidates that take new work (weight above 0) and have room come first;
  * then those that take new work; then any, so work is never refused while a
  * node answers. Of the first nonempty tier, the nodes nearest by latency, and
- * of those the one with the lowest load for its weight; then the faster, the
- * heavier, and a hash of `spreadKey`.
+ * of those the one with the lowest load for its weight; then the faster, and
+ * weighted rendezvous hash of `spreadKey` (proportional to `weight`).
  */
 export function placeNode<T extends PlacementCandidate>(
   candidates: readonly T[],
@@ -120,7 +134,11 @@ export function placeNode<T extends PlacementCandidate>(
   if (!pool) return null;
   const near = nearestByLatency(pool, latency);
   const score = (node: T) => (load ? load(node) : 0) / Math.max(node.weight, 1);
-  const rank = (node: T) => [score(node), latency(node) ?? 0, -node.weight, hash(`${spreadKey}/${node.id}`)];
+  const rank = (node: T) => [
+    score(node),
+    latency(node) ?? 0,
+    weightedHashScore(spreadKey, node.id, node.weight),
+  ];
   return near.reduce((best, node) => {
     const [a, b] = [rank(node), rank(best)];
     const first = a.findIndex((value, index) => value !== b[index]);

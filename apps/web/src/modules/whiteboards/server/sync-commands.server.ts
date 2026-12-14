@@ -14,9 +14,32 @@ export function newCommandId(): string {
   return generateId("SYNC_COMMAND");
 }
 
+const SYNC_COMMAND_ATTEMPTS = 3;
+const SYNC_COMMAND_BACKOFF_MS = 100;
+
+/**
+ * Commands that are either inherently idempotent or carry a server-deduped
+ * `commandId`. Non-idempotent mutations (`pageAdd`, `applyOps`) must NOT be
+ * retried after an ambiguous transport drop because the DO may have already
+ * committed them.
+ */
+const RETRYABLE_SYNC_COMMANDS: ReadonlySet<SyncCommandName> = new Set([
+  "open",
+  "updatePermissions",
+  "capture",
+  "restore",
+  "seed",
+  "purge",
+  "refreshAuthority",
+  "insertPdfPages",
+  "navigationControllerSet",
+  "navigationControllerRelease",
+]);
+
 /**
  * Send a typed command directly to the `WhiteboardRoom` Durable Object owning
- * `request.whiteboardRoomId`.
+ * `request.whiteboardRoomId`, retrying transient DO resets only for idempotent
+ * or `commandId`-deduped commands.
  */
 export async function sendSyncCommand<C extends SyncCommandName>(
   env: Pick<Env, "WHITEBOARD_ROOM">,
@@ -26,12 +49,21 @@ export async function sendSyncCommand<C extends SyncCommandName>(
   if (!env.WHITEBOARD_ROOM) {
     throw Errors.CONFIG_ERROR("Whiteboard not configured");
   }
-  const stub = env.WHITEBOARD_ROOM.get(env.WHITEBOARD_ROOM.idFromName(request.whiteboardRoomId));
-  try {
-    return await stub.executeCommand(name, request);
-  } catch (error) {
-    logWarn("[whiteboard] Durable Object command failed", { name, room: request.whiteboardRoomId }, error);
-    return syncCommandFailure("unavailable", "Whiteboard service unavailable");
+  const canRetry = RETRYABLE_SYNC_COMMANDS.has(name);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const stub = env.WHITEBOARD_ROOM.get(env.WHITEBOARD_ROOM.idFromName(request.whiteboardRoomId));
+      return await stub.executeCommand(name, request);
+    } catch (error) {
+      const { retryable, overloaded } = (error ?? {}) as { retryable?: boolean; overloaded?: boolean };
+      if (canRetry && retryable && !overloaded && attempt < SYNC_COMMAND_ATTEMPTS) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, SYNC_COMMAND_BACKOFF_MS * 2 ** attempt * Math.random()));
+        continue;
+      }
+      logWarn("[whiteboard] Durable Object command failed", { name, room: request.whiteboardRoomId, attempt }, error);
+      return syncCommandFailure("unavailable", "Whiteboard service unavailable");
+    }
   }
 }
 

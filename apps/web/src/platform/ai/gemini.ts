@@ -32,13 +32,29 @@ const BLOCKED_FINISH_REASONS = new Set([
   "SPII",
 ]);
 
+export interface GeminiInlineImage {
+  mimeType: "image/jpeg" | "image/png";
+  data: string;
+}
+
 export interface GenerateGeminiJsonOptions<TSchema extends v.GenericSchema> {
   apiKey: string;
   model: string;
   prompt: string;
   schema: TSchema;
   systemPrompt?: string;
+  inlineImages?: readonly GeminiInlineImage[];
+  temperature?: number;
+  maxOutputTokens?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export class GeminiBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GeminiBlockedError";
+  }
 }
 
 export async function generateGeminiJson<TSchema extends v.GenericSchema>(
@@ -48,16 +64,27 @@ export async function generateGeminiJson<TSchema extends v.GenericSchema>(
 
   const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(options.model)}:generateContent`;
   const responseSchema = toGeminiSchema(toJsonSchema(options.schema) as Record<string, unknown>);
+  const userParts: Array<Record<string, unknown>> = [{ text: options.prompt }];
+  for (const image of options.inlineImages ?? []) {
+    userParts.push({ inline_data: { mime_type: image.mimeType, data: image.data } });
+  }
   const body = {
     ...(options.systemPrompt
       ? { systemInstruction: { parts: [{ text: options.systemPrompt }] } }
       : {}),
-    contents: [{ role: "user", parts: [{ text: options.prompt }] }],
+    contents: [{ role: "user", parts: userParts }],
     generationConfig: {
       responseMimeType: "application/json",
       responseSchema,
+      ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+      ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
     },
   };
+
+  const timeoutSignal = options.timeoutMs !== undefined ? AbortSignal.timeout(options.timeoutMs) : undefined;
+  const signal = options.signal && timeoutSignal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : (options.signal ?? timeoutSignal);
 
   const response = await fetch(url, {
     method: "POST",
@@ -66,7 +93,7 @@ export async function generateGeminiJson<TSchema extends v.GenericSchema>(
       "x-goog-api-key": options.apiKey,
     },
     body: JSON.stringify(body),
-    signal: options.timeoutMs !== undefined ? AbortSignal.timeout(options.timeoutMs) : undefined,
+    signal,
   });
 
   if (!response.ok) {
@@ -87,6 +114,11 @@ export async function generateGeminiJson<TSchema extends v.GenericSchema>(
   try {
     data = JSON.parse(rawText);
   } catch {
+    const finishReason = parsedJson.candidates?.find((candidate) => candidate.finishReason)
+      ?.finishReason;
+    if (finishReason === "MAX_TOKENS") {
+      throw new Error("Gemini structured response truncated at MAX_TOKENS");
+    }
     throw new Error("Gemini returned invalid structured JSON");
   }
 
@@ -158,13 +190,13 @@ function isGeminiResponse(value: unknown): value is GeminiResponse {
 function validateGeminiChunk(response: GeminiResponse): void {
   if (response.error?.message) throw new Error(response.error.message);
   if (response.promptFeedback?.blockReason) {
-    throw new Error(`Gemini prompt blocked: ${response.promptFeedback.blockReason}`);
+    throw new GeminiBlockedError(`Gemini prompt blocked: ${response.promptFeedback.blockReason}`);
   }
 
   const finishReason = response.candidates?.find((candidate) => candidate.finishReason)
     ?.finishReason;
   if (finishReason && BLOCKED_FINISH_REASONS.has(finishReason) && !extractGeminiText(response)) {
-    throw new Error(`Gemini response blocked: ${finishReason}`);
+    throw new GeminiBlockedError(`Gemini response blocked: ${finishReason}`);
   }
 }
 

@@ -21,7 +21,7 @@ export function selectCapturedHandoutDocument(
 }
 
 /** Parse a persisted `whiteboard_revisions.asset_manifest` JSON array into a Set of R2 keys. */
-function parseRevisionAssetManifest(assetManifest: string | null | undefined): Set<string> {
+export function parseRevisionAssetManifest(assetManifest: string | null | undefined): Set<string> {
   if (!assetManifest) return new Set();
   try {
     const parsed: unknown = JSON.parse(assetManifest);

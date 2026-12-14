@@ -24,11 +24,12 @@ export async function linkGoogleAccountFromCallback(
 ) {
   const parsed = parseInput(googleCallbackSchema, data);
   const env = await getOptionalEnv() ?? await getEnv();
+  await enforceIpRateLimit(env, "oauth-link-callback");
+
   const session = await verifySessionFromRawRequest(request, env);
   if (!session) throw Errors.UNAUTHORIZED();
 
   const db = createDb(env.DB);
-  await enforceIpRateLimit(env, "oauth-link-callback");
 
   const expectedStateHash = await crypto.subtle.digest(
     "SHA-256",

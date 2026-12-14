@@ -3,7 +3,6 @@ import { serverInput } from "@/lib/validation";
 import {
   authMiddleware,
   preAuthRateLimitedRequestMiddleware,
-  requestMiddleware,
 } from "@/app/bootstrap/middleware";
 import * as v from "valibot";
 import { idSchema, integerSchema, timeZoneHintSchema } from "@orbmeet/public-api-contract/fields";
@@ -77,51 +76,53 @@ export const getWhiteboardToken = createServerFn({ method: "POST" })
     return getWhiteboardTokenImpl({ data, context });
   });
 
+const whiteboardActionPreAuth = preAuthRateLimitedRequestMiddleware("whiteboard:action-preauth");
+
 export const grantWhiteboardEditAccess = createServerFn({ method: "POST" })
   .validator(serverInput(grantWhiteboardEditAccessSchema))
-  .middleware([requestMiddleware])
+  .middleware([whiteboardActionPreAuth])
   .handler(async ({ data, context }) => {
     return grantWhiteboardEditAccessImpl({ data, context });
   });
 
 export const denyWhiteboardEditAccess = createServerFn({ method: "POST" })
   .validator(serverInput(denyWhiteboardEditAccessSchema))
-  .middleware([requestMiddleware])
+  .middleware([whiteboardActionPreAuth])
   .handler(async ({ data, context }) => {
     return denyWhiteboardEditAccessImpl({ data, context });
   });
 
 export const revokeWhiteboardEditAccess = createServerFn({ method: "POST" })
   .validator(serverInput(revokeWhiteboardEditAccessSchema))
-  .middleware([requestMiddleware])
+  .middleware([whiteboardActionPreAuth])
   .handler(async ({ data, context }) => {
     return revokeWhiteboardEditAccessImpl({ data, context });
   });
 
 export const setWhiteboardSurfaceState = createServerFn({ method: "POST" })
   .validator(serverInput(setWhiteboardSurfaceStateSchema))
-  .middleware([requestMiddleware])
+  .middleware([whiteboardActionPreAuth])
   .handler(async ({ data, context }) => {
     return setWhiteboardSurfaceStateImpl({ data, context });
   });
 
 export const recordWhiteboardPagePresented = createServerFn({ method: "POST" })
   .validator(serverInput(recordWhiteboardPagePresentedSchema))
-  .middleware([requestMiddleware])
+  .middleware([whiteboardActionPreAuth])
   .handler(async ({ data, context }) => {
     return recordWhiteboardPagePresentedImpl({ data, context });
   });
 
 export const recordWhiteboardPageEdit = createServerFn({ method: "POST" })
   .validator(serverInput(recordWhiteboardPageEditSchema))
-  .middleware([requestMiddleware])
+  .middleware([whiteboardActionPreAuth])
   .handler(async ({ data, context }) => {
     return recordWhiteboardPageEditImpl({ data, context });
   });
 
 export const addWhiteboardPage = createServerFn({ method: "POST" })
   .validator(serverInput(addWhiteboardPageSchema))
-  .middleware([requestMiddleware])
+  .middleware([whiteboardActionPreAuth])
   .handler(async ({ data, context }) => {
     return addWhiteboardPageImpl({ data, context });
   });

@@ -3,7 +3,7 @@ import "@tanstack/react-start/server-only";
 import { createDb } from "@orbmeet/db";
 import { logError, logWarn } from "@/lib/logger";
 import { enforceWebhookPreAuthRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
-import { RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
+import { RequestBodyTimeoutError, RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
 import { getOptionalEnv } from "@/platform/runtime/server-runtime.server";
 import { parsePolarWebhookEvent } from "./polar-schema";
 import { verifyPolarWebhookSignature } from "./polar-signature";
@@ -34,6 +34,7 @@ export async function handleBillingWebhookRequest(request: Request): Promise<Res
     body = await readRequestBodyText(request, MAX_WEBHOOK_BODY_BYTES);
   } catch (err) {
     if (err instanceof RequestBodyTooLargeError) return new Response("Payload too large", { status: 413 });
+    if (err instanceof RequestBodyTimeoutError) return new Response("Request timeout", { status: 408 });
     throw err;
   }
   const webhookId = request.headers.get("webhook-id") ?? "";

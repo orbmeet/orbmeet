@@ -111,6 +111,36 @@ describe("shipJournalBatch", () => {
     expect(journal.status().pending).toBe(2);
   });
 
+  it("isolates a meeting-local 500 failure so healthy meetings continue delivering without head-of-line blocking", async () => {
+    const now = 20_000;
+    appendIn("broken", "p1", "a");
+    appendIn("healthy", "p2", "b");
+    const result = await shipJournalBatch(journal, async (payload) =>
+      payload.meetingId === "broken"
+        ? { kind: "unavailable", scope: "meeting", reason: "transcript ingest returned 500" }
+        : { kind: "committed" },
+    { maxUnresolvedAgeMs: 60_000, now: () => now });
+
+    expect(result).toEqual({ delivered: 1, unavailable: false });
+    expect(journal.status().pending).toBe(1);
+    expect(journal.pending(100, now)).toEqual([]);
+    expect(journal.pending(100, now + 10_000)).toHaveLength(1);
+  });
+
+  it("stops globally when a host-scoped 429 or global outage is returned", async () => {
+    appendIn("m1", "p1", "a");
+    appendIn("m2", "p2", "b");
+    const deliver = vi.fn(async (): Promise<DeliveryOutcome> => ({
+      kind: "unavailable",
+      scope: "global",
+      reason: "transcript ingest returned 429",
+      retryAfterMs: 60_000,
+    }));
+    const result = await shipJournalBatch(journal, deliver, { maxUnresolvedAgeMs: 60_000 });
+    expect(result).toEqual({ delivered: 0, unavailable: true, retryAfterMs: 60_000 });
+    expect(deliver).toHaveBeenCalledOnce();
+  });
+
   it("retries a refused request a row at a time, setting aside only the row the app refuses", async () => {
     append("p1", "good");
     append("p1", "poison");
@@ -252,6 +282,8 @@ describe("deliverTranscriptPayload", () => {
       .toMatchObject({ kind: "throttled", retryAfterMs: 3_000 });
     expect(await outcome(new Response(null, { status: 429, headers: { "Retry-After": "3600" } })))
       .toMatchObject({ kind: "throttled", retryAfterMs: 60_000 });
+    expect(await outcome(new Response(null, { status: 429, headers: { "Retry-After": "60", "X-RateLimit-Scope": "host" } })))
+      .toMatchObject({ kind: "unavailable", scope: "global", retryAfterMs: 60_000 });
     expect((await outcome(new Response(null, { status: 503 }))).kind).toBe("unavailable");
     expect((await outcome(new Error("ECONNRESET"))).kind).toBe("unavailable");
   });

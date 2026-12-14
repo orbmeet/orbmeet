@@ -103,8 +103,17 @@ describe("ship-logs.jq", () => {
       { SYSLOG_IDENTIFIER: "systemd", _PID: "1", MESSAGE: "Startup finished in 13.2s." },
       { SYSLOG_IDENTIFIER: "systemd", _PID: "1", MESSAGE: "Started orbmeet-health.service." },
       container("caddy", { level: "error", msg: "matching connection" }),
+      container("caddy", { level: "error", msg: "could not get certificate from issuer", logger: "tls.obtain" }),
+      container("egress", { level: "error", msg: "r2 upload failed" }),
+      container("redis", { level: "error", msg: "OOM command not allowed" }),
       { CONTAINER_NAME: "orbmeet-sg1-whiteboard-pdf-1", PRIORITY: "3", MESSAGE: "another node's container" },
     );
-    expect(events.map(({ service, level }) => [service, level])).toEqual([["kernel", "error"], ["boot", "info"]]);
+    expect(events.map(({ service, level }) => [service, level])).toEqual([
+      ["kernel", "error"],
+      ["boot", "info"],
+      ["caddy", "error"],
+      ["egress", "error"],
+      ["redis", "error"],
+    ]);
   });
 });

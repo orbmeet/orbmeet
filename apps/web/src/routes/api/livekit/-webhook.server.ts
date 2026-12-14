@@ -12,7 +12,7 @@ import { closeDrainedMeetingRooms } from "@/modules/meetings/server/room/media-p
 import { createDb } from "@orbmeet/db";
 import { logError, logInfo } from "@/lib/logger";
 import { addLogContext } from "@/platform/runtime/log-context";
-import { RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
+import { RequestBodyTimeoutError, RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
 import { callCoordinator } from "@/modules/meetings/server/runtime/client.server";
 import { observationFor } from "@/modules/meetings/server/runtime/livekit-observations.server";
 import type { Observation } from "@/modules/meetings/server/runtime/protocol";
@@ -66,6 +66,9 @@ export async function handleLivekitWebhookRequest(request: Request): Promise<Res
   } catch (err) {
     if (err instanceof RequestBodyTooLargeError) {
       return new Response("Payload too large", { status: 413 });
+    }
+    if (err instanceof RequestBodyTimeoutError) {
+      return new Response("Request timeout", { status: 408 });
     }
     throw err;
   }

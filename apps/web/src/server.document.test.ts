@@ -73,12 +73,18 @@ describe("document responses", () => {
     expect(csp).not.toContain("whiteboard.orbmeet.com");
   });
 
-  it("leaves a public page indexable", async () => {
-    // Assets serves the prerendered page; reaching Start means an Assets miss,
-    // and a degraded response must not tell crawlers to drop the page.
+  it("leaves a public page indexable while replacing its per-request CSP nonce", async () => {
+    // Dynamic public pages like /pricing are Worker-rendered per request; they
+    // stay crawler-indexable while still receiving a fresh CSP nonce instead of
+    // leaking CSP_NONCE_PLACEHOLDER or falling back to script-src 'unsafe-inline'.
     const response = await renderDocument("/pricing");
 
     expect(response.headers.get("X-Robots-Tag")).toBeNull();
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    const csp = response.headers.get("Content-Security-Policy");
+    expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
+    const body = await response.text();
+    expect(body).not.toContain(CSP_NONCE_PLACEHOLDER);
+    expect(csp).toContain(`'nonce-${/nonce="([^"]+)"/.exec(body)?.[1]}'`);
   });
 });

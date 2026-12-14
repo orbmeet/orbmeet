@@ -7,7 +7,7 @@ import { CSP_NONCE_PLACEHOLDER } from "@/lib/csp-nonce";
 
 export type { SecurityHeadersConfig };
 
-export function addSecurityHeaders(
+function addSecurityHeaders(
   response: Response,
   config: SecurityHeadersConfig = {},
 ): Response {

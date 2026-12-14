@@ -73,7 +73,7 @@ export default defineConfig({
 		triggers: [
 			// Every minute: media node health, cleanup, schedule notifications and
 			// a check on quiet meetings. Daily: authentication cleanup, billing
-			// reconciliation, webhook receipt pruning, and recordings the queue
+			// reconciliation, and recordings the queue
 			// below never registered. Anything with steps and retries of its own
 			// runs as a job (JOBS), not here. Dispatch lives in
 			// src/app/bootstrap/scheduled.server.ts, which matches these against
@@ -208,6 +208,20 @@ export default defineConfig({
 			// pre-authentication verification capacity in a separate namespace.
 			BILLING_WEBHOOK_RATE_LIMITER: bindings.rateLimit({
 				namespace: "1009",
+				simple: { limit: 1200, period: 60 },
+			}),
+			// Tighter per-actor / per-guest-network budget for Orb multimodal AI calls.
+			ORB_RATE_LIMITER: bindings.rateLimit({
+				namespace: "1010",
+				simple: { limit: 12, period: 60 },
+			}),
+			// NAT-safe pre-authentication ceiling for mixed-auth in-meeting RPCs
+			// (heartbeat, join, leave, raise hand, admissions, whiteboard actions).
+			// Sized so a classroom or office sharing one egress IP never hits the
+			// 100/min general limiter while still bounding unauthenticated D1 floods
+			// before session verification.
+			MEETING_PREAUTH_RATE_LIMITER: bindings.rateLimit({
+				namespace: "1011",
 				simple: { limit: 1200, period: 60 },
 			}),
 			ASSETS: bindings.assets(),

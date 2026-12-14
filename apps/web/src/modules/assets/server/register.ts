@@ -5,10 +5,11 @@ import {
   meetingHandoutPublishes,
   meetings,
   files,
+  r2ObjectCleanupTasks,
   spaces,
   uploadReservations,
 } from "@orbmeet/db/schema";
-import { r2KeyBeingDeletedSql } from "./r2-cleanup.server";
+import { keepR2ObjectStatement, r2KeyBeingDeletedSql } from "./r2-cleanup.server";
 import { isMeetingArtifactR2Key } from "@/platform/storage/r2-keys";
 import { and, eq, sql } from "drizzle-orm";
 import { generateId } from "@/lib/ids";
@@ -287,6 +288,10 @@ export async function replaceMeetingWhiteboardPdfMetadata(
 
   const createdAt = input.createdAt ?? new Date();
   const createdAtSeconds = Math.floor(createdAt.getTime() / 1000);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  // Matches R2_OBJECT_CLEANUP_GRACE_MS (10 min) so the superseded handout
+  // remains downloadable for in-flight readers before cleanup removes it.
+  const supersededNotBeforeSeconds = nowSeconds + 10 * 60;
   const recordPublishStatement = input.uploadId
     ? [
         db.run(sql`
@@ -342,6 +347,7 @@ export async function replaceMeetingWhiteboardPdfMetadata(
         on conflict(r2_key) do nothing
       `),
       ...recordPublishStatement,
+      keepR2ObjectStatement(db, input.r2Key),
     ]);
     if (getRunChanges(insertResult) === 0) {
       const existing = await db.query.meetingArtifacts.findFirst({
@@ -354,6 +360,27 @@ export async function replaceMeetingWhiteboardPdfMetadata(
     }
     return null;
   }
+
+  const enqueueSupersededStatement = previous.r2Key !== input.r2Key
+    ? [
+        db.run(sql`
+          insert into ${r2ObjectCleanupTasks}
+            (r2_key, not_before, attempts, last_error, created_at, updated_at)
+          select
+            ${previous.r2Key}, ${supersededNotBeforeSeconds}, 0, null, ${nowSeconds}, ${nowSeconds}
+          where exists (
+            select 1 from ${meetingArtifacts}
+            where ${meetingArtifacts.id} = ${previous.id}
+              and ${meetingArtifacts.r2Key} = ${input.r2Key}
+          )
+          on conflict (r2_key) do update set
+            not_before = excluded.not_before,
+            attempts = 0,
+            last_error = null,
+            updated_at = excluded.updated_at
+        `),
+      ]
+    : [];
 
   const [updateResult] = await db.batch([
     db
@@ -375,6 +402,8 @@ export async function replaceMeetingWhiteboardPdfMetadata(
         ),
       ),
     ...recordPublishStatement,
+    ...enqueueSupersededStatement,
+    keepR2ObjectStatement(db, input.r2Key),
   ]);
   if (getRunChanges(updateResult) !== 1) {
     throw new Error(`Meeting handout changed while publishing: ${input.meetingId}`);

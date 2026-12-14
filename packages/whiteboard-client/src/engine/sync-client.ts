@@ -98,6 +98,7 @@ export class WhiteboardSyncClient {
   private lastGeneration: number | null = null;
   private lastDocumentEpoch: number | null = null;
   private hasHydratedOnce = false;
+  private forceFullHydration = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private paceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -142,6 +143,17 @@ export class WhiteboardSyncClient {
       }
       this.ws = null;
     }
+  }
+
+  /** Force a reconnect that bypasses delta catch-up and requests a full snapshot. */
+  requestFullRehydration(): void {
+    if (this.disposed) return;
+    this.forceFullHydration = true;
+    this.fatal = false;
+    this.attempt = 0;
+    this.closeCurrentSocket();
+    this.handlers.onStatusChange("offline");
+    this.scheduleReconnect(50);
   }
 
   /**
@@ -316,13 +328,15 @@ export class WhiteboardSyncClient {
 
     ws.onopen = () => {
       if (gen !== this.connectGen || this.disposed) return;
-      const lastSeq = !generationChanged && this.hasHydratedOnce
+      const shouldRequestDelta = !generationChanged && this.hasHydratedOnce && !this.forceFullHydration;
+      this.forceFullHydration = false;
+      const lastSeq = shouldRequestDelta
         ? this.handlers.getLastSeq()
         : undefined;
       const hello: ClientWireMessage = {
         type: "hello",
         ...(lastSeq !== undefined && lastSeq > 0 ? { lastSeq } : {}),
-        ...(this.lastDocumentEpoch !== null ? { documentEpoch: this.lastDocumentEpoch } : {}),
+        ...(shouldRequestDelta && this.lastDocumentEpoch !== null ? { documentEpoch: this.lastDocumentEpoch } : {}),
       };
       ws.send(JSON.stringify(hello));
     };
@@ -359,7 +373,12 @@ export class WhiteboardSyncClient {
           capabilities: msg.capabilities,
           roomState: msg.roomState,
         });
-        this.handlers.onStatusChange("online");
+        // `onWelcome` may reject an inconsistent delta and trigger
+        // `requestFullRehydration()`, closing this socket and emitting "offline".
+        // Only advertise "online" if this exact socket is still active.
+        if (gen === this.connectGen && this.ws === ws && !this.disposed && !this.forceFullHydration) {
+          this.handlers.onStatusChange("online");
+        }
         return;
       }
 
@@ -392,7 +411,7 @@ export class WhiteboardSyncClient {
           this.tokenRejected = true;
           this.closeCurrentSocket();
           this.handlers.onStatusChange("offline");
-          this.scheduleReconnect(100);
+          this.scheduleReconnect(50 + Math.round(Math.random() * 450));
           return;
         case "pong":
           return;

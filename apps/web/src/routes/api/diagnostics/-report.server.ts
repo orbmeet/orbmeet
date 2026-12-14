@@ -1,5 +1,5 @@
 import "@tanstack/react-start/server-only";
-import { RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
+import { RequestBodyTimeoutError, RequestBodyTooLargeError, readRequestBodyText } from "@/platform/http/request-body";
 import { enforceIpRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
 import { getEnv } from "@/platform/runtime/server-runtime.server";
 
@@ -26,6 +26,7 @@ export async function readBrowserReport(request: Request, action: string): Promi
     text = await readRequestBodyText(request, MAX_REPORT_BODY_BYTES);
   } catch (error) {
     if (error instanceof RequestBodyTooLargeError) return new Response("Payload too large", { status: 413 });
+    if (error instanceof RequestBodyTimeoutError) return new Response("Request timeout", { status: 408 });
     throw error;
   }
   try {

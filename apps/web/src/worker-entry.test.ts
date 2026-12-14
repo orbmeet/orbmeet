@@ -43,6 +43,7 @@ function productionEnv(assetFetch: (request: Request) => Promise<Response>) {
       my1: { media: { url: "wss://my1.rtc.orbmeet.com", capacity: 60, keys: { "my1-key": "my1-secret" } } },
     }),
     ENVIRONMENT: "production",
+    ASSET_RATE_LIMITER: { limit: vi.fn(async () => ({ success: true })) },
     ASSETS: { fetch: assetFetch },
   } as unknown as Env & {
     ASSETS: { fetch: (request: Request) => Promise<Response> };

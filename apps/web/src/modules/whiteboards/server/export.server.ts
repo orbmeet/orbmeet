@@ -6,7 +6,6 @@
 
 import type { Database } from "@orbmeet/db";
 import { meetingWhiteboards } from "@orbmeet/db/schema";
-import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { and, eq } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { runSerially } from "@/app/serial/serial";
@@ -16,7 +15,12 @@ import { assertPastMeetingManager } from "@/modules/meetings/server/access/acces
 import { canAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { enqueueR2ObjectCleanup } from "@/modules/assets/server/r2-cleanup.server";
 import { exportBoardPdfOnNode, pickPdfSidecarNode } from "@/modules/whiteboards/server/pdf-sidecar.server";
-import { findCapturedWhiteboardRevisions, findMeetingHandoutPages, loadAuthorizedCapturedDocument } from "./handouts.server";
+import {
+  findCapturedWhiteboardRevisions,
+  findMeetingHandoutPages,
+  loadAuthorizedCapturedDocument,
+} from "./handouts.server";
+import { parseRevisionAssetManifest } from "./handout-pages";
 import { duplicateWhiteboard } from "@/modules/whiteboards/server/document-revisions";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import type { ExportMeetingPdfInput, HistoryRequestInput, SaveMeetingCopyInput } from "./export.functions";
@@ -181,23 +185,11 @@ export async function exportMeetingWhiteboardPdfImpl({
     db,
     captured.map((c) => c.meetingWhiteboardId),
   );
-  const loaded = await Promise.all(
-    captured.map((item) =>
-      loadAuthorizedCapturedDocument(env, {
-        r2Key: item.r2Key,
-        recordedPageIds: handoutMap.get(item.meetingWhiteboardId) ?? [],
-        assetManifest: item.assetManifest,
-      }),
-    ),
-  );
-  const validDocs: BoardDocument[] = [];
-  const allowedAssetKeys = new Set<string>();
-  for (const entry of loaded) {
-    if (!entry.document) continue;
-    validDocs.push(entry.document);
-    for (const key of entry.allowedAssetKeys) allowedAssetKeys.add(key);
-  }
-  if (validDocs.length === 0) throw Errors.NOT_FOUND("Whiteboard snapshot");
+  const snapshotSources = captured.map((item) => ({
+    r2Key: item.r2Key,
+    recordedPageIds: handoutMap.get(item.meetingWhiteboardId) ?? [],
+    allowedAssetKeys: [...parseRevisionAssetManifest(item.assetManifest)],
+  }));
 
   const uploadId = crypto.randomUUID();
   const stagedKey = stagingWhiteboardPdfKey(data.meetingId, uploadId);
@@ -206,9 +198,8 @@ export async function exportMeetingWhiteboardPdfImpl({
   await enqueueR2ObjectCleanup(db, [stagedKey], new Date(), { referenceWithinMs: 5 * 60_000 });
   const node = await pickPdfSidecarNode(db, env, uploadId);
   const exported = await exportBoardPdfOnNode(node, {
-    documents: validDocs,
+    snapshotSources,
     destinationKey: stagedKey,
-    allowedAssetKeys: [...allowedAssetKeys],
   });
 
   const published = await runSerially(

@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { serverInput } from "@/lib/validation";
-import { requestMiddleware } from "@/app/bootstrap/middleware";
+import { preAuthRateLimitedRequestMiddleware } from "@/app/bootstrap/middleware";
 import * as v from "valibot";
 import { idSchema } from "@orbmeet/public-api-contract/fields";
 import { getParticipantHandoffSummaryImpl, getParticipantHandoffWhiteboardImpl } from "./participant-handoff.server";
@@ -15,16 +15,18 @@ const participantHandoffWhiteboardSchema = v.object({
   whiteboardId: idSchema,
 });
 
+const handoffPreAuth = preAuthRateLimitedRequestMiddleware("transcripts:handoff-preauth");
+
 export const getParticipantHandoffSummary = createServerFn({ method: "POST" })
   .validator(serverInput(participantHandoffSchema))
-  .middleware([requestMiddleware])
+  .middleware([handoffPreAuth])
   .handler(async ({ data, context }) => {
     return getParticipantHandoffSummaryImpl({ data, context });
   });
 
 export const getParticipantHandoffWhiteboard = createServerFn({ method: "POST" })
   .validator(serverInput(participantHandoffWhiteboardSchema))
-  .middleware([requestMiddleware])
+  .middleware([handoffPreAuth])
   .handler(async ({ data, context }) => {
     return getParticipantHandoffWhiteboardImpl({ data, context });
   });

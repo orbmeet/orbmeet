@@ -29,6 +29,7 @@ describe("whiteboard-pdf HTTP server", () => {
       r2Fetch: async (key, init) => {
         const method = (init.method ?? "GET").toUpperCase();
         if (method === "GET") {
+          if (key.includes("/simulate-503")) return new Response("Service Unavailable", { status: 503 });
           const data = objects.get(key);
           if (!data) return new Response("Not Found", { status: 404 });
           return new Response(new Uint8Array(data), {
@@ -129,8 +130,8 @@ describe("whiteboard-pdf HTTP server", () => {
     expect(caddyJson.pages).toHaveLength(2);
   });
 
-  it("accepts /export-pdf requests signed for /pdf/export-pdf", async () => {
-    const destinationKey = "exports/wb_1/out.pdf";
+  it("accepts /export-pdf requests signed for /pdf/export-pdf and supports R2 snapshotSources", async () => {
+    const destinationKey = "staging/meeting-m1-whiteboard-pdf/out.pdf";
     const body = JSON.stringify({
       documents: [createEmptyBoardDocument("page_1")],
       destinationKey,
@@ -156,5 +157,51 @@ describe("whiteboard-pdf HTTP server", () => {
     expect(json.pages).toBe(1);
     expect(json.size).toBeGreaterThan(0);
     expect(new TextDecoder().decode(objects.get(destinationKey)?.subarray(0, 5))).toBe("%PDF-");
+
+    // Export directly from R2 snapshotSources without inline document JSON
+    const snapKey = "whiteboards/wb_1/revisions/rev_1.json";
+    objects.set(snapKey, new TextEncoder().encode(JSON.stringify(createEmptyBoardDocument("page_1"))));
+    const snapDest = "staging/meeting-m1-whiteboard-pdf/from-r2.pdf";
+    const snapRes = await postSignedJson(
+      `${baseUrl}/export-pdf`,
+      {
+        snapshotSources: [{ r2Key: snapKey, recordedPageIds: [], allowedAssetKeys: [] }],
+        destinationKey: snapDest,
+      },
+      KEYRING,
+      { timeoutMs: 30_000 },
+    );
+    expect(snapRes.status).toBe(200);
+    expect(new TextDecoder().decode(objects.get(snapDest)?.subarray(0, 5))).toBe("%PDF-");
+
+    // Rejects non-staging destinationKey
+    const badDestRes = await postSignedJson(
+      `${baseUrl}/export-pdf`,
+      {
+        documents: [createEmptyBoardDocument("page_1")],
+        destinationKey: "meetings/m1/evil.pdf",
+        allowedAssetKeys: [],
+      },
+      KEYRING,
+      { timeoutMs: 5_000 },
+    );
+    expect(badDestRes.status).toBe(400);
+
+    // Fails with 502 (never silently publishes an incomplete PDF) when a snapshot fetch returns 503
+    const partialDest = "staging/meetings/m1/handouts/partial.pdf";
+    const partialRes = await postSignedJson(
+      `${baseUrl}/export-pdf`,
+      {
+        snapshotSources: [
+          { r2Key: snapKey, recordedPageIds: [], allowedAssetKeys: [] },
+          { r2Key: "whiteboards/wb_2/revisions/simulate-503.json", recordedPageIds: [], allowedAssetKeys: [] },
+        ],
+        destinationKey: partialDest,
+      },
+      KEYRING,
+      { timeoutMs: 10_000 },
+    );
+    expect(partialRes.status).toBe(502);
+    expect(objects.has(partialDest)).toBe(false);
   });
 });

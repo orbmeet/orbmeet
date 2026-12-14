@@ -13,8 +13,42 @@ export interface RasterizedPage {
 
 const RENDER_DPI = 144;
 const RENDER_MAX_PIXEL_DIM = 2_400;
-const RENDER_TIMEOUT_MS = 120_000;
+/** Strictly below Worker's 120s sidecar timeout so PNG uploads finish cleanly without stranding orphans. */
+const RENDER_TIMEOUT_MS = 90_000;
 const MAX_STDIO_CHARS = 256 * 1024;
+const MAX_WEBP_DIMENSION = 8_192;
+const MAX_WEBP_PIXELS = 25_000_000;
+
+/** Parse WebP container header (VP8 / VP8L / VP8X) to reject decompression bombs before spawning dwebp. */
+function readWebpDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.byteLength < 30) return null;
+  // RIFF....WEBP
+  if (
+    bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46
+    || bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50
+  ) {
+    return null;
+  }
+  const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (chunk === "VP8X") {
+    const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+    const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+    return { width, height };
+  }
+  if (chunk === "VP8L" && bytes[20] === 0x2f) {
+    const bits = view.getUint32(21, true);
+    const width = (bits & 0x3fff) + 1;
+    const height = ((bits >>> 14) & 0x3fff) + 1;
+    return { width, height };
+  }
+  if (chunk === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+    const width = view.getUint16(26, true) & 0x3fff;
+    const height = view.getUint16(28, true) & 0x3fff;
+    return { width, height };
+  }
+  return null;
+}
 
 /** Read PNG dimensions from the IHDR chunk (bytes 16..23). */
 function readPngDimensions(png: Uint8Array): { width: number; height: number } {
@@ -140,13 +174,35 @@ export async function transcodeImageToPng(
   bytes: Uint8Array,
   extension: "gif" | "webp",
 ): Promise<Uint8Array | null> {
+  let dwebpResizeArgs: string[] = [];
+  if (extension === "webp") {
+    const dims = readWebpDimensions(bytes);
+    if (
+      !dims
+      || dims.width < 1
+      || dims.height < 1
+      || dims.width > MAX_WEBP_DIMENSION
+      || dims.height > MAX_WEBP_DIMENSION
+      || dims.width * dims.height > MAX_WEBP_PIXELS
+    ) {
+      return null;
+    }
+    if (dims.width > RENDER_MAX_PIXEL_DIM || dims.height > RENDER_MAX_PIXEL_DIM) {
+      const scale = Math.min(RENDER_MAX_PIXEL_DIM / dims.width, RENDER_MAX_PIXEL_DIM / dims.height);
+      dwebpResizeArgs = [
+        "-resize",
+        String(Math.max(1, Math.round(dims.width * scale))),
+        String(Math.max(1, Math.round(dims.height * scale))),
+      ];
+    }
+  }
   const workDir = await mkdtemp(join(tmpdir(), "img-convert-"));
   try {
     const inputPath = join(workDir, `input.${extension}`);
     const outPath = join(workDir, "out.png");
     await writeFile(inputPath, bytes);
     const res = extension === "webp"
-      ? await runCommand("dwebp", [inputPath, "-o", outPath], 30_000)
+      ? await runCommand("dwebp", [...dwebpResizeArgs, inputPath, "-o", outPath], 30_000)
       : await runMutool(
           [
             "draw",

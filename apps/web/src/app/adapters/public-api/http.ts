@@ -17,10 +17,10 @@ import {
 
 const MAX_AUTOMATION_BODY_BYTES = 32 * 1024;
 
-export function apiJson(data: unknown, status = 200): Response {
+export function apiJson(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return Response.json(data, {
     status,
-    headers: { "Cache-Control": "no-store" },
+    headers: { "Cache-Control": "no-store", ...extraHeaders },
   });
 }
 
@@ -36,6 +36,7 @@ export function automationApiErrorResponse(error: unknown): Response {
     return apiJson(
       { error: { code: error.code, message: error.message, details: error.data } },
       error.statusCode,
+      error.statusCode === 429 ? { "Retry-After": "60" } : undefined,
     );
   }
   if (error instanceof RequestBodyTooLargeError) {

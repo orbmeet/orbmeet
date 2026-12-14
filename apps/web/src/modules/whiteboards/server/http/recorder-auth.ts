@@ -1,9 +1,14 @@
 import { createDb } from "@orbmeet/db";
 import {
+  RequestBodyTimeoutError,
   RequestBodyTooLargeError,
   parseJsonObjectBody,
   readRequestBodyText,
 } from "@/platform/http/request-body";
+import {
+  enforceWhiteboardAssetRateLimit,
+  rateLimitErrorResponse,
+} from "@/platform/http/rate-limit.server";
 import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import { verifyRecorderBootstrapToken } from "@/modules/whiteboards/server/recorder-bootstrap-token";
@@ -21,12 +26,21 @@ export async function handleRecorderAuth(request: Request, env: Env): Promise<Re
     return new Response("Whiteboard recorder auth is not configured", { status: 503 });
   }
 
+  try {
+    await enforceWhiteboardAssetRateLimit(env, request);
+  } catch (error) {
+    return rateLimitErrorResponse(error, "recorder-auth");
+  }
+
   let bodyText: string;
   try {
     bodyText = await readRequestBodyText(request, MAX_RECORDER_AUTH_BODY_BYTES);
   } catch (err) {
     if (err instanceof RequestBodyTooLargeError) {
       return new Response("Payload too large", { status: 413 });
+    }
+    if (err instanceof RequestBodyTimeoutError) {
+      return new Response("Request timeout", { status: 408 });
     }
     throw err;
   }

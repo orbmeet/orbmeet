@@ -9,19 +9,17 @@ import {
   getSessionFromRequest,
 } from "@/modules/identity/server/session";
 import { getClientIP, getClientNetwork } from "@/platform/http/client-ip.server";
-import { enforceRateLimit } from "@/platform/http/rate-limit.server";
+import { enforceMeetingPreAuthRateLimit } from "@/platform/http/rate-limit.server";
 import { addLogContext } from "@/platform/runtime/log-context";
 import type { AuthFnContext, RequestFnContext } from "./middleware";
 
 export async function resolveRequestContext(
-  preAuthRateLimitPrefix?: string,
+  preAuthRateLimitPrefix: string,
 ): Promise<RequestFnContext> {
   const env = await getEnv();
   const clientIP = getClientIP();
   const clientNetwork = getClientNetwork();
-  if (preAuthRateLimitPrefix) {
-    await enforceRateLimit(env, `${preAuthRateLimitPrefix}:${clientNetwork}`);
-  }
+  await enforceMeetingPreAuthRateLimit(env, `${preAuthRateLimitPrefix}:${clientNetwork}`);
   const user = await getAuthenticatedUser();
   if (user) addLogContext({ userId: user.id });
   return {

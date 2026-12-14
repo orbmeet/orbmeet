@@ -198,7 +198,7 @@ describe("checkMediaNodes & closeDrainedMeetingRooms", () => {
   it("records probes, tolerates a single blip, and fails once a node is down", async () => {
     livekit.reachable.add("sg1");
     await expect(checkMediaNodes(db, env, NOW)).resolves.toBeUndefined();
-    await expect(checkMediaNodes(db, env, NOW)).rejects.toThrow("my1");
+    await expect(checkMediaNodes(db, env, new Date(NOW.getTime() + 60_000))).rejects.toThrow("my1");
   });
 
   it("closes rooms recreated for drained Meetings, leaving active/ending Meetings alone", async () => {

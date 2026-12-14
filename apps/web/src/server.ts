@@ -1,7 +1,7 @@
 import { createStartHandler, defaultStreamHandler } from "@tanstack/react-start/server";
 import { createServerEntry } from "@tanstack/react-start/server-entry";
 import type { CloudflareContext } from "@/platform/runtime/cloudflare-context";
-import { addPrivateHtmlSecurityHeaders, addSecurityHeaders } from "@/platform/http/security-headers";
+import { addPrivateHtmlSecurityHeaders } from "@/platform/http/security-headers";
 import { validateCsrfOrigin } from "@/platform/http/origin-validation";
 import { getOrCreateRequestId, withRequestId, withRequestIdHeader } from "@/platform/http/request-id";
 import { logError } from "./lib/logger";
@@ -137,13 +137,15 @@ export async function handleDocumentRequest(
   }
   response.headers.set("Cache-Control", "private, no-store");
   const config = documentSecurityConfig(env, url.pathname);
-  if (isPublicDocumentPath(url.pathname) && !url.search) {
-    return withRequestId(addSecurityHeaders(response, config), requestId);
-  }
   // Only the public pages are for crawlers. Every other document is an app
   // screen, and a crawler that does not run JS sees no more than its loading
   // state, so the header says so whatever the route's own head renders.
-  response.headers.set("X-Robots-Tag", "noindex");
+  if (!(isPublicDocumentPath(url.pathname) && !url.search)) {
+    response.headers.set("X-Robots-Tag", "noindex");
+  }
+  // Every Worker-rendered HTML document receives a fresh per-request nonce so
+  // dynamic public routes (such as /pricing) never leak CSP_NONCE_PLACEHOLDER
+  // or fall back to script-src 'unsafe-inline'.
   return withRequestId(addPrivateHtmlSecurityHeaders(response, config), requestId);
 }
 

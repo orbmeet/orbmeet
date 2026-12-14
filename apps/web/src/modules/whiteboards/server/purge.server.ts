@@ -3,6 +3,8 @@ import { internalWhiteboardPrefix, whiteboardPrefix } from "@/platform/storage/r
 import {
   createR2CleanupBudget,
   deleteR2Prefix,
+  R2CleanupBudgetExhaustedError,
+  type R2PrefixRetainPolicy,
 } from "@/modules/assets/server/r2-cleanup.server";
 import { generateId } from "@/lib/ids";
 import { startJob, type Job, type JobStep, type JobStepConfig } from "@/platform/jobs/jobs";
@@ -41,6 +43,31 @@ const PURGE_STEP: JobStepConfig = {
   retries: { limit: 20, delay: 60_000, backoff: "exponential" },
   timeout: 10 * 60_000,
 };
+const MAX_PREFIX_PURGE_PASSES = 100;
+
+async function purgePrefixAcrossSteps(
+  step: JobStep,
+  db: Database,
+  bucket: R2Bucket,
+  label: string,
+  prefix: string,
+  retain?: R2PrefixRetainPolicy,
+): Promise<void> {
+  for (let pass = 1; pass <= MAX_PREFIX_PURGE_PASSES; pass += 1) {
+    const stepName = pass === 1 ? label : `${label} (pass ${pass})`;
+    const status = await step.do(stepName, PURGE_STEP, async (): Promise<"done" | "more"> => {
+      try {
+        await deleteR2Prefix(db, bucket, prefix, createR2CleanupBudget(), retain);
+        return "done";
+      } catch (error) {
+        if (error instanceof R2CleanupBudgetExhaustedError) return "more";
+        throw error;
+      }
+    });
+    if (status === "done") return;
+  }
+  throw new Error(`Whiteboard prefix purge ${prefix} exceeded ${MAX_PREFIX_PURGE_PASSES} passes`);
+}
 
 /**
  * Start the purge of `whiteboardId`'s objects, ahead of deleting its row. Each
@@ -98,19 +125,20 @@ export async function runWhiteboardPurge(
     await purgeWhiteboardRoom(env, job.whiteboardId);
     return null;
   });
-  await step.do("purge the board's internal objects", PURGE_STEP, async () => {
-    await deleteR2Prefix(db, env.R2_BUCKET, internalWhiteboardPrefix(job.whiteboardId), createR2CleanupBudget());
-    return null;
-  });
-  await step.do("purge the board's objects", PURGE_STEP, async () => {
-    await deleteR2Prefix(
-      db,
-      env.R2_BUCKET,
-      whiteboardPrefix(job.whiteboardId),
-      createR2CleanupBudget(),
-      { kind: "whiteboard_references", sourceWhiteboardId: job.whiteboardId },
-    );
-    return null;
-  });
+  await purgePrefixAcrossSteps(
+    step,
+    db,
+    env.R2_BUCKET,
+    "purge the board's internal objects",
+    internalWhiteboardPrefix(job.whiteboardId),
+  );
+  await purgePrefixAcrossSteps(
+    step,
+    db,
+    env.R2_BUCKET,
+    "purge the board's objects",
+    whiteboardPrefix(job.whiteboardId),
+    { kind: "whiteboard_references", sourceWhiteboardId: job.whiteboardId },
+  );
   return "purged";
 }

@@ -75,6 +75,17 @@ def container_event($service):
       if $service == "livekit" then
           select($level | failing)
           | {level: $level, msg: $line.msg} + ($line | livekit_fields)
+        elif $service == "caddy" then
+          # Ship ACME/TLS issuance, renewal, and config failures; drop noisy scanner TLS handshake errors.
+          select(($level | failing) and ($line.msg != "matching connection"))
+          | ($line | del(.ts, .time, .level, .msg, .pid, .hostname)) as $rest
+          | {level: $level, msg: $line.msg}
+            + (if $rest == {} then {} else {detail: ($rest | tojson)} end)
+        elif IN($service; "egress", "redis") then
+          select($level | failing)
+          | ($line | del(.ts, .time, .level, .msg, .pid, .hostname)) as $rest
+          | {level: $level, msg: $line.msg}
+            + (if $rest == {} then {} else {detail: ($rest | tojson)} end)
         else
           select(($level == "warn") or ($level | failing))
           | ($line | del(.ts, .time, .level, .msg, .pid, .hostname)) as $rest
@@ -89,7 +100,7 @@ def container_event($service):
 def event:
   if .CONTAINER_NAME then
     (.CONTAINER_NAME | capture("^orbmeet-\($node)-(?<service>[a-z-]+)-[0-9]+$").service) as $service
-    | select(IN($service; "whiteboard-pdf", "transcription", "livekit"))
+    | select(IN($service; "whiteboard-pdf", "transcription", "livekit", "egress", "caddy", "redis"))
     | container_event($service)
   elif ._TRANSPORT == "kernel" then
     message | select(test("Out of memory|oom-kill"; "i")) | {service: "kernel", level: "error", msg: .}

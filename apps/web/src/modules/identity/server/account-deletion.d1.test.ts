@@ -406,8 +406,8 @@ describe("cleanupAccountR2Objects", () => {
       requestedAt: Date.now(),
     }, purge);
 
-    // 120 rooms and 243 prefixes, 50 to a step.
-    expect(step.names).toHaveLength(3 + 5);
+    // 120 rooms (50 per step -> 3) and 243 prefixes (15 per step -> 17).
+    expect(step.names).toHaveLength(3 + 17);
     expect(keys.size).toBe(0);
     expect(purged).toEqual(whiteboardIds);
   });

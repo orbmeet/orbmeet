@@ -48,6 +48,8 @@ export const files = sqliteTable(
     uniqueIndex("files_id_space_unique_idx").on(table.id, table.spaceId),
     // Left-most space_id backs the Space FK as well as the status listing path.
     index("files_space_status_created_idx").on(table.spaceId, table.status, table.createdAt),
+    // Space storage quota aggregation covering index.
+    index("files_space_status_size_idx").on(table.spaceId, table.status, table.size),
     // Quota checks aggregate committed bytes by uploader. Left-most uploader
     // still backs the user FK while status/size make the aggregate covering.
     index("files_uploader_status_size_idx").on(table.uploadedByUserId, table.status, table.size),

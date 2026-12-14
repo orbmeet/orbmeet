@@ -23,6 +23,14 @@ const ROOM_ID_KEY = "whiteboardRoomId";
  */
 export class WhiteboardRoom extends DurableObject<Env> {
   private host: Promise<WhiteboardRoomHost> | null = null;
+  private cachedRoomId: WhiteboardRoomId | null | undefined = undefined;
+
+  private async readRoomId(): Promise<WhiteboardRoomId | null> {
+    if (this.cachedRoomId !== undefined) return this.cachedRoomId;
+    const stored = (await this.ctx.storage.get<WhiteboardRoomId>(ROOM_ID_KEY)) ?? null;
+    this.cachedRoomId = stored;
+    return stored;
+  }
 
   private hostInstance(): Promise<WhiteboardRoomHost> {
     this.host ??= (async () => {
@@ -41,11 +49,17 @@ export class WhiteboardRoom extends DurableObject<Env> {
         getAlarm: () => storage.getAlarm(),
         setAlarm: (at) => storage.setAlarm(at),
         deleteAlarm: () => storage.deleteAlarm(),
-        deleteAll: () => storage.deleteAll(),
-        getRoomId: async () => (await storage.get<WhiteboardRoomId>(ROOM_ID_KEY)) ?? null,
+        deleteAll: async () => {
+          this.cachedRoomId = null;
+          await storage.deleteAll();
+        },
+        getRoomId: () => this.readRoomId(),
         setRoomId: async (roomId) => {
-          const existing = await storage.get<WhiteboardRoomId>(ROOM_ID_KEY);
-          if (existing !== roomId) await storage.put(ROOM_ID_KEY, roomId);
+          const existing = await this.readRoomId();
+          if (existing !== roomId) {
+            await storage.put(ROOM_ID_KEY, roomId);
+            this.cachedRoomId = roomId;
+          }
         },
         fetchRoomDocument: async (sourceRoomId) => {
           const stub = this.env.WHITEBOARD_ROOM.get(this.env.WHITEBOARD_ROOM.idFromName(sourceRoomId));
@@ -74,25 +88,25 @@ export class WhiteboardRoom extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const roomId = await this.ctx.storage.get<WhiteboardRoomId>(ROOM_ID_KEY);
-    return withLogContext({ whiteboardRoomId: roomId }, async () =>
+    const roomId = await this.readRoomId();
+    return withLogContext({ whiteboardRoomId: roomId ?? undefined }, async () =>
       (await this.hostInstance()).webSocketMessage(ws, message));
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    const roomId = await this.ctx.storage.get<WhiteboardRoomId>(ROOM_ID_KEY);
-    return withLogContext({ whiteboardRoomId: roomId }, async () =>
+    const roomId = await this.readRoomId();
+    return withLogContext({ whiteboardRoomId: roomId ?? undefined }, async () =>
       (await this.hostInstance()).webSocketClose(ws, code, reason));
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
-    const roomId = await this.ctx.storage.get<WhiteboardRoomId>(ROOM_ID_KEY);
-    return withLogContext({ whiteboardRoomId: roomId }, async () =>
+    const roomId = await this.readRoomId();
+    return withLogContext({ whiteboardRoomId: roomId ?? undefined }, async () =>
       (await this.hostInstance()).webSocketError(ws));
   }
 
   override async alarm(): Promise<void> {
-    const roomId = await this.ctx.storage.get<WhiteboardRoomId>(ROOM_ID_KEY);
+    const roomId = await this.readRoomId();
     if (!roomId) return;
     return withLogContext({ whiteboardRoomId: roomId }, async () =>
       (await this.hostInstance()).alarm());

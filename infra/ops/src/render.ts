@@ -118,13 +118,17 @@ export function firewallRules(inv: Inventory, name: string): { v4: string; v6: s
   // it loads over HTTPS cannot open plain ws://. Either's media and TURN go
   // to the node's addresses, which arrive here from the bridge when they are
   // the host's own (a node behind 1:1 NAT routes them through its provider).
-  const clients = ([[EGRESS, "egress"], [TRANSCRIPTION, "transcription"]] as const)
-    .filter(([, service]) => runs("livekit") && runs(service)).map(([client]) => client);
+  const clients = (
+    [
+      [EGRESS, "egress", "443,7881"],
+      [TRANSCRIPTION, "transcription", "443,7880,7881"],
+    ] as const
+  ).filter(([, service]) => runs("livekit") && runs(service));
   const inputV4 = [
     "-i lo -j ACCEPT",
     "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-    ...clients.flatMap((client) => [
-      `-i om-bridge -s ${client} -p tcp -m multiport --dports 443,7880,7881 -j ACCEPT`,
+    ...clients.flatMap(([client, , tcpPorts]) => [
+      `-i om-bridge -s ${client} -p tcp -m multiport --dports ${tcpPorts} -j ACCEPT`,
       `-i om-bridge -s ${client} -p udp -m multiport --dports 443,7882:7885 -j ACCEPT`,
     ]),
     // Containers may not probe the host, including metadata-proxy services.

@@ -23,8 +23,10 @@ const seconds = (ms: number) => Math.floor(ms / 1000);
  * whiteboard surface (`meeting_whiteboard_surfaces` and which
  * `meeting_whiteboards` row is focused). Everything
  * else in the app reads these tables; the meeting's MeetingRoom is their only
- * writer, and writes them before it keeps the state they came from, so a
- * reply never promises what D1 does not yet show.
+ * writer. The room persists its authoritative state (together with
+ * `projectedFrom`) in DO storage *before* writing this D1 projection, and waits
+ * for the projection before replying, so D1 may transiently lag DO storage
+ * (recovered on the next commit or alarm) but never lead it.
  *
  * Rows are found by comparing what each state projects, so no transition has
  * to remember to mark what it touched. A row whose parent is gone (a deleted

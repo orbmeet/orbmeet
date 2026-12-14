@@ -469,10 +469,15 @@ export function SyncedWhiteboard({
               preservePending: wasHydrated && !isReset,
             });
           } else if (welcome.ops) {
+            const delta = store.applyWelcomeDelta(welcome.seq, welcome.ops);
+            if (!delta.ok) {
+              client.requestFullRehydration();
+              return;
+            }
             for (const entry of welcome.ops) {
               controller.reconcileCommittedOp(entry.op);
             }
-            toResend = store.applyWelcomeDelta(welcome.seq, welcome.ops);
+            toResend = delta.pending;
           }
           controller.clearAllRemoteEphemeral();
           if (isReset) controller.notifyDocumentReset();
@@ -496,8 +501,12 @@ export function SyncedWhiteboard({
           }
         },
         onOp: (seq, actorId, op, clientOpId) => {
+          const applied = store.applyRemoteOp(seq, actorId, op, clientOpId);
+          if (!applied) {
+            client.requestFullRehydration();
+            return;
+          }
           controller.reconcileCommittedOp(op);
-          store.applyRemoteOp(seq, actorId, op, clientOpId);
         },
         onNack: (clientOpId, _reason, message) => {
           store.handleNack(clientOpId);

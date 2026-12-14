@@ -48,48 +48,62 @@ export function classifyWhiteboardAccessValidation(
   return "active";
 }
 
-async function serviceVerdict(
+interface RecorderContext {
+  allowed: boolean;
+  currentDocumentId: string | null;
+}
+
+async function loadRecorderContext(
   db: Database,
   syncRoomId: string,
-  claim: AuthorityClaim,
-): Promise<AuthorityVerdict | null> {
+  needsDocumentId: boolean,
+): Promise<RecorderContext> {
+  const [allowed, currentDocumentId] = await Promise.all([
+    canAccessWhiteboardRoomAsRecorder(db, syncRoomId),
+    needsDocumentId ? findWhiteboardIdForSyncRoom(db, syncRoomId) : Promise.resolve(null),
+  ]);
+  return { allowed, currentDocumentId };
+}
+
+function evaluateRecorderClaim(claim: AuthorityClaim, ctx: RecorderContext): AuthorityVerdict {
   const principal = parseWhiteboardGrantPrincipalKey(claim.grantPrincipalKey);
   if (!principal) return "denied";
   const { capabilities } = claim;
   const documentId = claim.documentId?.trim() || undefined;
+  const active = claim.sub === "recorder"
+    && claim.role === "guest"
+    && !capabilities.canEditWhiteboard
+    && !capabilities.canControlSurface
+    && !capabilities.canManageWhiteboard
+    && claim.connectionId === "recorder"
+    && (!documentId || ctx.currentDocumentId === documentId)
+    && ctx.allowed;
+  return active ? "active" : "denied";
+}
 
-  if (claim.service === "solo") {
-    const board = await resolveSoloWhiteboardEditor(db, syncRoomId, claim.sub);
-    const active = capabilities.canControlSurface === false
-      && capabilities.canManageWhiteboard === false
-      && capabilities.canEditWhiteboard === true
-      && claim.role === "participant"
-      && isStandaloneWhiteboardConnectionId(claim.connectionId)
-      && principal.type === "user"
-      && principal.id === claim.sub
-      && Boolean(board)
-      && (!documentId || board?.whiteboardId === documentId);
-    return active ? "active" : "denied";
-  }
-
-  if (claim.service === "recorder") {
-    const currentDocumentId = documentId ? await findWhiteboardIdForSyncRoom(db, syncRoomId) : null;
-    const active = claim.sub === "recorder"
-      && claim.role === "guest"
-      && !capabilities.canEditWhiteboard
-      && !capabilities.canControlSurface
-      && !capabilities.canManageWhiteboard
-      && claim.connectionId === "recorder"
-      && (!documentId || currentDocumentId === documentId)
-      && await canAccessWhiteboardRoomAsRecorder(db, syncRoomId);
-    return active ? "active" : "denied";
-  }
-
-  if (claim.service !== undefined && claim.service !== "meeting") {
+async function evaluateSoloClaim(
+  db: Database,
+  syncRoomId: string,
+  claim: AuthorityClaim,
+): Promise<AuthorityVerdict> {
+  const principal = parseWhiteboardGrantPrincipalKey(claim.grantPrincipalKey);
+  if (!principal) return "denied";
+  const { capabilities } = claim;
+  const documentId = claim.documentId?.trim() || undefined;
+  if (
+    capabilities.canControlSurface !== false
+    || capabilities.canManageWhiteboard !== false
+    || capabilities.canEditWhiteboard !== true
+    || claim.role !== "participant"
+    || !isStandaloneWhiteboardConnectionId(claim.connectionId)
+    || principal.type !== "user"
+    || principal.id !== claim.sub
+  ) {
     return "denied";
   }
-
-  return null;
+  const board = await resolveSoloWhiteboardEditor(db, syncRoomId, claim.sub);
+  const active = Boolean(board) && (!documentId || board?.whiteboardId === documentId);
+  return active ? "active" : "denied";
 }
 
 function participantVerdict(claim: AuthorityClaim, lookup: WhiteboardSocketAccessLookup): AuthorityVerdict {
@@ -111,28 +125,65 @@ function participantVerdict(claim: AuthorityClaim, lookup: WhiteboardSocketAcces
   );
 }
 
-/** Evaluate every authority claim held by a room directly against D1. */
+/** Evaluate every authority claim held by a room directly against D1 in parallel. */
 export async function validateRoomAuthorityClaims(
   db: Database,
   syncRoomId: string,
   claims: readonly AuthorityClaim[],
 ): Promise<AuthorityVerdict[]> {
   if (claims.length === 0) return [];
-  const verdicts: Array<AuthorityVerdict | null> = [];
-  for (const claim of claims) verdicts.push(await serviceVerdict(db, syncRoomId, claim));
-  const participants = claims.flatMap((claim, index) => (verdicts[index] === null ? [{ claim, index }] : []));
-  if (participants.length > 0) {
-    const lookups = await lookupWhiteboardSocketAccesses(
-      db,
-      syncRoomId,
-      participants.map(({ claim }) => ({
-        connectionId: claim.connectionId,
-        documentId: claim.documentId?.trim() || undefined,
-      })),
-    );
-    participants.forEach(({ claim, index }, position) => {
-      verdicts[index] = participantVerdict(claim, lookups[position]);
-    });
+  const verdicts = Array.from<AuthorityVerdict>({ length: claims.length });
+  const soloClaims: Array<{ claim: AuthorityClaim; index: number }> = [];
+  const recorderClaims: Array<{ claim: AuthorityClaim; index: number }> = [];
+  const participantClaims: Array<{ claim: AuthorityClaim; index: number }> = [];
+
+  for (let index = 0; index < claims.length; index += 1) {
+    const claim = claims[index];
+    if (!parseWhiteboardGrantPrincipalKey(claim.grantPrincipalKey)) {
+      verdicts[index] = "denied";
+    } else if (claim.service === "solo") {
+      soloClaims.push({ claim, index });
+    } else if (claim.service === "recorder") {
+      recorderClaims.push({ claim, index });
+    } else if (claim.service === undefined || claim.service === "meeting") {
+      participantClaims.push({ claim, index });
+    } else {
+      verdicts[index] = "denied";
+    }
   }
-  return verdicts as AuthorityVerdict[];
+
+  await Promise.all([
+    Promise.all(
+      soloClaims.map(async ({ claim, index }) => {
+        verdicts[index] = await evaluateSoloClaim(db, syncRoomId, claim);
+      }),
+    ),
+    recorderClaims.length > 0
+      ? loadRecorderContext(
+          db,
+          syncRoomId,
+          recorderClaims.some(({ claim }) => Boolean(claim.documentId?.trim())),
+        ).then((ctx) => {
+          for (const { claim, index } of recorderClaims) {
+            verdicts[index] = evaluateRecorderClaim(claim, ctx);
+          }
+        })
+      : Promise.resolve(),
+    participantClaims.length > 0
+      ? lookupWhiteboardSocketAccesses(
+          db,
+          syncRoomId,
+          participantClaims.map(({ claim }) => ({
+            connectionId: claim.connectionId,
+            documentId: claim.documentId?.trim() || undefined,
+          })),
+        ).then((lookups) => {
+          participantClaims.forEach(({ claim, index }, position) => {
+            verdicts[index] = participantVerdict(claim, lookups[position]);
+          });
+        })
+      : Promise.resolve(),
+  ]);
+
+  return verdicts;
 }

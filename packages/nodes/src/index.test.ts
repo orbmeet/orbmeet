@@ -101,10 +101,26 @@ describe("placeNode", () => {
     expect(placeNode([], { latency })).toBeNull();
   });
 
-  it("without measurements, spreads ties by key rather than by name", () => {
+  it("without measurements, spreads ties proportionally by weight rather than starving lighter nodes", () => {
     const chosen = new Set(Array.from({ length: 40 }, (_, i) => placeNode([sg1, ams1], { spreadKey: `board-${i}` })!.id));
     expect(chosen).toEqual(new Set(["sg1", "ams1"]));
     expect(placeNode([sg1, ams1], { spreadKey: "b" })).toBe(placeNode([ams1, sg1], { spreadKey: "b" }));
+
+    // Unequal weights with sequential node IDs (e.g. sg1 vs sg2) must distribute
+    // proportionally (~66.7% / ~33.3%) with full hash avalanche, not ~99%/1%.
+    const heavy: PlacementCandidate = { id: "sg1", weight: 2 };
+    const light: PlacementCandidate = { id: "sg2", weight: 1 };
+    let heavyCount = 0;
+    let lightCount = 0;
+    for (let i = 0; i < 10_000; i += 1) {
+      const picked = placeNode([heavy, light], { spreadKey: `m-${i}` })!;
+      if (picked.id === "sg1") heavyCount += 1;
+      else lightCount += 1;
+    }
+    expect(heavyCount).toBeGreaterThan(6_200);
+    expect(heavyCount).toBeLessThan(7_100);
+    expect(lightCount).toBeGreaterThan(2_900);
+    expect(lightCount).toBeLessThan(3_800);
   });
 });
 

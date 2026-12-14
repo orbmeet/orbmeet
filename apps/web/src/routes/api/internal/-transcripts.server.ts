@@ -32,7 +32,9 @@ export async function handleInternalTranscriptRequest(request: Request): Promise
   try {
     await enforceTranscriptIngestPreAuthRateLimit(env);
   } catch (error) {
-    return rateLimitErrorResponse(error, "transcript-ingest-pre-auth");
+    const res = rateLimitErrorResponse(error, "transcript-ingest-pre-auth");
+    if (res.status === 429) res.headers.set("X-RateLimit-Scope", "host");
+    return res;
   }
 
   const signed = await readSignedRequest(request, transcriptionKeys, MAX_TRANSCRIPT_REQUEST_BYTES);
@@ -55,7 +57,9 @@ export async function handleInternalTranscriptRequest(request: Request): Promise
   try {
     await enforceRateLimit(env, `transcripts:ingest:${parsed.output.meetingId}`);
   } catch (error) {
-    return rateLimitErrorResponse(error, "transcript-ingest-meeting");
+    const res = rateLimitErrorResponse(error, "transcript-ingest-meeting");
+    if (res.status === 429) res.headers.set("X-RateLimit-Scope", "meeting");
+    return res;
   }
 
   return Response.json(await ingestDeepgramTranscripts(createDb(env.DB), env, parsed.output));

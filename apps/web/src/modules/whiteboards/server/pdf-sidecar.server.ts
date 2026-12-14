@@ -2,7 +2,6 @@ import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
 import { placeNode } from "@orbmeet/nodes";
 import { postSignedJson } from "@orbmeet/primitives";
-import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import * as v from "valibot";
 import { AppError, Errors } from "@/lib/app-errors";
 import { logWarn } from "@/lib/logger";
@@ -61,15 +60,21 @@ export async function pickPdfSidecarNode(
   return node;
 }
 
-/** Probe every node's `whiteboard-pdf` sidecar health endpoint. */
+/** Probe every node's `whiteboard-pdf` sidecar health endpoint and surface failures. */
 export async function checkPdfSidecarNodes(
   db: Database,
   env: Pick<Env, "NODES">,
   now = new Date(),
 ): Promise<void> {
+  const failed: string[] = [];
   await Promise.all(whiteboardNodes(env).map(async (node) => {
-    await recordNodeProbe(db, node.id, "whiteboard", await probeWhiteboardNode(node), now);
+    const ok = await probeWhiteboardNode(node);
+    await recordNodeProbe(db, node.id, "whiteboard", ok, now);
+    if (!ok) failed.push(node.id);
   }));
+  if (failed.length > 0) {
+    throw new Error(`PDF sidecar health probe failed for node(s): ${failed.sort().join(", ")}`);
+  }
 }
 
 function sidecarUrl(node: WhiteboardNode, path: string): string {
@@ -127,13 +132,19 @@ export async function rasterizePdfOnNode(
   return postPdfSidecar(node, "/rasterize", input, rasterizeResponseSchema);
 }
 
-/** Render one or more `BoardDocument` snapshots into a single PDF directly inside R2 via `whiteboard-pdf`. */
+/**
+ * Render one or more captured R2 board snapshots into a single PDF directly
+ * inside R2 via `whiteboard-pdf` without buffering board JSONs in Worker RAM.
+ */
 export async function exportBoardPdfOnNode(
   node: WhiteboardNode,
   input: {
-    documents: BoardDocument[];
+    snapshotSources: Array<{
+      r2Key: string;
+      recordedPageIds: string[];
+      allowedAssetKeys: string[];
+    }>;
     destinationKey: string;
-    allowedAssetKeys: string[];
   },
 ): Promise<ExportPdfResponse> {
   return postPdfSidecar(node, "/export-pdf", input, exportPdfResponseSchema);

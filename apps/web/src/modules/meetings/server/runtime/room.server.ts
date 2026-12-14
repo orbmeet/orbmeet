@@ -100,6 +100,7 @@ export class MeetingRoomHost {
   private readonly waitUntil: ((promise: Promise<unknown>) => void) | undefined;
   /** Undefined until loaded; null for a meeting with no state. */
   private state: MeetingState | null | undefined;
+  private loadPromise: Promise<MeetingState | null> | null = null;
   /**
    * What D1 last showed while it may lag `state` (null: none of it);
    * undefined once D1 shows `state`.
@@ -167,6 +168,7 @@ export class MeetingRoomHost {
   // ─── Requests ──────────────────────────────────────────────────────────────
 
   private async join(join: JoinRequest, deadline: number | undefined): Promise<JoinReply> {
+    if (deadline !== undefined && this.now() > deadline) throw Errors.MEETING_BUSY();
     const newAdmissionId = generateId("MEETING_ADMISSION");
     const newAttemptId = generateId("MEETING_CONNECTION");
     const [placement, preloadedAuthority] = await Promise.all([
@@ -226,7 +228,15 @@ export class MeetingRoomHost {
     const seen = await this.peek((state) => (state === null ? null : { open: isOpen(state), nodeId: state.meta.nodeId }));
     if (seen && !seen.open) return null;
     const from = seen ? seen.nodeId : (await this.snapshot()).nodeId;
-    const node = await choosePlacement(this.db, this.env, from, join.nodeLatencies, this.meetingId);
+    const node = await choosePlacement(
+      this.db,
+      this.env,
+      from,
+      join.nodeLatencies,
+      this.meetingId,
+      new Date(this.now()),
+      { reconnecting: Boolean(join.replacesAttemptId) },
+    );
     return node.id === from ? null : { nodeId: node.id, from };
   }
 
@@ -366,12 +376,16 @@ export class MeetingRoomHost {
   }
 
   private async load(): Promise<MeetingState | null> {
-    if (this.state === undefined) {
+    if (this.state !== undefined) return this.state;
+    this.loadPromise ??= (async () => {
       const stored = await this.storage.load();
       this.state = stored?.state ? upgradeState(stored.state) : null;
       this.projectedFrom = stored?.projectedFrom ? upgradeState(stored.projectedFrom) : stored?.projectedFrom;
-    }
-    return this.state;
+      return this.state;
+    })().finally(() => {
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
   }
 
   private async schedule(state: MeetingState, now: number): Promise<void> {
@@ -553,14 +567,15 @@ export class MeetingRoomHost {
 
   /**
    * Read a user's Space authority from D1 outside `this.tail` so concurrent
-   * commands in a busy meeting do not head-of-line block behind a D1 read.
-   * Falls back to reading inside the commit if the room has not loaded yet.
+   * commands in a busy meeting — including a cold-start reconnect storm — do
+   * not head-of-line block behind serial D1 reads inside the commit queue.
    */
   private async readAuthorityOutsideLock(
     userId: string,
     reason: string,
   ): Promise<Extract<Input, { kind: "authority" }> | null> {
-    const meta = this.state?.meta;
+    const loaded = this.state !== undefined ? this.state : await this.load();
+    const meta = loaded?.meta;
     if (!meta) return null;
     return this.readAuthority(meta, userId, reason);
   }

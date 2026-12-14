@@ -1,4 +1,4 @@
-import { check, foreignKey, index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { check, foreignKey, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import { MEETING_ARTIFACT_TYPES as MEETING_ARTIFACT_TYPE_VALUES } from "@orbmeet/domain-model";
 import { oneOf, requiredTrimmedTextLength } from "./columns.ts";
@@ -50,6 +50,11 @@ export const meetingArtifacts = sqliteTable(
     // Also backs the space_id FK (left-most column).
     index("meeting_artifacts_space_created_id_idx").on(table.spaceId, table.createdAt, table.id),
     index("meeting_artifacts_meeting_type_idx").on(table.meetingId, table.type),
+    // At most one whiteboard PDF handout per Meeting.
+    uniqueIndex("meeting_artifacts_whiteboard_pdf_unique_idx")
+      .on(table.meetingId)
+      .where(sql`${table.type} = 'whiteboard_pdf'`),
+    index("meeting_artifacts_meeting_size_idx").on(table.meetingId, table.size),
     index("meeting_artifacts_revision_idx").on(table.revisionId),
     index("meeting_artifacts_uploader_meeting_size_idx").on(
       table.uploadedByUserId,

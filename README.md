@@ -7,8 +7,7 @@ themselves. It runs in the browser at [orbmeet.com](https://orbmeet.com), and
 everything that runs it is in this repository, under the MIT license.
 
 - **The board stays.** Every meeting has a whiteboard, named after the meeting
-  it was drawn in and ready to pick up next time. Code drawn on it can be run in
-  a sandbox.
+  it was drawn in and ready to pick up next time.
 - **The recap writes itself.** After a meeting: an AI summary, the moments worth
   going back to, and who agreed to do what, with the full transcript and the
   recording beside it.

@@ -56,6 +56,8 @@ export interface PendingEditRequest {
   userName: string;
 }
 
+const MAX_REMOTE_STROKE_POINTS = 4_096;
+
 interface TransformPatch {
   id: ElementId;
   x: number;
@@ -688,17 +690,24 @@ export class BoardController {
         break;
       case "stroke.points": {
         const existing = this.remoteStrokes.get(event.strokeId);
-        if (existing) {
-          existing.stroke.points.push(...event.points);
+        if (existing && existing.sessionId === sessionId) {
+          const remaining = MAX_REMOTE_STROKE_POINTS - existing.stroke.points.length;
+          if (remaining > 0) {
+            existing.stroke.points.push(...event.points.slice(0, remaining));
+          }
           existing.updatedAt = now;
           this.emitEphemeral();
         }
         break;
       }
-      case "stroke.end":
-        this.remoteStrokes.delete(event.strokeId);
-        this.emitEphemeral();
+      case "stroke.end": {
+        const existing = this.remoteStrokes.get(event.strokeId);
+        if (existing && existing.sessionId === sessionId) {
+          this.remoteStrokes.delete(event.strokeId);
+          this.emitEphemeral();
+        }
         break;
+      }
       case "transform.preview":
         if (event.active && event.transforms.length > 0) {
           const map = new Map<ElementId, TransformPatch>();

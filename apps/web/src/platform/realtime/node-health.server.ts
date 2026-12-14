@@ -83,20 +83,25 @@ export async function recordNodeProbe(
   now: Date,
 ): Promise<NodeHealthRow> {
   const nowSeconds = Math.floor(now.getTime() / 1000);
-  const isCurrentOrNewer = sql`${nowSeconds} >= ${nodeHealth.checkedAt}`;
+  // A healthy probe may overwrite a same-second failure, while a failure only
+  // increments `failures` on a strictly newer second so concurrent probes in
+  // the same second cannot double-count a single blip as two consecutive failures.
+  const canUpdate = ok
+    ? sql`${nowSeconds} >= ${nodeHealth.checkedAt}`
+    : sql`${nowSeconds} > ${nodeHealth.checkedAt}`;
   const [row] = await db
     .insert(nodeHealth)
     .values({ nodeId, service, checkedAt: now, failures: ok ? 0 : 1, failingSince: ok ? null : now })
     .onConflictDoUpdate({
       target: [nodeHealth.nodeId, nodeHealth.service],
       set: {
-        checkedAt: sql`case when ${isCurrentOrNewer} then ${nowSeconds} else ${nodeHealth.checkedAt} end`,
+        checkedAt: sql`case when ${canUpdate} then ${nowSeconds} else ${nodeHealth.checkedAt} end`,
         failures: ok
-          ? sql`case when ${isCurrentOrNewer} then 0 else ${nodeHealth.failures} end`
-          : sql`case when ${isCurrentOrNewer} then ${nodeHealth.failures} + 1 else ${nodeHealth.failures} end`,
+          ? sql`case when ${canUpdate} then 0 else ${nodeHealth.failures} end`
+          : sql`case when ${canUpdate} then ${nodeHealth.failures} + 1 else ${nodeHealth.failures} end`,
         failingSince: ok
-          ? sql`case when ${isCurrentOrNewer} then null else ${nodeHealth.failingSince} end`
-          : sql`case when ${isCurrentOrNewer} then coalesce(${nodeHealth.failingSince}, ${nowSeconds}) else ${nodeHealth.failingSince} end`,
+          ? sql`case when ${canUpdate} then null else ${nodeHealth.failingSince} end`
+          : sql`case when ${canUpdate} then coalesce(${nodeHealth.failingSince}, ${nowSeconds}) else ${nodeHealth.failingSince} end`,
       },
     })
     .returning();

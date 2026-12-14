@@ -8,10 +8,15 @@ import {
   meetings,
   files,
   spaces,
+  transcripts,
   whiteboards,
 } from "@orbmeet/db/schema";
 import { and, asc, eq, gt, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
-import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
+import {
+  readMaintenanceCursor,
+  readRotatingBatch,
+  writeMaintenanceCursor,
+} from "@/platform/database/maintenance-cursor";
 import { getRunChanges } from "@/platform/database/db-utils";
 import {
   assertNoForeignWhiteboardUsage,
@@ -38,7 +43,12 @@ function drainGiveUpCutoff(now: Date): Date {
   return new Date(now.getTime() - DRAIN_GIVE_UP_MS);
 }
 const ADMISSION_BATCH_LIMIT = 90;
+const TRANSCRIPT_BATCH_LIMIT = 500;
 const SESSION_BATCH_LIMIT = 10;
+
+function spacePurgeMeetingCursorJob(spaceId: string): string {
+  return `space-purge-meetings:${spaceId}`;
+}
 
 
 /** What one pass did: finished, removed something and can go on, or must wait. */
@@ -89,6 +99,22 @@ async function cleanupMeeting(
         artifacts.map((artifact) => artifact.id),
       ),
     );
+    return "progress";
+  }
+
+  // Chunk-delete transcripts BEFORE deleting meeting_admissions or meetings so
+  // large transcripts never trigger an unbatched ON DELETE SET NULL index storm
+  // or a single giant ON DELETE CASCADE transaction in D1.
+  const deletedTranscripts = await db.run(sql`
+    delete from ${transcripts}
+    where ${transcripts.id} in (
+      select ${transcripts.id}
+      from ${transcripts}
+      where ${transcripts.meetingId} = ${current.id}
+      limit ${TRANSCRIPT_BATCH_LIMIT}
+    )
+  `);
+  if (getRunChanges(deletedTranscripts) > 0) {
     return "progress";
   }
 
@@ -166,17 +192,22 @@ async function cleanupArchivedSpaceWithinBudget(
     return "waiting";
   }
 
-  // Process ended meetings in cursor-paged batches, continuing past any that
-  // are still waiting on drain/capture so a full page of waiting meetings
-  // cannot head-of-line block purging ready ones behind them.
-  let afterId: string | null = null;
+  // Process ended meetings in durable cursor-paged batches, continuing past any
+  // that are still waiting on drain/capture so a large cohort of waiting
+  // meetings (>50) cannot head-of-line starve ready meetings behind them.
+  const cursorJob = spacePurgeMeetingCursorJob(spaceId);
+  const startedWithCursor = (await readMaintenanceCursor(db, cursorJob));
+  let afterId = startedWithCursor;
   let inspected = 0;
   let handled = 0;
   let madeProgress = false;
   let sawWaiting = false;
+  let reachedEnd = false;
   const maxInspect = SESSION_BATCH_LIMIT * 5;
   while (handled < SESSION_BATCH_LIMIT && inspected < maxInspect) {
-    const endedMeetings = await db
+    // Request one extra row so we know immediately whether any rows remain
+    // past this page (avoiding an extra wrap-around pass on multiples of 50).
+    const fetched = await db
       .select()
       .from(meetings)
       .where(
@@ -185,21 +216,44 @@ async function cleanupArchivedSpaceWithinBudget(
           : eq(meetings.spaceId, spaceId),
       )
       .orderBy(asc(meetings.id))
-      .limit(SESSION_BATCH_LIMIT);
-    if (endedMeetings.length === 0) break;
+      .limit(SESSION_BATCH_LIMIT + 1);
+    const hasMore = fetched.length > SESSION_BATCH_LIMIT;
+    const endedMeetings = hasMore ? fetched.slice(0, SESSION_BATCH_LIMIT) : fetched;
+    if (endedMeetings.length === 0) {
+      reachedEnd = true;
+      break;
+    }
     for (const meeting of endedMeetings) {
-      afterId = meeting.id;
       inspected += 1;
       const pass = await cleanupMeeting(db, env, meeting, r2Budget);
-      if (pass === "done" || pass === "progress") {
+      if (pass === "progress") {
+        // Leave the cursor before this meeting so the next pass resumes on it
+        // rather than skipping past an unfinished meeting until wrap-around.
+        await writeMaintenanceCursor(db, cursorJob, afterId);
+        return "progress";
+      }
+      afterId = meeting.id;
+      if (pass === "done") {
         madeProgress = true;
         handled += 1;
-        if (pass === "progress" || handled >= SESSION_BATCH_LIMIT) return "progress";
+        if (handled >= SESSION_BATCH_LIMIT) {
+          await writeMaintenanceCursor(db, cursorJob, afterId);
+          return "progress";
+        }
       } else {
         sawWaiting = true;
       }
     }
-    if (endedMeetings.length < SESSION_BATCH_LIMIT) break;
+    if (!hasMore) {
+      reachedEnd = true;
+      break;
+    }
+  }
+  await writeMaintenanceCursor(db, cursorJob, reachedEnd ? null : afterId);
+  if (!reachedEnd && inspected >= maxInspect) {
+    // Verified that at least one more meeting exists past `afterId`; continue
+    // scanning immediately on the next pass rather than sleeping behind waiting ones.
+    return "progress";
   }
   if (sawWaiting) return madeProgress ? "progress" : "waiting";
 
@@ -207,7 +261,12 @@ async function cleanupArchivedSpaceWithinBudget(
     where: { spaceId: spaceId },
     columns: { id: true },
   });
-  if (remainingMeeting) return "progress";
+  if (remainingMeeting) {
+    // If we resumed from a cursor near the end of the table and hit EOF with
+    // zero progress, every remaining meeting was already seen as waiting in
+    // earlier passes of this cycle — sleep before starting a fresh scan.
+    return startedWithCursor !== null && !madeProgress ? "waiting" : "progress";
+  }
 
   await db.run(sql`
     delete from ${whiteboardFileReferences}

@@ -1,8 +1,8 @@
 import "@tanstack/react-start/server-only";
 
 import type { Database } from "@orbmeet/db";
-import { meetingLinks, meetings, spaces, users } from "@orbmeet/db/schema";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { meetingLinks, meetings, meetingWhiteboards, spaces, users } from "@orbmeet/db/schema";
+import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { withD1Retry } from "@/platform/database/db-utils";
@@ -14,6 +14,8 @@ import { findPersonalSpaceId } from "@/modules/spaces/server/personal";
 import { callCoordinator } from "@/modules/meetings/server/runtime/client.server";
 import { revokeFromOpenMeetings } from "@/modules/meetings/server/runtime/revoke.server";
 import { cleanupAccountR2Objects, loadAccountStorageScope } from "@/modules/identity/server/account-deletion.server";
+import { R2CleanupBudgetExhaustedError } from "@/modules/assets/server/r2-cleanup.server";
+import { runSerially } from "@/app/serial/serial";
 import { startJob, type Job, type JobStep } from "@/platform/jobs/jobs";
 
 /**
@@ -25,6 +27,14 @@ import { startJob, type Job, type JobStep } from "@/platform/jobs/jobs";
 const STRANDED_DELETION_GRACE_MS = 60 * 60_000;
 const STRANDED_DELETION_BATCH_LIMIT = 10;
 const STRANDED_DELETION_CURSOR_JOB = "resume-stranded-account-deletions";
+/** Bounded wait for recently ended personal meetings to finish draining/capturing before deletion. */
+const MEETING_DRAIN_WAIT_PASSES = 6;
+const MEETING_DRAIN_WAIT_MIN_MS = 5_000;
+const MEETING_DRAIN_WAIT_MAX_MS = 60_000;
+/** Ancient undrained meetings older than this give-up window must not stall account deletion. */
+const MEETING_DRAIN_GIVE_UP_MS = 7 * 24 * 60 * 60_000;
+const MAX_STORAGE_RELEASE_PASSES_PER_CHUNK = 32;
+const PERSONAL_WHITEBOARD_R2_OPS_PER_STEP = 40;
 
 
 type AccountDeletion = Extract<Job, { kind: "deleteAccount" }>;
@@ -134,6 +144,65 @@ export async function deleteAccount(
         }),
       ));
     });
+
+    // Wait briefly for recently ended personal meetings to drain recordings and
+    // settle whiteboard captures before hard-deleting their rows, with a single
+    // bounded set-based query per link chunk (no per-meeting N+1 queries) and a
+    // give-up cutoff so ancient undrained meetings never stall account deletion.
+    let drainWaitMs = MEETING_DRAIN_WAIT_MIN_MS;
+    for (let pass = 1; pass <= MEETING_DRAIN_WAIT_PASSES; pass += 1) {
+      const { settled, completedAtMs } = await step.do(
+        pass === 1 ? "wait for meetings to drain" : `wait for meetings to drain (${pass})`,
+        async () => {
+          const drainCutoff = new Date(Date.now() - MEETING_DRAIN_GIVE_UP_MS);
+          const unsettled: string[] = [];
+          for (const lookup of boundedStatements(meetingLinkIds, (ids) =>
+            db
+              .select({ id: meetings.id })
+              .from(meetings)
+              .where(and(
+                inArray(meetings.meetingLinkId, ids),
+                or(
+                  eq(meetings.status, "open"),
+                  and(
+                    gt(meetings.endedAt, drainCutoff),
+                    or(
+                      isNull(meetings.drainedAt),
+                      exists(
+                        db
+                          .select({ id: meetingWhiteboards.id })
+                          .from(meetingWhiteboards)
+                          .where(and(
+                            eq(meetingWhiteboards.meetingId, meetings.id),
+                            inArray(meetingWhiteboards.captureStatus, ["live", "capturing"]),
+                          )),
+                      ),
+                    ),
+                  ),
+                ),
+              ))
+              .limit(10))) {
+            const rows = await lookup;
+            for (const row of rows) {
+              unsettled.push(row.id);
+              if (unsettled.length >= 10) break;
+            }
+            if (unsettled.length >= 10) break;
+          }
+          if (unsettled.length > 0) {
+            await Promise.allSettled(
+              unsettled.map((meetingId) =>
+                callCoordinator(env, { kind: "wake", meetingId }),
+              ),
+            );
+          }
+          return { settled: unsettled.length === 0, completedAtMs: Date.now() };
+        },
+      );
+      if (settled || pass === MEETING_DRAIN_WAIT_PASSES) break;
+      await step.sleepUntil(`wait for meetings to drain sleep ${pass}`, completedAtMs + drainWaitMs);
+      drainWaitMs = Math.min(drainWaitMs * 2, MEETING_DRAIN_WAIT_MAX_MS);
+    }
   }
 
   // Read before anything is deleted, and handed to the late cleanup before
@@ -155,48 +224,101 @@ export async function deleteAccount(
       requestedAt: deletionStartedAt.getTime(),
     }));
 
-  // Chunk personal meeting & whiteboard R2/DB cleanup across bounded workflow
-  // steps so large accounts never blow Cloudflare Workers' 1,000-subrequest
-  // ceiling in a single step and strand behind `deletionStartedAt`.
-  // Delete ALL meetings before ANY whiteboards: `meeting_whiteboards` cascades
-  // on `meeting_id` but `ON DELETE RESTRICT`s `whiteboard_id`, so deleting a
-  // board while a later chunk's meeting still references it would deadlock.
+  // Chunk personal meeting R2/DB cleanup across bounded workflow steps so large
+  // accounts never blow Cloudflare Workers' 1,000-subrequest ceiling in a single
+  // step. Delete ALL meetings before ANY whiteboards: `meeting_whiteboards`
+  // cascades on `meeting_id` but `ON DELETE RESTRICT`s `whiteboard_id`.
   const ACCOUNT_CLEANUP_CHUNK = 25;
-  const cleanupSteps: Array<{
-    meetingIds: string[];
-    whiteboardIds: string[];
-    includePersonalSpaceAssets: boolean;
-  }> = [];
+  const meetingChunks: Array<{ meetingIds: string[]; includePersonalSpaceAssets: boolean }> = [];
   for (let offset = 0; offset < storageScope.meetingIds.length; offset += ACCOUNT_CLEANUP_CHUNK) {
-    cleanupSteps.push({
+    meetingChunks.push({
       meetingIds: storageScope.meetingIds.slice(offset, offset + ACCOUNT_CLEANUP_CHUNK),
-      whiteboardIds: [],
-      includePersonalSpaceAssets: cleanupSteps.length === 0,
+      includePersonalSpaceAssets: meetingChunks.length === 0,
     });
   }
-  for (let offset = 0; offset < storageScope.whiteboardIds.length; offset += ACCOUNT_CLEANUP_CHUNK) {
-    cleanupSteps.push({
-      meetingIds: [],
-      whiteboardIds: storageScope.whiteboardIds.slice(offset, offset + ACCOUNT_CLEANUP_CHUNK),
-      includePersonalSpaceAssets: cleanupSteps.length === 0,
-    });
-  }
-  if (cleanupSteps.length === 0) {
-    cleanupSteps.push({ meetingIds: [], whiteboardIds: [], includePersonalSpaceAssets: true });
+  if (meetingChunks.length === 0) {
+    meetingChunks.push({ meetingIds: [], includePersonalSpaceAssets: true });
   }
 
-  for (let i = 0; i < cleanupSteps.length; i += 1) {
-    const chunk = cleanupSteps[i];
-    const stepName = cleanupSteps.length === 1
-      ? "release stored files"
-      : `release stored files (${i + 1}/${cleanupSteps.length})`;
-    await step.do(stepName, () =>
-      cleanupAccountR2Objects(db, env, userId, {
-        meetingIds: chunk.meetingIds,
-        whiteboardIds: chunk.whiteboardIds,
-        personalSpaceId,
-        includePersonalSpaceAssets: chunk.includePersonalSpaceAssets,
-      }));
+  for (let i = 0; i < meetingChunks.length; i += 1) {
+    const chunk = meetingChunks[i];
+    let chunkDone = false;
+    for (let pass = 1; pass <= MAX_STORAGE_RELEASE_PASSES_PER_CHUNK; pass += 1) {
+      const baseName = meetingChunks.length === 1
+        ? "release stored files"
+        : `release stored files (${i + 1}/${meetingChunks.length})`;
+      const stepName = pass === 1 ? baseName : `${baseName} (pass ${pass})`;
+      const status = await step.do(stepName, async (): Promise<"done" | "more"> => {
+        try {
+          await cleanupAccountR2Objects(db, env, userId, {
+            meetingIds: chunk.meetingIds,
+            whiteboardIds: [],
+            personalSpaceId,
+            includePersonalSpaceAssets: chunk.includePersonalSpaceAssets,
+          });
+          return "done";
+        } catch (error) {
+          if (error instanceof R2CleanupBudgetExhaustedError) return "more";
+          throw error;
+        }
+      });
+      if (status === "done") {
+        chunkDone = true;
+        break;
+      }
+    }
+    if (!chunkDone) {
+      throw new Error(`Account storage release chunk ${i + 1} exceeded ${MAX_STORAGE_RELEASE_PASSES_PER_CHUNK} passes`);
+    }
+  }
+
+  // Purge personal whiteboards through each board's SerialScope
+  // (`purgeSpaceWhiteboard`), matching Space deletion so concurrent
+  // `duplicateWhiteboard` copies can never race prefix deletion.
+  if (personalSpaceId && storageScope.whiteboardIds.length > 0) {
+    const boardChunks: string[][] = [];
+    for (let i = 0; i < storageScope.whiteboardIds.length; i += ACCOUNT_CLEANUP_CHUNK) {
+      boardChunks.push(storageScope.whiteboardIds.slice(i, i + ACCOUNT_CLEANUP_CHUNK));
+    }
+    for (let c = 0; c < boardChunks.length; c += 1) {
+      const boardChunk = boardChunks[c];
+      let chunkDone = false;
+      for (let pass = 1; pass <= MAX_STORAGE_RELEASE_PASSES_PER_CHUNK; pass += 1) {
+        const baseName = boardChunks.length === 1
+          ? "purge personal whiteboards"
+          : `purge personal whiteboards (${c + 1}/${boardChunks.length})`;
+        const stepName = pass === 1 ? baseName : `${baseName} (pass ${pass})`;
+        const status = await step.do(stepName, async (): Promise<"done" | "more"> => {
+          let remaining = PERSONAL_WHITEBOARD_R2_OPS_PER_STEP;
+          let exhausted = false;
+          for (const whiteboardId of boardChunk) {
+            if (remaining < 4) {
+              exhausted = true;
+              break;
+            }
+            const result = await runSerially(env, {
+              kind: "purgeSpaceWhiteboard",
+              spaceId: personalSpaceId,
+              whiteboardId,
+              r2Operations: remaining,
+            });
+            remaining = result.remainingOperations;
+            if (remaining === 0) {
+              exhausted = true;
+              break;
+            }
+          }
+          return exhausted ? "more" : "done";
+        });
+        if (status === "done") {
+          chunkDone = true;
+          break;
+        }
+      }
+      if (!chunkDone) {
+        throw new Error(`Personal whiteboard purge chunk ${c + 1} exceeded ${MAX_STORAGE_RELEASE_PASSES_PER_CHUNK} passes`);
+      }
+    }
   }
 
   await step.do("erase", async () => {

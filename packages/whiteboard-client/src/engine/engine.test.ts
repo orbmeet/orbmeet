@@ -388,12 +388,14 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     store.dispatch({ op: "element.patch", elementId: "s1", patch: { y: 40 } });
 
     // First op was committed in delta (with clientOpId), second was lost in flight
-    const remaining = store.applyWelcomeDelta(2, [
+    const delta = store.applyWelcomeDelta(2, [
       { seq: 1, actorId: "me", clientOpId: sent[0].id, op: { op: "element.patch", elementId: "s1", patch: { x: 10 } } },
       { seq: 2, actorId: "peer", clientOpId: "peer_1", op: { op: "element.patch", elementId: "s1", patch: { x: 25 } } },
     ]);
-    expect(remaining).toHaveLength(1);
-    expect(remaining[0].clientOpId).toBe(sent[1].id);
+    expect(delta.ok).toBe(true);
+    if (!delta.ok) throw new Error(delta.reason);
+    expect(delta.pending).toHaveLength(1);
+    expect(delta.pending[0].clientOpId).toBe(sent[1].id);
     expect(store.document.elements.s1?.x).toBe(25);
     expect(store.document.elements.s1?.y).toBe(40);
 
@@ -1233,5 +1235,86 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     expect(zCtrl.sendSelectedToBack()).toBe(true);
     expect(zCtrl.document.elements.top.zIndex > zCtrl.document.elements.bg.zIndex).toBe(true);
     expect(zCtrl.document.elements.top.zIndex < zCtrl.document.elements.mid.zIndex).toBe(true);
+  });
+
+  it("refuses rejected welcome deltas and forward sequence gaps without advancing seq", () => {
+    const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    store.hydrate(40, createEmptyBoardDocument("page_1"));
+
+    // Forward sequence gap on live op must be rejected without advancing confirmedSeq
+    const gapApplied = store.applyRemoteOp(42, "peer", {
+      op: "page.update",
+      pageId: "page_1",
+      patch: { name: "Skipped 41" },
+    });
+    expect(gapApplied).toBe(false);
+    expect(store.seq).toBe(40);
+
+    // Rejected op during welcome delta must roll back atomically and leave seq at 40
+    const badDelta = store.applyWelcomeDelta(42, [
+      { seq: 41, actorId: "peer", op: { op: "page.update", pageId: "page_1", patch: { name: "Valid 41" } } },
+      { seq: 42, actorId: "peer", op: { op: "element.patch", elementId: "missing_el", patch: { x: 5 } } },
+    ]);
+    expect(badDelta.ok).toBe(false);
+    expect(store.seq).toBe(40);
+    expect(store.document.pages[0].name).toBe("Page 1");
+
+    // Non-contiguous welcome delta must fail cleanly
+    const gapDelta = store.applyWelcomeDelta(42, [
+      { seq: 42, actorId: "peer", op: { op: "page.update", pageId: "page_1", patch: { name: "Skipped" } } },
+    ]);
+    expect(gapDelta.ok).toBe(false);
+    expect(store.seq).toBe(40);
+  });
+
+  it("enforces remote ephemeral stroke ownership and caps accumulated points", () => {
+    const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    ctrl.applyRemoteEphemeral("sess_a", "u_a", "Alice", {
+      kind: "stroke.start",
+      strokeId: "st_1",
+      pageId: "page_1",
+      tool: "pen",
+      color: "#000",
+      size: 4,
+      opacity: 1,
+      point: [0, 0, 0.5],
+    });
+    // Another session must not append to or cancel Alice's stroke
+    ctrl.applyRemoteEphemeral("sess_b", "u_b", "Bob", {
+      kind: "stroke.points",
+      strokeId: "st_1",
+      pageId: "page_1",
+      points: [[10, 10, 0.5]],
+    });
+    ctrl.applyRemoteEphemeral("sess_b", "u_b", "Bob", {
+      kind: "stroke.end",
+      strokeId: "st_1",
+      pageId: "page_1",
+    });
+    expect(ctrl.getLiveStrokesForPage("page_1")).toHaveLength(1);
+    expect(ctrl.getLiveStrokesForPage("page_1")[0].points).toHaveLength(1);
+
+    // Owner's points are capped at 4,096
+    const batch = Array.from({ length: 200 }, (_, i) => [i, i, 0.5] as [number, number, number]);
+    for (let i = 0; i < 30; i += 1) {
+      ctrl.applyRemoteEphemeral("sess_a", "u_a", "Alice", {
+        kind: "stroke.points",
+        strokeId: "st_1",
+        pageId: "page_1",
+        points: batch,
+      });
+    }
+    expect(ctrl.getLiveStrokesForPage("page_1")[0].points.length).toBeLessThanOrEqual(4_096);
+
+    // Owner can cleanly end their own stroke
+    ctrl.applyRemoteEphemeral("sess_a", "u_a", "Alice", {
+      kind: "stroke.end",
+      strokeId: "st_1",
+      pageId: "page_1",
+    });
+    expect(ctrl.getLiveStrokesForPage("page_1")).toHaveLength(0);
   });
 });

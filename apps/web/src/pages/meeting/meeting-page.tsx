@@ -243,6 +243,7 @@ function ConnectingCard({ message }: { message: string }) {
 }
 
 export function MeetingRoute() {
+  const { code } = routeApi.useParams();
   const { lookup } = routeApi.useLoaderData();
   const { data: sessionData } = useQuery(sessionQueryOptions());
 
@@ -251,7 +252,7 @@ export function MeetingRoute() {
     return <EndedMeetingNotice />;
   }
 
-  return <LiveMeetingRoute />;
+  return <LiveMeetingRoute key={code} />;
 }
 
 /**
@@ -332,15 +333,9 @@ function LiveMeetingRoute() {
     authenticatedUserName: authenticatedUser?.name,
   });
   const { phase, access, link, clock } = entry;
-  const [mediaState, setMediaState] = React.useState(() => ({
-    code,
-    media: new MeetingMedia({ code }),
-  }));
-  let media = mediaState.media;
-  if (mediaState.code !== code) {
-    media = new MeetingMedia({ code });
-    setMediaState({ code, media });
-  }
+  // `MeetingRoute` keys `<LiveMeetingRoute key={code} />` and `/$code` sets
+  // `remountDeps`, so each meeting code mounts fresh media state cleanly.
+  const [media] = React.useState(() => new MeetingMedia({ code }));
   const handlePrepareJoin = React.useCallback(() => {
     media.prepareForJoin();
   }, [media]);

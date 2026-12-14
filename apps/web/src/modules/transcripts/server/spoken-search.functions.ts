@@ -2,7 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { serverInput } from "@/lib/validation";
 import * as v from "valibot";
 import { idSchema, pageLimitSchema, searchTextSchema } from "@orbmeet/public-api-contract/fields";
-import { authMiddleware } from "@/app/bootstrap/middleware";
+import { rateLimited } from "@/app/bootstrap/middleware";
 import { MIN_SPOKEN_SEARCH_LENGTH } from "../contract/spoken-search";
 import { searchMySpokenLinesImpl } from "./spoken-search.server";
 
@@ -17,7 +17,7 @@ const searchMySpokenLinesSchema = v.object({
 
 /** Lines spoken in the viewer's past meetings that contain the search text. */
 export const searchMySpokenLines = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
+  .middleware([rateLimited(({ user }) => `transcripts:search:${user.id}`)])
   .validator(serverInput(searchMySpokenLinesSchema))
   .handler(async ({ data, context }) => {
     return searchMySpokenLinesImpl({ data, context });

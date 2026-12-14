@@ -77,15 +77,9 @@ export function useMeetingEntry({
   authenticatedUserName: string | undefined;
 }): { session: MeetingEntrySession; entry: MeetingEntrySnapshot } {
   const nameRef = useCommittedRef(authenticatedUserName);
-  const [current, setCurrent] = React.useState(() => ({
-    code,
-    session: createSession(code, nameRef),
-  }));
-  let session = current.session;
-  if (current.code !== code) {
-    session = createSession(code, nameRef);
-    setCurrent({ code, session });
-  }
+  // Callers remount on meeting code changes (`remountDeps` + `<LiveMeetingRoute key={code} />`),
+  // so each meeting code gets a fresh session without mid-render state mutation.
+  const [session] = React.useState(() => createSession(code, nameRef));
 
   React.useEffect(() => {
     session.activate();

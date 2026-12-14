@@ -2,8 +2,9 @@ import "@tanstack/react-start/server-only";
 
 import type { Database } from "@orbmeet/db";
 import { whiteboardAssets } from "@orbmeet/db/schema";
-import { and, asc, eq, lte } from "drizzle-orm";
+import { and, asc, eq, gt, lte } from "drizzle-orm";
 import { mapWithConcurrency } from "@orbmeet/primitives";
+import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
 import {
   completeWhiteboardAssetDeletion,
   isWhiteboardAssetReferencedByRevision,
@@ -12,6 +13,7 @@ import {
 
 const ASSET_DELETE_BATCH_SIZE = 40;
 const ASSET_DELETE_CONCURRENCY = 6;
+const ASSET_DELETE_CURSOR_JOB = "cleanup-whiteboard-asset-operations";
 
 /**
  * Advance the durable D1 → R2 asset-deletion saga.
@@ -43,19 +45,26 @@ export async function cleanupWhiteboardAssetOperations(
     });
   }
 
-  const deleting = await db
-    .select({
-      id: whiteboardAssets.id,
-      whiteboardId: whiteboardAssets.whiteboardId,
-      r2Key: whiteboardAssets.r2Key,
-    })
-    .from(whiteboardAssets)
-    .where(and(
-      eq(whiteboardAssets.status, "deleting"),
-      lte(whiteboardAssets.expiresAt, now),
-    ))
-    .orderBy(asc(whiteboardAssets.expiresAt))
-    .limit(ASSET_DELETE_BATCH_SIZE);
+  const deleting = await readRotatingBatch(
+    db,
+    ASSET_DELETE_CURSOR_JOB,
+    ASSET_DELETE_BATCH_SIZE,
+    (afterId, limit) =>
+      db
+        .select({
+          id: whiteboardAssets.id,
+          whiteboardId: whiteboardAssets.whiteboardId,
+          r2Key: whiteboardAssets.r2Key,
+        })
+        .from(whiteboardAssets)
+        .where(and(
+          eq(whiteboardAssets.status, "deleting"),
+          lte(whiteboardAssets.expiresAt, now),
+          afterId === null ? undefined : gt(whiteboardAssets.id, afterId),
+        ))
+        .orderBy(asc(whiteboardAssets.id))
+        .limit(limit),
+  );
 
   // A row in `deleting` cannot gain a revision reference (the reference
   // trigger requires a committed asset), and its row keeps the cleanup queue

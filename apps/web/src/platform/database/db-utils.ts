@@ -56,6 +56,10 @@ export function isRetryableD1Error(error: unknown): boolean {
     "network connection lost",
     "storage caused object to be reset",
     "reset because its code was updated",
+    "d1 db is overloaded",
+    "cannot start a transaction",
+    "database is locked",
+    "sqlite_busy",
   ]);
 }
 

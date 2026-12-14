@@ -18,7 +18,7 @@ import {
   meetingPrefix,
   whiteboardPrefix,
 } from "@/platform/storage/r2-keys";
-import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import type { BatchStatement } from "@/platform/database/db-batching";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
@@ -32,6 +32,12 @@ const R2_OBJECT_REFERENCED_RECHECK_BASE_MS = 24 * 60 * 60_000;
 const R2_OBJECT_REFERENCED_RECHECK_JITTER_MS = 6 * 60 * 60_000;
 const R2_OBJECT_CLEANUP_RETRY_BASE_MS = 60_000;
 const R2_OBJECT_CLEANUP_RETRY_MAX_MS = 24 * 60 * 60_000;
+/**
+ * Lease duration for an active `deletingAt` claim so overlapping minutely cron
+ * passes do not race on the same keys while a crashed pass is still reclaimed
+ * promptly (matches `R2_OBJECT_CLEANUP_RETRY_BASE_MS`).
+ */
+const R2_DELETION_LEASE_MS = 60_000;
 export function r2CleanupRetryDelayMs(attempt: number): number {
   const exponent = Math.max(0, Math.min(attempt - 1, 20));
   return Math.min(R2_OBJECT_CLEANUP_RETRY_BASE_MS * 2 ** exponent, R2_OBJECT_CLEANUP_RETRY_MAX_MS);
@@ -168,29 +174,37 @@ export async function cleanupQueuedR2Objects(
   /** Test hook invoked between candidate selection and the atomic deletion claim. */
   onBeforeMark?: () => Promise<void>,
 ): Promise<number> {
+  const leaseCutoff = new Date(now.getTime() - R2_DELETION_LEASE_MS);
+  const claimableDeletingLease = or(
+    isNull(r2ObjectCleanupTasks.deletingAt),
+    lte(r2ObjectCleanupTasks.deletingAt, leaseCutoff),
+  );
   const tasks = await db
     .select({
       r2Key: r2ObjectCleanupTasks.r2Key,
       attempts: r2ObjectCleanupTasks.attempts,
     })
     .from(r2ObjectCleanupTasks)
-    .where(lte(r2ObjectCleanupTasks.notBefore, now))
+    .where(and(lte(r2ObjectCleanupTasks.notBefore, now), claimableDeletingLease))
     .orderBy(asc(r2ObjectCleanupTasks.notBefore), asc(r2ObjectCleanupTasks.r2Key))
     .limit(R2_OBJECT_CLEANUP_BATCH_SIZE);
   if (tasks.length === 0) return 0;
 
   if (onBeforeMark) await onBeforeMark();
 
-  // Step 1: Atomically mark every still-due, unreferenced key as deleting in one
-  // D1 batch. Rechecking `notBefore <= now` ensures an upload retry that renewed
-  // its grace window after candidate selection is never deleted out from under it.
+  // Step 1: Atomically claim every still-due, unreferenced key whose deletion
+  // lease is unclaimed or expired. Rechecking `notBefore <= now` ensures an
+  // upload retry that renewed its grace window after candidate selection is
+  // never deleted out from under it, and checking the lease prevents two
+  // overlapping cron invocations from racing on the same R2 object.
   const markStatements = tasks.map((task) =>
     db
       .update(r2ObjectCleanupTasks)
-      .set({ deletingAt: sql`coalesce(${r2ObjectCleanupTasks.deletingAt}, unixepoch())`, updatedAt: now })
+      .set({ deletingAt: now, updatedAt: now })
       .where(and(
         eq(r2ObjectCleanupTasks.r2Key, task.r2Key),
         lte(r2ObjectCleanupTasks.notBefore, now),
+        claimableDeletingLease,
         unreferencedR2KeySql(task.r2Key),
       ))
       .returning({ r2Key: r2ObjectCleanupTasks.r2Key }),
@@ -341,18 +355,34 @@ export type R2PrefixRetainPolicy = {
 
 function prefixKeyRetainedSql(policy: R2PrefixRetainPolicy, keyExpr: SQL): SQL {
   if (policy.excludeSpaceId) {
-    return sql`exists (
-      select 1 from ${whiteboardAssetReferences}
-      inner join ${whiteboards} on ${whiteboards.id} = ${whiteboardAssetReferences.whiteboardId}
-      where ${whiteboardAssetReferences.sourceWhiteboardId} = ${policy.sourceWhiteboardId}
-        and ${whiteboardAssetReferences.r2Key} = ${keyExpr}
-        and ${whiteboards.spaceId} != ${policy.excludeSpaceId}
+    return sql`(
+      exists (
+        select 1 from ${whiteboardAssetReferences}
+        inner join ${whiteboards} on ${whiteboards.id} = ${whiteboardAssetReferences.whiteboardId}
+        where ${whiteboardAssetReferences.sourceWhiteboardId} = ${policy.sourceWhiteboardId}
+          and ${whiteboardAssetReferences.r2Key} = ${keyExpr}
+          and ${whiteboards.spaceId} != ${policy.excludeSpaceId}
+      )
+      or exists (
+        select 1 from ${whiteboardRevisionAssetReferences}
+        inner join ${whiteboardRevisions} on ${whiteboardRevisions.id} = ${whiteboardRevisionAssetReferences.revisionId}
+        where ${whiteboardRevisionAssetReferences.r2Key} = ${keyExpr}
+          and ${whiteboardRevisions.spaceId} != ${policy.excludeSpaceId}
+      )
     )`;
   }
-  return sql`exists (
-    select 1 from ${whiteboardAssetReferences}
-    where ${whiteboardAssetReferences.sourceWhiteboardId} = ${policy.sourceWhiteboardId}
-      and ${whiteboardAssetReferences.r2Key} = ${keyExpr}
+  return sql`(
+    exists (
+      select 1 from ${whiteboardAssetReferences}
+      where ${whiteboardAssetReferences.sourceWhiteboardId} = ${policy.sourceWhiteboardId}
+        and ${whiteboardAssetReferences.r2Key} = ${keyExpr}
+    )
+    or exists (
+      select 1 from ${whiteboardRevisionAssetReferences}
+      inner join ${whiteboardRevisions} on ${whiteboardRevisions.id} = ${whiteboardRevisionAssetReferences.revisionId}
+      where ${whiteboardRevisionAssetReferences.r2Key} = ${keyExpr}
+        and ${whiteboardRevisions.whiteboardId} != ${policy.sourceWhiteboardId}
+    )
   )`;
 }
 

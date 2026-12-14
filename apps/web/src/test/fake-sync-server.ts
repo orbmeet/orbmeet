@@ -72,10 +72,16 @@ const TEST_WHITEBOARD_ROOM_NAMESPACE = {
  * The env fields that make whiteboards configured: `AUTH_SECRET`, the fake
  * `WHITEBOARD_ROOM` Durable Object namespace, and `NODES` with `whiteboard-pdf`.
  */
+const ALLOW_ALL_RATE_LIMITER = {
+  limit: async () => ({ success: true }),
+} as unknown as RateLimit;
+
 export const TEST_WHITEBOARD_ENV = {
   AUTH_SECRET: TEST_AUTH_SECRET,
   WHITEBOARD_ROOM: TEST_WHITEBOARD_ROOM_NAMESPACE,
   NODES: JSON.stringify({ [TEST_MEDIA_NODE.id]: TEST_WHITEBOARD_NODE_ENTRY }),
+  ASSET_RATE_LIMITER: ALLOW_ALL_RATE_LIMITER,
+  ORB_RATE_LIMITER: ALLOW_ALL_RATE_LIMITER,
 } as const;
 
 /** A stable 32-character hash for `seed`, the shape D1's CHECK constraints require. */

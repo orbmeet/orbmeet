@@ -2,12 +2,14 @@ import "@tanstack/react-start/server-only";
 
 import type { Database } from "@orbmeet/db";
 import { files } from "@orbmeet/db/schema";
-import { and, asc, eq, lte } from "drizzle-orm";
+import { and, asc, eq, gt, lte } from "drizzle-orm";
 import { mapWithConcurrency } from "@orbmeet/primitives";
 import { withD1Retry } from "@/platform/database/db-utils";
+import { readRotatingBatch } from "@/platform/database/maintenance-cursor";
 
 const FILE_DELETE_BATCH_SIZE = 40;
 const FILE_DELETE_CONCURRENCY = 6;
+const FILE_DELETE_CURSOR_JOB = "cleanup-file-operations";
 
 /** Advance durable File deletions from D1 intent to R2 and metadata removal. */
 export async function cleanupFileOperations(
@@ -15,15 +17,27 @@ export async function cleanupFileOperations(
   env: Env,
   now = new Date(),
 ): Promise<void> {
-  const deleting = await db
-    .select({
-      id: files.id,
-      r2Key: files.r2Key,
-    })
-    .from(files)
-    .where(and(eq(files.status, "deleting"), lte(files.expiresAt, now)))
-    .orderBy(asc(files.expiresAt), asc(files.id))
-    .limit(FILE_DELETE_BATCH_SIZE);
+  // Rotate across eligible deleting rows by id so a cohort of failing deletes
+  // cannot head-of-line starve healthy rows queued behind them.
+  const deleting = await readRotatingBatch(
+    db,
+    FILE_DELETE_CURSOR_JOB,
+    FILE_DELETE_BATCH_SIZE,
+    (afterId, limit) =>
+      db
+        .select({
+          id: files.id,
+          r2Key: files.r2Key,
+        })
+        .from(files)
+        .where(and(
+          eq(files.status, "deleting"),
+          lte(files.expiresAt, now),
+          afterId === null ? undefined : gt(files.id, afterId),
+        ))
+        .orderBy(asc(files.id))
+        .limit(limit),
+  );
 
   const outcomes = await mapWithConcurrency(
     deleting,

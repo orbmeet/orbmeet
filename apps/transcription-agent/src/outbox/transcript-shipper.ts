@@ -19,6 +19,8 @@ const REJECTED_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
 const UNRESOLVED_RETRY_MS = 30_000;
 /** How long a throttled meeting's rows wait when the app does not say. */
 const THROTTLED_RETRY_MS = 10_000;
+/** How long a meeting whose delivery hit a meeting-local 5xx waits while healthy meetings proceed. */
+const MEETING_UNAVAILABLE_RETRY_MS = 10_000;
 /** The longest `Retry-After` honoured: the app's rate windows are a minute. */
 const MAX_THROTTLED_RETRY_MS = 60_000;
 /** Room in the body for what is not a segment: the envelope and its ids. */
@@ -48,7 +50,7 @@ export type DeliveryOutcome =
   | { kind: "refused"; reason: string }
   | { kind: "unresolved"; reason: string }
   | { kind: "throttled"; reason: string; retryAfterMs: number }
-  | { kind: "unavailable"; reason: string };
+  | { kind: "unavailable"; reason: string; scope?: "global" | "meeting"; retryAfterMs?: number };
 
 export type DeliverTranscripts = (payload: TranscriptPayload) => Promise<DeliveryOutcome>;
 
@@ -67,19 +69,31 @@ export async function deliverTranscriptPayload(
       { timeoutMs: REQUEST_TIMEOUT_MS, redirect: "error", fetch: fetchImpl },
     );
   } catch (error) {
-    return { kind: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+    return {
+      kind: "unavailable",
+      scope: "global",
+      reason: error instanceof Error ? error.message : String(error),
+    };
   }
   if (!response.ok) {
     const reason = `transcript ingest returned ${response.status}`;
     if (response.status === 429) {
-      return { kind: "throttled", reason, retryAfterMs: retryAfterMs(response.headers.get("Retry-After")) };
+      const waitMs = retryAfterMs(response.headers.get("Retry-After"));
+      // Host-wide pre-auth throttling affects every meeting from this node:
+      // stop the pass and back off globally rather than hammering other meetings.
+      if (response.headers.get("X-RateLimit-Scope") === "host") {
+        return { kind: "unavailable", scope: "global", reason, retryAfterMs: waitMs };
+      }
+      return { kind: "throttled", reason, retryAfterMs: waitMs };
     }
     // These describe the request, not the service. An authentication failure
     // stays retryable: a rotated secret is an operator repair, not permission
     // to lose speech.
-    return [400, 413, 422].includes(response.status)
-      ? { kind: "refused", reason }
-      : { kind: "unavailable", reason };
+    if ([400, 413, 422].includes(response.status)) {
+      return { kind: "refused", reason };
+    }
+    const scope = response.status === 500 ? "meeting" : "global";
+    return { kind: "unavailable", scope, reason };
   }
   // Only the ingest route's own answer says anything about the segments. A
   // 2xx that is not one — a proxy's maintenance page, a misconfigured
@@ -156,6 +170,8 @@ export interface ShipResult {
   delivered: number;
   /** The app could not be reached; the caller should back off. */
   unavailable: boolean;
+  /** Server-requested minimum wait before retrying after a host-wide 429. */
+  retryAfterMs?: number;
 }
 
 /**
@@ -179,12 +195,15 @@ export async function shipJournalBatch(
 ): Promise<ShipResult> {
   const now = options.now ?? Date.now;
   let delivered = 0;
-  /** Meetings the app throttled during this pass. */
-  const throttled = new Set<string>();
-  const ship = async (rows: JournalRow[]): Promise<"ok" | "unavailable"> => {
+  let globalRetryAfterMs: number | undefined;
+  /** Meetings deferred during this pass (either throttled or meeting-local failure). */
+  const deferredMeetings = new Set<string>();
+  /** Distinct meetings that returned a potentially meeting-local `unavailable` in this pass. */
+  const unavailableMeetings = new Set<string>();
+  const ship = async (rows: JournalRow[]): Promise<"ok" | "stop"> => {
     const { meetingId } = rows[0].payload;
     // Its rows are deferred already, these with them.
-    if (throttled.has(meetingId)) return "ok";
+    if (deferredMeetings.has(meetingId)) return "ok";
     const outcome = await deliver(payloadFor(rows));
     switch (outcome.kind) {
       case "committed":
@@ -194,14 +213,14 @@ export async function shipJournalBatch(
       case "refused":
         if (rows.length > 1) {
           for (const row of rows) {
-            if (await ship([row]) === "unavailable") return "unavailable";
+            if (await ship([row]) === "stop") return "stop";
           }
           return "ok";
         }
         journal.reject([rows[0].id], outcome.reason);
         return "ok";
       case "throttled": {
-        throttled.add(meetingId);
+        deferredMeetings.add(meetingId);
         journal.deferMeeting(meetingId, now() + outcome.retryAfterMs);
         logWarn("Transcript ingest throttled a meeting; its rows wait", {
           meetingId,
@@ -216,16 +235,40 @@ export async function shipJournalBatch(
         if (waiting.length > 0) journal.defer(waiting.map((row) => row.id), now() + UNRESOLVED_RETRY_MS);
         return "ok";
       }
-      case "unavailable":
-        logWarn("Transcript ingest unavailable; rows stay journaled", { reason: outcome.reason });
-        return "unavailable";
+      case "unavailable": {
+        logWarn("Transcript ingest unavailable; rows stay journaled", {
+          meetingId,
+          scope: outcome.scope ?? "meeting",
+          reason: outcome.reason,
+        });
+        if (outcome.scope === "global") {
+          if (outcome.retryAfterMs !== undefined) {
+            globalRetryAfterMs = Math.max(globalRetryAfterMs ?? 0, outcome.retryAfterMs);
+          }
+          return "stop";
+        }
+        // Defer this meeting so healthy meetings in the same pass can still ship.
+        // If two distinct meetings fail in one pass, treat it as a shared outage and stop.
+        unavailableMeetings.add(meetingId);
+        deferredMeetings.add(meetingId);
+        journal.deferMeeting(meetingId, now() + (outcome.retryAfterMs ?? MEETING_UNAVAILABLE_RETRY_MS));
+        return unavailableMeetings.size >= 2 ? "stop" : "ok";
+      }
     }
   };
 
+  let stopped = false;
   for (const batch of groupRowsForDelivery(journal.pending(100, now()))) {
-    if (await ship(batch) === "unavailable") return { delivered, unavailable: true };
+    if (await ship(batch) === "stop") {
+      stopped = true;
+      break;
+    }
   }
-  return { delivered, unavailable: false };
+  return {
+    delivered,
+    unavailable: stopped || (delivered === 0 && unavailableMeetings.size > 0),
+    ...(globalRetryAfterMs !== undefined ? { retryAfterMs: globalRetryAfterMs } : {}),
+  };
 }
 
 /**
@@ -274,7 +317,8 @@ export async function runTranscriptShipper(
     }
 
     if (result.unavailable) {
-      await sleep(backoffMs, options.signal);
+      const delayMs = Math.max(backoffMs, result.retryAfterMs ?? 0);
+      await sleep(delayMs, options.signal);
       backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
       continue;
     }

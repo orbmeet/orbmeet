@@ -206,4 +206,25 @@ describe("ship-logs.sh", () => {
     const resumed = runWith({ SHIP_LOGS_CHUNK_LINES: "2" }, ...lines.slice(2));
     expect(summary(resumed.sent)).toEqual(["whiteboard-pdf error: crash 2", "whiteboard-pdf error: crash 3", "heartbeat healthy=false"]);
   });
+
+  it("forward-slices backlogs exceeding MAX_ENTRIES without skipping the oldest entries", () => {
+    const crash = (index: number) => JSON.stringify({
+      __CURSOR: `c${++cursor}`, __REALTIME_TIMESTAMP: "1791908966123456", CONTAINER_NAME: "orbmeet-ams1-whiteboard-pdf-1",
+      PRIORITY: "3", MESSAGE: `backlog ${index}`,
+    });
+    const lines = Array.from({ length: 6 }, (_, index) => crash(index));
+    const first = runWith({ SHIP_LOGS_MAX_ENTRIES: "2" }, ...lines);
+    expect(first.status).toBe(0);
+    expect(first.sent.filter((event) => event.service !== "shipper").map((event) => event.msg))
+      .toEqual(["backlog 0", "backlog 1"]);
+    const args = readFileSync(join(dir, "journalctl-args"), "utf8").trim().split("\n");
+    expect(args[0]).not.toContain("-n 10000");
+
+    // Next run resumes right after backlog 1 (cursor at index 1), never skipping to the tail.
+    const second = runWith({ SHIP_LOGS_MAX_ENTRIES: "2" }, ...lines.slice(2));
+    expect(second.sent.filter((event) => event.service !== "shipper").map((event) => event.msg))
+      .toEqual(["backlog 2", "backlog 3"]);
+    const argsAfter = readFileSync(join(dir, "journalctl-args"), "utf8").trim().split("\n");
+    expect(argsAfter[1]).toContain(`--after-cursor=${JSON.parse(lines[1]).__CURSOR}`);
+  });
 });

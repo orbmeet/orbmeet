@@ -283,6 +283,11 @@ export default defineAgent({
         // Final attempt to persist any finals that hit transient SQLITE_BUSY.
         if (pendingFinals.length > 0 && !flushPendingFinals()) {
           for (const lost of pendingFinals.splice(0)) {
+            logError("Dropped final transcript segment during shutdown", {
+              meetingId,
+              participantIdentity,
+              segmentId: lost.segmentId,
+            });
             recordTranscriptionResultLoss(healthId, `${lost.segmentId}: journal write failed`);
           }
         }

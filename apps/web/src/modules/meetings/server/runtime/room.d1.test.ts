@@ -479,6 +479,9 @@ describe("MeetingRoomHost", () => {
       return Promise.resolve([]);
     };
 
+    // Pin the initial join to test-node deterministically so the test does not
+    // depend on which equal-weight node the placement hash prefers.
+    placement.overrideNode = TEST_MEDIA_NODE;
     await join(send, hostSubject);
     await vi.waitFor(() => expect(listedNodes).toContain("test-node"));
 
