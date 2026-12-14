@@ -1,7 +1,7 @@
 import { ChevronUp } from "lucide-react";
 import { enter } from "@orbmeet/ui/styles/animations";
 import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { accent, border, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
@@ -48,16 +48,13 @@ const styles = stylex.create({
     color: ink.onDark,
     boxShadow: shadows.float,
   },
-  /** Board: slim crisp studio bar above the board — zero overlap with tools or pages. */
+  /** Board: slim crisp studio bar above the board — sits inside the fixed-height boardCaption slot. */
   board: {
     width: "100%",
+    height: "100%",
     justifyContent: "center",
-    backgroundColor: surface.raised,
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: border.subtle,
     paddingInline: space.s4,
-    paddingBlock: space.s1_5,
+    paddingBlock: 0,
     color: ink.strong,
   },
   /** Phone: a card above the thumb zone, two lines, with what is new. */

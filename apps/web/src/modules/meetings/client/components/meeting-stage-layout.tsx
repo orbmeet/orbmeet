@@ -3,7 +3,7 @@ import { progress } from "@orbmeet/ui/styles/animations";
 import { layout } from "@orbmeet/ui/styles/atoms";
 import { surfaces } from "@orbmeet/ui/styles/surfaces";
 import { inStage } from "@orbmeet/ui/styles/stage";
-import { accent, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, border, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
@@ -77,11 +77,18 @@ const styles = stylex.create({
     justifyContent: "center",
     pointerEvents: "none",
   },
-  /** On the board: dedicated slim caption band above the stage — zero collision with board toolbar or pages. */
+  /** On the board: fixed-height slim caption band above the stage — zero collision and zero layout shift when speakers pause. */
   boardCaption: {
     flexShrink: 0,
+    height: 32,
+    boxSizing: "border-box",
     display: "flex",
+    alignItems: "center",
     justifyContent: "center",
+    backgroundColor: surface.raised,
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: border.subtle,
     pointerEvents: "none",
     zIndex: zIndex.meetingPanel,
   },

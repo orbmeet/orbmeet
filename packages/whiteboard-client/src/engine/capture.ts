@@ -60,6 +60,28 @@ export async function compositePageToCanvas(options: {
   return out;
 }
 
+function collectDocumentStylesForSvg(): string | null {
+  if (typeof document === "undefined" || !document.styleSheets) return null;
+  const rules: string[] = [];
+  for (const sheet of Array.from(document.styleSheets)) {
+    let cssRules: CSSRuleList;
+    try {
+      cssRules = sheet.cssRules;
+    } catch {
+      continue;
+    }
+    for (const rule of Array.from(cssRules)) {
+      const text = rule.cssText;
+      // External @font-face / @import URLs cannot be fetched inside an isolated SVG blob.
+      if (/^@(?:font-face|import)\b/i.test(text)) continue;
+      rules.push(text);
+    }
+  }
+  if (rules.length === 0) return null;
+  // Escape closing `</style` sequence so inline CSS cannot break XML parsing.
+  return rules.join("\n").replace(/<\/style/gi, "<\\/style");
+}
+
 async function tryDrawDomOverlay(
   ctx: CanvasRenderingContext2D,
   domOverlay: HTMLElement,
@@ -72,11 +94,16 @@ async function tryDrawDomOverlay(
   destH: number,
 ): Promise<boolean> {
   try {
+    // StyleX & KaTeX rely on stylesheet rules for positioning, dimensions, and
+    // layout; without inlined CSS every element collapses unstyled to (0, 0).
+    const css = collectDocumentStylesForSvg();
+    if (!css) return false;
     const serialized = new XMLSerializer().serializeToString(domOverlay);
     const svg = [
       `<svg xmlns="http://www.w3.org/2000/svg" width="${page.width}" height="${page.height}" viewBox="0 0 ${page.width} ${page.height}">`,
       `<foreignObject x="0" y="0" width="${page.width}" height="${page.height}">`,
       `<div xmlns="http://www.w3.org/1999/xhtml" style="position:relative;width:${page.width}px;height:${page.height}px;font-family:system-ui,-apple-system,sans-serif;">`,
+      `<style>${css}</style>`,
       serialized,
       `</div>`,
       `</foreignObject>`,

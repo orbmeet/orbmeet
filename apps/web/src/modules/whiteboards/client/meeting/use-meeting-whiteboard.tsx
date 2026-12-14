@@ -131,12 +131,31 @@ export function useMeetingWhiteboard({
   const [showWhiteboardPicker, setShowWhiteboardPicker] = React.useState(false);
   const [orbAssistant, setOrbAssistant] = React.useState<MeetingAssistant | null>(null);
   const [orbHistory, setOrbHistory] = React.useState<MeetingAssistant["entries"]>([]);
+  const orbHistoryRef = React.useRef(orbHistory);
+  React.useEffect(() => {
+    orbHistoryRef.current = orbHistory;
+  }, [orbHistory]);
   // Orb entry timestamps are already stamped on this browser's clock (like LiveKit chat).
   const orbHost = React.useMemo<AssistantHost>(
     () => ({
+      get initialEntries() {
+        return orbHistoryRef.current;
+      },
       onChange: (assistant) => {
         setOrbAssistant(assistant);
-        if (assistant) setOrbHistory(assistant.entries);
+        if (assistant && assistant.entries.length > 0) {
+          setOrbHistory((prev) => {
+            const next = prev.length === 0
+              ? assistant.entries
+              : (() => {
+                  const seen = new Set(prev.map((e) => e.id));
+                  const added = assistant.entries.filter((e) => !seen.has(e.id));
+                  return added.length > 0 ? [...prev, ...added] : prev;
+                })();
+            orbHistoryRef.current = next;
+            return next;
+          });
+        }
       },
     }),
     [],

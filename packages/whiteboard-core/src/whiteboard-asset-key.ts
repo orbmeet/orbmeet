@@ -29,6 +29,7 @@ export function buildWhiteboardAssetViewerUrl(
 }
 
 export function whiteboardDocumentAssetPrefix(whiteboardId: string): string {
+  assertAssetKeySegment("whiteboardId", whiteboardId);
   return `${WHITEBOARD_DOCUMENT_PREFIX}/${whiteboardId}/assets/`;
 }
 
@@ -71,6 +72,7 @@ export function whiteboardPdfImportPrefix(
   whiteboardId: string,
   importId: string,
 ): string {
+  assertAssetKeySegment("whiteboardId", whiteboardId);
   assertAssetKeySegment("importId", importId);
   return `${whiteboardDocumentAssetPrefix(whiteboardId)}imports/${importId}/`;
 }
@@ -80,16 +82,25 @@ export function buildWhiteboardPdfImportAssetKey(
   importId: string,
   pageNumber: number,
 ): string {
+  if (!Number.isSafeInteger(pageNumber) || pageNumber < 1) {
+    throw new Error(`Invalid whiteboard PDF import page number: ${String(pageNumber)}`);
+  }
   return `${whiteboardPdfImportPrefix(whiteboardId, importId)}page-${pageNumber}.png`;
 }
 
 export function extractWhiteboardDocumentAssetIdentity(
   key: string,
 ): { whiteboardId: string } | null {
-  const match = key.match(/^whiteboards\/([^/]+)\/assets\/.+/);
-  return match?.[1]
-    ? { whiteboardId: match[1] }
-    : null;
+  const segments = key.split("/");
+  if (
+    segments.length < 4
+    || segments[0] !== WHITEBOARD_DOCUMENT_PREFIX
+    || segments[2] !== "assets"
+    || !segments.every((segment, index) => index === 0 || index === 2 || isAssetKeySegment(segment))
+  ) {
+    return null;
+  }
+  return { whiteboardId: segments[1] };
 }
 
 /**

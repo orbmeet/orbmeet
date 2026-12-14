@@ -1,5 +1,6 @@
 import type { Database } from "@orbmeet/db";
 import {
+  meetingAdmissions,
   meetingConnections,
   meetings,
   meetingWhiteboards,
@@ -584,12 +585,21 @@ export async function canUserReadWhiteboardDocument(
   const [connection] = await db
     .select({ id: meetingConnections.id })
     .from(meetingConnections)
+    .innerJoin(
+      meetingAdmissions,
+      and(
+        eq(meetingAdmissions.id, meetingConnections.admissionId),
+        eq(meetingAdmissions.meetingId, meetingConnections.meetingId),
+        eq(meetingAdmissions.admissionStatus, "approved"),
+      ),
+    )
     .innerJoin(meetingWhiteboards, eq(meetingWhiteboards.meetingId, meetingConnections.meetingId))
     .innerJoin(meetings, eq(meetings.id, meetingConnections.meetingId))
     .where(and(
       eq(meetingWhiteboards.whiteboardId, whiteboardId),
       eq(meetingConnections.userId, userId),
       connectionIsUnfinished(),
+      eq(meetings.spaceKind, "personal"),
       and(eq(meetings.status, "open"), sql`${meetings.closingAt} is null`),
     ))
     .limit(1);

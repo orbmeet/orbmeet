@@ -26,6 +26,7 @@ RUN apk add --no-cache \
     tini \
     fontconfig \
     mupdf-tools \
+    libwebp-tools \
     font-dejavu \
     font-liberation \
     font-freefont \

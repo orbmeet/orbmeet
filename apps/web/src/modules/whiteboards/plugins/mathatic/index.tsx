@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import type { BoardElement, PageRecord } from "@orbmeet/whiteboard-core/document";
@@ -230,35 +230,64 @@ function MathaticPickerDialog({
   const [locale, setLocale] = useState<MathaticLocale>("en");
   const [category, setCategory] = useState<MathaticCategory | "">("");
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [problems, setProblems] = useState<MathaticProblemSummary[]>([]);
   const [loading, setLoading] = useState(false);
 
-  const fetchProblems = useCallback(async (mode: "search" | "random") => {
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
+  const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const fetchProblems = useCallback(async (mode: "search" | "random", searchText?: string) => {
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     try {
       const params = new URLSearchParams({ lang: locale });
       if (category) params.set("category", category);
-      if (query.trim() && mode === "search") params.set("q", query.trim());
+      const q = (searchText ?? debouncedQuery).trim();
+      if (q && mode === "search") params.set("q", q);
       const endpoint = mode === "random" ? "bdmo/random" : "bdmo/search";
       const res = await fetch(`${MATHATIC_API_PREFIX}/${endpoint}?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${getToken()}` },
+        headers: { Authorization: `Bearer ${getTokenRef.current()}` },
+        signal: ac.signal,
       });
       if (!res.ok) throw new Error(`Mathatic returned ${res.status}`);
       const data = await res.json<{ problems?: MathaticProblemSummary[]; problem?: MathaticProblemSummary }>();
+      if (seq !== requestSeqRef.current) return;
       setProblems(data.problems ?? (data.problem ? [data.problem] : []));
     } catch (error) {
+      if (ac.signal.aborted || seq !== requestSeqRef.current) return;
       controller.showToast(
         error instanceof Error ? error.message : "Could not load Mathatic problems",
         "error",
       );
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [category, controller, getToken, locale, query]);
+  }, [category, controller, debouncedQuery, locale]);
 
   useEffect(() => {
-    if (open) void fetchProblems("search");
-  }, [open, fetchProblems]);
+    if (open) {
+      void fetchProblems("search", debouncedQuery);
+    } else {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    }
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [open, fetchProblems, debouncedQuery]);
 
   const placeProblem = (problem: MathaticProblemSummary) => {
     const pageId = controller.ui.activePageId;
@@ -272,7 +301,7 @@ function MathaticPickerDialog({
       ...(problem.solutionHtml ? { solutionText: htmlToPlainText(problem.solutionHtml) } : {}),
     };
 
-    controller.insertElements([
+    const inserted = controller.insertElements([
       {
         id,
         type: "text",
@@ -292,6 +321,10 @@ function MathaticPickerDialog({
         meta: { mathatic: meta },
       },
     ]);
+    if (!inserted) {
+      controller.showToast("Could not place problem on the board", "error");
+      return;
+    }
     controller.select([id]);
     onClose();
   };
@@ -314,7 +347,7 @@ function MathaticPickerDialog({
               placeholder="Search Olympiad problems…"
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void fetchProblems("search");
+                if (e.key === "Enter") void fetchProblems("search", query);
               }}
             />
             <select
@@ -335,7 +368,7 @@ function MathaticPickerDialog({
               <option value="en">EN</option>
               <option value="bn">বাংলা</option>
             </select>
-            <button type="button" {...stylex.props(styles.btn)} onClick={() => void fetchProblems("search")}>
+            <button type="button" {...stylex.props(styles.btn)} onClick={() => void fetchProblems("search", query)}>
               <Search size={14} />
               <span>Search</span>
             </button>
@@ -419,6 +452,9 @@ function MathaticPagePill({ controller }: { controller: BoardController }) {
  */
 export function useMathaticPlugin(getToken: () => string, enabled: boolean): BoardPlugin | null {
   const [open, setOpen] = useState(false);
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
+  const stableGetToken = useCallback(() => getTokenRef.current(), []);
 
   return useMemo<BoardPlugin | null>(() => {
     if (!enabled) return null;
@@ -444,10 +480,10 @@ export function useMathaticPlugin(getToken: () => string, enabled: boolean): Boa
         <MathaticPickerDialog
           open={open}
           onClose={() => setOpen(false)}
-          getToken={getToken}
+          getToken={stableGetToken}
           controller={controller}
         />
       ),
     };
-  }, [enabled, open, getToken]);
+  }, [enabled, open, stableGetToken]);
 }

@@ -70,6 +70,13 @@ describe("fractional-index", () => {
     expect(isFractionalIndex("a00")).toBe(false);
     expect(isFractionalIndex("z1")).toBe(false);
     expect(isFractionalIndex("A00000000000000000000000000")).toBe(false);
+    expect(isFractionalIndex("a!")).toBe(false);
+    expect(isFractionalIndex("a_0")).toBe(false);
     expect(isFractionalIndex("")).toBe(false);
+
+    const smallest = "A00000000000000000000000001";
+    const beforeSmallest = generateKeyBetween(null, smallest);
+    expect(isFractionalIndex(beforeSmallest)).toBe(true);
+    expect(compareFractionalIndex(beforeSmallest, smallest)).toBe(-1);
   });
 });

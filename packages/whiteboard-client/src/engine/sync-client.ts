@@ -33,6 +33,8 @@ export interface SyncClientHandlers {
   onStatusChange: (status: "connecting" | "online" | "offline" | "fatal", fatalReason?: string) => void;
   onWelcome: (welcome: {
     seq: number;
+    documentEpoch?: number;
+    reset?: boolean;
     document?: BoardDocument;
     ops?: SequencedOp[];
     capabilities: WhiteboardCapabilities;
@@ -87,6 +89,8 @@ export class WhiteboardSyncClient {
   private attempt = 0;
   private tokenRejected = false;
   private lastGeneration: number | null = null;
+  private lastDocumentEpoch: number | null = null;
+  private hasHydratedOnce = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private welcomed = false;
@@ -248,12 +252,14 @@ export class WhiteboardSyncClient {
 
     ws.onopen = () => {
       if (gen !== this.connectGen || this.disposed) return;
-      const lastSeq = !generationChanged && this.lastGeneration !== null
+      const lastSeq = !generationChanged && this.hasHydratedOnce
         ? this.handlers.getLastSeq()
         : undefined;
-      const hello: ClientWireMessage = lastSeq !== undefined && lastSeq > 0
-        ? { type: "hello", lastSeq }
-        : { type: "hello" };
+      const hello: ClientWireMessage = {
+        type: "hello",
+        ...(lastSeq !== undefined && lastSeq > 0 ? { lastSeq } : {}),
+        ...(this.lastDocumentEpoch !== null ? { documentEpoch: this.lastDocumentEpoch } : {}),
+      };
       ws.send(JSON.stringify(hello));
     };
 
@@ -267,13 +273,23 @@ export class WhiteboardSyncClient {
       }
 
       if (msg.type === "welcome") {
+        const wasAlreadyWelcomed = this.welcomed;
+        const epochChanged =
+          msg.documentEpoch !== undefined
+          && this.lastDocumentEpoch !== null
+          && msg.documentEpoch !== this.lastDocumentEpoch;
+        const isReset = Boolean(msg.reset || wasAlreadyWelcomed || epochChanged);
         this.welcomed = true;
+        this.hasHydratedOnce = true;
         this.attempt = 0;
         this.tokenRejected = false;
         if (generation !== null) this.lastGeneration = generation;
+        if (msg.documentEpoch !== undefined) this.lastDocumentEpoch = msg.documentEpoch;
         this.clearTimers();
         this.handlers.onWelcome({
           seq: msg.seq,
+          documentEpoch: msg.documentEpoch,
+          reset: isReset,
           document: msg.document,
           ops: msg.ops,
           capabilities: msg.capabilities,

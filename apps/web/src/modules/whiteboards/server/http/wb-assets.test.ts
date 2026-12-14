@@ -766,6 +766,22 @@ describe("handleWbAssets", () => {
     await expect(send(bucket)).rejects.toThrow("internal error");
     expect(bucket.head).not.toHaveBeenCalled();
   });
+
+  it("returns 304 when a ranged request includes a matching If-None-Match ETag", async () => {
+    const send = await participantRequest({ Range: "bytes=0-99", "If-None-Match": '"etag"' });
+    const bucket = {
+      get: vi.fn().mockResolvedValue({
+        body: "partial-bytes",
+        size: 1000,
+        httpEtag: '"etag"',
+        httpMetadata: { contentType: "video/mp4" },
+        range: { offset: 0, length: 100 },
+      }),
+    };
+
+    const response = await send(bucket);
+    expect(response.status).toBe(304);
+  });
 });
 
 describe("handleWbAssets rate limiting", () => {

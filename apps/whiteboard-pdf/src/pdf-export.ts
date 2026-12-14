@@ -14,7 +14,7 @@ import {
 } from "@orbmeet/whiteboard-core/math";
 import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import { PDF_A4_WIDTH_PT } from "@orbmeet/whiteboard-core/pdf-geometry";
-import { degrees, LineCapStyle, PDFDocument, rgb, StandardFonts, type RGB } from "pdf-lib";
+import { degrees, LineCapStyle, PDFDocument, type PDFImage, rgb, StandardFonts, type RGB } from "pdf-lib";
 import { transcodeImageToPng } from "./mutool.ts";
 
 function isGifBytes(bytes: Uint8Array): boolean {
@@ -166,7 +166,11 @@ function drawPdfBackground(
   if (bg === "white" || bg === "dark") return;
 
   const patternColor = dark ? rgb(0.28, 0.28, 0.32) : rgb(0.86, 0.88, 0.91);
-  const step = 32 * scale;
+  // Clamp pattern spacing in PDF points so huge virtual pages (e.g. 10_000×10_000)
+  // never explode into tens of thousands of dot circles or grid lines.
+  const step = bg.endsWith("dots")
+    ? Math.max(12, 32 * scale)
+    : Math.max(6, 32 * scale);
   if (bg.endsWith("dots")) {
     for (let y = step; y < pdfHeight; y += step) {
       for (let x = step; x < pdfWidth; x += step) {
@@ -208,6 +212,39 @@ export async function exportBoardDocumentsToPdf(
   const pdf = await PDFDocument.create();
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   const boldFont = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const embeddedImages = new Map<string, Promise<PDFImage | null>>();
+  const getEmbeddedImage = (src: string): Promise<PDFImage | null> => {
+    const existing = embeddedImages.get(src);
+    if (existing) return existing;
+    const loading = (async (): Promise<PDFImage | null> => {
+      const loaded = await resolveAssetBytes(src);
+      if (!loaded) return null;
+      try {
+        const isPng = isPngBytes(loaded.bytes) || (!isJpegBytes(loaded.bytes) && loaded.mimeType.includes("png"));
+        const isJpg = isJpegBytes(loaded.bytes) || (!isPng && /jpe?g/i.test(loaded.mimeType));
+        if (isPng) {
+          return await pdf.embedPng(loaded.bytes);
+        }
+        if (isJpg) {
+          return await pdf.embedJpg(loaded.bytes);
+        }
+        if (isGifBytes(loaded.bytes) || loaded.mimeType.includes("gif")) {
+          const png = await transcodeImageToPng(loaded.bytes, "gif");
+          return png ? await pdf.embedPng(png) : null;
+        }
+        if (isWebpBytes(loaded.bytes) || loaded.mimeType.includes("webp")) {
+          const png = await transcodeImageToPng(loaded.bytes, "webp");
+          return png ? await pdf.embedPng(png) : null;
+        }
+        return null;
+      } catch {
+        // Unsupported or corrupt image bytes skipped cleanly
+        return null;
+      }
+    })();
+    embeddedImages.set(src, loading);
+    return loading;
+  };
 
   for (const doc of docs) {
     for (const page of doc.pages) {
@@ -223,7 +260,6 @@ export async function exportBoardDocumentsToPdf(
 
       for (const el of pageElements(doc, page.id)) {
         await drawElementOnPdfPage(
-          pdf,
           pdfPage,
           el,
           doc,
@@ -233,7 +269,7 @@ export async function exportBoardDocumentsToPdf(
           toPdfY,
           font,
           boldFont,
-          resolveAssetBytes,
+          getEmbeddedImage,
         );
       }
     }
@@ -263,7 +299,7 @@ function drawPolygonSvg(
   fillColor: RGB | undefined,
   opacity: number,
 ): void {
-  if (screenPts.length < 3) return;
+  if (screenPts.length < 3 || (!fillColor && thickness <= 0)) return;
   const path = `${screenPts
     .map((pt, i) => `${i === 0 ? "M" : "L"} ${(pt.x * scale).toFixed(3)} ${(pt.y * scale).toFixed(3)}`)
     .join(" ")} Z`;
@@ -271,10 +307,14 @@ function drawPolygonSvg(
     x: 0,
     y: pdfHeight,
     ...(fillColor ? { color: fillColor, opacity } : {}),
-    borderColor,
-    borderWidth: thickness,
-    borderOpacity: opacity,
-    borderLineCap: LineCapStyle.Round,
+    ...(thickness > 0
+      ? {
+          borderColor,
+          borderWidth: thickness,
+          borderOpacity: opacity,
+          borderLineCap: LineCapStyle.Round,
+        }
+      : {}),
   });
 }
 
@@ -287,6 +327,7 @@ function drawRotatedEllipseSvg(
   borderColor: RGB,
   fillColor: RGB | undefined,
 ): void {
+  if (!fillColor && thickness <= 0) return;
   const cx = el.x + el.w / 2;
   const cy = el.y + el.h / 2;
   const rx = el.w / 2;
@@ -308,14 +349,17 @@ function drawRotatedEllipseSvg(
     x: 0,
     y: pdfHeight,
     ...(fillColor ? { color: fillColor, opacity: el.opacity } : {}),
-    borderColor,
-    borderWidth: thickness,
-    borderOpacity: el.opacity,
+    ...(thickness > 0
+      ? {
+          borderColor,
+          borderWidth: thickness,
+          borderOpacity: el.opacity,
+        }
+      : {}),
   });
 }
 
 async function drawElementOnPdfPage(
-  pdf: PDFDocument,
   pdfPage: ReturnType<PDFDocument["addPage"]>,
   el: BoardElement,
   doc: BoardDocument,
@@ -325,7 +369,7 @@ async function drawElementOnPdfPage(
   toPdfY: (y: number) => number,
   font: Awaited<ReturnType<PDFDocument["embedFont"]>>,
   boldFont: Awaited<ReturnType<PDFDocument["embedFont"]>>,
-  resolveAssetBytes: (src: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>,
+  getEmbeddedImage: (src: string) => Promise<PDFImage | null>,
 ): Promise<void> {
   const cx = el.x + el.w / 2;
   const cy = el.y + el.h / 2;
@@ -335,39 +379,17 @@ async function drawElementOnPdfPage(
     case "image": {
       const asset = Object.hasOwn(doc.assets, el.assetId) ? doc.assets[el.assetId] : undefined;
       if (!asset) return;
-      const loaded = await resolveAssetBytes(asset.src);
-      if (!loaded) return;
-      try {
-        const isPng = isPngBytes(loaded.bytes) || (!isJpegBytes(loaded.bytes) && loaded.mimeType.includes("png"));
-        const isJpg = isJpegBytes(loaded.bytes) || (!isPng && /jpe?g/i.test(loaded.mimeType));
-        let embedded;
-        if (isPng) {
-          embedded = await pdf.embedPng(loaded.bytes);
-        } else if (isJpg) {
-          embedded = await pdf.embedJpg(loaded.bytes);
-        } else if (isGifBytes(loaded.bytes) || loaded.mimeType.includes("gif")) {
-          const png = await transcodeImageToPng(loaded.bytes, "gif");
-          if (!png) return;
-          embedded = await pdf.embedPng(png);
-        } else if (isWebpBytes(loaded.bytes) || loaded.mimeType.includes("webp")) {
-          const png = await transcodeImageToPng(loaded.bytes, "webp");
-          if (!png) return;
-          embedded = await pdf.embedPng(png);
-        } else {
-          return;
-        }
-        const bl = rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation);
-        pdfPage.drawImage(embedded, {
-          x: toPdfX(bl.x),
-          y: toPdfY(bl.y),
-          width: el.w * scale,
-          height: el.h * scale,
-          opacity: el.opacity,
-          ...(pdfRotate ? { rotate: pdfRotate } : {}),
-        });
-      } catch {
-        // Unsupported or corrupt image bytes skipped cleanly
-      }
+      const embedded = await getEmbeddedImage(asset.src);
+      if (!embedded) return;
+      const bl = rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation);
+      pdfPage.drawImage(embedded, {
+        x: toPdfX(bl.x),
+        y: toPdfY(bl.y),
+        width: el.w * scale,
+        height: el.h * scale,
+        opacity: el.opacity,
+        ...(pdfRotate ? { rotate: pdfRotate } : {}),
+      });
       return;
     }
 
@@ -425,50 +447,54 @@ async function drawElementOnPdfPage(
             : undefined;
 
       if (el.kind === "line" || el.kind === "arrow") {
-        const resolved = resolveLinePagePoints(doc, el);
-        let drawPts = resolved.points;
-        if (resolved.points.length === 2 && resolved.bendControl) {
-          const [a, b] = resolved.points;
-          const [bcx, bcy] = resolved.bendControl;
-          drawPts = [];
-          for (let s = 0; s <= 16; s += 1) {
-            const t = s / 16;
-            const u = 1 - t;
-            drawPts.push([
-              u * u * a[0] + 2 * u * t * bcx + t * t * b[0],
-              u * u * a[1] + 2 * u * t * bcy + t * t * b[1],
-            ]);
+        if (!hasStroke) {
+          // 0-width lines/arrows should not render 1px PDF hairlines
+        } else {
+          const resolved = resolveLinePagePoints(doc, el);
+          let drawPts = resolved.points;
+          if (resolved.points.length === 2 && resolved.bendControl) {
+            const [a, b] = resolved.points;
+            const [bcx, bcy] = resolved.bendControl;
+            drawPts = [];
+            for (let s = 0; s <= 16; s += 1) {
+              const t = s / 16;
+              const u = 1 - t;
+              drawPts.push([
+                u * u * a[0] + 2 * u * t * bcx + t * t * b[0],
+                u * u * a[1] + 2 * u * t * bcy + t * t * b[1],
+              ]);
+            }
           }
-        }
-        for (let i = 1; i < drawPts.length; i += 1) {
-          const p0 = drawPts[i - 1];
-          const p1 = drawPts[i];
-          pdfPage.drawLine({
-            start: { x: toPdfX(p0[0]), y: toPdfY(p0[1]) },
-            end: { x: toPdfX(p1[0]), y: toPdfY(p1[1]) },
-            thickness: strokeW,
-            color: borderColor,
-            opacity: el.opacity,
-            lineCap: LineCapStyle.Round,
-            ...(dashArray ? { dashArray } : {}),
-          });
-        }
-        if (el.kind === "arrow" && drawPts.length >= 2) {
-          const prev = drawPts[drawPts.length - 2];
-          const tip = drawPts[drawPts.length - 1];
-          const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
-          const headLen = Math.max(10, el.strokeWidth * 4);
-          const wingA = [tip[0] - headLen * Math.cos(angle - Math.PI / 6), tip[1] - headLen * Math.sin(angle - Math.PI / 6)];
-          const wingB = [tip[0] - headLen * Math.cos(angle + Math.PI / 6), tip[1] - headLen * Math.sin(angle + Math.PI / 6)];
-          for (const wing of [wingA, wingB]) {
+          for (let i = 1; i < drawPts.length; i += 1) {
+            const p0 = drawPts[i - 1];
+            const p1 = drawPts[i];
             pdfPage.drawLine({
-              start: { x: toPdfX(tip[0]), y: toPdfY(tip[1]) },
-              end: { x: toPdfX(wing[0]), y: toPdfY(wing[1]) },
+              start: { x: toPdfX(p0[0]), y: toPdfY(p0[1]) },
+              end: { x: toPdfX(p1[0]), y: toPdfY(p1[1]) },
               thickness: strokeW,
               color: borderColor,
               opacity: el.opacity,
               lineCap: LineCapStyle.Round,
+              ...(dashArray ? { dashArray } : {}),
             });
+          }
+          if (el.kind === "arrow" && drawPts.length >= 2) {
+            const prev = drawPts[drawPts.length - 2];
+            const tip = drawPts[drawPts.length - 1];
+            const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
+            const headLen = Math.max(10, el.strokeWidth * 4);
+            const wingA = [tip[0] - headLen * Math.cos(angle - Math.PI / 6), tip[1] - headLen * Math.sin(angle - Math.PI / 6)];
+            const wingB = [tip[0] - headLen * Math.cos(angle + Math.PI / 6), tip[1] - headLen * Math.sin(angle + Math.PI / 6)];
+            for (const wing of [wingA, wingB]) {
+              pdfPage.drawLine({
+                start: { x: toPdfX(tip[0]), y: toPdfY(tip[1]) },
+                end: { x: toPdfX(wing[0]), y: toPdfY(wing[1]) },
+                thickness: strokeW,
+                color: borderColor,
+                opacity: el.opacity,
+                lineCap: LineCapStyle.Round,
+              });
+            }
           }
         }
       } else if (el.kind === "ellipse") {
@@ -749,12 +775,20 @@ export function renderPagePreviewSvg(doc: BoardDocument, pageIndex = 0): string 
       ? ` transform="rotate(${((el.rotation * 180) / Math.PI).toFixed(2)} ${cx.toFixed(1)} ${cy.toFixed(1)})"`
       : "";
     if (el.type === "stroke" && el.points.length > 0) {
-      const d = el.points
-        .map(([px, py], i) => `${i === 0 ? "M" : "L"}${(el.x + px).toFixed(1)},${(el.y + py).toFixed(1)}`)
-        .join(" ");
-      parts.push(
-        `<path d="${d}" fill="none" stroke="${escapeAttr(el.color)}" stroke-width="${el.size}" stroke-linecap="round" stroke-linejoin="round" opacity="${el.opacity}"${transform}/>`,
-      );
+      if (el.points.length === 1) {
+        const [px, py] = el.points[0];
+        const r = Math.max(0.5, (el.tool === "highlighter" ? el.size * 3.0 : el.size) * 0.5);
+        parts.push(
+          `<circle cx="${(el.x + px).toFixed(1)}" cy="${(el.y + py).toFixed(1)}" r="${r.toFixed(1)}" fill="${escapeAttr(el.color)}" opacity="${el.opacity}"${transform}/>`,
+        );
+      } else {
+        const d = el.points
+          .map(([px, py], i) => `${i === 0 ? "M" : "L"}${(el.x + px).toFixed(1)},${(el.y + py).toFixed(1)}`)
+          .join(" ");
+        parts.push(
+          `<path d="${d}" fill="none" stroke="${escapeAttr(el.color)}" stroke-width="${el.size}" stroke-linecap="round" stroke-linejoin="round" opacity="${el.opacity}"${transform}/>`,
+        );
+      }
     } else if (el.type === "shape") {
       const fill = el.fillColor && el.fillColor !== "transparent" ? escapeAttr(el.fillColor) : "none";
       const stroke = el.strokeWidth > 0 ? escapeAttr(el.strokeColor) : "none";

@@ -348,10 +348,12 @@ export function SyncedWhiteboard({
           }
         },
         onWelcome: (welcome) => {
+          const wasHydrated = store.hydrated;
+          const isReset = Boolean(welcome.reset);
           let toResend: ReadonlyArray<{ clientOpId: string; op: import("@orbmeet/whiteboard-core/ops").BoardOp }> = [];
           if (welcome.document) {
             toResend = store.hydrate(welcome.seq, welcome.document, {
-              preservePending: store.hydrated,
+              preservePending: wasHydrated && !isReset,
             });
           } else if (welcome.ops) {
             for (const entry of welcome.ops) {
@@ -359,13 +361,19 @@ export function SyncedWhiteboard({
             }
             toResend = store.applyWelcomeDelta(welcome.seq, welcome.ops);
           }
+          controller.clearAllRemoteEphemeral();
           controller.setCapabilities(
             readOnlySurface
               ? { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false }
               : welcome.capabilities,
           );
           controller.setRoomState(welcome.roomState);
-          controller.patchUi({ activePageId: store.document.nav.pageId });
+          if (!wasHydrated || isReset || !store.document.pages.some((p) => p.id === controller.ui.activePageId)) {
+            controller.patchUi({
+              activePageId: store.document.nav.pageId,
+              ...(isReset ? { selectedIds: new Set(), editingElementId: null } : {}),
+            });
+          }
           setHydrated(true);
           // Resend any still-unacknowledged local pending ops idempotently on the fresh socket
           for (const pending of toResend) {
@@ -392,12 +400,19 @@ export function SyncedWhiteboard({
             msg.principalKey,
           );
           // Smooth presenter follow on ephemeral cursor / viewportCenter updates
+          const activePresenterId =
+            controller.ui.roomState?.navigationControllerUserId
+            ?? store.document.nav.presenterId
+            ?? (
+              (controller.ui.roomState?.connectedUsers ?? []).find((u) => u.canManage)?.userId ?? null
+            );
           if (
             presents
+            && !isPresenterRef.current
             && controller.ui.following
             && !store.document.nav.roam
             && msg.event.kind === "presence"
-            && msg.userId === store.document.nav.presenterId
+            && (activePresenterId !== null ? msg.userId === activePresenterId : msg.event.viewportCenter != null)
           ) {
             const presenceEvent = msg.event;
             const pIdx = store.document.pages.findIndex((p) => p.id === presenceEvent.pageId);
@@ -578,7 +593,11 @@ export function SyncedWhiteboard({
       const clamped = Math.max(0, Math.min(index, pages.length - 1));
       const target = pages[clamped];
       if (!target) return;
-      controller.patchUi({ activePageId: target.id });
+      const pageChanged = target.id !== controller.ui.activePageId;
+      controller.patchUi({
+        activePageId: target.id,
+        ...(pageChanged ? { selectedIds: new Set(), editingElementId: null } : {}),
+      });
       setCamera((curr) => cameraForPage(clamped, viewportRef.current, insetsRef.current, pages, curr.zoom));
       if (presents && isPresenterRef.current) {
         controller.dispatchOp(
@@ -677,19 +696,18 @@ export function SyncedWhiteboard({
           zoomCameraAtPoint(curr, curr.zoom * factor, anchorX, anchorY, vp, curInsets, pages),
         );
       } else {
-        setCamera((curr) => {
-          const next = clampCamera(
-            { panX: curr.panX - e.deltaX, panY: curr.panY - e.deltaY, zoom: curr.zoom },
-            vp,
-            curInsets,
-            pages,
-          );
-          const pIdx = activePageIndexForCamera(next, vp, curInsets, stackRef.current);
-          if (pIdx >= 0 && pages[pIdx] && pages[pIdx].id !== controller.ui.activePageId) {
-            controller.patchUi({ activePageId: pages[pIdx].id });
-          }
-          return next;
-        });
+        const next = clampCamera(
+          { panX: cameraRef.current.panX - e.deltaX, panY: cameraRef.current.panY - e.deltaY, zoom: cameraRef.current.zoom },
+          vp,
+          curInsets,
+          pages,
+        );
+        cameraRef.current = next;
+        setCamera(next);
+        const pIdx = activePageIndexForCamera(next, vp, curInsets, stackRef.current);
+        if (pIdx >= 0 && pages[pIdx] && pages[pIdx].id !== controller.ui.activePageId) {
+          controller.patchUi({ activePageId: pages[pIdx].id });
+        }
       }
     };
     stage.addEventListener("wheel", onWheel, { passive: false });
@@ -702,6 +720,28 @@ export function SyncedWhiteboard({
   const inkPenIdRef = useRef<number | null>(null);
   const pinchRef = useRef<PinchState | null>(null);
   const isMultiTouchActive = useCallback(() => touchPointersRef.current.size >= 2, []);
+
+  // Clean up touch/pen pointer tracking even if a non-captured finger lifts over
+  // the toolbar or outside the whiteboard container.
+  useEffect(() => {
+    const releasePointer = (e: PointerEvent) => {
+      if (inkPenIdRef.current === e.pointerId) inkPenIdRef.current = null;
+      if (e.pointerType === "touch" && touchPointersRef.current.delete(e.pointerId)) {
+        if (touchPointersRef.current.size < 2) {
+          pinchRef.current = null;
+        }
+      }
+      if (panDragRef.current && panDragRef.current.pointerId === e.pointerId) {
+        panDragRef.current = null;
+      }
+    };
+    window.addEventListener("pointerup", releasePointer);
+    window.addEventListener("pointercancel", releasePointer);
+    return () => {
+      window.removeEventListener("pointerup", releasePointer);
+      window.removeEventListener("pointercancel", releasePointer);
+    };
+  }, []);
 
   const handleStagePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
     // A hardware pen owns the page until lift. Keep palm contacts out of
@@ -727,6 +767,7 @@ export function SyncedWhiteboard({
       const y = rect ? e.clientY - rect.top : e.clientY;
       touchPointersRef.current.set(e.pointerId, { x, y });
       if (touchPointersRef.current.size === 2) {
+        panDragRef.current = null;
         const [a, b] = [...touchPointersRef.current.values()];
         pinchRef.current = {
           initialDist: Math.max(10, Math.hypot(b.x - a.x, b.y - a.y)),
@@ -923,13 +964,23 @@ export function SyncedWhiteboard({
   // Keyboard shortcuts + Space-to-pan
   useEffect(() => {
     if (readOnlySurface) return;
-    const isInputTarget = (target: EventTarget | null) => {
-      const el = target as HTMLElement | null;
-      return Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable));
+    const isBoardActive = () => {
+      const root = rootRef.current;
+      return Boolean(root && !root.closest('[inert], [hidden], [aria-hidden="true"]'));
+    };
+    const isInteractiveTarget = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return false;
+      if (target === document.body || target === document.documentElement) return false;
+      if (!rootRef.current?.contains(target)) return true;
+      return Boolean(
+        target.closest('input, textarea, select, button, a[href], [contenteditable], [role="textbox"]'),
+      );
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (controller.ui.editingElementId || isInputTarget(e.target)) return;
+      if (e.defaultPrevented || !isBoardActive() || controller.ui.editingElementId || isInteractiveTarget(e.target)) {
+        return;
+      }
 
       if (e.code === "Space" && !e.repeat) {
         e.preventDefault();
@@ -1006,14 +1057,19 @@ export function SyncedWhiteboard({
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") setSpacePanActive(false);
     };
+    const onBlur = () => {
+      setSpacePanActive(false);
+    };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
     };
-  }, [readOnlySurface, store, controller]);
+  }, [readOnlySurface, store, controller, rootRef]);
 
   // Composite Snip tool handler (includes Canvas2D ink/shapes AND KaTeX text/tables!)
   const handleSnipCapture = useCallback(
@@ -1052,13 +1108,13 @@ export function SyncedWhiteboard({
     if (selectedElements.length === 0 || ui.editingElementId) return null;
     const pageId = selectedElements[0].pageId;
     const pageEntry = stack.find((s) => s.id === pageId);
-    const bounds = selectionBounds(selectedElements.filter((e) => e.pageId === pageId));
+    const bounds = selectionBounds(selectedElements.filter((e) => e.pageId === pageId), doc);
     if (!pageEntry || !bounds) return null;
     return {
       x: (pageEntry.x + bounds.x + bounds.w / 2) * camera.zoom + camera.panX,
       y: (pageEntry.y + bounds.y) * camera.zoom + camera.panY,
     };
-  }, [selectedElements, ui.editingElementId, stack, camera]);
+  }, [selectedElements, ui.editingElementId, stack, camera, doc]);
 
   const registerSurface = useCallback((pageId: string, nodes: PageSurfaceNodes | null) => {
     if (nodes) surfaceMapRef.current.set(pageId, nodes);

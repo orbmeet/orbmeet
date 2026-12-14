@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +14,7 @@ export interface RasterizedPage {
 const RENDER_DPI = 144;
 const RENDER_MAX_PIXEL_DIM = 2_400;
 const RENDER_TIMEOUT_MS = 120_000;
+const MAX_STDIO_CHARS = 256 * 1024;
 
 /** Read PNG dimensions from the IHDR chunk (bytes 16..23). */
 function readPngDimensions(png: Uint8Array): { width: number; height: number } {
@@ -26,22 +26,48 @@ function readPngDimensions(png: Uint8Array): { width: number; height: number } {
   };
 }
 
-async function runMutool(args: string[], timeoutMs = RENDER_TIMEOUT_MS): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = spawn("mutool", args, { stdio: ["ignore", "pipe", "pipe"] });
+async function runCommand(
+  binary: string,
+  args: string[],
+  timeoutMs = RENDER_TIMEOUT_MS,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   proc.stdout.setEncoding("utf8");
   proc.stderr.setEncoding("utf8");
-  proc.stdout.on("data", (chunk: string) => { stdout += chunk; });
-  proc.stderr.on("data", (chunk: string) => { stderr += chunk; });
+  proc.stdout.on("data", (chunk: string) => {
+    if (stdout.length < MAX_STDIO_CHARS) {
+      stdout += chunk.slice(0, MAX_STDIO_CHARS - stdout.length);
+    }
+  });
+  proc.stderr.on("data", (chunk: string) => {
+    if (stderr.length < MAX_STDIO_CHARS) {
+      stderr += chunk.slice(0, MAX_STDIO_CHARS - stderr.length);
+    }
+  });
 
   const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
   try {
-    const [code] = (await once(proc, "close")) as [number | null, NodeJS.Signals | null];
-    return { code: code ?? 1, stdout, stderr };
+    const code = await new Promise<number>((resolve) => {
+      proc.once("error", (err) => {
+        if (stderr.length < MAX_STDIO_CHARS) {
+          stderr += String(err).slice(0, MAX_STDIO_CHARS - stderr.length);
+        }
+        resolve(1);
+      });
+      proc.once("close", (exitCode) => {
+        resolve(exitCode ?? 1);
+      });
+    });
+    return { code, stdout, stderr };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function runMutool(args: string[], timeoutMs = RENDER_TIMEOUT_MS): Promise<{ code: number; stdout: string; stderr: string }> {
+  return runCommand("mutool", args, timeoutMs);
 }
 
 /** Rasterize a 1-based inclusive page range of a PDF buffer into PNGs via MuPDF. */
@@ -107,8 +133,8 @@ export async function rasterizePdfPages(
 }
 
 /**
- * Transcode GIF / WebP / other MuPDF-supported raster images into PNG bytes so
- * `pdf-lib` can embed every image format accepted by whiteboard uploads.
+ * Transcode GIF / WebP raster images into PNG bytes so `pdf-lib` can embed
+ * every image format accepted by whiteboard uploads.
  */
 export async function transcodeImageToPng(
   bytes: Uint8Array,
@@ -119,7 +145,20 @@ export async function transcodeImageToPng(
     const inputPath = join(workDir, `input.${extension}`);
     const outPath = join(workDir, "out.png");
     await writeFile(inputPath, bytes);
-    const res = await runMutool(["draw", "-F", "png", "-o", outPath, inputPath, "1"], 30_000);
+    const res = extension === "webp"
+      ? await runCommand("dwebp", [inputPath, "-o", outPath], 30_000)
+      : await runMutool(
+          [
+            "draw",
+            "-F", "png",
+            "-w", String(RENDER_MAX_PIXEL_DIM),
+            "-h", String(RENDER_MAX_PIXEL_DIM),
+            "-o", outPath,
+            inputPath,
+            "1",
+          ],
+          30_000,
+        );
     if (res.code !== 0) return null;
     return new Uint8Array(await readFile(outPath));
   } catch {

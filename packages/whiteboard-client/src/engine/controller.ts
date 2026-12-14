@@ -194,6 +194,17 @@ interface TrackedRemoteLaser {
   laser: LiveLaser;
 }
 
+interface TrackedRemoteCursor {
+  updatedAt: number;
+  cursor: RemoteCursor;
+}
+
+interface TrackedRemoteTransformPreview {
+  pageId: PageId;
+  updatedAt: number;
+  transforms: Map<ElementId, TransformPatch>;
+}
+
 const EPHEMERAL_STALE_TTL_MS = 12_000;
 
 export class BoardController {
@@ -204,15 +215,16 @@ export class BoardController {
   private readonly plugins = new Map<string, BoardPlugin>();
   private readonly remoteStrokes = new Map<string, TrackedRemoteStroke>();
   private readonly remoteLasers = new Map<string, TrackedRemoteLaser>();
-  private readonly remoteCursors = new Map<string, RemoteCursor>();
+  private readonly remoteCursors = new Map<string, TrackedRemoteCursor>();
   private readonly localLiveStrokes = new Map<string, LiveStroke>();
   private readonly localPreviewElements = new Map<ElementId, BoardElement>();
   private readonly localErasingIds = new Set<ElementId>();
-  private readonly remoteTransformPreviews = new Map<string, { pageId: PageId; transforms: Map<ElementId, TransformPatch> }>();
+  private readonly remoteTransformPreviews = new Map<string, TrackedRemoteTransformPreview>();
   private localLaser: LiveLaser | null = null;
   private eraserCursor: EraserCursor | null = null;
   private bindingHighlight: BoardElement | null = null;
   private clipboard: BoardElement[] = [];
+  private pendingNavigatePageId: PageId | null = null;
 
   private pageCaptureHandler: ((pageId: PageId) => Promise<string | null>) | null = null;
   private navigateToPageHandler: ((pageId: PageId) => void) | null = null;
@@ -261,16 +273,47 @@ export class BoardController {
       toasts: [],
       progressTasks: [],
     };
-    // Reconcile both local and remote removals at the document transition.
+    // Reconcile page removals, pending RPC page navigation, and deleted edited/selected elements.
     let previousPages = store.document.pages;
-    store.subscribe(({ pages }) => {
-      if (pages === previousPages) return;
-      const before = previousPages;
-      previousPages = pages;
-      const active = this.state.activePageId;
-      if (!pages.length || pages.some(page => page.id === active)) return;
-      const index = Math.max(0, before.findIndex(page => page.id === active));
-      this.patchUi({ activePageId: pages[Math.min(index, pages.length - 1)].id });
+    store.subscribe((doc) => {
+      const { pages, elements } = doc;
+      const patch: Partial<BoardUiState> = {};
+
+      if (this.pendingNavigatePageId && pages.some((page) => page.id === this.pendingNavigatePageId)) {
+        const targetId = this.pendingNavigatePageId;
+        this.pendingNavigatePageId = null;
+        previousPages = pages;
+        this.navigateToPage(targetId);
+        return;
+      }
+
+      if (pages !== previousPages) {
+        const before = previousPages;
+        previousPages = pages;
+        const active = this.state.activePageId;
+        if (pages.length && !pages.some(page => page.id === active)) {
+          const index = Math.max(0, before.findIndex(page => page.id === active));
+          patch.activePageId = pages[Math.min(index, pages.length - 1)].id;
+        }
+      }
+
+      if (this.state.editingElementId && !Object.hasOwn(elements, this.state.editingElementId)) {
+        patch.editingElementId = null;
+      }
+
+      if (this.state.selectedIds.size > 0) {
+        let pruned = false;
+        const remaining = new Set<ElementId>();
+        for (const id of this.state.selectedIds) {
+          if (Object.hasOwn(elements, id)) remaining.add(id);
+          else pruned = true;
+        }
+        if (pruned) patch.selectedIds = remaining;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        this.patchUi(patch);
+      }
     });
   }
 
@@ -443,9 +486,14 @@ export class BoardController {
 
   /** Effective preview override map for a page (local gesture previews win over remote previews). */
   getPreviewOverridesForPage(pageId: PageId): Map<ElementId, BoardElement> {
+    const now = Date.now();
     const map = new Map<ElementId, BoardElement>();
     const doc = this.store.document;
-    for (const entry of this.remoteTransformPreviews.values()) {
+    for (const [sid, entry] of this.remoteTransformPreviews) {
+      if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+        this.remoteTransformPreviews.delete(sid);
+        continue;
+      }
       if (entry.pageId !== pageId) continue;
       for (const [id, patch] of entry.transforms) {
         const base = doc.elements[id];
@@ -463,6 +511,7 @@ export class BoardController {
   }
 
   getHiddenStaticIdsForPage(pageId: PageId): Set<ElementId> {
+    const now = Date.now();
     const hidden = new Set<ElementId>();
     for (const [id, el] of this.localPreviewElements) {
       if (el.pageId === pageId) hidden.add(id);
@@ -470,11 +519,29 @@ export class BoardController {
     for (const id of this.localErasingIds) {
       if (this.store.document.elements[id]?.pageId === pageId) hidden.add(id);
     }
-    for (const entry of this.remoteTransformPreviews.values()) {
+    for (const [sid, entry] of this.remoteTransformPreviews) {
+      if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+        this.remoteTransformPreviews.delete(sid);
+        continue;
+      }
       if (entry.pageId !== pageId) continue;
       for (const id of entry.transforms.keys()) hidden.add(id);
     }
     return hidden;
+  }
+
+  /** Clear all remote ephemeral overlays (called on reconnect/restore). */
+  clearAllRemoteEphemeral(): void {
+    const changed =
+      this.remoteCursors.size > 0
+      || this.remoteLasers.size > 0
+      || this.remoteTransformPreviews.size > 0
+      || this.remoteStrokes.size > 0;
+    this.remoteCursors.clear();
+    this.remoteLasers.clear();
+    this.remoteTransformPreviews.clear();
+    this.remoteStrokes.clear();
+    if (changed) this.emitEphemeral();
   }
 
   /** Clear all ephemeral overlays (cursor, laser, live strokes, transforms) for a departed peer. */
@@ -492,13 +559,37 @@ export class BoardController {
     if (changed) this.emitEphemeral();
   }
 
-  /** Drop any remote live stroke preview whose final committed element just arrived via durable op. */
+  /** Drop remote live stroke/transform previews whose committed op just arrived. */
   reconcileCommittedOp(op: BoardOp): void {
     const subs = op.op === "batch" ? op.ops : [op];
     let changed = false;
+    const touchedIds = new Set<ElementId>();
+    const clearedPages = new Set<PageId>();
     for (const sub of subs) {
-      if (sub.op === "element.upsert" && this.remoteStrokes.delete(sub.element.id)) {
-        changed = true;
+      if (sub.op === "element.upsert") {
+        if (this.remoteStrokes.delete(sub.element.id)) changed = true;
+        touchedIds.add(sub.element.id);
+      } else if (sub.op === "element.patch") {
+        touchedIds.add(sub.elementId);
+      } else if (sub.op === "element.delete") {
+        for (const id of sub.elementIds) touchedIds.add(id);
+      } else if (sub.op === "page.clear" || sub.op === "page.delete") {
+        clearedPages.add(sub.pageId);
+      }
+    }
+    if (touchedIds.size > 0 || clearedPages.size > 0) {
+      for (const [sid, entry] of this.remoteTransformPreviews) {
+        if (clearedPages.has(entry.pageId)) {
+          this.remoteTransformPreviews.delete(sid);
+          changed = true;
+          continue;
+        }
+        for (const id of touchedIds) {
+          if (entry.transforms.delete(id)) changed = true;
+        }
+        if (entry.transforms.size === 0) {
+          this.remoteTransformPreviews.delete(sid);
+        }
       }
     }
     if (changed) this.emitEphemeral();
@@ -516,13 +607,16 @@ export class BoardController {
       case "presence":
         if (event.active && event.cursor) {
           this.remoteCursors.set(sessionId, {
-            sessionId,
-            userId,
-            userName,
-            pageId: event.pageId,
-            x: event.cursor.x,
-            y: event.cursor.y,
-            color: colorForUser(userId),
+            updatedAt: now,
+            cursor: {
+              sessionId,
+              userId,
+              userName,
+              pageId: event.pageId,
+              x: event.cursor.x,
+              y: event.cursor.y,
+              color: colorForUser(userId),
+            },
           });
         } else {
           this.remoteCursors.delete(sessionId);
@@ -578,7 +672,7 @@ export class BoardController {
         if (event.active && event.transforms.length > 0) {
           const map = new Map<ElementId, TransformPatch>();
           for (const t of event.transforms) map.set(t.id, t);
-          this.remoteTransformPreviews.set(sessionId, { pageId: event.pageId, transforms: map });
+          this.remoteTransformPreviews.set(sessionId, { pageId: event.pageId, updatedAt: now, transforms: map });
         } else {
           this.remoteTransformPreviews.delete(sessionId);
         }
@@ -633,8 +727,15 @@ export class BoardController {
   }
 
   getRemoteCursorsForPage(pageId: PageId): RemoteCursor[] {
+    const now = Date.now();
     const out: RemoteCursor[] = [];
-    for (const c of this.remoteCursors.values()) if (c.pageId === pageId) out.push(c);
+    for (const [sid, entry] of this.remoteCursors) {
+      if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+        this.remoteCursors.delete(sid);
+        continue;
+      }
+      if (entry.cursor.pageId === pageId) out.push(entry.cursor);
+    }
     return out;
   }
 
@@ -901,10 +1002,21 @@ export class BoardController {
   async addPage(afterPageNumber?: number): Promise<PageId | null> {
     if (!this.canMutate) return null;
     if (this.onAddPageRpc) {
-      const res = await this.onAddPageRpc(afterPageNumber);
-      if (res) {
-        this.navigateToPage(res.pageId);
-        return res.pageId;
+      try {
+        const res = await this.onAddPageRpc(afterPageNumber);
+        if (res) {
+          if (this.store.document.pages.some((p) => p.id === res.pageId)) {
+            this.navigateToPage(res.pageId);
+          } else {
+            // HTTP response arrived before the DO WebSocket broadcast; navigate once `page.insert` lands.
+            this.pendingNavigatePageId = res.pageId;
+          }
+          return res.pageId;
+        }
+        return null;
+      } catch (error) {
+        this.showToast(error instanceof Error ? error.message : "Could not add page", "error");
+        return null;
       }
     }
     const pages = this.store.document.pages;
@@ -990,7 +1102,11 @@ export class BoardController {
   }
 
   navigateToPage(pageId: PageId): void {
-    this.patchUi({ activePageId: pageId });
+    const changed = pageId !== this.state.activePageId;
+    this.patchUi({
+      activePageId: pageId,
+      ...(changed ? { selectedIds: new Set(), editingElementId: null } : {}),
+    });
     this.navigateToPageHandler?.(pageId);
   }
 

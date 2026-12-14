@@ -484,4 +484,78 @@ describe("BoardDocument, Ops, and Snapshot invariants", () => {
     expect(reordered?.pages.map((p) => p.id)).toEqual(["p2", "p1"]);
     expect(filterBoardDocumentPages(multiDoc.doc, ["nonexistent"])).toBeNull();
   });
+
+  it("enforces snapshot-compatible nesting depth on element ops and preserves authorship on delete-undo", () => {
+    const doc0 = createEmptyBoardDocument("page_1");
+    // Build a meta object at depth 95 (would reach depth 97 inside doc.elements[id], > MAX_DOCUMENT_DEPTH=96)
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 94; i += 1) {
+      deep = { nested: deep };
+    }
+    const baseText: BoardElement = {
+      id: "t_depth",
+      type: "text",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 0,
+      y: 0,
+      w: 100,
+      h: 40,
+      rotation: 0,
+      locked: false,
+      content: plainTextToRichText("hi"),
+      color: "#000000",
+      fontSize: 16,
+      align: "left",
+      autoHeight: true,
+    };
+    expect(
+      parseClientWireMessage(
+        JSON.stringify({
+          type: "op",
+          clientOpId: "c_deep",
+          op: { op: "element.upsert", element: { ...baseText, meta: deep } },
+        }),
+      ).ok,
+    ).toBe(false);
+
+    // Every op accepted by applyBoardOp must pass validateBoardDocument
+    const inserted = applyBoardOp(doc0, { op: "element.upsert", element: baseText }, { userId: "u_alice", userName: "Alice" });
+    expect(inserted.ok).toBe(true);
+    if (!inserted.ok) return;
+    expect(validateBoardDocument(inserted.doc).ok).toBe(true);
+
+    // Patching overly deep meta is also rejected
+    const patchedDeep = applyBoardOp(inserted.doc, {
+      op: "element.patch",
+      elementId: "t_depth",
+      patch: { meta: deep },
+    });
+    expect(patchedDeep.ok).toBe(false);
+
+    // Delete-undo by Bob preserves Alice's original createdBy when server passes deletedAuthors
+    const deleted = applyBoardOp(inserted.doc, { op: "element.delete", elementIds: ["t_depth"] }, { userId: "u_bob", userName: "Bob" });
+    expect(deleted.ok).toBe(true);
+    if (!deleted.ok) return;
+
+    const deletedAuthors = new Map([["t_depth", { id: "u_alice", name: "Alice" }]]);
+    const restored = applyBoardOp(
+      deleted.doc,
+      { op: "element.upsert", element: { ...baseText, createdBy: { id: "u_alice", name: "Alice" } } },
+      { userId: "u_bob", userName: "Bob", deletedAuthors },
+    );
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+    expect(restored.doc.elements.t_depth?.createdBy).toEqual({ id: "u_alice", name: "Alice" });
+
+    // Spoofing someone else's author ID is rejected (falls back to current actor)
+    const spoofed = applyBoardOp(
+      deleted.doc,
+      { op: "element.upsert", element: { ...baseText, createdBy: { id: "u_mallory", name: "Mallory" } } },
+      { userId: "u_bob", userName: "Bob", deletedAuthors },
+    );
+    expect(spoofed.ok).toBe(true);
+    if (!spoofed.ok) return;
+    expect(spoofed.doc.elements.t_depth?.createdBy).toEqual({ id: "u_bob", name: "Bob" });
+  });
 });

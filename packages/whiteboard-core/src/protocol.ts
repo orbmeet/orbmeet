@@ -18,7 +18,7 @@ export const WHITEBOARD_WS_SUBPROTOCOL = "orbmeet-wb-v2";
  */
 export function buildWhiteboardConnectUrl(baseUrl: string, token: string): string {
   const url = new URL(WHITEBOARD_SYNC_ROUTES.connect, baseUrl);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.protocol = url.protocol === "https:" || url.protocol === "wss:" ? "wss:" : "ws:";
   url.hash = new URLSearchParams({ token }).toString();
   return url.toString();
 }

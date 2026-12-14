@@ -122,12 +122,18 @@ export function insertPreparedRevisionAssetReferences(
   db: Database,
   prepared: PreparedWhiteboardRevision,
 ) {
-  const createdAt = prepared.values.createdAt ?? new Date();
+  const createdAtSeconds = Math.floor((prepared.values.createdAt ?? new Date()).getTime() / 1000);
   return boundedStatements([...new Set(prepared.assetKeys)], (keys) =>
-    db
-      .insert(whiteboardRevisionAssetReferences)
-      .values(keys.map((r2Key) => ({ revisionId: prepared.revisionId, r2Key, createdAt })))
-      .onConflictDoNothing());
+    db.run(sql`
+      insert into ${whiteboardRevisionAssetReferences} (revision_id, r2_key, created_at)
+      select column1, column2, column3
+      from (values ${sql.join(
+        keys.map((r2Key) => sql`(${prepared.revisionId}, ${r2Key}, ${createdAtSeconds})`),
+        sql`, `,
+      )})
+      where exists (select 1 from ${whiteboardRevisions} where ${whiteboardRevisions.id} = ${prepared.revisionId})
+      on conflict do nothing
+    `));
 }
 
 /**

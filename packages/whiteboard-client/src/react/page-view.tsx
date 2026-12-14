@@ -217,10 +217,8 @@ function InlineShapeLabelEditor({
   const initial = useMemo(() => elementPlainText(element), [element]);
   const [draft, setDraft] = useState(initial);
   const draftRef = useRef(draft);
+  const dirtyRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  useEffect(() => {
-    draftRef.current = draft;
-  }, [draft]);
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
@@ -232,7 +230,10 @@ function InlineShapeLabelEditor({
   const rotDeg = ((element.rotation ?? 0) * 180) / Math.PI;
 
   const commit = () => {
-    onCommit(draftRef.current);
+    if (dirtyRef.current) {
+      dirtyRef.current = false;
+      onCommit(draftRef.current);
+    }
     onExit();
   };
 
@@ -246,7 +247,11 @@ function InlineShapeLabelEditor({
         value={draft}
         placeholder={isSticky ? "Write a note…" : "Label…"}
         {...stylex.props(styles.shapeLabelInput(fontSize, color, isSticky))}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => {
+          dirtyRef.current = true;
+          draftRef.current = e.target.value;
+          setDraft(e.target.value);
+        }}
         onBlur={commit}
         onKeyDown={(e) => {
           e.stopPropagation();
@@ -378,8 +383,10 @@ export function PageView({
     });
   }, [controller]);
 
+  const abortActiveGestureRef = useRef<() => void>(() => {});
   useEffect(() => () => {
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    abortActiveGestureRef.current();
   }, []);
 
   // Layer 1: Static page canvas (background + PDF + non-previewed committed elements)
@@ -532,6 +539,10 @@ export function PageView({
     }
   }, [controller, onEphemeral, page.id, emitThrottledTransformPreview]);
 
+  useEffect(() => {
+    abortActiveGestureRef.current = abortActiveGesture;
+  }, [abortActiveGesture]);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 1 || ui.tool === "hand" || spacePanActive || readOnly) return;
     if (inkActive) e.preventDefault();
@@ -644,12 +655,13 @@ export function PageView({
         align: "left",
         autoHeight: true,
       };
-      controller.insertElements([textEl]);
-      controller.patchUi({
-        tool: "select",
-        selectedIds: new Set([id]),
-        editingElementId: id,
-      });
+      if (controller.insertElements([textEl])) {
+        controller.patchUi({
+          tool: "select",
+          selectedIds: new Set([id]),
+          editingElementId: id,
+        });
+      }
       return;
     }
 
@@ -676,8 +688,9 @@ export function PageView({
         headerRow: true,
         color: "#111827",
       };
-      controller.insertElements([tableEl]);
-      controller.patchUi({ tool: "select", selectedIds: new Set([id]), editingElementId: id });
+      if (controller.insertElements([tableEl])) {
+        controller.patchUi({ tool: "select", selectedIds: new Set([id]), editingElementId: id });
+      }
       return;
     }
 
@@ -914,8 +927,9 @@ export function PageView({
     }
 
     if (g.kind === "shape") {
-      g.moved = true;
       const isLine = g.draft.kind === "line" || g.draft.kind === "arrow";
+      if (!g.moved && !isLine && Math.hypot(pt.x - g.startX, pt.y - g.startY) < 4) return;
+      g.moved = true;
       if (isLine) {
         let endX = pt.x;
         let endY = pt.y;
@@ -974,6 +988,29 @@ export function PageView({
       g.moved = true;
       const previews: BoardElement[] = [];
       for (const orig of g.originals.values()) {
+        if (orig.type === "shape" && (orig.kind === "line" || orig.kind === "arrow") && (orig.startBinding || orig.endBinding)) {
+          const detachStart = orig.startBinding && !g.originals.has(orig.startBinding.elementId);
+          const detachEnd = orig.endBinding && !g.originals.has(orig.endBinding.elementId);
+          if (detachStart || detachEnd) {
+            const { points } = resolveLinePagePoints(doc, orig);
+            const nextPts: Array<[number, number]> = points.map(([px, py]) => [px + dx, py + dy]);
+            const minX = Math.min(...nextPts.map(([px]) => px));
+            const minY = Math.min(...nextPts.map(([, py]) => py));
+            const maxX = Math.max(...nextPts.map(([px]) => px));
+            const maxY = Math.max(...nextPts.map(([, py]) => py));
+            previews.push({
+              ...orig,
+              x: minX,
+              y: minY,
+              w: Math.max(2, maxX - minX),
+              h: Math.max(2, maxY - minY),
+              points: nextPts.map(([px, py]) => [px - minX, py - minY]),
+              startBinding: detachStart ? null : orig.startBinding,
+              endBinding: detachEnd ? null : orig.endBinding,
+            });
+            continue;
+          }
+        }
         previews.push({ ...orig, x: orig.x + dx, y: orig.y + dy });
       }
       controller.setLocalPreviews(previews);
@@ -1188,12 +1225,13 @@ export function PageView({
         : g.draft;
 
       if (!isLine || Math.hypot(finalShape.w, finalShape.h) > 4) {
-        controller.insertElements([finalShape]);
-        controller.patchUi({
-          tool: "select",
-          selectedIds: new Set([finalShape.id]),
-          editingElementId: isSticky ? finalShape.id : null,
-        });
+        if (controller.insertElements([finalShape])) {
+          controller.patchUi({
+            tool: "select",
+            selectedIds: new Set([finalShape.id]),
+            editingElementId: isSticky ? finalShape.id : null,
+          });
+        }
       }
       return;
     }
@@ -1205,7 +1243,28 @@ export function PageView({
       if (g.moved) {
         const ops: AtomicBoardOp[] = [];
         for (const el of previews) {
-          if (g.originals.has(el.id)) {
+          const orig = g.originals.get(el.id);
+          if (!orig) continue;
+          if (
+            el.type === "shape"
+            && orig.type === "shape"
+            && (el.kind === "line" || el.kind === "arrow")
+            && (el.startBinding !== orig.startBinding || el.endBinding !== orig.endBinding)
+          ) {
+            ops.push({
+              op: "element.patch",
+              elementId: el.id,
+              patch: {
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h,
+                points: el.points,
+                startBinding: el.startBinding ?? null,
+                endBinding: el.endBinding ?? null,
+              },
+            });
+          } else {
             ops.push({ op: "element.patch", elementId: el.id, patch: { x: el.x, y: el.y } });
           }
         }
@@ -1269,8 +1328,15 @@ export function PageView({
     }
 
     if (g.kind === "marquee") {
-      if (marqueeRect && (marqueeRect.w > 4 || marqueeRect.h > 4)) {
-        const hits = hitTestPageMarquee(doc, page.id, marqueeRect);
+      const pt = toPagePoint(e.clientX, e.clientY);
+      const finalRect: Rect = {
+        x: Math.min(g.startX, pt.x),
+        y: Math.min(g.startY, pt.y),
+        w: Math.abs(pt.x - g.startX),
+        h: Math.abs(pt.y - g.startY),
+      };
+      if (finalRect.w > 4 || finalRect.h > 4) {
+        const hits = hitTestPageMarquee(doc, page.id, finalRect);
         controller.select(hits.map((el) => el.id));
       }
       setMarqueeRect(null);
@@ -1278,9 +1344,15 @@ export function PageView({
     }
 
     if (g.kind === "snip") {
-      const captured = snipRect;
+      const pt = toPagePoint(e.clientX, e.clientY);
+      const captured: Rect = {
+        x: Math.min(g.startX, pt.x),
+        y: Math.min(g.startY, pt.y),
+        w: Math.abs(pt.x - g.startX),
+        h: Math.abs(pt.y - g.startY),
+      };
       setSnipRect(null);
-      if (captured && captured.w > 12 && captured.h > 12) {
+      if (captured.w > 12 && captured.h > 12) {
         onSnipCapture?.(page, captured, {
           canvas: staticCanvasRef.current,
           domOverlay: domOverlayRef.current,

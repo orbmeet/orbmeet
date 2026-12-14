@@ -91,4 +91,59 @@ describe("RichTextBlock security", () => {
     );
     expect(html).not.toContain("<img");
   });
+
+  it("renders rotation transform on RichTextBlock and TableBlock", () => {
+    const textHtml = renderToStaticMarkup(
+      <RichTextBlock
+        element={{
+          id: "t_rot",
+          pageId: "page_1",
+          zIndex: "a0",
+          type: "text",
+          x: 10,
+          y: 20,
+          w: 200,
+          h: 60,
+          rotation: Math.PI / 4,
+          locked: false,
+          color: "#000000",
+          fontSize: 18,
+          align: "left",
+          autoHeight: true,
+          content: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Rotated" }] }] },
+        }}
+        isEditing={false}
+        canEdit={false}
+        onCommit={() => {}}
+        onExitEdit={() => {}}
+      />,
+    );
+    expect(textHtml).toContain("rotate(");
+
+    const tableHtml = renderToStaticMarkup(
+      <TableBlock
+        element={{
+          id: "tbl_rot",
+          pageId: "page_1",
+          zIndex: "a0",
+          type: "table",
+          x: 10,
+          y: 20,
+          w: 300,
+          h: 120,
+          rotation: Math.PI / 6,
+          locked: false,
+          headerRow: false,
+          color: "#111827",
+          cells: [["A", "B"]],
+        }}
+        isEditing={false}
+        canEdit={false}
+        isSelected={false}
+        onEdit={() => {}}
+        onExitEdit={() => {}}
+      />,
+    );
+    expect(tableHtml).toContain("rotate(");
+  });
 });

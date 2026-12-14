@@ -18,6 +18,7 @@ const styles = stylex.create({
     color: string,
     fontSize: number,
     textAlign: "left" | "center" | "right",
+    rotationDeg: number,
   ) => ({
     position: "absolute",
     boxSizing: "border-box",
@@ -32,6 +33,8 @@ const styles = stylex.create({
     color,
     fontSize,
     textAlign,
+    transform: rotationDeg ? `rotate(${rotationDeg}deg)` : "none",
+    transformOrigin: "center center",
   }),
   interactive: {
     pointerEvents: "auto",
@@ -208,12 +211,12 @@ export function RichTextBlock({
   const [draft, setDraft] = useState(initialSource);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef(draft);
-  useEffect(() => {
-    draftRef.current = draft;
-  }, [draft]);
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
     if (!isEditing) {
+      dirtyRef.current = false;
+      draftRef.current = initialSource;
       setDraft(initialSource);
     } else {
       textareaRef.current?.focus();
@@ -223,6 +226,12 @@ export function RichTextBlock({
   const previewDoc = useMemo(() => markdownToRichText(draft), [draft]);
   const hasRichPreview = draft.includes("$") || draft.includes("**") || draft.includes("`") || draft.startsWith("# ");
 
+  const updateDraft = (next: string) => {
+    dirtyRef.current = true;
+    draftRef.current = next;
+    setDraft(next);
+  };
+
   const wrapSelection = (before: string, after: string, fallback: string) => {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -230,7 +239,7 @@ export function RichTextBlock({
     const end = ta.selectionEnd ?? draft.length;
     const selected = draft.slice(start, end) || fallback;
     const next = `${draft.slice(0, start)}${before}${selected}${after}${draft.slice(end)}`;
-    setDraft(next);
+    updateDraft(next);
     requestAnimationFrame(() => {
       ta.focus();
       ta.setSelectionRange(start + before.length, start + before.length + selected.length);
@@ -238,12 +247,17 @@ export function RichTextBlock({
   };
 
   const flushAndExit = () => {
-    const text = draftRef.current;
-    const nextDoc = markdownToRichText(text);
-    const measuredH = textareaRef.current?.scrollHeight;
-    onCommit(nextDoc, measuredH && measuredH > element.h ? measuredH : undefined);
+    if (dirtyRef.current) {
+      dirtyRef.current = false;
+      const text = draftRef.current;
+      const nextDoc = markdownToRichText(text);
+      const measuredH = textareaRef.current?.scrollHeight;
+      onCommit(nextDoc, measuredH && measuredH > element.h ? measuredH : undefined);
+    }
     onExitEdit();
   };
+
+  const rotDeg = ((element.rotation ?? 0) * 180) / Math.PI;
 
   return (
     <div
@@ -256,6 +270,7 @@ export function RichTextBlock({
           element.color,
           element.fontSize,
           element.align,
+          rotDeg,
         ),
         isEditing ? styles.interactive : styles.passthrough,
       )}
@@ -294,7 +309,7 @@ export function RichTextBlock({
             rows={Math.max(2, draft.split("\n").length)}
             value={draft}
             placeholder="Type text, **bold**, or $math$..."
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => updateDraft(e.target.value)}
             onBlur={flushAndExit}
             onKeyDown={(e) => {
               e.stopPropagation();

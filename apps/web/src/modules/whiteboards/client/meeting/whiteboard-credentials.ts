@@ -148,6 +148,9 @@ export class WhiteboardCredentials {
    */
   accept(minted: MintedWhiteboardAccess, revision: number): void {
     if (this.currentValue && this.currentValue.revision > revision) return;
+    if (this.currentValue && this.currentValue.documentId !== minted.documentId) {
+      this.wasOnline = false;
+    }
     this.currentValue = {
       access: accessFromToken(minted.token, minted.whiteboardUrl, this.now()),
       documentId: minted.documentId,
@@ -175,7 +178,12 @@ export class WhiteboardCredentials {
           mintedAt: this.now(),
         };
         // Only a newer answer replaces the held one.
-        if (!this.currentValue || this.currentValue.revision <= revision) this.currentValue = credential;
+        if (!this.currentValue || this.currentValue.revision <= revision) {
+          if (this.currentValue && this.currentValue.documentId !== credential.documentId) {
+            this.wasOnline = false;
+          }
+          this.currentValue = credential;
+        }
         this.minted = true;
         this.droppedSinceMint = false;
         // Settled before telling anyone: the surface may have moved on while
@@ -249,6 +257,11 @@ export class WhiteboardCredentials {
     this.wasOnline = false;
     this.droppedSinceMint = true;
     return true;
+  }
+
+  /** Clear live-socket state when the canvas unmounts or switches documents. */
+  resetConnectionState(): void {
+    this.wasOnline = false;
   }
 
   get online(): boolean {

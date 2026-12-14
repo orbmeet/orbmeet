@@ -149,7 +149,7 @@ export async function copyWhiteboard(
       exists: (await env.R2_BUCKET.head(r2Key)) !== null,
     }));
     const missingKeys = presence.filter((entry) => !entry.exists).map((entry) => entry.r2Key);
-    const sourceAssetKeys = presence.filter((entry) => entry.exists).map((entry) => entry.r2Key);
+    let sourceAssetKeys = presence.filter((entry) => entry.exists).map((entry) => entry.r2Key);
     if (missingKeys.length > 0) {
       const { hasPending, committedKeys } = await classifyMissingAssets(db, missingKeys);
       if (hasPending) {
@@ -165,6 +165,19 @@ export async function copyWhiteboard(
         for (const entry of rechecked) {
           if (entry.exists) sourceAssetKeys.push(entry.r2Key);
         }
+      }
+    }
+    // An upload can already have written bytes to R2 while its D1 row is still
+    // `pending` (before commit) or `deleting` (after an aborted/expired upload).
+    // Report `pending` as a clean 409 and skip `deleting` so the DB trigger
+    // never turns an in-flight or cancelled upload into an unhandled 500.
+    if (sourceAssetKeys.length > 0) {
+      const presentStatuses = await classifyPresentAssets(db, sourceAssetKeys);
+      if (presentStatuses.hasPending) {
+        throw Errors.CONFLICT("An image on this Whiteboard is still uploading. Try again in a moment.");
+      }
+      if (presentStatuses.deletingKeys.size > 0) {
+        sourceAssetKeys = sourceAssetKeys.filter((key) => !presentStatuses.deletingKeys.has(key));
       }
     }
     const referenceRows = sourceAssetKeys.flatMap((r2Key) => {
@@ -211,6 +224,25 @@ export async function copyWhiteboard(
     throw error;
   }
   return { whiteboardId, title };
+}
+
+async function classifyPresentAssets(
+  db: Database,
+  r2Keys: readonly string[],
+): Promise<{ hasPending: boolean; deletingKeys: Set<string> }> {
+  const lookups = boundedStatements(r2Keys, (keys) =>
+    db.select({ r2Key: whiteboardAssets.r2Key, status: whiteboardAssets.status })
+      .from(whiteboardAssets)
+      .where(and(inArray(whiteboardAssets.r2Key, keys), inArray(whiteboardAssets.status, ["pending", "deleting"]))));
+  let hasPending = false;
+  const deletingKeys = new Set<string>();
+  for (const rows of await Promise.all(lookups)) {
+    for (const row of rows) {
+      if (row.status === "pending") hasPending = true;
+      else if (row.status === "deleting") deletingKeys.add(row.r2Key);
+    }
+  }
+  return { hasPending, deletingKeys };
 }
 
 /**

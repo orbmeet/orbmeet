@@ -414,6 +414,10 @@ function RecorderMeetingContent({
     setWbStatus("error");
   }, []);
 
+  const handleWhiteboardStatusChange = React.useCallback((status: "loading" | "ready" | "fatal") => {
+    setWbStatus(status === "fatal" ? "error" : status);
+  }, []);
+
   const stageSurface = React.useMemo<MeetingStageSurface>(
     () => ({
       show: showWhiteboard,
@@ -433,7 +437,7 @@ function RecorderMeetingContent({
                 recorderToken={recorderToken}
                 whiteboardId={presentedWhiteboardId}
                 authUrl={RECORDER_WHITEBOARD_AUTH_URL}
-                onStatusChange={(s) => setWbStatus(s === "fatal" ? "error" : s)}
+                onStatusChange={handleWhiteboardStatusChange}
                 onContentStateChange={setWbHasContent}
               />
             </div>
@@ -441,7 +445,7 @@ function RecorderMeetingContent({
         </RecorderWhiteboardErrorBoundary>
       ),
     }),
-    [handleWhiteboardError, hasWhiteboard, presentedWhiteboardId, recorderToken, showWhiteboard, wbStatus],
+    [handleWhiteboardError, handleWhiteboardStatusChange, hasWhiteboard, presentedWhiteboardId, recorderToken, showWhiteboard, wbStatus],
   );
 
   return (

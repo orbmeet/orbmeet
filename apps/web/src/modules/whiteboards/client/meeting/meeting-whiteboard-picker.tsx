@@ -194,9 +194,15 @@ export function MeetingWhiteboardPicker({
   });
 
   const error = choices.error ?? selectMutation.error;
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      selectMutation.reset();
+    }
+    onOpenChange(nextOpen);
+  };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>Present a Whiteboard</DialogTitle>

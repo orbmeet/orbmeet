@@ -294,6 +294,7 @@ export class WhiteboardSession {
     this.canvas = "loading";
     this.canvasLoadingSince = null;
     this.canvasDocumentId = null;
+    this.credentials.resetConnectionState();
     this.hideLocally();
   }
 
@@ -426,6 +427,7 @@ export class WhiteboardSession {
       this.canvas = "loading";
       this.canvasLoadingSince = null;
       this.canvasDocumentId = null;
+      this.credentials.resetConnectionState();
       this.scheduleWake(null);
       return;
     }
@@ -453,6 +455,7 @@ export class WhiteboardSession {
       this.canvas = "loading";
       this.canvasLoadingSince = null;
       this.canvasDocumentId = null;
+      this.credentials.resetConnectionState();
       this.scheduleWake(null);
       return;
     }
@@ -466,6 +469,7 @@ export class WhiteboardSession {
         this.canvasDocumentId = documentId;
         this.canvas = "loading";
         this.canvasLoadingSince = null;
+        this.credentials.resetConnectionState();
       }
       // Replace the credential ahead of its expiry; the canvas keeps the old
       // one until the new one arrives.
@@ -488,6 +492,7 @@ export class WhiteboardSession {
       this.canvasDocumentId = null;
       this.canvas = "loading";
       this.canvasLoadingSince = null;
+      this.credentials.resetConnectionState();
       // Minting needs a seated connection, which LiveKit's gives.
       if (!this.livekitConnected) {
         this.waitingSince = now;

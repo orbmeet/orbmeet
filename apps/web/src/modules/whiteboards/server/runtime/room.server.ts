@@ -5,6 +5,7 @@ import {
   createPageRecord,
   type BoardDocument,
   type BoardElement,
+  type ElementId,
   type PageId,
   type PageRecord,
 } from "@orbmeet/whiteboard-core/document";
@@ -20,6 +21,7 @@ import {
   type OpActor,
   type OpRejectReason,
 } from "@orbmeet/whiteboard-core/ops";
+import type { ShapeAuthor } from "@orbmeet/whiteboard-core/shape-author";
 import { WHITEBOARD_WS_SUBPROTOCOL } from "@orbmeet/whiteboard-core/protocol";
 import {
   computeBoardContentHash,
@@ -256,6 +258,13 @@ function authorityClaimForSession(session: WhiteboardSessionAttachment): Authori
   };
 }
 
+function extractOversizedClientOpId(raw: string): string | null {
+  const head = raw.slice(0, 512);
+  if (!/"type"\s*:\s*"op"/.test(head)) return null;
+  const match = /"clientOpId"\s*:\s*"([^"\\]{1,128})"/.exec(head);
+  return match?.[1] ?? null;
+}
+
 /**
  * Single-writer Durable Object host for one collaborative whiteboard room.
  *
@@ -272,15 +281,18 @@ export class WhiteboardRoomHost {
 
   private _document: BoardDocument = createEmptyBoardDocument();
   private _seq = 0;
+  private _documentEpoch = 0;
   private _bytes = 0;
   private _whiteboardId: string | null = null;
   private _navControllerUserId: string | null = null;
   private lastRoomSizeExceeded = false;
   private lastAuthoritySuccessAt = Date.now();
+  private purging = false;
 
   private readonly sessions = new Map<WebSocket, WhiteboardSessionAttachment>();
   private readonly elementBytes = new Map<string, number>();
   private readonly seenClientOps = new Map<string, number>();
+  private readonly deletedAuthors = new Map<ElementId, ShapeAuthor>();
   private readonly opLimiter = new SlidingRateLimiter(
     WHITEBOARD_CONFIG.CLIENT_INGRESS_OPS_PER_SECOND,
     1_000,
@@ -355,9 +367,16 @@ export class WhiteboardRoomHost {
     const state = store.loadState();
     this._document = state.document;
     this._seq = state.seq;
+    this._documentEpoch = meta.documentEpoch;
     this._bytes = state.bytes;
     this._whiteboardId = meta.whiteboardId;
     this._navControllerUserId = meta.navControllerUserId;
+    if (meta.lastAuthoritySuccessAt !== null) {
+      this.lastAuthoritySuccessAt = meta.lastAuthoritySuccessAt;
+    } else {
+      this.lastAuthoritySuccessAt = Date.now();
+      store.setLastAuthoritySuccessAt(this.lastAuthoritySuccessAt);
+    }
     this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
     this.rebuildElementByteIndex(this._document);
     this.seenClientOps.clear();
@@ -383,6 +402,37 @@ export class WhiteboardRoomHost {
     if (this.seenClientOps.size > MAX_LOCAL_OP_HISTORY) {
       const oldest = this.seenClientOps.keys().next().value;
       if (oldest !== undefined) this.seenClientOps.delete(oldest);
+    }
+  }
+
+  private recordDeletedAuthor(id: ElementId, author: ShapeAuthor): void {
+    this.deletedAuthors.delete(id);
+    this.deletedAuthors.set(id, author);
+    if (this.deletedAuthors.size > MAX_LOCAL_OP_HISTORY) {
+      const oldest = this.deletedAuthors.keys().next().value;
+      if (oldest !== undefined) this.deletedAuthors.delete(oldest);
+    }
+  }
+
+  private captureDeletedAuthors(prevDoc: BoardDocument, nextDoc: BoardDocument, op: BoardOp): void {
+    const subs = op.op === "batch" ? op.ops : [op];
+    for (const sub of subs) {
+      if (sub.op === "element.delete") {
+        for (const id of sub.elementIds) {
+          const prev = Object.hasOwn(prevDoc.elements, id) ? prevDoc.elements[id] : undefined;
+          if (prev?.createdBy && !Object.hasOwn(nextDoc.elements, id)) {
+            this.recordDeletedAuthor(id, prev.createdBy);
+          }
+        }
+      } else if (sub.op === "page.clear" || sub.op === "page.delete") {
+        for (const [id, prev] of Object.entries(prevDoc.elements)) {
+          if (prev.pageId === sub.pageId && prev.createdBy && !Object.hasOwn(nextDoc.elements, id)) {
+            this.recordDeletedAuthor(id, prev.createdBy);
+          }
+        }
+      } else if (sub.op === "element.upsert" && Object.hasOwn(nextDoc.elements, sub.element.id)) {
+        this.deletedAuthors.delete(sub.element.id);
+      }
     }
   }
 
@@ -429,12 +479,18 @@ export class WhiteboardRoomHost {
     claims: WhiteboardJWTClaims,
     negotiateSubprotocol: boolean,
   ): Promise<Response> {
-    await this.ensureLoaded(claims.sid);
-
     const [client, server] = Object.values(new WebSocketPair());
     const responseHeaders = negotiateSubprotocol
       ? { "Sec-WebSocket-Protocol": WHITEBOARD_WS_SUBPROTOCOL }
       : undefined;
+
+    if (this.purging) {
+      server.accept();
+      server.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.NOT_FOUND);
+      return new Response(null, { status: 101, webSocket: client, headers: responseHeaders });
+    }
+
+    await this.ensureLoaded(claims.sid);
 
     if (claims.documentId && !this.ensureWhiteboardId(claims.documentId)) {
       server.accept();
@@ -492,6 +548,7 @@ export class WhiteboardRoomHost {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (this.purging) return;
     await this.ensureLoaded();
     const session = this.sessions.get(ws);
     if (!session) return;
@@ -501,9 +558,19 @@ export class WhiteboardRoomHost {
       : new TextDecoder().decode(message);
 
     if (UTF8_ENCODER.encode(raw).byteLength > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES) {
+      const oversizedOpId = extractOversizedClientOpId(raw);
+      if (oversizedOpId) {
+        this.sendMessage(ws, {
+          type: "nack",
+          clientOpId: oversizedOpId,
+          reason: "limit_exceeded",
+          message: "Edit exceeds maximum frame size",
+        });
+        return;
+      }
       this.evictSession(ws, {
         closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
-        closeReason: WHITEBOARD_CLOSE_REASONS.UNKNOWN_ERROR,
+        closeReason: WHITEBOARD_CLOSE_REASONS.MESSAGE_TOO_LARGE,
         broadcast: true,
       });
       await this.scheduleAuthorityAlarmIfNeeded();
@@ -535,13 +602,15 @@ export class WhiteboardRoomHost {
         if (session.welcomed) return;
         session.welcomed = true;
         this.persistSession(ws, session);
-        const delta = msg.lastSeq !== undefined
+        const epochMismatch = msg.documentEpoch !== undefined && msg.documentEpoch !== this._documentEpoch;
+        const delta = !epochMismatch && msg.lastSeq !== undefined
           ? this.store!.readOpsAfter(msg.lastSeq, this._seq)
           : null;
         const welcome: ServerWireMessage = delta !== null
           ? {
               type: "welcome",
               seq: this._seq,
+              documentEpoch: this._documentEpoch,
               ops: delta,
               capabilities: session.capabilities,
               roomState: this.buildRoomState(session),
@@ -549,6 +618,8 @@ export class WhiteboardRoomHost {
           : {
               type: "welcome",
               seq: this._seq,
+              documentEpoch: this._documentEpoch,
+              ...(epochMismatch ? { reset: true } : {}),
               document: this._document,
               capabilities: session.capabilities,
               roomState: this.buildRoomState(session),
@@ -583,7 +654,14 @@ export class WhiteboardRoomHost {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(ws: WebSocket, code = 1000, reason = ""): Promise<void> {
+    try {
+      const safeCode = code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 && code !== 1015 ? code : 1000;
+      ws.close(safeCode, reason);
+    } catch {
+      // ignore already-closed race
+    }
+    if (this.purging) return;
     if (!this.store && !(await this.runtime.getRoomId())) return;
     await this.ensureLoaded();
     this.evictSession(ws, { broadcast: true });
@@ -591,6 +669,7 @@ export class WhiteboardRoomHost {
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
+    if (this.purging) return;
     if (!this.store && !(await this.runtime.getRoomId())) return;
     await this.ensureLoaded();
     this.evictSession(ws, { broadcast: true });
@@ -598,11 +677,13 @@ export class WhiteboardRoomHost {
   }
 
   async alarm(): Promise<void> {
+    if (this.purging) return;
     const roomId = await this.runtime.getRoomId();
     if (!roomId) return;
     await this.ensureLoaded(roomId);
-    if (this.sessions.size === 0) return;
+    if (this.purging || this.sessions.size === 0) return;
     await this.revalidateAuthority();
+    if (this.purging) return;
     await this.scheduleAuthorityAlarmIfNeeded({ force: true });
   }
 
@@ -705,7 +786,7 @@ export class WhiteboardRoomHost {
 
     const result = this.commit(
       op,
-      { userId: session.userId, userName: session.userName },
+      { userId: session.userId, userName: session.userName, deletedAuthors: this.deletedAuthors },
       { ws, session, clientOpId },
     );
     if (!result.ok) {
@@ -746,8 +827,10 @@ export class WhiteboardRoomHost {
       logWarn("[whiteboard-do] SQLite commit failed", error);
       return { ok: false, reason: "storage_error", message: "Failed to persist whiteboard operation" };
     }
+    const prevDoc = this._document;
     this._seq = seq;
     this._document = result.doc;
+    this.captureDeletedAuthors(prevDoc, result.doc, result.normalizedOp);
     if (client) {
       this.recordSeenClientOp(actor.userId, client.clientOpId, seq);
       this.sendMessage(client.ws, { type: "op", ...entry, clientOpId: client.clientOpId });
@@ -767,13 +850,18 @@ export class WhiteboardRoomHost {
     const seq = expectedSeq + 1;
     this._bytes = this.store!.replaceDocument(seq, nextDoc, { command });
     this._seq = seq;
+    this._documentEpoch = this.store!.readMeta().documentEpoch;
     this._document = nextDoc;
+    this.deletedAuthors.clear();
     this.rebuildElementByteIndex(nextDoc);
     this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
     for (const [ws, session] of this.sessions) {
+      if (!session.welcomed) continue;
       this.sendMessage(ws, {
         type: "welcome",
         seq: this._seq,
+        documentEpoch: this._documentEpoch,
+        reset: true,
         document: this._document,
         capabilities: session.capabilities,
         roomState: this.buildRoomState(session),
@@ -910,6 +998,7 @@ export class WhiteboardRoomHost {
     }
 
     this.lastAuthoritySuccessAt = Date.now();
+    this.store?.setLastAuthoritySuccessAt(this.lastAuthoritySuccessAt);
     for (let i = 0; i < entries.length; i += 1) {
       const verdict = verdicts[i];
       const groupSessions = entries[i].sessions;
@@ -921,7 +1010,8 @@ export class WhiteboardRoomHost {
           }
         }
       } else if (verdict === "refresh") {
-        for (const { ws } of groupSessions) {
+        for (const { ws, session, epoch } of groupSessions) {
+          if (session.authorityEpoch !== epoch) continue;
           this.sendMessage(ws, { type: "reconnect", reason: "authority" });
           this.evictSession(ws, {
             closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
@@ -930,7 +1020,8 @@ export class WhiteboardRoomHost {
           });
         }
       } else {
-        for (const { ws } of groupSessions) {
+        for (const { ws, session, epoch } of groupSessions) {
+          if (session.authorityEpoch !== epoch) continue;
           this.evictSession(ws, {
             closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
             closeReason: WHITEBOARD_CLOSE_REASONS.FORBIDDEN,
@@ -1155,30 +1246,37 @@ export class WhiteboardRoomHost {
   }
 
   private async cmdPurge(req: SyncCommandRequest<"purge">): Promise<SyncCommandResult<"purge">> {
-    for (const ws of this.runtime.getWebSockets()) {
-      try {
-        ws.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.NOT_FOUND);
-      } catch {
-        // ignore close race
+    this.purging = true;
+    try {
+      for (const ws of this.runtime.getWebSockets()) {
+        try {
+          ws.close(WHITEBOARD_CLOSE_CODES.ERROR, WHITEBOARD_CLOSE_REASONS.NOT_FOUND);
+        } catch {
+          // ignore close race
+        }
       }
+      this.sessions.clear();
+      this.elementBytes.clear();
+      this.seenClientOps.clear();
+      this.deletedAuthors.clear();
+      this.store = null;
+      this.loadPromise = null;
+      this.roomId = null;
+      this._document = createEmptyBoardDocument();
+      this._seq = 0;
+      this._documentEpoch = 0;
+      this._bytes = 0;
+      this._whiteboardId = null;
+      this._navControllerUserId = null;
+      await this.runtime.deleteAlarm();
+      await this.runtime.deleteAll();
+      if (this.env.R2_BUCKET) {
+        await purgeLegacyRoomFromR2(this.env.R2_BUCKET, req.whiteboardRoomId);
+      }
+      return { ok: true, status: "purged" };
+    } finally {
+      this.purging = false;
     }
-    this.sessions.clear();
-    this.elementBytes.clear();
-    this.seenClientOps.clear();
-    this.store = null;
-    this.loadPromise = null;
-    this.roomId = null;
-    this._document = createEmptyBoardDocument();
-    this._seq = 0;
-    this._bytes = 0;
-    this._whiteboardId = null;
-    this._navControllerUserId = null;
-    await this.runtime.deleteAlarm();
-    await this.runtime.deleteAll();
-    if (this.env.R2_BUCKET) {
-      await purgeLegacyRoomFromR2(this.env.R2_BUCKET, req.whiteboardRoomId);
-    }
-    return { ok: true, status: "purged" };
   }
 
   private async cmdRefreshAuthority(

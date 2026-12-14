@@ -843,6 +843,14 @@ export async function deleteArchivedWhiteboard(
           select 1 from ${meetingWhiteboards}
           where ${meetingWhiteboards.whiteboardId} = ${board.id}
         )`,
+        sql`not exists (
+          select 1
+          from ${whiteboardRevisionAssetReferences} as rev_ref
+          inner join ${whiteboardRevisions} as rev on rev.id = rev_ref.revision_id
+          inner join ${whiteboardAssets} as asset on asset.r2_key = rev_ref.r2_key
+          where asset.whiteboard_id = ${board.id}
+            and rev.whiteboard_id <> ${board.id}
+        )`,
       ),
     )
     .returning({ id: whiteboards.id });

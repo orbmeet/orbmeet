@@ -35,11 +35,16 @@ export function RecorderWhiteboard({
 }: RecorderWhiteboardProps) {
   const [auth, setAuth] = useState<RecorderAuthState | null>(null);
   const authRef = useRef<RecorderAuthState | null>(null);
+  const onStatusChangeRef = useRef(onStatusChange);
+  const fetchGenRef = useRef(0);
   useEffect(() => {
     authRef.current = auth;
   }, [auth]);
+  useEffect(() => {
+    onStatusChangeRef.current = onStatusChange;
+  }, [onStatusChange]);
 
-  const fetchAuth = useCallback(async (): Promise<RecorderAuthState> => {
+  const fetchAuth = useCallback(async (gen?: number): Promise<RecorderAuthState> => {
     const res = await fetch(authUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -66,20 +71,22 @@ export function RecorderWhiteboard({
       documentId: data.documentId,
       expiresAt: Date.now() + (data.expiresIn ?? data.expiresInSeconds ?? 3600) * 1000,
     };
-    setAuth(next);
+    if (gen === undefined || gen === fetchGenRef.current) {
+      setAuth(next);
+    }
     return next;
   }, [authUrl, meetingId, recorderToken, whiteboardId]);
 
   useEffect(() => {
-    let cancelled = false;
-    onStatusChange?.("loading");
-    void fetchAuth().catch(() => {
-      if (!cancelled) onStatusChange?.("fatal");
+    const gen = ++fetchGenRef.current;
+    onStatusChangeRef.current?.("loading");
+    void fetchAuth(gen).catch(() => {
+      if (gen === fetchGenRef.current) onStatusChangeRef.current?.("fatal");
     });
     return () => {
-      cancelled = true;
+      fetchGenRef.current += 1;
     };
-  }, [fetchAuth, onStatusChange]);
+  }, [fetchAuth]);
 
   const getWebSocketUri = useCallback(
     async ({ tokenRejected }: { tokenRejected: boolean }) => {

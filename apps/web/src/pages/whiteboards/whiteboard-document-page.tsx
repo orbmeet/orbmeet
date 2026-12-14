@@ -2,7 +2,7 @@ import { getRouteApi } from "@tanstack/react-router";
 import * as React from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, ArrowLeft, Check, Copy, History, MoreHorizontal, Pencil, PenTool } from "lucide-react";
+import { Archive, ArrowLeft, Check, Copy, History, MoreHorizontal, Pencil, PenTool, X } from "lucide-react";
 import { resolveWhiteboardChrome, SyncedWhiteboard, type SyncedWhiteboardHandle } from "@orbmeet/whiteboard-client/react";
 import { buildWhiteboardConnectUrl } from "@orbmeet/whiteboard-core/protocol";
 import {
@@ -160,7 +160,7 @@ export function WhiteboardDocumentPage() {
   const chrome = React.useMemo(() => resolveWhiteboardChrome({ isPhone, isPhonePortrait: false }), [isPhone]);
 
   const renameMutation = useMutation({
-    mutationFn: () => renameWhiteboard({ data: { whiteboardId: document.id, title } }),
+    mutationFn: (nextTitle: string) => renameWhiteboard({ data: { whiteboardId: document.id, title: nextTitle } }),
     onSuccess: async (result) => {
       setTitle(result.title);
       setEditingTitle(false);
@@ -185,6 +185,12 @@ export function WhiteboardDocumentPage() {
       await router.invalidate();
     },
   });
+
+  const cancelTitleEdit = React.useCallback(() => {
+    setTitle(document.title);
+    setEditingTitle(false);
+    renameMutation.reset();
+  }, [document.title, renameMutation]);
 
   // Duplicate lives here, on the document, rather than in the in-meeting
   // picker: it is a decision about a document, not about what a class is
@@ -337,28 +343,61 @@ export function WhiteboardDocumentPage() {
               {...stylex.props(row.x2, styles.titleForm)}
               onSubmit={(event) => {
                 event.preventDefault();
-                if (title.trim()) renameMutation.mutate();
+                const trimmed = title.trim();
+                if (trimmed && !renameMutation.isPending) {
+                  renameMutation.mutate(trimmed);
+                }
               }}
             >
               <input
                 autoFocus
                 value={title}
                 onChange={(event) => setTitle(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    cancelTitleEdit();
+                  }
+                }}
                 maxLength={200}
+                disabled={renameMutation.isPending}
                 {...stylex.props(styles.titleInput)}
               />
-              <button type="submit" aria-label="Save title" {...stylex.props(pressable.base, motion.tint, focus.ring, styles.saveTitle)}>
+              <button
+                type="submit"
+                aria-label="Save title"
+                disabled={renameMutation.isPending || !title.trim()}
+                {...stylex.props(pressable.base, motion.tint, focus.ring, styles.saveTitle)}
+              >
                 <Check size={15} />
+              </button>
+              <button
+                type="button"
+                aria-label="Cancel rename"
+                disabled={renameMutation.isPending}
+                onClick={cancelTitleEdit}
+                {...stylex.props(pressable.base, motion.tint, focus.ring, styles.iconButton)}
+              >
+                <X size={15} />
               </button>
             </form>
           ) : (
-            <button {...stylex.props(pressable.base, focus.ring, row.x2, stylex.defaultMarker(), styles.titleButton)} onClick={() => setEditingTitle(true)}>
+            <button
+              {...stylex.props(pressable.base, focus.ring, row.x2, stylex.defaultMarker(), styles.titleButton)}
+              onClick={() => {
+                renameMutation.reset();
+                setEditingTitle(true);
+              }}
+            >
               <h1 {...stylex.props(layout.truncate, styles.title)}>{title}</h1>
               <Pencil size={12} {...stylex.props(motion.tint, styles.titleEditGlyph)} />
             </button>
           )}
-          {/* No label for a personal Space: its absence is what says "mine". */}
-          {document.contextName ? (
+          {renameMutation.error ? (
+            <p {...stylex.props(styles.duplicateError)} role="alert">
+              {getErrorMessage(renameMutation.error)}
+            </p>
+          ) : document.contextName ? (
             <p {...stylex.props(styles.context)}>{document.contextName}</p>
           ) : (
             <p {...stylex.props(styles.context)}>Personal Whiteboard</p>

@@ -37,6 +37,7 @@ export interface PendingEditorAccessRequest {
 }
 
 export interface AssistantHost {
+  initialEntries?: MeetingAssistant["entries"];
   onChange: (assistant: MeetingAssistant | null) => void;
 }
 
@@ -140,6 +141,7 @@ export function MeetingWhiteboard({
     aiEnabled,
     live,
     canMutate,
+    initialEntries: assistantHost?.initialEntries,
   });
 
   // Sync assistant bridge to host whenever it updates
@@ -218,7 +220,11 @@ export function MeetingWhiteboard({
         onAskOrb={
           aiEnabled
             ? () => {
-                void assistantValue.prompt("Explain or help with what I selected on the board.");
+                void assistantValue
+                  .prompt("Explain or help with what I selected on the board.")
+                  .then((err) => {
+                    if (err) boardRef.current?.controller.showToast(err, "error");
+                  });
               }
             : undefined
         }

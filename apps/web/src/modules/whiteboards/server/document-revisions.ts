@@ -134,11 +134,20 @@ export async function pinMeetingWhiteboardSharedState(
     sql`${meetingWhiteboards.capturedRevisionId} is null`,
   );
 
-  // An unchanged board merely advances when it was last shared; it keeps the
-  // existing capture rather than a second copy.
+  // An unchanged board merely advances when it was last shared; guard on the
+  // current stored hash in SQL so a concurrent pin that changed the slot isn't
+  // silently ignored after an undo back to an older hash.
   if (usage.previousCaptureKey && usage.previousCaptureHash === copy.hash) {
-    await db.update(meetingWhiteboards).set({ lastSharedAt: now }).where(unsettled);
-    return;
+    const unchanged = await db
+      .update(meetingWhiteboards)
+      .set({ lastSharedAt: now })
+      .where(and(
+        unsettled,
+        eq(meetingWhiteboards.lastSharedSnapshotHash, copy.hash),
+      ));
+    if (getRunChanges(unchanged) > 0) {
+      return;
+    }
   }
 
   // The slot moves to the new capture, unless the queue has already started

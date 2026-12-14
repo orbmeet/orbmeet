@@ -157,7 +157,9 @@ export async function runWhiteboardRestore(
       : answer.restorePointJson !== null
         ? await recordKnownHistory(step, db, env, board, job, JSON.parse(answer.restorePointJson) as SnapshotMeta)
         : null
-    : await recordHistory(step, db, env, board, job);
+    : answer.failure.reason === "unavailable"
+      ? await recordHistory(step, db, env, board, job)
+      : null;
   if (answer.ok) return { kind: "restored", restorePointRevisionId: recorded };
   if (recorded) {
     logWarn("[whiteboard-restore] Kept the restore point of a restore that did not finish", {

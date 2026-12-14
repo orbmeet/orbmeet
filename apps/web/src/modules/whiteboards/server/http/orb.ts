@@ -7,9 +7,13 @@ import type { BoardOp } from "@orbmeet/whiteboard-core/ops";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import * as v from "valibot";
 import { enforceRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
+import { logWarn } from "@/lib/logger";
 import { verifyActiveWhiteboardBearer } from "./active-whiteboard-auth";
-import { noStoreJsonResponse } from "./json-proxy-helpers";
+import { noStoreJsonResponse, readBoundedJsonRequestBody } from "./json-proxy-helpers";
 import { runSyncCommand } from "../sync-commands.server";
+
+const MAX_ORB_REQUEST_BYTES = 1024 * 1024;
+const DEFAULT_ORB_MODEL = "gemini-2.5-flash";
 
 const orbDrawDirectiveSchema = v.object({
   type: v.optional(v.picklist(["text", "sticky", "rect", "ellipse", "arrow", "table"])),
@@ -77,13 +81,9 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
     return rateLimitErrorResponse(error, "whiteboard-orb");
   }
 
-  let bodyJson: unknown;
-  try {
-    bodyJson = await request.json();
-  } catch {
-    return noStoreJsonResponse({ error: "Invalid JSON" }, 400);
-  }
-  const parsed = v.safeParse(assistantPromptRequestSchema, bodyJson);
+  const bodyRead = await readBoundedJsonRequestBody(request, MAX_ORB_REQUEST_BYTES);
+  if (!bodyRead.ok) return bodyRead.response;
+  const parsed = v.safeParse(assistantPromptRequestSchema, bodyRead.body);
   if (!parsed.success) {
     return noStoreJsonResponse({ error: parsed.issues[0]?.message ?? "Invalid request" }, 400);
   }
@@ -124,31 +124,62 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
     }
   }
 
-  const modelRes = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: ORB_SYSTEM_PROMPT }] },
-        contents: [{ role: "user", parts }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.3,
-        },
-      }),
-      signal: AbortSignal.timeout(45_000),
-    },
+  const configuredModels = [env.AI_MODEL?.trim(), env.AI_MODEL_FALLBACK?.trim()].filter(
+    (id): id is string => Boolean(id),
   );
+  const modelIds = configuredModels.length > 0 ? [...new Set(configuredModels)] : [DEFAULT_ORB_MODEL];
+  const requestBody = JSON.stringify({
+    system_instruction: { parts: [{ text: ORB_SYSTEM_PROMPT }] },
+    contents: [{ role: "user", parts }],
+    generationConfig: {
+      responseMimeType: "application/json",
+      temperature: 0.3,
+    },
+  });
 
-  if (!modelRes.ok) {
+  let modelData: {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+  } | null = null;
+  for (const modelId of modelIds) {
+    try {
+      const modelRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: requestBody,
+          signal: AbortSignal.timeout(45_000),
+        },
+      );
+      if (!modelRes.ok) {
+        const errSnippet = (await modelRes.text().catch(() => "")).slice(0, 300);
+        logWarn("[whiteboard-orb] Gemini model request failed", {
+          model: modelId,
+          status: modelRes.status,
+          body: errSnippet,
+        });
+        continue;
+      }
+      modelData = await modelRes.json<{
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+      }>();
+      break;
+    } catch (error) {
+      logWarn("[whiteboard-orb] Gemini model request threw", { model: modelId }, error);
+    }
+  }
+
+  if (!modelData) {
     return noStoreJsonResponse({ error: "Orb model request failed" }, 502);
   }
 
-  const modelData = await modelRes.json<{
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  }>();
-  const rawText = modelData.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+  const rawText = (modelData.candidates?.[0]?.content?.parts ?? [])
+    .filter((part) => !part.thought)
+    .map((part) => part.text ?? "")
+    .join("");
 
   let reply = rawText.trim();
   let drawItems: OrbDrawDirective[] = [];

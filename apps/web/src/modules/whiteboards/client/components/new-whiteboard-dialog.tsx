@@ -67,26 +67,21 @@ export function NewWhiteboardDialog({
     setTitle("");
     setTarget(OWN_SPACE);
   };
-  const handleOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen) resetForm();
-    onOpenChange(nextOpen);
-  };
 
   const createMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (variables: { title: string; targetSpaceId: string | null }) =>
       createWhiteboard({
         data: {
-          title: title.trim(),
-          spaceId: spaceId ?? (target === OWN_SPACE ? null : target),
+          title: variables.title,
+          spaceId: variables.targetSpaceId,
         },
-    }),
-    onSuccess: async (result) => {
-      const targetSpaceId = spaceId ?? (target === OWN_SPACE ? null : target);
+      }),
+    onSuccess: async (result, variables) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.whiteboards.list() }),
-        ...(targetSpaceId
+        ...(variables.targetSpaceId
           ? [queryClient.invalidateQueries({
-              queryKey: queryKeys.spaces.whiteboards(targetSpaceId),
+              queryKey: queryKeys.spaces.whiteboards(variables.targetSpaceId),
             })]
           : []),
       ]);
@@ -99,6 +94,14 @@ export function NewWhiteboardDialog({
     },
   });
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      resetForm();
+      createMutation.reset();
+    }
+    onOpenChange(nextOpen);
+  };
+
   const canSubmit = title.trim().length > 0 && !createMutation.isPending;
 
   return (
@@ -107,7 +110,12 @@ export function NewWhiteboardDialog({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            if (canSubmit) createMutation.mutate();
+            if (canSubmit) {
+              createMutation.mutate({
+                title: title.trim(),
+                targetSpaceId: spaceId ?? (target === OWN_SPACE ? null : target),
+              });
+            }
           }}
         >
           <DialogHeader>

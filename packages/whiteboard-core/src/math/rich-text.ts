@@ -86,8 +86,25 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
+
+const DOC_KEYS = new Set(["type", "content"]);
+const TEXT_KEYS = new Set(["type", "text", "marks"]);
+const MARK_KEYS = new Set(["type"]);
+const MATH_NODE_KEYS = new Set(["type", "attrs"]);
+const MATH_ATTR_KEYS = new Set(["input", "latex", "syntax"]);
+const HARD_BREAK_KEYS = new Set(["type"]);
+const HEADING_KEYS = new Set(["type", "attrs", "content"]);
+const HEADING_ATTR_KEYS = new Set(["level"]);
+const BLOCK_KEYS = new Set(["type", "content"]);
+
 function isValidMathAttrs(attrs: unknown): boolean {
-  if (!isPlainRecord(attrs)) return false;
+  if (!isPlainRecord(attrs) || !hasOnlyKeys(attrs, MATH_ATTR_KEYS)) return false;
   const { input, latex, syntax } = attrs;
   return (
     typeof input === "string" && input.length <= MAX_MATH_INPUT_LENGTH
@@ -98,7 +115,7 @@ function isValidMathAttrs(attrs: unknown): boolean {
 
 /** Iterative bounded validation of a RichTextDoc. */
 export function isValidRichTextDoc(value: unknown): value is RichTextDoc {
-  if (!isPlainRecord(value) || value.type !== "doc" || !Array.isArray(value.content)) {
+  if (!isPlainRecord(value) || value.type !== "doc" || !Array.isArray(value.content) || !hasOnlyKeys(value, DOC_KEYS)) {
     return false;
   }
 
@@ -117,14 +134,19 @@ export function isValidRichTextDoc(value: unknown): value is RichTextDoc {
     if (!isPlainRecord(node) || typeof node.type !== "string") return false;
 
     if (node.type === "text") {
-      if (isBlock) return false;
+      if (isBlock || !hasOnlyKeys(node, TEXT_KEYS)) return false;
       if (typeof node.text !== "string") return false;
       chars += node.text.length;
       if (chars > MAX_RICH_TEXT_CHARS) return false;
       if (node.marks !== undefined) {
         if (!Array.isArray(node.marks) || node.marks.length > 8) return false;
         for (const mark of node.marks) {
-          if (!isPlainRecord(mark) || typeof mark.type !== "string" || !VALID_MARKS.has(mark.type)) {
+          if (
+            !isPlainRecord(mark)
+            || !hasOnlyKeys(mark, MARK_KEYS)
+            || typeof mark.type !== "string"
+            || !VALID_MARKS.has(mark.type)
+          ) {
             return false;
           }
         }
@@ -133,32 +155,37 @@ export function isValidRichTextDoc(value: unknown): value is RichTextDoc {
     }
 
     if (node.type === "inlineMath") {
-      if (isBlock || !isValidMathAttrs(node.attrs)) return false;
+      if (isBlock || !hasOnlyKeys(node, MATH_NODE_KEYS) || !isValidMathAttrs(node.attrs)) return false;
       chars += (node.attrs as { input: string }).input.length;
       if (chars > MAX_RICH_TEXT_CHARS) return false;
       continue;
     }
 
     if (node.type === "displayMath") {
-      if (!isValidMathAttrs(node.attrs)) return false;
+      if (!hasOnlyKeys(node, MATH_NODE_KEYS) || !isValidMathAttrs(node.attrs)) return false;
       chars += (node.attrs as { input: string }).input.length;
       if (chars > MAX_RICH_TEXT_CHARS) return false;
       continue;
     }
 
     if (node.type === "hardBreak") {
-      if (isBlock) return false;
+      if (isBlock || !hasOnlyKeys(node, HARD_BREAK_KEYS)) return false;
       continue;
     }
 
-    if (!VALID_BLOCK_TYPES.has(node.type)) return false;
+    if (!isBlock || !VALID_BLOCK_TYPES.has(node.type)) return false;
 
-    if (node.type === "heading" && node.attrs !== undefined) {
-      if (!isPlainRecord(node.attrs)) return false;
-      const level = node.attrs.level;
-      if (level !== undefined && (typeof level !== "number" || !Number.isInteger(level) || level < 1 || level > 3)) {
-        return false;
+    if (node.type === "heading") {
+      if (!hasOnlyKeys(node, HEADING_KEYS)) return false;
+      if (node.attrs !== undefined) {
+        if (!isPlainRecord(node.attrs) || !hasOnlyKeys(node.attrs, HEADING_ATTR_KEYS)) return false;
+        const level = node.attrs.level;
+        if (level !== undefined && (typeof level !== "number" || !Number.isInteger(level) || level < 1 || level > 3)) {
+          return false;
+        }
       }
+    } else if (!hasOnlyKeys(node, BLOCK_KEYS)) {
+      return false;
     }
 
     if (node.content !== undefined) {
@@ -543,36 +570,63 @@ export function richTextToMarkdown(doc: RichTextDoc): string {
     return out;
   };
 
-  for (const block of doc.content) {
-    if (block.type === "displayMath") {
-      const attrs = block.attrs as { input?: string; latex?: string } | undefined;
-      lines.push(`$$${attrs?.input || attrs?.latex || ""}$$`);
-    } else if (block.type === "heading") {
-      const level = typeof block.attrs?.level === "number" ? block.attrs.level : 1;
-      lines.push(`${"#".repeat(Math.max(1, Math.min(3, level)))} ${renderInline(block.content)}`);
-    } else if (block.type === "paragraph") {
-      lines.push(renderInline(block.content));
-    } else if (block.type === "bulletList") {
-      for (const item of block.content ?? []) {
-        if (item.type === "listItem") {
-          const first = item.content?.[0];
-          lines.push(`- ${first && "content" in first ? renderInline(first.content) : ""}`);
+  const renderBlocks = (blocks: readonly RichTextNode[] | undefined, prefix = ""): string[] => {
+    if (!blocks || blocks.length === 0) return [];
+    const out: string[] = [];
+    for (const block of blocks) {
+      if (block.type === "displayMath") {
+        const attrs = block.attrs as { input?: string; latex?: string } | undefined;
+        out.push(`${prefix}$$${attrs?.input || attrs?.latex || ""}$$`);
+      } else if (block.type === "heading") {
+        const level = typeof block.attrs?.level === "number" ? block.attrs.level : 1;
+        out.push(`${prefix}${"#".repeat(Math.max(1, Math.min(3, level)))} ${renderInline(block.content)}`);
+      } else if (block.type === "paragraph") {
+        out.push(`${prefix}${renderInline(block.content)}`);
+      } else if (block.type === "bulletList") {
+        for (const item of block.content ?? []) {
+          if (item.type === "listItem") {
+            const inner = renderBlocks(item.content);
+            if (inner.length === 0) {
+              out.push(`${prefix}- `);
+            } else {
+              out.push(`${prefix}- ${inner[0]}`);
+              for (let i = 1; i < inner.length; i += 1) {
+                out.push(`${prefix}${inner[i]}`);
+              }
+            }
+          }
+        }
+      } else if (block.type === "orderedList") {
+        let n = 1;
+        for (const item of block.content ?? []) {
+          if (item.type === "listItem") {
+            const inner = renderBlocks(item.content);
+            if (inner.length === 0) {
+              out.push(`${prefix}${n}. `);
+            } else {
+              out.push(`${prefix}${n}. ${inner[0]}`);
+              for (let i = 1; i < inner.length; i += 1) {
+                out.push(`${prefix}${inner[i]}`);
+              }
+            }
+            n += 1;
+          }
+        }
+      } else if (block.type === "blockquote") {
+        const inner = renderBlocks(block.content);
+        if (inner.length === 0) {
+          out.push(`${prefix}> `);
+        } else {
+          for (const line of inner) {
+            out.push(`${prefix}> ${line}`);
+          }
         }
       }
-    } else if (block.type === "orderedList") {
-      let n = 1;
-      for (const item of block.content ?? []) {
-        if (item.type === "listItem") {
-          const first = item.content?.[0];
-          lines.push(`${n}. ${first && "content" in first ? renderInline(first.content) : ""}`);
-          n += 1;
-        }
-      }
-    } else if (block.type === "blockquote") {
-      const first = block.content?.[0];
-      lines.push(`> ${first && "content" in first ? renderInline(first.content) : ""}`);
     }
-  }
+    return out;
+  };
+
+  lines.push(...renderBlocks(doc.content));
 
   return lines.join("\n");
 }

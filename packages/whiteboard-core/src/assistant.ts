@@ -148,7 +148,7 @@ export const assistantPromptRequestSchema = v.strictObject({
   /** Compact structured summary of elements on the active page (text, bounds, selection). */
   pageContext: v.optional(v.pipe(v.string(), v.maxLength(16_000))),
   /** Current highest element zIndex on the active page so Orb appends cleanly on top. */
-  topZIndex: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(64))),
+  topZIndex: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(256))),
   /** Active page dimensions so Orb clamps coordinates to the actual page (e.g. PDF pages). */
   pageWidth: v.optional(v.pipe(v.number(), v.finite(), v.minValue(100), v.maxValue(10_000))),
   pageHeight: v.optional(v.pipe(v.number(), v.finite(), v.minValue(100), v.maxValue(10_000))),

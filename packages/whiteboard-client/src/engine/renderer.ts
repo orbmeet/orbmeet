@@ -725,6 +725,13 @@ export function renderDomElementsFallbackToCanvas(
       const text = elementPlainText(el);
       if (!text.trim()) continue;
       ctx.save();
+      if (el.rotation) {
+        const cx = el.x + el.w / 2;
+        const cy = el.y + el.h / 2;
+        ctx.translate(cx, cy);
+        ctx.rotate(el.rotation);
+        ctx.translate(-cx, -cy);
+      }
       ctx.font = `400 ${el.fontSize}px system-ui, -apple-system, sans-serif`;
       ctx.fillStyle = el.color;
       ctx.textBaseline = "top";
@@ -746,6 +753,13 @@ export function renderDomElementsFallbackToCanvas(
       const cellW = el.w / cols;
       const cellH = el.h / rows;
       ctx.save();
+      if (el.rotation) {
+        const cx = el.x + el.w / 2;
+        const cy = el.y + el.h / 2;
+        ctx.translate(cx, cy);
+        ctx.rotate(el.rotation);
+        ctx.translate(-cx, -cy);
+      }
       ctx.fillStyle = "#ffffff";
       ctx.strokeStyle = "#cbd5e1";
       ctx.lineWidth = 1;

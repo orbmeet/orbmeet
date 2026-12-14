@@ -79,10 +79,10 @@ export class WhiteboardRoom extends DurableObject<Env> {
       (await this.hostInstance()).webSocketMessage(ws, message));
   }
 
-  override async webSocketClose(ws: WebSocket): Promise<void> {
+  override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     const roomId = await this.ctx.storage.get<WhiteboardRoomId>(ROOM_ID_KEY);
     return withLogContext({ whiteboardRoomId: roomId }, async () =>
-      (await this.hostInstance()).webSocketClose(ws));
+      (await this.hostInstance()).webSocketClose(ws, code, reason));
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {

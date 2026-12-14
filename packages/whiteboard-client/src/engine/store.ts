@@ -1,3 +1,4 @@
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import {
   createEmptyBoardDocument,
   type BoardDocument,
@@ -5,6 +6,7 @@ import {
 } from "@orbmeet/whiteboard-core/document";
 import {
   applyBoardOp,
+  estimateJsonBytes,
   invertBoardOpFull,
   splitBoardOpForWire,
   type AtomicBoardOp,
@@ -17,10 +19,10 @@ import { BoardHistory, type HistoryChange } from "./history.ts";
 
 /**
  * Convert blanket `page.clear` ops into explicit `element.delete` ops targeting
- * only the elements present in `before`, so redoing a clear after another
- * collaborator draws never wipes their new elements.
+ * only the elements present in `before`, so clearing or redoing a clear never
+ * wipes elements a collaborator drew concurrently before the op reached the server.
  */
-function historyForwardOp(before: BoardDocument, op: BoardOp): BoardOp {
+function expandPageClearOp(before: BoardDocument, op: BoardOp): BoardOp | null {
   const expandClear = (clearOp: Extract<AtomicBoardOp, { op: "page.clear" }>): AtomicBoardOp | null => {
     const keepBackground = clearOp.keepBackground ?? true;
     const elementIds: string[] = [];
@@ -32,7 +34,7 @@ function historyForwardOp(before: BoardDocument, op: BoardOp): BoardOp {
   };
 
   if (op.op === "page.clear") {
-    return expandClear(op) ?? op;
+    return expandClear(op);
   }
   if (op.op === "batch" && op.ops.some((sub) => sub.op === "page.clear")) {
     const mapped = op.ops.flatMap((sub) => {
@@ -40,11 +42,13 @@ function historyForwardOp(before: BoardDocument, op: BoardOp): BoardOp {
       const expanded = expandClear(sub);
       return expanded ? [expanded] : [];
     });
-    if (mapped.length === 0) return op;
+    if (mapped.length === 0) return null;
     return mapped.length === 1 ? mapped[0] : { op: "batch", ops: mapped };
   }
   return op;
 }
+
+const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 128;
 
 export interface PendingOp {
   clientOpId: string;
@@ -182,10 +186,15 @@ export class BoardStore {
     const localActorId = this.actorProvider()?.userId ?? null;
     const changed = new Set<PageId>();
     for (const entry of ops) {
-      if (entry.clientOpId && (localActorId === null || entry.actorId === localActorId)) {
+      const isLocalEntry = Boolean(entry.clientOpId && (localActorId === null || entry.actorId === localActorId));
+      if (entry.seq <= this.confirmedSeq) {
+        if (isLocalEntry && entry.clientOpId) this.settle(entry.clientOpId, true);
+        continue;
+      }
+      if (isLocalEntry && entry.clientOpId) {
+        this.history.rebaseInverse(entry.clientOpId, this.confirmedDoc, entry.op);
         this.settle(entry.clientOpId, true);
       }
-      if (entry.seq <= this.confirmedSeq) continue;
       const res = applyBoardOp(this.confirmedDoc, entry.op, {
         userId: entry.actorId,
         userName: "",
@@ -205,14 +214,17 @@ export class BoardStore {
 
   /** Reconcile a single broadcast server op (including idempotent reconnect echoes). */
   applyRemoteOp(seq: number, actorId: string, op: BoardOp, clientOpId?: string): void {
-    const removedPending = clientOpId && this.settle(clientOpId, true);
     if (seq <= this.confirmedSeq) {
       // Idempotent dedupe echo of an already-applied op: recompute if we just cleared a pending entry
-      if (removedPending) {
+      if (clientOpId && this.settle(clientOpId, true)) {
         this.recomputeEffective();
         this.emit(this.effectiveDoc.pages.map((p) => p.id));
       }
       return;
+    }
+    if (clientOpId) {
+      this.history.rebaseInverse(clientOpId, this.confirmedDoc, op);
+      this.settle(clientOpId, true);
     }
     const res = applyBoardOp(this.confirmedDoc, op, {
       userId: actorId,
@@ -250,10 +262,22 @@ export class BoardStore {
     return this.submit(op, options.recordHistory === false ? null : "edit");
   }
 
-  private submit(op: BoardOp, history: HistoryChange | "edit" | null): boolean {
+  private submit(rawOp: BoardOp, history: HistoryChange | "edit" | null): boolean {
     const before = this.effectiveDoc;
+    const op = expandPageClearOp(before, rawOp);
+    if (!op) return false;
     const actor = this.actorProvider();
     const chunks = splitBoardOpForWire(op);
+
+    // Reject single-element ops whose wire frame exceeds the server's frame cap
+    // before enqueueing them, preventing an unsendable pending op / reconnect loop.
+    if (this.onLocalOp) {
+      for (const chunk of chunks) {
+        if (estimateJsonBytes(chunk) + OP_WIRE_ENVELOPE_OVERHEAD_BYTES > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES) {
+          return false;
+        }
+      }
+    }
 
     // Validate all chunks transactionally against local state first
     let cursor = before;
@@ -270,7 +294,7 @@ export class BoardStore {
       : [];
     if (history === "edit") {
       const inverse = invertBoardOpFull(before, op);
-      history = inverse ? { kind: "edit", entry: { forward: historyForwardOp(before, op), inverse } } : null;
+      history = inverse ? { kind: "edit", entry: { forward: op, inverse } } : null;
     }
     if (history) this.history.record(history, outgoing.map(item => item.clientOpId));
     if (!this.onLocalOp) this.confirmedDoc = cursor;

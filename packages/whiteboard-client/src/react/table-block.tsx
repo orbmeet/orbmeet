@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { TableElement } from "@orbmeet/whiteboard-core/document";
 import type { AtomicBoardOp } from "@orbmeet/whiteboard-core/ops";
 import { parseDelimitedMathSpans } from "@orbmeet/whiteboard-core/math";
@@ -6,7 +7,7 @@ import * as stylex from "@stylexjs/stylex";
 import { MathSpan } from "./math-span.tsx";
 
 const styles = stylex.create({
-  root: (left: number, top: number, width: number, height: number, color: string) => ({
+  root: (left: number, top: number, width: number, height: number, color: string, rotationDeg: number) => ({
     position: "absolute",
     boxSizing: "border-box",
     borderRadius: 6,
@@ -21,6 +22,8 @@ const styles = stylex.create({
     width,
     height,
     color,
+    transform: rotationDeg ? `rotate(${rotationDeg}deg)` : "none",
+    transformOrigin: "center center",
   }),
   interactive: {
     pointerEvents: "auto",
@@ -127,6 +130,14 @@ export function TableBlock({
   // BoardStore already applies edits optimistically. Keeping a second draft grid
   // here would allow a delayed keystroke to overwrite a peer's newer cells.
   const { cells } = element;
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const firstInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (isEditing && canEdit) {
+      firstInputRef.current?.focus();
+    }
+  }, [isEditing, canEdit]);
 
   const resize = (axis: "row" | "column", action: "append" | "remove") => {
     const row = axis === "row";
@@ -144,14 +155,24 @@ export function TableBlock({
     onEdit({ op: "table.resize", elementId: element.id, axis, action, index, values, extent });
   };
 
+  const rotDeg = ((element.rotation ?? 0) * 180) / Math.PI;
+
   return (
     <div
+      ref={rootRef}
       {...stylex.props(
-        styles.root(element.x, element.y, element.w, element.h, element.color),
+        styles.root(element.x, element.y, element.w, element.h, element.color, rotDeg),
         isEditing ? styles.interactive : styles.passthrough,
       )}
       onPointerDown={(e) => {
         if (isEditing) e.stopPropagation();
+      }}
+      onBlur={(e) => {
+        if (!isEditing) return;
+        const next = e.relatedTarget as Node | null;
+        if (!next || !rootRef.current?.contains(next)) {
+          onExitEdit();
+        }
       }}
     >
       <table {...stylex.props(styles.table)}>
@@ -165,6 +186,7 @@ export function TableBlock({
                 >
                   {isEditing && canEdit ? (
                     <input
+                      ref={r === 0 && c === 0 ? firstInputRef : undefined}
                       {...stylex.props(styles.input)}
                       value={val}
                       maxLength={WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH}

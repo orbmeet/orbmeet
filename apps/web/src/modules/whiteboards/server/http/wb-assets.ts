@@ -347,7 +347,7 @@ export async function handleWbAssets(request: Request, env: Env, key: string): P
   // A bodyless conditional GET means R2 rejected the read because its ETag
   // matched. A HEAD response is always bodyless, so complex validators must
   // be compared explicitly instead of treating the missing body as a match.
-  const isUnchanged = r2ConditionalEtag ? !hasBody(object) : matchesIfNoneMatch(object.httpEtag);
+  const isUnchanged = !range && r2ConditionalEtag ? !hasBody(object) : matchesIfNoneMatch(object.httpEtag);
   if (ifNoneMatch && isUnchanged) {
     return new Response(null, {
       status: 304,

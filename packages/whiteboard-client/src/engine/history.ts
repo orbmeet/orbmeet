@@ -1,4 +1,5 @@
-import type { BoardOp } from "@orbmeet/whiteboard-core/ops";
+import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
+import { invertBoardOpFull, type AtomicBoardOp, type BoardOp } from "@orbmeet/whiteboard-core/ops";
 
 const LIMIT = 100;
 interface Entry {
@@ -31,6 +32,13 @@ function apply(stacks: Stacks, { kind, entry }: HistoryChange): void {
   stacks[kind === "undo" ? "redo" : "undo"].push(entry);
 }
 
+interface PendingHistoryAction {
+  change: HistoryChange;
+  waiting: Set<string>;
+  size: number;
+  rebasedInverseChunks?: AtomicBoardOp[][];
+}
+
 /**
  * History has the same confirmed / pending boundary as the document. Each undo
  * or redo has its own wire IDs. Rejecting one removes just that transition,
@@ -38,7 +46,7 @@ function apply(stacks: Stacks, { kind, entry }: HistoryChange): void {
  */
 export class BoardHistory {
   private readonly confirmed: Stacks = { undo: [], redo: [] };
-  private readonly pending: Array<{ change: HistoryChange; waiting: Set<string>; size: number }> = [];
+  private readonly pending: PendingHistoryAction[] = [];
   private visible = this.confirmed;
 
   next(kind: "undo" | "redo"): Entry | undefined {
@@ -48,6 +56,41 @@ export class BoardHistory {
   record(change: HistoryChange, ids: string[]): void {
     this.pending.push({ change, waiting: new Set(ids), size: ids.length });
     this.refresh();
+  }
+
+  /**
+   * Recompute an edit's undo inverse against the server-confirmed document
+   * immediately before `confirmedOp` commits, so concurrent peer edits to the
+   * same field/cell are preserved when the local user later presses Undo.
+   */
+  rebaseInverse(id: string, confirmedBefore: BoardDocument, confirmedOp: BoardOp): void {
+    const action = this.pending.find(item => item.waiting.has(id));
+    if (!action || action.change.kind !== "edit") return;
+    const chunkInverse = invertBoardOpFull(confirmedBefore, confirmedOp);
+    if (action.size === 1) {
+      if (chunkInverse) {
+        action.change.entry.inverse = chunkInverse;
+      } else {
+        action.change = { kind: "forget", entry: action.change.entry };
+      }
+      return;
+    }
+    const parts = action.rebasedInverseChunks ?? [];
+    if (chunkInverse) {
+      parts.push(chunkInverse.op === "batch" ? chunkInverse.ops : [chunkInverse]);
+    }
+    action.rebasedInverseChunks = parts;
+    if (action.waiting.size === 1) {
+      const combined: AtomicBoardOp[] = [];
+      for (let i = parts.length - 1; i >= 0; i -= 1) {
+        combined.push(...parts[i]);
+      }
+      if (combined.length > 0) {
+        action.change.entry.inverse = combined.length === 1 ? combined[0] : { op: "batch", ops: combined };
+      } else {
+        action.change = { kind: "forget", entry: action.change.entry };
+      }
+    }
   }
 
   settle(id: string, accepted: boolean): void {

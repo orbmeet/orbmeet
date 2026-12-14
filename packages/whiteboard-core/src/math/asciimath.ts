@@ -63,7 +63,7 @@ const SYMBOLS: Record<string, string> = {
   AA: "\\forall", EE: "\\exists",
   TT: "\\top", FF: "\\bot", bot: "\\bot", top: "\\top",
   // Set & order relations
-  in: "\\in", notin: "\\notin", sub: "\\subset", sup2: "\\supset",
+  in: "\\in", notin: "\\notin", sub: "\\subset", sup2: "\\supset", supset: "\\supset",
   sube: "\\subseteq", supe: "\\supseteq",
   uu: "\\cup", nn: "\\cap", uuu: "\\bigcup", nnn: "\\bigcap",
   emptyset: "\\emptyset",
@@ -143,7 +143,12 @@ const MULTI_CHAR_OPS: readonly [string, string][] = [
 ];
 
 function escapeLatexText(text: string): string {
-  return text.replace(/([\\{}$&#_%^~])/g, "\\$1");
+  return text.replace(/[\\{}$&#_%^~]/g, (ch) => {
+    if (ch === "\\") return "\\textbackslash{}";
+    if (ch === "^") return "\\textasciicircum{}";
+    if (ch === "~") return "\\textasciitilde{}";
+    return `\\${ch}`;
+  });
 }
 
 // --- Lexer ------------------------------------------------------------------
@@ -401,9 +406,9 @@ class AsciiMathParser {
       const op = this.next();
       const arg = this.parsePrimary(stopAt);
       if (op.kind === "underscore") {
-        sub = sub === null ? arg.unwrapped : `${sub}_${arg.unwrapped}`;
+        sub = sub === null ? arg.unwrapped : `{${sub}}_{${arg.unwrapped}}`;
       } else {
-        sup = sup === null ? arg.unwrapped : `${sup}^${arg.unwrapped}`;
+        sup = sup === null ? arg.unwrapped : `{${sup}}^{${arg.unwrapped}}`;
       }
     }
 
@@ -475,6 +480,39 @@ class AsciiMathParser {
     if (tok.kind === "ident") {
       this.next();
       const word = tok.value;
+
+      if (word === "text") {
+        const nextTok = this.peek();
+        if (nextTok.kind === "text") {
+          this.next();
+          const tex = `\\text{${escapeLatexText(nextTok.value)}}`;
+          return { tex, unwrapped: tex };
+        }
+        if (nextTok.kind === "lparen") {
+          this.next();
+          const parts: string[] = [];
+          let parenDepth = 1;
+          while (this.peek().kind !== "eof" && parenDepth > 0) {
+            const inner = this.next();
+            if (inner.kind === "lparen") {
+              parenDepth += 1;
+              parts.push("(");
+            } else if (inner.kind === "rparen") {
+              parenDepth -= 1;
+              if (parenDepth > 0) parts.push(")");
+            } else {
+              parts.push(inner.value);
+            }
+          }
+          const tex = `\\text{${escapeLatexText(parts.join(" "))}}`;
+          return { tex, unwrapped: tex };
+        }
+      }
+
+      if (word === "sup" && this.peek().kind === "number" && this.peek().value === "2") {
+        this.next();
+        return { tex: "\\supset", unwrapped: "\\supset" };
+      }
 
       const binary = Object.hasOwn(BINARY_FUNCS, word) ? BINARY_FUNCS[word] : undefined;
       if (binary) {
@@ -638,11 +676,14 @@ export function asciiMathToLatex(input: string): string {
  */
 export function compileMathInput(input: string, syntax?: MathSyntax): CompiledMath {
   const trimmed = input.trim();
+  const boundedInput = trimmed.length > MAX_MATH_INPUT_LENGTH
+    ? trimmed.slice(0, MAX_MATH_INPUT_LENGTH)
+    : trimmed;
   const resolvedSyntax: MathSyntax = syntax ?? (/\\[A-Za-z]+/.test(trimmed) ? "latex" : "asciimath");
   const latex = resolvedSyntax === "latex"
     ? trimmed.slice(0, MAX_MATH_LATEX_LENGTH)
     : asciiMathToLatex(trimmed);
-  return { input: trimmed, latex, syntax: resolvedSyntax };
+  return { input: boundedInput, latex, syntax: resolvedSyntax };
 }
 
 /**

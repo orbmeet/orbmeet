@@ -5,7 +5,7 @@ import { syncRoomIdFromWhiteboardRoomId } from "@orbmeet/whiteboard-core/whitebo
 import { WHITEBOARD_CLOSE_CODES, WHITEBOARD_CLOSE_REASONS } from "@orbmeet/whiteboard-core/wire";
 import { clientNetworkFromRequest } from "@/platform/http/client-ip";
 import { deploymentOf, isLocalDevelopment } from "@/platform/http/deployment";
-import { validateCsrfOrigin } from "@/platform/http/origin-validation";
+import { validateOrigin } from "@/platform/http/origin-validation";
 import { enforceRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
 import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { validateRoomAuthorityClaims } from "@/modules/whiteboards/server/runtime/authority.server";
@@ -53,7 +53,7 @@ export async function handleWhiteboardConnect(request: Request, env: Env): Promi
   const deployment = deploymentOf(env);
   if (!isLocalDevelopment(deployment)) {
     const originHeader = request.headers.get("Origin");
-    if (!originHeader || !validateCsrfOrigin(request, { appUrl: env.APP_URL, environment: env.ENVIRONMENT })) {
+    if (!originHeader || !validateOrigin(request, { appUrl: env.APP_URL, environment: env.ENVIRONMENT })) {
       return new Response("Forbidden", { status: 403 });
     }
   }

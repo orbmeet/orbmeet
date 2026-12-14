@@ -47,6 +47,9 @@ function getIntegerPart(key: string): string {
 }
 
 function validateKey(key: string): void {
+  if (!KEY_PATTERN.test(key)) {
+    throw new RangeError(`Invalid fractional index: ${key}`);
+  }
   if (key === SMALLEST_INTEGER) {
     throw new RangeError("Invalid fractional index: minimum bound");
   }
@@ -159,7 +162,9 @@ export function generateKeyBetween(
     }
     if (ib < upper) return ib;
     const dec = decrementInteger(ib);
-    if (dec === null) throw new RangeError("Cannot decrement minimum integer");
+    if (dec === null || dec === SMALLEST_INTEGER) {
+      return SMALLEST_INTEGER + midpoint("", null);
+    }
     return dec;
   }
   if (upper === null) {

@@ -195,6 +195,54 @@ export function hitTestPagePoint(
   return null;
 }
 
+function elementVisualBounds(el: BoardElement, doc?: BoardDocument): Rect {
+  if (doc && el.type === "shape" && (el.kind === "line" || el.kind === "arrow")) {
+    const { points, bendControl } = resolveLinePagePoints(doc, el);
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const [px, py] of points) {
+      minX = Math.min(minX, px);
+      minY = Math.min(minY, py);
+      maxX = Math.max(maxX, px);
+      maxY = Math.max(maxY, py);
+    }
+    if (bendControl && points.length === 2) {
+      const mid = lineVisualMidpoint(points, bendControl);
+      minX = Math.min(minX, mid[0]);
+      minY = Math.min(minY, mid[1]);
+      maxX = Math.max(maxX, mid[0]);
+      maxY = Math.max(maxY, mid[1]);
+    }
+    if (Number.isFinite(minX)) {
+      return { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
+    }
+  }
+  if (el.rotation) {
+    const cx = el.x + el.w / 2;
+    const cy = el.y + el.h / 2;
+    const corners = [
+      rotatePoint(el.x, el.y, cx, cy, el.rotation),
+      rotatePoint(el.x + el.w, el.y, cx, cy, el.rotation),
+      rotatePoint(el.x + el.w, el.y + el.h, cx, cy, el.rotation),
+      rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation),
+    ];
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const c of corners) {
+      minX = Math.min(minX, c.x);
+      minY = Math.min(minY, c.y);
+      maxX = Math.max(maxX, c.x);
+      maxY = Math.max(maxY, c.y);
+    }
+    return { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
+  }
+  return { x: el.x, y: el.y, w: el.w, h: el.h };
+}
+
 /** Return all unlocked elements on `pageId` intersecting marquee `rect`. */
 export function hitTestPageMarquee(
   doc: BoardDocument,
@@ -205,7 +253,7 @@ export function hitTestPageMarquee(
   const hits: BoardElement[] = [];
   for (const el of ordered) {
     if (el.locked) continue;
-    if (rectsIntersect(rect, { x: el.x, y: el.y, w: el.w, h: el.h })) {
+    if (rectsIntersect(rect, elementVisualBounds(el, doc))) {
       hits.push(el);
     }
   }
@@ -213,34 +261,18 @@ export function hitTestPageMarquee(
 }
 
 /** Compute tight axis-aligned bounding box of a set of elements. */
-export function selectionBounds(elements: readonly BoardElement[]): Rect | null {
+export function selectionBounds(elements: readonly BoardElement[], doc?: BoardDocument): Rect | null {
   if (elements.length === 0) return null;
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
   for (const el of elements) {
-    if (el.rotation) {
-      const cx = el.x + el.w / 2;
-      const cy = el.y + el.h / 2;
-      const corners = [
-        rotatePoint(el.x, el.y, cx, cy, el.rotation),
-        rotatePoint(el.x + el.w, el.y, cx, cy, el.rotation),
-        rotatePoint(el.x + el.w, el.y + el.h, cx, cy, el.rotation),
-        rotatePoint(el.x, el.y + el.h, cx, cy, el.rotation),
-      ];
-      for (const c of corners) {
-        minX = Math.min(minX, c.x);
-        minY = Math.min(minY, c.y);
-        maxX = Math.max(maxX, c.x);
-        maxY = Math.max(maxY, c.y);
-      }
-    } else {
-      minX = Math.min(minX, el.x);
-      minY = Math.min(minY, el.y);
-      maxX = Math.max(maxX, el.x + el.w);
-      maxY = Math.max(maxY, el.y + el.h);
-    }
+    const b = elementVisualBounds(el, doc);
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.w);
+    maxY = Math.max(maxY, b.y + b.h);
   }
   return { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
 }

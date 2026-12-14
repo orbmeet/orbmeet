@@ -15,9 +15,17 @@ function readSecret(envVar: string): string {
   return process.env[envVar] ?? "";
 }
 
+const safeKeySegmentSchema = v.pipe(
+  v.string(),
+  v.minLength(1),
+  v.maxLength(128),
+  v.regex(/^[A-Za-z0-9._-]+$/, "Invalid key segment"),
+  v.check((val) => val !== "." && val !== "..", "Invalid key segment"),
+);
+
 const rasterizeRequestSchema = v.strictObject({
-  whiteboardId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
-  importId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+  whiteboardId: safeKeySegmentSchema,
+  importId: safeKeySegmentSchema,
   sourceKey: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
   startPage: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1))),
   endPage: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1))),
@@ -25,7 +33,10 @@ const rasterizeRequestSchema = v.strictObject({
 
 const MAX_TOTAL_EXPORT_PAGES = 500;
 const MAX_CONCURRENT_RASTERIZATIONS = 2;
+const MAX_CONCURRENT_EXPORTS = 2;
+const MAX_EXPORT_ASSET_BYTES = 25 * 1024 * 1024;
 let activeRasterizations = 0;
+let activeExports = 0;
 
 const allowedAssetKeysSchema = v.pipe(
   v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(512))),
@@ -219,6 +230,10 @@ function startServer(): void {
           sendJson(res, 400, { error: "Invalid export request" });
           return;
         }
+        if (activeExports >= MAX_CONCURRENT_EXPORTS) {
+          sendJson(res, 503, { error: "PDF exporter is busy; try again shortly" });
+          return;
+        }
         const rawDocs = "documents" in parsed.output ? parsed.output.documents : [parsed.output.document];
         const validatedDocs: BoardDocument[] = [];
         let totalPages = 0;
@@ -235,31 +250,45 @@ function startServer(): void {
           }
           validatedDocs.push(docResult.document);
         }
-        const allowedAssets = new Set(parsed.output.allowedAssetKeys);
-        const pdfBytes = await exportBoardDocumentsToPdf(validatedDocs, async (src) => {
-          if (src.startsWith("data:")) {
-            return decodeInlineImageDataUrl(src);
+        activeExports += 1;
+        try {
+          const allowedAssets = new Set(parsed.output.allowedAssetKeys);
+          const pdfBytes = await exportBoardDocumentsToPdf(validatedDocs, async (src) => {
+            if (src.startsWith("data:")) {
+              const decoded = decodeInlineImageDataUrl(src);
+              if (!decoded || decoded.bytes.byteLength > MAX_EXPORT_ASSET_BYTES) return null;
+              return decoded;
+            }
+            const key = src.replace(/^\/api\/wb-assets\//, "");
+            if (!allowedAssets.has(key)) return null;
+            const r = await r2.fetch(r2Url(key), { method: "GET" });
+            if (!r.ok) return null;
+            const declaredLength = Number(r.headers.get("content-length"));
+            if (Number.isFinite(declaredLength) && declaredLength > MAX_EXPORT_ASSET_BYTES) {
+              await r.body?.cancel().catch(() => undefined);
+              return null;
+            }
+            const bytes = new Uint8Array(await r.arrayBuffer());
+            if (bytes.byteLength > MAX_EXPORT_ASSET_BYTES) return null;
+            return {
+              bytes,
+              mimeType: r.headers.get("content-type") ?? "image/png",
+            };
+          });
+          const putRes = await r2.fetch(r2Url(parsed.output.destinationKey), {
+            method: "PUT",
+            headers: { "Content-Type": "application/pdf" },
+            body: pdfBytes as BodyInit,
+          });
+          if (!putRes.ok) {
+            sendJson(res, 502, { error: "Failed uploading exported PDF" });
+            return;
           }
-          const key = src.replace(/^\/api\/wb-assets\//, "");
-          if (!allowedAssets.has(key)) return null;
-          const r = await r2.fetch(r2Url(key), { method: "GET" });
-          if (!r.ok) return null;
-          return {
-            bytes: new Uint8Array(await r.arrayBuffer()),
-            mimeType: r.headers.get("content-type") ?? "image/png",
-          };
-        });
-        const putRes = await r2.fetch(r2Url(parsed.output.destinationKey), {
-          method: "PUT",
-          headers: { "Content-Type": "application/pdf" },
-          body: pdfBytes as BodyInit,
-        });
-        if (!putRes.ok) {
-          sendJson(res, 502, { error: "Failed uploading exported PDF" });
+          sendJson(res, 200, { ok: true, size: pdfBytes.byteLength, pages: totalPages });
           return;
+        } finally {
+          activeExports = Math.max(0, activeExports - 1);
         }
-        sendJson(res, 200, { ok: true, size: pdfBytes.byteLength, pages: totalPages });
-        return;
       }
 
       if (url.pathname === "/render-preview") {

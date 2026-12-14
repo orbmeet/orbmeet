@@ -515,4 +515,146 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     expect(r2.objects.size).toBe(0);
     expect(r2.deleteBatchSizes).toEqual([1_000, 250]);
   });
+
+  it("nacks oversized op frames without disconnecting and closes oversized non-op frames with MESSAGE_TOO_LARGE", async () => {
+    const roomId = toWhiteboardRoomId("wb_oversized");
+    const harness = createHarness();
+    const host = harness.makeHost();
+    const ws = await harness.attachFakeClient(host, makeClaims({ sid: roomId, documentId: "wb_oversized" }));
+    await host.webSocketMessage(ws as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+
+    // Oversized "op" frame (> 1 MiB) gets a nack so the client drops it from pending instead of looping
+    const bigOpPayload = JSON.stringify({
+      type: "op",
+      clientOpId: "op_too_big_1",
+      op: { op: "page.update", pageId: "page_1", patch: { name: "x".repeat(1_100_000) } },
+    });
+    await host.webSocketMessage(ws as unknown as WebSocket, bigOpPayload);
+    expect(ws.closed).toBeNull();
+    expect(ws.messages()).toContainEqual(
+      expect.objectContaining({
+        type: "nack",
+        clientOpId: "op_too_big_1",
+        reason: "limit_exceeded",
+      }),
+    );
+
+    // Oversized non-op frame closes with terminal MESSAGE_TOO_LARGE, not UNKNOWN_ERROR
+    const bigNonOp = JSON.stringify({ type: "ping", pad: "y".repeat(1_100_000) });
+    await host.webSocketMessage(ws as unknown as WebSocket, bigNonOp);
+    expect(ws.closed).toEqual({ code: 4099, reason: "MESSAGE_TOO_LARGE" });
+  });
+
+  it("bumps documentEpoch with reset:true on restore and preserves original createdBy on delete-undo", async () => {
+    const roomId = toWhiteboardRoomId("wb_epoch_author");
+    const harness = createHarness();
+    const host = harness.makeHost();
+
+    const aliceWs = await harness.attachFakeClient(
+      host,
+      makeClaims({ sid: roomId, documentId: "wb_epoch_author", sub: "u_alice", name: "Alice", connectionId: "c_a" }),
+    );
+    const bobWs = await harness.attachFakeClient(
+      host,
+      makeClaims({
+        sid: roomId,
+        documentId: "wb_epoch_author",
+        sub: "u_bob",
+        name: "Bob",
+        connectionId: "c_b",
+        grantPrincipal: { type: "user", id: "u_bob" },
+      }),
+    );
+
+    await host.webSocketMessage(aliceWs as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+    await host.webSocketMessage(bobWs as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+    const initialWelcome = aliceWs.messages().find((m) => m.type === "welcome");
+    expect(initialWelcome?.type === "welcome" && initialWelcome.documentEpoch).toBe(0);
+
+    // Alice creates an element
+    const shapeEl = {
+      id: "shp_authored",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 10,
+      y: 10,
+      w: 80,
+      h: 50,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000000",
+      fillColor: "",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    await host.webSocketMessage(
+      aliceWs as unknown as WebSocket,
+      JSON.stringify({ type: "op", clientOpId: "c_create", op: { op: "element.upsert", element: shapeEl } }),
+    );
+    expect((await host.getDocument(roomId)).elements.shp_authored?.createdBy).toEqual({ id: "u_alice", name: "Alice" });
+
+    // Capture a snapshot before Bob deletes + undoes
+    const snapKey = "whiteboards/wb_epoch_author/revisions/rev_1.json";
+    await host.executeCommand("capture", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_epoch_author",
+      commandId: "cmd_cap_epoch",
+      toKey: snapKey,
+    });
+
+    // Bob deletes Alice's shape, then Bob undoes (upserting with Alice's createdBy)
+    await host.webSocketMessage(
+      bobWs as unknown as WebSocket,
+      JSON.stringify({ type: "op", clientOpId: "c_del", op: { op: "element.delete", elementIds: ["shp_authored"] } }),
+    );
+    await host.webSocketMessage(
+      bobWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "c_undo",
+        op: { op: "element.upsert", element: { ...shapeEl, createdBy: { id: "u_alice", name: "Alice" } } },
+      }),
+    );
+    expect((await host.getDocument(roomId)).elements.shp_authored?.createdBy).toEqual({ id: "u_alice", name: "Alice" });
+
+    // Diverge from snapKey so restore performs a real document replacement
+    await host.webSocketMessage(
+      aliceWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "c_move",
+        op: { op: "element.patch", elementId: "shp_authored", patch: { x: 250 } },
+      }),
+    );
+
+    // Restore bumps documentEpoch and sends welcome with reset:true to connected clients
+    const prevWelcomeCount = aliceWs.messages().filter((m) => m.type === "welcome").length;
+    await host.executeCommand("restore", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_epoch_author",
+      commandId: "cmd_res_epoch",
+      sourceKey: snapKey,
+      restorePointKey: "whiteboards/wb_epoch_author/revisions/undo_epoch.json",
+    });
+    const welcomesAfter = aliceWs.messages().filter((m) => m.type === "welcome");
+    expect(welcomesAfter.length).toBe(prevWelcomeCount + 1);
+    const restoreWelcome = welcomesAfter[welcomesAfter.length - 1];
+    expect(restoreWelcome).toMatchObject({ type: "welcome", reset: true, documentEpoch: 1 });
+
+    // Reconnecting with stale documentEpoch=0 receives full hydration with reset:true
+    const staleWs = await harness.attachFakeClient(
+      host,
+      makeClaims({ sid: roomId, documentId: "wb_epoch_author", sub: "u_carol", name: "Carol", connectionId: "c_c", grantPrincipal: { type: "user", id: "u_carol" } }),
+    );
+    await host.webSocketMessage(
+      staleWs as unknown as WebSocket,
+      JSON.stringify({ type: "hello", lastSeq: 1, documentEpoch: 0 }),
+    );
+    const staleWelcome = staleWs.messages().find((m) => m.type === "welcome");
+    expect(staleWelcome).toMatchObject({ type: "welcome", reset: true, documentEpoch: 1 });
+    expect(staleWelcome?.type === "welcome" && staleWelcome.document).toBeDefined();
+  });
 });

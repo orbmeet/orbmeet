@@ -79,11 +79,16 @@ export const pageClearOpSchema = v.strictObject({
   keepBackground: v.optional(v.boolean(), true),
 });
 
+// Elements live 2 JSON levels inside `BoardDocument` (`doc.elements[id]`),
+// so op-ingress checks subtract those wrapper levels to guarantee every
+// accepted op survives snapshot save & reload under `MAX_DOCUMENT_DEPTH`.
+const MAX_ELEMENT_DEPTH = MAX_DOCUMENT_DEPTH - 2;
+
 export const elementUpsertOpSchema = v.strictObject({
   op: v.literal("element.upsert"),
   element: v.pipe(
     boardElementSchema,
-    v.check((el) => !hasUnsafeObjectKeyDeep(el, MAX_DOCUMENT_DEPTH), "Unsafe element key or depth"),
+    v.check((el) => !hasUnsafeObjectKeyDeep(el, MAX_ELEMENT_DEPTH), "Unsafe element key or depth"),
   ),
 });
 
@@ -117,7 +122,7 @@ export const elementPatchOpSchema = v.strictObject({
   elementId: idSchema,
   patch: v.pipe(
     v.record(v.string(), v.unknown()),
-    v.check((patch) => !hasUnsafeObjectKeyDeep(patch, MAX_DOCUMENT_DEPTH), "Unsafe patch key"),
+    v.check((patch) => !hasUnsafeObjectKeyDeep(patch, MAX_ELEMENT_DEPTH), "Unsafe patch key"),
     v.check((patch) => !("id" in patch) && !("type" in patch) && !("createdBy" in patch), "Cannot patch immutable element fields"),
   ),
 });
@@ -182,6 +187,11 @@ export interface OpActor {
   userName: string;
   /** When true, server preserves existing/explicit `createdBy` (e.g., Orb AI or replay). */
   trustAuthorship?: boolean;
+  /**
+   * Optional server-tracked authors of recently deleted elements so undoing a
+   * delete restores the original `createdBy` without allowing arbitrary spoofing.
+   */
+  deletedAuthors?: ReadonlyMap<ElementId, ShapeAuthor>;
 }
 
 export type ApplyOpResult =
@@ -337,7 +347,12 @@ function applyAtomicOp(
       // Server-authoritative immutable authorship
       let createdBy: ShapeAuthor | undefined = existing?.createdBy ?? incoming.createdBy;
       if (actor && !actor.trustAuthorship) {
-        createdBy = existing?.createdBy ?? shapeAuthorOf(actor.userId, actor.userName);
+        const deletedAuthor = !existing ? actor.deletedAuthors?.get(incoming.id) : undefined;
+        if (deletedAuthor && incoming.createdBy?.id === deletedAuthor.id) {
+          createdBy = deletedAuthor;
+        } else {
+          createdBy = existing?.createdBy ?? shapeAuthorOf(actor.userId, actor.userName);
+        }
       }
 
       const nextElement: BoardElement = createdBy
@@ -409,6 +424,9 @@ function applyAtomicOp(
         merged.createdBy = existing.createdBy;
       } else {
         delete merged.createdBy;
+      }
+      if (hasUnsafeObjectKeyDeep(merged, MAX_ELEMENT_DEPTH)) {
+        return fail("invalid", "Unsafe element patch key or depth");
       }
       const parsed = v.safeParse(boardElementSchema, merged);
       if (!parsed.success) {

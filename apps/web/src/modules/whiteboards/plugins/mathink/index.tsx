@@ -12,6 +12,17 @@ function isStroke(el: BoardElement): el is StrokeElement {
   return el.type === "stroke";
 }
 
+function rotatePoint(px: number, py: number, cx: number, cy: number, angle: number): [number, number] {
+  if (!angle) return [px, py];
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const dx = px - cx;
+  const dy = py - cy;
+  return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+}
+
+const activeControllers = new WeakSet<BoardController>();
+
 /**
  * MathInk plugin — converts selected handwritten strokes (math equations or
  * messy handwritten text) into a clean unified rich-text + KaTeX math block.
@@ -29,6 +40,7 @@ export function createMathInkPlugin(getToken: () => string): BoardPlugin {
         onSelect: (selected, controller) => {
           const strokes = selected.filter(isStroke);
           if (strokes.length === 0) return;
+          if (activeControllers.has(controller)) return;
           void recognizeAndReplace(strokes, getToken(), controller);
         },
       },
@@ -41,6 +53,8 @@ async function recognizeAndReplace(
   token: string,
   controller: BoardController,
 ): Promise<void> {
+  if (activeControllers.has(controller)) return;
+  activeControllers.add(controller);
   const taskId = `mathink_${Date.now()}`;
   controller.setProgressTask({ id: taskId, label: "Recognizing handwriting…" }, taskId);
   try {
@@ -51,10 +65,11 @@ async function recognizeAndReplace(
 
     const payloadStrokes: Array<Array<[number, number]>> = [];
     for (const s of strokes) {
+      const cx = s.x + s.w / 2;
+      const cy = s.y + s.h / 2;
       const pts: Array<[number, number]> = [];
       for (const [px, py] of s.points) {
-        const ax = s.x + px;
-        const ay = s.y + py;
+        const [ax, ay] = rotatePoint(s.x + px, s.y + py, cx, cy, s.rotation);
         minX = Math.min(minX, ax);
         minY = Math.min(minY, ay);
         maxX = Math.max(maxX, ax);
@@ -62,6 +77,10 @@ async function recognizeAndReplace(
         pts.push([ax, ay]);
       }
       if (pts.length > 0) payloadStrokes.push(pts);
+    }
+
+    if (payloadStrokes.length === 0) {
+      throw new Error("No ink points selected");
     }
 
     const res = await fetch(MATHINK_RECOGNIZE_PATH, {
@@ -81,14 +100,27 @@ async function recognizeAndReplace(
       throw new Error("Invalid recognition response");
     }
 
-    const outputText = parsed.output.text?.trim() || `$${parsed.output.latex}$`;
     const pageId = strokes[0].pageId;
+    const currentDoc = controller.document;
+    if (!currentDoc.pages.some((p) => p.id === pageId)) {
+      controller.showToast("Target page was removed before recognition completed", "error");
+      return;
+    }
+    const remainingIds = strokes
+      .map((s) => s.id)
+      .filter((id) => Object.hasOwn(currentDoc.elements, id));
+    if (remainingIds.length === 0) {
+      controller.showToast("Selected strokes were removed before recognition completed", "error");
+      return;
+    }
+
+    const outputText = parsed.output.text?.trim() || `$${parsed.output.latex}$`;
     const textId = `txt_${crypto.randomUUID().slice(0, 12)}`;
     const width = Math.max(220, Math.min(720, Math.round(maxX - minX + 40)));
     const height = Math.max(48, Math.round(maxY - minY + 16));
 
-    controller.replaceElements(
-      strokes.map((s) => s.id),
+    const replaced = controller.replaceElements(
+      remainingIds,
       [
         {
           id: textId,
@@ -109,12 +141,16 @@ async function recognizeAndReplace(
         },
       ],
     );
+    if (!replaced) {
+      controller.showToast("Could not replace strokes on the board", "error");
+    }
   } catch (error) {
     controller.showToast(
       error instanceof Error ? error.message : "Could not recognize handwriting",
       "error",
     );
   } finally {
+    activeControllers.delete(controller);
     controller.setProgressTask(null, taskId);
   }
 }

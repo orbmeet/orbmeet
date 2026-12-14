@@ -164,6 +164,16 @@ export async function exportMeetingWhiteboardPdfImpl({
   }
 
   // Always export the meeting's full captured board set (never a partial single-board subset).
+  const usages = await db.query.meetingWhiteboards.findMany({
+    where: { meetingId: data.meetingId },
+    columns: { captureStatus: true, capturedRevisionId: true },
+  });
+  if (
+    usages.length === 0
+    || usages.some((usage) => usage.captureStatus !== "captured" || !usage.capturedRevisionId)
+  ) {
+    throw Errors.CONFLICT("Meeting Whiteboards are not fully captured yet");
+  }
   const captured = await findCapturedWhiteboardRevisions(db, data.meetingId);
   if (captured.length === 0) throw Errors.NOT_FOUND("Captured whiteboard");
 

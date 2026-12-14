@@ -136,7 +136,11 @@ export function r2KeyBeingDeletedSql(r2Key: SQL | string): SQL {
 function unreferencedR2KeySql(r2Key: string): SQL {
   return sql`not exists (select 1 from ${files} where ${files.r2Key} = ${r2Key})
     and not exists (select 1 from ${meetingArtifacts} where ${meetingArtifacts.r2Key} = ${r2Key})
-    and not exists (select 1 from ${whiteboardAssets} where ${whiteboardAssets.r2Key} = ${r2Key})
+    and not exists (
+      select 1 from ${whiteboardAssets}
+      where ${whiteboardAssets.r2Key} = ${r2Key}
+        and ${whiteboardAssets.status} <> 'deleting'
+    )
     and not exists (select 1 from ${whiteboardAssetReferences} where ${whiteboardAssetReferences.r2Key} = ${r2Key})
     and not exists (
       select 1 from ${whiteboardRevisionAssetReferences}

@@ -6,6 +6,8 @@ import {
   buildWhiteboardDocumentAssetKey,
   extractWhiteboardDocumentAssetIdentity,
   whiteboardAssetKeyOfSrc,
+  whiteboardDocumentAssetPrefix,
+  whiteboardPdfImportPrefix,
 } from "./whiteboard-asset-key.ts";
 
 describe("whiteboard asset key helpers", () => {
@@ -120,9 +122,15 @@ describe("whiteboard asset key helpers", () => {
     }
   });
 
-  it("puts a PDF import's pages under the import's own prefix", () => {
+  it("puts a PDF import's pages under the import's own prefix and rejects invalid segments", () => {
     const importId = "c9269fa1-63a2-4960-8a13-f54c681892e0";
     expect(buildWhiteboardPdfImportAssetKey("wb_1", importId, 3))
       .toBe(`whiteboards/wb_1/assets/imports/${importId}/page-3.png`);
+    expect(() => whiteboardDocumentAssetPrefix("../evil")).toThrow();
+    expect(() => whiteboardPdfImportPrefix("wb_1", "../evil")).toThrow();
+    expect(() => buildWhiteboardPdfImportAssetKey("wb_1", importId, 0)).toThrow();
+    expect(() => buildWhiteboardPdfImportAssetKey("wb_1", importId, 1.5)).toThrow();
+    expect(extractWhiteboardDocumentAssetIdentity("whiteboards/wb_1/assets/../../wb_2/file.png")).toBeNull();
+    expect(extractWhiteboardDocumentAssetIdentity("whiteboards/wb_1/assets/file%20name.png")).toBeNull();
   });
 });

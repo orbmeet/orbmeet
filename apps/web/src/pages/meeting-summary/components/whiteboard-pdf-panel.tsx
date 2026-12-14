@@ -3,12 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Button, buttonStyles, openExternalUrl, Spinner } from "@orbmeet/ui/react";
 import { ReadOnlyWhiteboard } from "@orbmeet/whiteboard-client/react";
-import { AlertTriangle, Copy, Download, RefreshCw, SquarePen } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, RefreshCw, SquarePen } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
 import { accent, border, danger, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { text, weight } from "@orbmeet/ui/tokens/typography.stylex";
+import { getErrorMessage } from "@/lib/error-inspection";
 import { getWhiteboardPdfDownloadUrl } from "@/modules/meetings/server/history/output-downloads.functions";
 import {
   exportMeetingWhiteboardPdf,
@@ -135,7 +136,11 @@ export function MeetingWhiteboardPanel({
 
   const whiteboards = historyQuery.data?.whiteboards ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [copiedBoardId, setCopiedBoardId] = useState<string | null>(null);
   const selected = whiteboards.find((w) => w.whiteboardId === selectedId) ?? whiteboards[0] ?? null;
+  const canOpenSelectedBoard = Boolean(
+    selected && meeting.whiteboardsShown.find((b) => b.whiteboardId === selected.whiteboardId)?.openable,
+  );
 
   const snapshotQuery = useQuery({
     queryKey: queryKeys.whiteboards.meetingSnapshot(
@@ -174,6 +179,7 @@ export function MeetingWhiteboardPanel({
         queryClient.invalidateQueries({ queryKey: queryKeys.whiteboards.meetingHistory(meetingId) }),
         queryClient.invalidateQueries({ queryKey: endedMeetingQueryOptions(meetingId).queryKey }),
       ]);
+      onGenerated?.();
       const { downloadUrl } = await getWhiteboardPdfDownloadUrl({ data: { meetingId } });
       openExternalUrl(downloadUrl);
     },
@@ -182,6 +188,10 @@ export function MeetingWhiteboardPanel({
   const saveCopyMutation = useMutation({
     mutationFn: (whiteboardId: string) =>
       saveMeetingWhiteboardCopy({ data: { meetingId, whiteboardId } }),
+    onSuccess: (_result, whiteboardId) => {
+      setCopiedBoardId(whiteboardId);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.whiteboards.list() });
+    },
   });
 
   const toggleCopyPolicyMutation = useMutation({
@@ -200,6 +210,13 @@ export function MeetingWhiteboardPanel({
       : null;
     return (src: string) => revisionAssetUrl(src, scope) ?? "";
   }, [selected]);
+
+  const mutationError =
+    retryMutation.error
+    ?? downloadPdfMutation.error
+    ?? exportPdfMutation.error
+    ?? saveCopyMutation.error
+    ?? toggleCopyPolicyMutation.error;
 
   if (historyQuery.isPending) {
     return (
@@ -225,15 +242,24 @@ export function MeetingWhiteboardPanel({
     }
     if (meeting.whiteboardCaptureState === "failed") {
       return (
-        <div {...stylex.props(styles.notice)}>
-          <span {...stylex.props(styles.errorText)}>
-            <AlertTriangle size={14} /> Capturing the meeting whiteboard failed.
-          </span>
-          {meeting.canManageMeeting && (
-            <Button size="sm" variant="secondary" loading={retryMutation.isPending} onClick={() => retryMutation.mutate()}>
-              <RefreshCw size={14} />
-              Retry capture
-            </Button>
+        <div {...stylex.props(styles.section)}>
+          <div {...stylex.props(styles.notice)}>
+            <span {...stylex.props(styles.errorText)}>
+              <AlertTriangle size={14} /> Capturing the meeting whiteboard failed.
+            </span>
+            {meeting.canManageMeeting && (
+              <Button size="sm" variant="secondary" loading={retryMutation.isPending} onClick={() => retryMutation.mutate()}>
+                <RefreshCw size={14} />
+                Retry capture
+              </Button>
+            )}
+          </div>
+          {retryMutation.error && (
+            <div {...stylex.props(styles.notice)} role="alert">
+              <span {...stylex.props(styles.errorText)}>
+                <AlertTriangle size={14} /> {getErrorMessage(retryMutation.error)}
+              </span>
+            </div>
           )}
         </div>
       );
@@ -303,12 +329,12 @@ export function MeetingWhiteboardPanel({
               loading={saveCopyMutation.isPending}
               onClick={() => saveCopyMutation.mutate(selected.whiteboardId)}
             >
-              <Copy size={14} />
-              Save a copy
+              {copiedBoardId === selected.whiteboardId ? <Check size={14} /> : <Copy size={14} />}
+              {copiedBoardId === selected.whiteboardId ? "Saved to library" : "Save a copy"}
             </Button>
           )}
 
-          {selected && (
+          {selected && canOpenSelectedBoard && (
             <Link
               to="/whiteboards/$whiteboardId"
               params={{ whiteboardId: selected.whiteboardId }}
@@ -320,6 +346,14 @@ export function MeetingWhiteboardPanel({
           )}
         </div>
       </div>
+
+      {mutationError && (
+        <div {...stylex.props(styles.notice)} role="alert">
+          <span {...stylex.props(styles.errorText)}>
+            <AlertTriangle size={14} /> {getErrorMessage(mutationError)}
+          </span>
+        </div>
+      )}
 
       {meeting.whiteboardCaptureState === "failed" && meeting.canManageMeeting && (
         <div {...stylex.props(styles.notice)}>
@@ -336,6 +370,7 @@ export function MeetingWhiteboardPanel({
       {snapshotQuery.data?.snapshot ? (
         <div {...stylex.props(styles.viewerFrame)}>
           <ReadOnlyWhiteboard
+            key={selected?.whiteboardId ?? "none"}
             document={snapshotQuery.data.snapshot}
             whiteboardId={selected?.whiteboardId}
             resolveAssetUrl={resolveAsset}

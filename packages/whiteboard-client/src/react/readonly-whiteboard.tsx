@@ -4,6 +4,7 @@ import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
 import * as stylex from "@stylexjs/stylex";
 import {
+  activePageIndexForCamera,
   cameraForPage,
   clampCamera,
   visiblePageRange,
@@ -82,17 +83,32 @@ export function ReadOnlyWhiteboard({
 }: ReadOnlyWhiteboardProps) {
   const { rootRef, viewport, viewportRef } = useBoardViewport({ width: 960, height: 640 });
   const resolveImage = useBoardImages(whiteboardId, resolveAssetUrl);
-  const [pageIndex, setPageIndex] = useState(initialPageIndex);
+  const [rawPageIndex, setPageIndex] = useState(initialPageIndex);
+  const maxPageIndex = Math.max(0, document.pages.length - 1);
+  const pageIndex = Math.max(0, Math.min(rawPageIndex, maxPageIndex));
   const [camera, setCamera] = useState<CameraState>({ panX: 16, panY: 16, zoom: 0.75 });
-  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const cameraRef = useRef<CameraState>(camera);
+  useEffect(() => {
+    cameraRef.current = camera;
+  }, [camera]);
+  const panDragRef = useRef<{ pointerId: number; startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const skipCameraResetRef = useRef(false);
 
   const controller = useMemo(
     () => new BoardController(new BoardStore({ initialDocument: document })),
     [document],
   );
   const stack = useMemo(() => computePageStack(document.pages), [document.pages]);
+  const stackRef = useRef(stack);
+  useEffect(() => {
+    stackRef.current = stack;
+  }, [stack]);
 
   useEffect(() => {
+    if (skipCameraResetRef.current) {
+      skipCameraResetRef.current = false;
+      return;
+    }
     setCamera(cameraForPage(pageIndex, viewport, READONLY_INSETS, document.pages));
   }, [pageIndex, viewport, document.pages]);
 
@@ -115,14 +131,19 @@ export function ReadOnlyWhiteboard({
           ),
         );
       } else {
-        setCamera((curr) =>
-          clampCamera(
-            { panX: curr.panX - e.deltaX, panY: curr.panY - e.deltaY, zoom: curr.zoom },
-            vp,
-            READONLY_INSETS,
-            document.pages,
-          ),
+        const next = clampCamera(
+          { panX: cameraRef.current.panX - e.deltaX, panY: cameraRef.current.panY - e.deltaY, zoom: cameraRef.current.zoom },
+          vp,
+          READONLY_INSETS,
+          document.pages,
         );
+        cameraRef.current = next;
+        setCamera(next);
+        const visibleIdx = activePageIndexForCamera(next, vp, READONLY_INSETS, stackRef.current);
+        if (visibleIdx >= 0) {
+          skipCameraResetRef.current = true;
+          setPageIndex(visibleIdx);
+        }
       }
     };
     el.addEventListener("wheel", onWheel, { passive: false });
@@ -130,6 +151,14 @@ export function ReadOnlyWhiteboard({
   }, [document.pages, rootRef, viewportRef]);
 
   const visible = useMemo(() => visiblePageRange(camera, viewport, stack, 1), [camera, viewport, stack]);
+
+  const endPanDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (panDragRef.current?.pointerId !== e.pointerId) return;
+    panDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
 
   return (
     <div
@@ -139,34 +168,36 @@ export function ReadOnlyWhiteboard({
         if (e.target instanceof Element && e.target.closest("[data-wb-hud]")) return;
         e.currentTarget.setPointerCapture(e.pointerId);
         panDragRef.current = {
+          pointerId: e.pointerId,
           startX: e.clientX,
           startY: e.clientY,
-          origPanX: camera.panX,
-          origPanY: camera.panY,
+          origPanX: cameraRef.current.panX,
+          origPanY: cameraRef.current.panY,
         };
       }}
       onPointerMove={(e) => {
         const drag = panDragRef.current;
-        if (!drag) return;
-        setCamera((curr) =>
-          clampCamera(
-            {
-              panX: drag.origPanX + (e.clientX - drag.startX),
-              panY: drag.origPanY + (e.clientY - drag.startY),
-              zoom: curr.zoom,
-            },
-            viewport,
-            READONLY_INSETS,
-            document.pages,
-          ),
+        if (!drag || drag.pointerId !== e.pointerId) return;
+        const next = clampCamera(
+          {
+            panX: drag.origPanX + (e.clientX - drag.startX),
+            panY: drag.origPanY + (e.clientY - drag.startY),
+            zoom: cameraRef.current.zoom,
+          },
+          viewport,
+          READONLY_INSETS,
+          document.pages,
         );
-      }}
-      onPointerUp={(e) => {
-        panDragRef.current = null;
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
+        cameraRef.current = next;
+        setCamera(next);
+        const visibleIdx = activePageIndexForCamera(next, viewport, READONLY_INSETS, stack);
+        if (visibleIdx >= 0 && visibleIdx !== pageIndex) {
+          skipCameraResetRef.current = true;
+          setPageIndex(visibleIdx);
         }
       }}
+      onPointerUp={endPanDrag}
+      onPointerCancel={endPanDrag}
     >
       <div {...stylex.props(styles.stage)}>
         <div

@@ -8,6 +8,7 @@ import {
   isValidRichTextDoc,
   plainTextToRichText,
   richTextHasMath,
+  richTextToMarkdown,
   richTextToPlainText,
 } from "./rich-text.ts";
 
@@ -112,5 +113,69 @@ describe("rich-text & delimited math spans", () => {
   it("treats Object.prototype property names as plain identifiers instead of crashing", () => {
     expect(asciiMathToLatex("hasOwnProperty")).toBe("hasOwnProperty");
     expect(asciiMathToLatex("constructor + valueOf + toString")).toBe("constructor + valueOf + toString");
+  });
+
+  it("handles chained scripts, text() escaping, sup2, and bounded compileMathInput", () => {
+    expect(asciiMathToLatex("x_a_b")).toBe("x_{{a}_{b}}");
+    expect(asciiMathToLatex("x^2^3")).toBe("x^{{2}^{3}}");
+    expect(asciiMathToLatex('text("a\\\\b^c~d")')).toContain("\\text{");
+    expect(asciiMathToLatex('text("a\\\\b^c~d")')).toContain("\\textbackslash{}");
+    expect(asciiMathToLatex('text("a\\\\b^c~d")')).toContain("\\textasciicircum{}");
+    expect(asciiMathToLatex('text("a\\\\b^c~d")')).toContain("\\textasciitilde{}");
+    expect(asciiMathToLatex("A sup2 B")).toBe("A \\supset B");
+
+    const huge = "x + ".repeat(1_000);
+    const compiled = compileMathInput(huge);
+    expect(compiled.input.length).toBeLessThanOrEqual(2_000);
+  });
+
+  it("rejects unknown rich-text keys/block-in-inline nodes and preserves multi-block markdown", () => {
+    expect(
+      isValidRichTextDoc({
+        type: "doc",
+        extra: true,
+        content: [{ type: "paragraph", content: [{ type: "text", text: "ok" }] }],
+      }),
+    ).toBe(false);
+    expect(
+      isValidRichTextDoc({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [{ type: "paragraph", content: [{ type: "text", text: "nested" }] }],
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    const md = richTextToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "bulletList",
+          content: [
+            {
+              type: "listItem",
+              content: [
+                { type: "paragraph", content: [{ type: "text", text: "First para" }] },
+                { type: "paragraph", content: [{ type: "text", text: "Second para" }] },
+              ],
+            },
+          ],
+        },
+        {
+          type: "blockquote",
+          content: [
+            { type: "paragraph", content: [{ type: "text", text: "Quote 1" }] },
+            { type: "displayMath", attrs: { input: "x^2", latex: "x^{2}", syntax: "asciimath" } },
+          ],
+        },
+      ],
+    });
+    expect(md).toContain("First para");
+    expect(md).toContain("Second para");
+    expect(md).toContain("> Quote 1");
+    expect(md).toContain("$$x^2$$");
   });
 });

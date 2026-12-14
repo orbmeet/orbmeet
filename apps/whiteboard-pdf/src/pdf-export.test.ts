@@ -263,4 +263,97 @@ describe("whiteboard-pdf export & preview", () => {
     const loaded = await PDFDocument.load(multiBytes);
     expect(loaded.getPageCount()).toBe(111);
   });
+
+  it("clamps dot-grid density on huge pages, caches repeated images, renders single-point SVG dots, and handles 0-width lines", async () => {
+    // 1x1 transparent PNG
+    const tinyPng = Uint8Array.from(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
+    const doc = createEmptyBoardDocument("huge_dots");
+    doc.pages[0].width = 10_000;
+    doc.pages[0].height = 10_000;
+    doc.pages[0].background = "white-dots";
+    doc.assets.img_asset = {
+      id: "img_asset",
+      src: "/api/wb-assets/whiteboards/wb_1/assets/shared.png",
+      mimeType: "image/png",
+      width: 100,
+      height: 100,
+    };
+    doc.elements.img_1 = {
+      id: "img_1",
+      type: "image",
+      pageId: "huge_dots",
+      zIndex: "a0",
+      x: 10,
+      y: 10,
+      w: 100,
+      h: 100,
+      rotation: 0,
+      locked: false,
+      assetId: "img_asset",
+      opacity: 1,
+      isPageBackground: false,
+    };
+    doc.elements.img_2 = {
+      ...doc.elements.img_1,
+      id: "img_2",
+      zIndex: "a1",
+      x: 200,
+    };
+    doc.elements.single_dot = {
+      id: "single_dot",
+      type: "stroke",
+      pageId: "huge_dots",
+      zIndex: "a2",
+      x: 50,
+      y: 50,
+      w: 1,
+      h: 1,
+      rotation: 0,
+      locked: false,
+      tool: "pen",
+      color: "#111827",
+      size: 6,
+      opacity: 1,
+      points: [[0, 0, 0.5]],
+    };
+    doc.elements.zero_line = {
+      id: "zero_line",
+      type: "shape",
+      kind: "line",
+      pageId: "huge_dots",
+      zIndex: "a3",
+      x: 0,
+      y: 0,
+      w: 100,
+      h: 0,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000000",
+      fillColor: "transparent",
+      strokeWidth: 0,
+      dash: "solid",
+      opacity: 1,
+      points: [[0, 0], [100, 0]],
+    };
+
+    let fetchCount = 0;
+    const start = performance.now();
+    const pdfBytes = await exportBoardDocumentToPdf(doc, async () => {
+      fetchCount += 1;
+      return { bytes: tinyPng, mimeType: "image/png" };
+    });
+    const elapsedMs = performance.now() - start;
+
+    expect(fetchCount).toBe(1);
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(pdfBytes.byteLength).toBeLessThan(500_000);
+
+    const svg = renderPagePreviewSvg(doc);
+    expect(svg).toContain("<circle ");
+  });
 });

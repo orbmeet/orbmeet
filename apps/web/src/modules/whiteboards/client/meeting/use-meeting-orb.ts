@@ -149,6 +149,7 @@ export interface UseMeetingOrbParams {
   aiEnabled: boolean;
   live: boolean;
   canMutate: boolean;
+  initialEntries?: readonly AssistantEntry[];
 }
 
 /**
@@ -166,8 +167,11 @@ export function useMeetingOrb({
   aiEnabled,
   live,
   canMutate,
+  initialEntries,
 }: UseMeetingOrbParams): MeetingAssistant {
-  const [entries, setEntries] = useState<AssistantEntry[]>([]);
+  const [entries, setEntries] = useState<AssistantEntry[]>(() =>
+    initialEntries ? [...initialEntries].slice(-MAX_ORB_ENTRIES) : [],
+  );
   const [runs, setRuns] = useState<AssistantRun[]>([]);
   const [selfKey, setSelfKey] = useState(() => resolveParticipantKey(room, fallbackUserId));
   const [selfName, setSelfName] = useState(() => resolveParticipantName(room, fallbackUserName));
@@ -293,17 +297,22 @@ export function useMeetingOrb({
     return () => window.clearInterval(timer);
   }, [runs.length]);
 
-  // Abort in-flight requests and notify peers if the whiteboard unmounts mid-run.
+  const broadcastOrbPacketRef = useRef(broadcastOrbPacket);
+  useEffect(() => {
+    broadcastOrbPacketRef.current = broadcastOrbPacket;
+  }, [broadcastOrbPacket]);
+
+  // Abort in-flight requests and notify peers ONLY if the whiteboard truly unmounts mid-run.
   useEffect(() => {
     const controllers = activeControllersRef.current;
     return () => {
       for (const { controller, run, audience } of controllers.values()) {
         controller.abort();
-        broadcastOrbPacket({ type: "orb.run", run, done: true }, audience);
+        broadcastOrbPacketRef.current({ type: "orb.run", run, done: true }, audience);
       }
       controllers.clear();
     };
-  }, [broadcastOrbPacket]);
+  }, []);
 
   const cancelRun = useCallback(
     (runId: string) => {

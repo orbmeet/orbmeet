@@ -32,6 +32,8 @@ export interface RoomMetaSnapshot {
   whiteboardId: string | null;
   navControllerUserId: string | null;
   lastLocalCheckpointSeq: number;
+  documentEpoch: number;
+  lastAuthoritySuccessAt: number | null;
 }
 
 type StoredOpRow = {
@@ -170,12 +172,20 @@ export class WhiteboardRoomStore {
   }
 
   readMeta(): RoomMetaSnapshot {
+    const rawAuthority = this.getMeta("last_authority_success_at");
+    const parsedAuthority = rawAuthority !== null ? Number(rawAuthority) : Number.NaN;
     return {
       initialized: this.getMeta("initialized") === "1",
       whiteboardId: this.getMeta("whiteboard_id"),
       navControllerUserId: this.getMeta("nav_controller"),
       lastLocalCheckpointSeq: Number(this.getMeta("last_local_checkpoint_seq") ?? "0"),
+      documentEpoch: Number(this.getMeta("document_epoch") ?? "0"),
+      lastAuthoritySuccessAt: Number.isFinite(parsedAuthority) ? parsedAuthority : null,
     };
+  }
+
+  setLastAuthoritySuccessAt(timestampMs: number): void {
+    this.setMeta("last_authority_success_at", String(timestampMs));
   }
 
   markInitialized(): void {
@@ -335,11 +345,13 @@ export class WhiteboardRoomStore {
     options: { receipts?: OperationReceipt[]; command?: CommandReceipt; restoreReceipts?: RestoreReceipt[] } = {},
   ): number {
     const receipts = options.receipts ?? this.readReceipts(seq);
+    const nextEpoch = Number(this.getMeta("document_epoch") ?? "0") + 1;
     let bytes = 0;
     this.storage.transactionSync(() => {
       this.storage.exec("DELETE FROM room_ops");
       bytes = this.writeStateInTx(seq, nextDoc);
       this.setMeta("receipts", JSON.stringify(receipts));
+      this.setMeta("document_epoch", String(nextEpoch));
       this.setMeta("initialized", "1");
       for (const receipt of options.restoreReceipts ?? []) {
         this.saveCommandResult(receipt.commandId, receipt.result, receipt.createdAt);

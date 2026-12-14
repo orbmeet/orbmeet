@@ -86,6 +86,7 @@ export const clientWireMessageSchema = v.variant("type", [
   v.strictObject({
     type: v.literal("hello"),
     lastSeq: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(0))),
+    documentEpoch: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(0))),
   }),
   v.strictObject({
     type: v.literal("op"),
@@ -134,6 +135,10 @@ export type ServerWireMessage =
   | {
     type: "welcome";
     seq: number;
+    /** Monotonic epoch incremented on full document replacement (restore/seed). */
+    documentEpoch?: number;
+    /** True when the server replaced the document (restore/seed) and clients must clear pending ops and undo history. */
+    reset?: boolean;
     /** Present on full hydration; omitted when delta `ops` suffices. */
     document?: BoardDocument;
     /** Present on fast delta catch-up when client's `lastSeq` is within the server's op window. */

@@ -34,6 +34,7 @@ import {
   simulateVelocityPressure,
 } from "./ink.ts";
 import { BoardStore } from "./store.ts";
+import { WhiteboardSyncClient } from "./sync-client.ts";
 
 describe("BoardStore optimistic sync & undo/redo", () => {
   it("applies optimistic ops, rebases on remote ops, rolls back on nack, and skips deleted pages on undo", () => {
@@ -641,5 +642,285 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     expect(store.redo()).toBe(true);
     expect(store.document.elements.grid).toBeUndefined();
     expect(store.document.elements.peer_rect).toBeDefined();
+  });
+
+  it("clears pending ops and undo history on restore reset so pre-restore undo cannot clobber restored state", () => {
+    const store = tableStore();
+    const edit = { op: "table.cell" as const, elementId: "grid", row: 0, column: 0, value: "before-restore" };
+    expect(store.dispatch(edit)).toBe(true);
+    store.applyRemoteOp(1, "me", edit, store.getPendingOps()[0].clientOpId);
+    expect(store.canUndo).toBe(true);
+
+    // Server restores a snapshot with a different value (preservePending: false)
+    const restoredDoc = createEmptyBoardDocument();
+    restoredDoc.elements.grid = {
+      id: "grid", pageId: "page_1", zIndex: "a0", type: "table", x: 0, y: 0, w: 300, h: 80,
+      rotation: 0, locked: false, headerRow: false, color: "#000000", cells: [["restored", ""]],
+    };
+    const pendingAfterRestore = store.hydrate(5, restoredDoc, { preservePending: false });
+    expect(pendingAfterRestore).toHaveLength(0);
+    expect(store.canUndo).toBe(false);
+    expect(store.canRedo).toBe(false);
+    expect(store.undo()).toBe(false);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["restored", ""]] });
+  });
+
+  it("expands page.clear into explicit deletes so concurrent peer drawings survive clear and undo", () => {
+    const store = tableStore();
+    const pageId = store.document.pages[0].id;
+    expect(store.dispatch({ op: "page.clear", pageId, keepBackground: true })).toBe(true);
+    const pendingClear = store.getPendingOps()[0];
+    expect(pendingClear.op.op).toBe("element.delete");
+
+    // Peer draws a new shape before our clear commits
+    store.applyRemoteOp(1, "peer", {
+      op: "element.upsert",
+      element: {
+        id: "peer_shape",
+        type: "shape",
+        kind: "rect",
+        pageId,
+        zIndex: "a5",
+        x: 20,
+        y: 20,
+        w: 60,
+        h: 40,
+        rotation: 0,
+        locked: false,
+        strokeColor: "#000",
+        fillColor: "",
+        strokeWidth: 2,
+        dash: "solid",
+        opacity: 1,
+      },
+    });
+    // Server commits our explicit delete op
+    store.applyRemoteOp(2, "me", pendingClear.op, pendingClear.clientOpId);
+    expect(store.document.elements.grid).toBeUndefined();
+    expect(store.document.elements.peer_shape).toBeDefined();
+
+    // Undo restores grid without touching peer_shape
+    expect(store.undo()).toBe(true);
+    expect(store.document.elements.grid).toBeDefined();
+    expect(store.document.elements.peer_shape).toBeDefined();
+  });
+
+  it("rebases undo inverse against confirmed document so concurrent undo never overwrites peer edits", () => {
+    const store = tableStore();
+    // Initial cell is "old"
+    store.applyRemoteOp(1, "seed", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "old" });
+    // Alice writes "mine" locally while Bob's "theirs" commits first
+    const aliceEdit = { op: "table.cell" as const, elementId: "grid", row: 0, column: 0, value: "mine" };
+    expect(store.dispatch(aliceEdit)).toBe(true);
+    const pendingId = store.getPendingOps()[0].clientOpId;
+    store.applyRemoteOp(2, "bob", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "theirs" });
+    // Alice's op commits after Bob's
+    store.applyRemoteOp(3, "alice", aliceEdit, pendingId);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["mine", ""]] });
+
+    // Alice presses Undo -> restores Bob's committed "theirs", NOT stale "old"
+    expect(store.undo()).toBe(true);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["theirs", ""]] });
+  });
+
+  it("rejects oversized single-element wire ops before enqueueing into pending queue", () => {
+    const sent: unknown[] = [];
+    const store = new BoardStore({
+      initialDocument: createEmptyBoardDocument("page_1"),
+      onLocalOp: (id, op) => sent.push({ id, op }),
+    });
+    // 30x30 table with 500 3-byte UTF-8 chars per cell (~1.35 MiB serialized > 1 MiB wire limit)
+    const bigCell = "অ".repeat(500);
+    const cells = Array.from({ length: 30 }, () => Array.from({ length: 30 }, () => bigCell));
+    const ok = store.dispatch({
+      op: "element.upsert",
+      element: {
+        id: "huge_table",
+        type: "table",
+        pageId: "page_1",
+        zIndex: "a0",
+        x: 0,
+        y: 0,
+        w: 600,
+        h: 600,
+        rotation: 0,
+        locked: false,
+        headerRow: false,
+        color: "#000000",
+        cells,
+      },
+    });
+    expect(ok).toBe(false);
+    expect(store.pendingCount).toBe(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("clears remote cursors/drag previews on reconnect, resets editing on remote delete, and clears selection on page switch", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    doc.pages.push(createPageRecord({ id: "page_2", name: "Page 2" }));
+    doc.elements.t_edit = {
+      id: "t_edit",
+      type: "text",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 40,
+      y: 40,
+      w: 200,
+      h: 40,
+      rotation: 0,
+      locked: false,
+      content: plainTextToRichText("hello"),
+      color: "#000000",
+      fontSize: 18,
+      align: "left",
+      autoHeight: true,
+    };
+    const store = new BoardStore({ initialDocument: doc });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+
+    // Remote cursor + transform preview get cleared on clearAllRemoteEphemeral()
+    ctrl.applyRemoteEphemeral("sess_remote", "u2", "Bob", {
+      kind: "presence",
+      pageId: "page_1",
+      cursor: { x: 100, y: 120 },
+      active: true,
+    });
+    ctrl.applyRemoteEphemeral("sess_remote", "u2", "Bob", {
+      kind: "transform.preview",
+      pageId: "page_1",
+      transforms: [{ id: "t_edit", x: 80, y: 80, w: 200, h: 40, rotation: 0 }],
+      active: true,
+    });
+    expect(ctrl.getRemoteCursorsForPage("page_1")).toHaveLength(1);
+    expect(ctrl.getPreviewOverridesForPage("page_1").size).toBe(1);
+
+    ctrl.clearAllRemoteEphemeral();
+    expect(ctrl.getRemoteCursorsForPage("page_1")).toHaveLength(0);
+    expect(ctrl.getPreviewOverridesForPage("page_1").size).toBe(0);
+
+    // Switching pages clears selection and editing state
+    ctrl.select(["t_edit"]);
+    ctrl.patchUi({ editingElementId: "t_edit" });
+    ctrl.navigateToPage("page_2");
+    expect(ctrl.ui.selectedIds.size).toBe(0);
+    expect(ctrl.ui.editingElementId).toBeNull();
+
+    // Remote deletion clears editingElementId and selectedIds immediately
+    ctrl.navigateToPage("page_1");
+    ctrl.select(["t_edit"]);
+    ctrl.patchUi({ editingElementId: "t_edit" });
+    store.applyRemoteOp(1, "peer", { op: "element.delete", elementIds: ["t_edit"] });
+    expect(ctrl.ui.editingElementId).toBeNull();
+    expect(ctrl.ui.selectedIds.size).toBe(0);
+  });
+
+  it("sends lastSeq and documentEpoch on reconnect even without a token generation claim, and flags restore reset", async () => {
+    const sockets: Array<{
+      sent: string[];
+      onopen: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+      onclose: ((e: { code: number; reason: string }) => void) | null;
+      onerror: (() => void) | null;
+      readyState: number;
+      send: (data: string) => void;
+      close: (code?: number, reason?: string) => void;
+    }> = [];
+
+    const OriginalWS = globalThis.WebSocket;
+    class FakeWS {
+      static OPEN = 1;
+      readyState = 1;
+      sent: string[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: ((e: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string, _protocols?: string | string[]) {
+        sockets.push(this);
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeWS;
+
+    try {
+      const tokenPayload = btoa(JSON.stringify({ sub: "u1", exp: Math.floor(Date.now() / 1000) + 3600 }));
+      const token = `h.${tokenPayload}.s`; // No `generation` claim
+      let currentSeq = 0;
+      const welcomes: Array<{ seq: number; documentEpoch?: number; reset?: boolean }> = [];
+
+      const client = new WhiteboardSyncClient(
+        async () => `wss://sync.example/api/whiteboard/connect#token=${token}`,
+        {
+          onStatusChange: () => {},
+          onWelcome: (w) => {
+            currentSeq = w.seq;
+            welcomes.push({ seq: w.seq, documentEpoch: w.documentEpoch, reset: w.reset });
+          },
+          onOp: () => {},
+          onNack: () => {},
+          onEphemeral: () => {},
+          onPermissions: () => {},
+          onRoomState: () => {},
+          getLastSeq: () => currentSeq,
+        },
+      );
+
+      client.start();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets).toHaveLength(1);
+      sockets[0].onopen?.();
+      expect(JSON.parse(sockets[0].sent[0])).toEqual({ type: "hello" });
+
+      // Initial welcome with seq=7, documentEpoch=2
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: "welcome",
+          seq: 7,
+          documentEpoch: 2,
+          document: createEmptyBoardDocument("page_1"),
+          capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+          roomState: { navControllerUserId: null },
+        }),
+      });
+      expect(welcomes[0]).toEqual({ seq: 7, documentEpoch: 2, reset: false });
+
+      // Reconnect (e.g. wake/reconnectNow) -> MUST include lastSeq=7 & documentEpoch=2
+      client.reconnectNow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets).toHaveLength(2);
+      sockets[1].onopen?.();
+      expect(JSON.parse(sockets[1].sent[0])).toEqual({
+        type: "hello",
+        lastSeq: 7,
+        documentEpoch: 2,
+      });
+
+      // Server responds with bumped documentEpoch=3 & reset=true (restore happened while offline)
+      sockets[1].onmessage?.({
+        data: JSON.stringify({
+          type: "welcome",
+          seq: 1,
+          documentEpoch: 3,
+          reset: true,
+          document: createEmptyBoardDocument("page_1"),
+          capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+          roomState: { navControllerUserId: null },
+        }),
+      });
+      expect(welcomes[1]).toEqual({ seq: 1, documentEpoch: 3, reset: true });
+
+      client.dispose();
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = OriginalWS;
+    }
   });
 });
