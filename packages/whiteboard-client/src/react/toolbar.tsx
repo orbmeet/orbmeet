@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import {
   PAGE_BACKGROUNDS,
@@ -111,8 +112,8 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: 32,
-    height: 32,
+    width: 34,
+    height: 34,
     borderRadius: 8,
     borderWidth: 0,
     backgroundColor: { default: "transparent", ":hover": "#f1f2f6" },
@@ -151,7 +152,7 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: "rgba(15, 23, 42, 0.12)",
     boxShadow: "0 10px 30px rgba(15, 23, 42, 0.16)",
-    zIndex: 50,
+    zIndex: 1200,
     display: "flex",
     flexDirection: "column",
     gap: 8,
@@ -184,13 +185,13 @@ const styles = stylex.create({
   },
   sizeBtn: {
     flex: "1",
-    paddingBlock: 4,
+    paddingBlock: 5,
     paddingInline: 6,
     borderRadius: 6,
     borderWidth: 1,
     borderStyle: "solid",
     borderColor: "#e2e8f0",
-    backgroundColor: "#f8fafc",
+    backgroundColor: { default: "#f8fafc", ":hover": "#eef2f7" },
     color: "#0f172a",
     fontSize: 12,
     fontWeight: 500,
@@ -200,11 +201,11 @@ const styles = stylex.create({
     display: "flex",
     alignItems: "center",
     gap: 8,
-    paddingBlock: 6,
-    paddingInline: 8,
+    paddingBlock: 7,
+    paddingInline: 9,
     borderRadius: 7,
     borderWidth: 0,
-    backgroundColor: "transparent",
+    backgroundColor: { default: "transparent", ":hover": "#f1f5f9" },
     color: "#0f172a",
     fontSize: 13,
     textAlign: "left",
@@ -304,6 +305,8 @@ function LaserBeamIcon() {
   );
 }
 
+type ToolbarPopover = "shapes" | "style" | "insert" | "bg" | null;
+
 export function WhiteboardToolbar({
   controller,
   chrome,
@@ -313,22 +316,38 @@ export function WhiteboardToolbar({
   onTriggerImageUpload,
   onTriggerPdfImport,
 }: WhiteboardToolbarProps) {
-  // Viewers pan by dragging the page and have no selectable board objects.
-  if (!controller.canEdit) return null;
+  const [openMenu, setOpenMenu] = useState<ToolbarPopover>(null);
 
+  // Immediately close any open toolbar popover the moment the user touches the canvas.
+  useEffect(() => {
+    return controller.subscribeCanvasInteraction(() => {
+      setOpenMenu(null);
+    });
+  }, [controller]);
+
+  // Viewers pan by dragging the page and have no selectable board objects.
   const ui = controller.ui;
-  const canEdit = controller.canMutate;
+  if (!ui.capabilities.canEditWhiteboard) return null;
+
+  const canEdit =
+    ui.capabilities.canEditWhiteboard
+    && ui.syncStatus !== "fatal"
+    && (ui.syncStatus === "online" || controller.store.hydrated);
   const isRegular = chrome.variant === "regular";
   const popoverSide = isRegular ? "bottom" : "top";
   const activePage = controller.document.pages.find((p) => p.id === ui.activePageId);
 
   const selectTool = (tool: BoardTool) => {
-    controller.patchUi({ tool, editingElementId: null });
+    setOpenMenu(null);
+    controller.setTool(tool);
   };
 
   const activeColor = ui.tool === "highlighter" ? ui.highlighterColor : ui.strokeColor;
   const palette = ui.tool === "highlighter" ? HIGHLIGHTER_COLORS : BOARD_COLORS;
   const pluginInsertActions = controller.getPlugins().flatMap((p) => p.insertActions ?? []);
+  const ActiveShapeIcon = ui.tool === "shape"
+    ? (SHAPE_OPTIONS.find((opt) => opt.kind === ui.shapeKind)?.icon ?? Shapes)
+    : Shapes;
 
   const toolbarContent = (
     <div
@@ -394,32 +413,39 @@ export function WhiteboardToolbar({
             <LaserBeamIcon />
           </button>
 
-          <Popover.Root>
+          <Popover.Root
+            open={openMenu === "shapes"}
+            onOpenChange={(open) => setOpenMenu(open ? "shapes" : null)}
+          >
             <Popover.Trigger
               aria-label="Shapes"
               title="Shapes"
               aria-pressed={ui.tool === "shape"}
               {...stylex.props(styles.btn, ui.tool === "shape" && styles.btnActive)}
             >
-              <Shapes size={17} />
+              <ActiveShapeIcon size={17} />
             </Popover.Trigger>
             <Popover.Portal>
               <Popover.Positioner side={popoverSide} sideOffset={8}>
                 <Popover.Popup aria-label="Shapes" {...stylex.props(styles.popover)}>
-                  {SHAPE_OPTIONS.map(({ kind, label, icon: Icon }) => (
-                    <button
-                      key={kind}
-                      type="button"
-                      aria-pressed={ui.tool === "shape" && ui.shapeKind === kind}
-                      {...stylex.props(styles.menuItem)}
-                      onClick={() => {
-                        controller.patchUi({ tool: "shape", shapeKind: kind, editingElementId: null });
-                      }}
-                    >
-                      <Icon size={15} />
-                      <span>{label}</span>
-                    </button>
-                  ))}
+                  {SHAPE_OPTIONS.map(({ kind, label, icon: Icon }) => {
+                    const isActiveShape = ui.tool === "shape" && ui.shapeKind === kind;
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        aria-pressed={isActiveShape}
+                        {...stylex.props(styles.menuItem, isActiveShape && styles.btnActive)}
+                        onClick={() => {
+                          setOpenMenu(null);
+                          controller.setTool("shape", { shapeKind: kind });
+                        }}
+                      >
+                        <Icon size={15} />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
                 </Popover.Popup>
               </Popover.Positioner>
             </Popover.Portal>
@@ -461,7 +487,10 @@ export function WhiteboardToolbar({
           <div {...stylex.props(styles.dividerV)} />
 
           {/* Color & stroke size popover */}
-          <Popover.Root>
+          <Popover.Root
+            open={openMenu === "style"}
+            onOpenChange={(open) => setOpenMenu(open ? "style" : null)}
+          >
             <Popover.Trigger aria-label="Color and size" title="Color and size" {...stylex.props(styles.btn)}>
               <span {...stylex.props(styles.swatch, styles.swatchFill(activeColor))} />
             </Popover.Trigger>
@@ -539,7 +568,7 @@ export function WhiteboardToolbar({
                       {...stylex.props(styles.sizeBtn, ui.penOnlyTouch && styles.btnActive)}
                       onClick={() => controller.patchUi({ penOnlyTouch: !ui.penOnlyTouch })}
                     >
-                      {ui.penOnlyTouch ? "Stylus only: On" : "Stylus only: Off"}
+                      {ui.penOnlyTouch ? "Stylus only: On (1-finger pans)" : "Stylus only: Off"}
                     </button>
                 </Popover.Popup>
               </Popover.Positioner>
@@ -551,13 +580,19 @@ export function WhiteboardToolbar({
             title="Paste (⌘/Ctrl+V)"
             aria-label="Paste"
             {...stylex.props(styles.btn)}
-            onClick={onPaste}
+            onClick={() => {
+              setOpenMenu(null);
+              onPaste();
+            }}
           >
             <ClipboardPaste size={17} />
           </button>
 
           {/* Insert menu (Image, PDF, Plugin actions like Mathatic!) */}
-          <Popover.Root>
+          <Popover.Root
+            open={openMenu === "insert"}
+            onOpenChange={(open) => setOpenMenu(open ? "insert" : null)}
+          >
             <Popover.Trigger aria-label="Insert" title="Insert" {...stylex.props(styles.btn)}>
               <Plus size={17} />
             </Popover.Trigger>
@@ -565,13 +600,27 @@ export function WhiteboardToolbar({
               <Popover.Positioner side={popoverSide} sideOffset={8}>
                 <Popover.Popup aria-label="Insert" {...stylex.props(styles.popover)}>
                   {onTriggerImageUpload && (
-                    <button type="button" {...stylex.props(styles.menuItem)} onClick={onTriggerImageUpload}>
+                    <button
+                      type="button"
+                      {...stylex.props(styles.menuItem)}
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onTriggerImageUpload();
+                      }}
+                    >
                       <ImagePlus size={15} />
                       <span>Upload image</span>
                     </button>
                   )}
                   {onTriggerPdfImport && (
-                    <button type="button" {...stylex.props(styles.menuItem)} onClick={onTriggerPdfImport}>
+                    <button
+                      type="button"
+                      {...stylex.props(styles.menuItem)}
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onTriggerPdfImport();
+                      }}
+                    >
                       <Plus size={15} />
                       <span>Import PDF pages</span>
                     </button>
@@ -581,7 +630,10 @@ export function WhiteboardToolbar({
                       key={action.id}
                       type="button"
                       {...stylex.props(styles.menuItem)}
-                      onClick={() => action.onSelect(controller)}
+                      onClick={() => {
+                        setOpenMenu(null);
+                        action.onSelect(controller);
+                      }}
                     >
                       {action.icon}
                       <span>{action.label}</span>
@@ -594,7 +646,10 @@ export function WhiteboardToolbar({
 
           {/* Page background popover */}
           {activePage && (
-            <Popover.Root>
+            <Popover.Root
+              open={openMenu === "bg"}
+              onOpenChange={(open) => setOpenMenu(open ? "bg" : null)}
+            >
               <Popover.Trigger aria-label="Page background" title="Page background" {...stylex.props(styles.btn)}>
                 <Grid size={17} />
               </Popover.Trigger>
@@ -608,7 +663,10 @@ export function WhiteboardToolbar({
                           type="button"
                           aria-pressed={activePage.background === bg}
                           {...stylex.props(styles.sizeBtn, activePage.background === bg && styles.btnActive)}
-                          onClick={() => controller.setPageBackground(activePage.id, bg)}
+                          onClick={() => {
+                            setOpenMenu(null);
+                            controller.setPageBackground(activePage.id, bg);
+                          }}
                         >
                           {BG_LABELS[bg]}
                         </button>

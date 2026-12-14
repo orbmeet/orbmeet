@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import type { BoardElement, DashStyle, TextAlign } from "@orbmeet/whiteboard-core/document";
 import * as stylex from "@stylexjs/stylex";
@@ -18,9 +19,9 @@ import {
 import { BOARD_COLORS, FILL_COLORS, type BoardController } from "../engine/controller.ts";
 
 const styles = stylex.create({
-  bar: (left: number, top: number) => ({
+  bar: (left: number, top: number, flippedBelow: boolean) => ({
     position: "absolute",
-    transform: "translate(-50%, -100%)",
+    transform: flippedBelow ? "translate(-50%, 0)" : "translate(-50%, -100%)",
     display: "inline-flex",
     alignItems: "center",
     gap: 4,
@@ -48,7 +49,7 @@ const styles = stylex.create({
     paddingInline: 8,
     borderRadius: 7,
     borderWidth: 0,
-    backgroundColor: "transparent",
+    backgroundColor: { default: "transparent", ":hover": "#f1f5f9" },
     color: "#0f172a",
     fontSize: 12,
     fontWeight: 500,
@@ -56,6 +57,7 @@ const styles = stylex.create({
   },
   dangerBtn: {
     color: "#dc2626",
+    backgroundColor: { default: "transparent", ":hover": "#fef2f2" },
   },
   divider: {
     width: 1,
@@ -72,7 +74,7 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: "rgba(15, 23, 42, 0.12)",
     boxShadow: "0 10px 30px rgba(15, 23, 42, 0.16)",
-    zIndex: 55,
+    zIndex: 1200,
     display: "flex",
     flexDirection: "column",
     gap: 8,
@@ -98,6 +100,11 @@ const styles = stylex.create({
     backgroundColor,
     cursor: "pointer",
   }),
+  swatchActive: {
+    borderWidth: 2,
+    borderColor: "#6b46ff",
+    boxShadow: "0 0 0 2px rgba(107, 70, 255, 0.25)",
+  },
   row: {
     display: "flex",
     gap: 4,
@@ -110,7 +117,7 @@ const styles = stylex.create({
     borderWidth: 1,
     borderStyle: "solid",
     borderColor: "#e2e8f0",
-    backgroundColor: "#f8fafc",
+    backgroundColor: { default: "#f8fafc", ":hover": "#eef2f7" },
     color: "#0f172a",
     fontSize: 11,
     fontWeight: 500,
@@ -118,6 +125,11 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
+  },
+  chipActive: {
+    backgroundColor: { default: "#f0ecff", ":hover": "#f0ecff" },
+    borderColor: "#c4b5fd",
+    color: "#5838ee",
   },
 });
 
@@ -127,12 +139,26 @@ const DASH_OPTIONS: readonly { value: DashStyle; label: string }[] = [
   { value: "dotted", label: "Dotted" },
 ];
 
+const STROKE_WIDTH_OPTIONS = [
+  { label: "S", value: 2 },
+  { label: "M", value: 3.5 },
+  { label: "L", value: 6 },
+  { label: "XL", value: 10 },
+] as const;
+
 const FONT_SIZES = [14, 18, 22, 28, 36] as const;
+
+const ESTIMATED_BAR_HEIGHT_PX = 44;
+const ROTATE_HANDLE_CLEARANCE_PX = 48;
+const DEFAULT_CLEARANCE_PX = 14;
 
 interface SelectionBarProps {
   selected: readonly BoardElement[];
   screenX: number;
-  screenY: number;
+  topY: number;
+  bottomY: number;
+  minTop: number;
+  maxBottom: number;
   controller: BoardController;
   canEdit: boolean;
   onCopy: () => void;
@@ -143,17 +169,29 @@ interface SelectionBarProps {
 /**
  * Unified floating selection toolbar with style inspector, z-order controls,
  * Ask Orb, plugin actions, duplicate, and delete.
+ *
+ * Clears the rotation handle above single rotatable elements and flips cleanly
+ * below the selection when near the top studio bar so controls never collide.
  */
 export function SelectionBar({
   selected,
   screenX,
-  screenY,
+  topY,
+  bottomY,
+  minTop,
+  maxBottom,
   controller,
   canEdit,
   onCopy,
   onCut,
   onAskOrb,
 }: SelectionBarProps) {
+  const [styleOpen, setStyleOpen] = useState(false);
+
+  useEffect(() => {
+    return controller.subscribeCanvasInteraction(() => setStyleOpen(false));
+  }, [controller]);
+
   if (selected.length === 0) return null;
   const pluginActions = controller
     .getPlugins()
@@ -161,6 +199,7 @@ export function SelectionBar({
     .filter((action) => action.isVisible(selected, controller));
 
   const hasShape = selected.some((e) => e.type === "shape");
+  const hasStrokeOrShape = selected.some((e) => e.type === "stroke" || e.type === "shape");
   const hasText = selected.some((e) => e.type === "text");
   const hasColorable = selected.some((e) => e.type !== "image");
   const singleEditableShape =
@@ -171,10 +210,36 @@ export function SelectionBar({
       ? selected[0]
       : null;
 
+  const hasRotateHandle =
+    selected.length === 1
+    && !selected[0].locked
+    && (selected[0].type === "image"
+      || (selected[0].type === "shape" && selected[0].kind !== "line" && selected[0].kind !== "arrow"));
+  const clearanceAbove = hasRotateHandle ? ROTATE_HANDLE_CLEARANCE_PX : DEFAULT_CLEARANCE_PX;
+  const flippedBelow = topY - clearanceAbove - ESTIMATED_BAR_HEIGHT_PX < minTop;
+  const barTop = flippedBelow
+    ? Math.min(maxBottom, Math.max(minTop, bottomY + DEFAULT_CLEARANCE_PX))
+    : topY - clearanceAbove;
+
+  const first = selected[0];
+  const currentColor =
+    first.type === "shape"
+      ? first.strokeColor
+      : first.type === "stroke" || first.type === "text" || first.type === "table"
+        ? first.color
+        : null;
+  const currentFill = first.type === "shape" ? first.fillColor : null;
+  const currentDash = first.type === "shape" ? first.dash : null;
+  const currentWidth =
+    first.type === "shape" ? first.strokeWidth : first.type === "stroke" ? first.size : null;
+  const currentFontSize = first.type === "text" ? first.fontSize : null;
+  const currentAlign = first.type === "text" ? first.align : null;
+
   return (
     <div
       data-wb-hud="true"
-      {...stylex.props(styles.bar(screenX, Math.max(56, screenY - 14)))}
+      data-placement={flippedBelow ? "below" : "above"}
+      {...stylex.props(styles.bar(screenX, barTop, flippedBelow))}
       onPointerDown={(e) => e.stopPropagation()}
     >
       {onAskOrb && (
@@ -208,14 +273,14 @@ export function SelectionBar({
               title="Edit label"
               aria-label="Edit shape label"
               {...stylex.props(styles.btn)}
-              onClick={() => controller.patchUi({ editingElementId: singleEditableShape.id })}
+              onClick={() => controller.patchUi({ tool: "select", editingElementId: singleEditableShape.id })}
             >
               <Type size={14} />
             </button>
           )}
 
           {hasColorable && (
-            <Popover.Root>
+            <Popover.Root open={styleOpen} onOpenChange={setStyleOpen}>
               <Popover.Trigger
                 title="Style"
                 aria-label="Style selected elements"
@@ -224,7 +289,7 @@ export function SelectionBar({
                 <Palette size={14} />
               </Popover.Trigger>
               <Popover.Portal>
-                <Popover.Positioner side="top" sideOffset={8}>
+                <Popover.Positioner side={flippedBelow ? "bottom" : "top"} sideOffset={8}>
                   <Popover.Popup
                     {...stylex.props(styles.popover)}
                     onPointerDown={(e) => e.stopPropagation()}
@@ -236,11 +301,31 @@ export function SelectionBar({
                           key={hex}
                           type="button"
                           aria-label={`Set color ${hex}`}
-                          {...stylex.props(styles.swatch(hex))}
+                          aria-pressed={currentColor === hex}
+                          {...stylex.props(styles.swatch(hex), currentColor === hex && styles.swatchActive)}
                           onClick={() => controller.updateSelectedStyle({ color: hex })}
                         />
                       ))}
                     </div>
+
+                    {hasStrokeOrShape && (
+                      <>
+                        <span {...stylex.props(styles.sectionLabel)}>Stroke width</span>
+                        <div {...stylex.props(styles.row)}>
+                          {STROKE_WIDTH_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              aria-pressed={currentWidth === opt.value}
+                              {...stylex.props(styles.chip, currentWidth === opt.value && styles.chipActive)}
+                              onClick={() => controller.updateSelectedStyle({ strokeWidth: opt.value })}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
 
                     {hasShape && (
                       <>
@@ -251,7 +336,11 @@ export function SelectionBar({
                               key={hex}
                               type="button"
                               aria-label={`Set fill ${hex}`}
-                              {...stylex.props(styles.swatch(hex === "transparent" ? "#f8fafc" : hex))}
+                              aria-pressed={currentFill === hex}
+                              {...stylex.props(
+                                styles.swatch(hex === "transparent" ? "#f8fafc" : hex),
+                                currentFill === hex && styles.swatchActive,
+                              )}
                               onClick={() => controller.updateSelectedStyle({ fillColor: hex })}
                             />
                           ))}
@@ -263,7 +352,8 @@ export function SelectionBar({
                             <button
                               key={opt.value}
                               type="button"
-                              {...stylex.props(styles.chip)}
+                              aria-pressed={currentDash === opt.value}
+                              {...stylex.props(styles.chip, currentDash === opt.value && styles.chipActive)}
                               onClick={() => controller.updateSelectedStyle({ dash: opt.value })}
                             >
                               {opt.label}
@@ -281,7 +371,8 @@ export function SelectionBar({
                             <button
                               key={sz}
                               type="button"
-                              {...stylex.props(styles.chip)}
+                              aria-pressed={currentFontSize === sz}
+                              {...stylex.props(styles.chip, currentFontSize === sz && styles.chipActive)}
                               onClick={() => controller.updateSelectedStyle({ fontSize: sz })}
                             >
                               {sz}
@@ -302,7 +393,8 @@ export function SelectionBar({
                               key={align}
                               type="button"
                               aria-label={`Align ${align}`}
-                              {...stylex.props(styles.chip)}
+                              aria-pressed={currentAlign === align}
+                              {...stylex.props(styles.chip, currentAlign === align && styles.chipActive)}
                               onClick={() => controller.updateSelectedStyle({ align })}
                             >
                               <Icon size={13} />

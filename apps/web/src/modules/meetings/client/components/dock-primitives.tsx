@@ -309,8 +309,6 @@ export interface DockButtonProps {
   badge?: number;
   /** A count shown beside the icon at every width, e.g. the people in the room. */
   count?: number;
-  /** Shown after the icon and any count: a live state the icon cannot carry. */
-  trailing?: React.ReactNode;
   disabled?: boolean;
   tooltip?: string;
   /** Only for a control that is half of a split silhouette — see `dockStyles.splitStart`. */
@@ -326,7 +324,6 @@ export function DockButton({
   off = false,
   badge,
   count,
-  trailing,
   disabled = false,
   tooltip,
   sx,
@@ -359,7 +356,6 @@ export function DockButton({
         </span>
         {showLabel && <DockLabel wide={showLabel === "wide"}>{label}</DockLabel>}
         {count !== undefined && <span {...stylex.props(dockStyles.count)}>{count}</span>}
-        {trailing}
       </Toolbar.Button>
     </Tooltip>
   );

@@ -223,3 +223,180 @@ it("supports pasting from the toolbar without a keyboard", async () => {
   await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Paste"]')!.click(); });
   expect(elements().map(elementPlainText)).toEqual(["tablet"]);
 });
+
+it("closes the Insert menu immediately on upload, switches to Select mode, and clears select tools on switching to Pen", async () => {
+  const upload = vi.fn().mockResolvedValue({ src: "whiteboards/test/assets/q16.png", width: 600, height: 150 });
+  const { container, controller, elements } = mountBoard(upload);
+  expect(controller.ui.tool).toBe("pen");
+
+  // Open Insert menu and click Upload image
+  const insertTrigger = container.querySelector<HTMLButtonElement>('[aria-label="Insert"]')!;
+  await act(async () => { insertTrigger.click(); });
+  const uploadBtn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("Upload image"))!;
+  expect(uploadBtn).toBeTruthy();
+  await act(async () => { uploadBtn.click(); });
+
+  // Insert popover must close immediately upon choosing Upload image
+  const uploadBtnAfter = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("Upload image"));
+  expect(uploadBtnAfter).toBeUndefined();
+
+  // Simulate file picker completion
+  const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const file = new File(["img"], "q16.png", { type: "image/png" });
+  Object.defineProperty(fileInput, "files", { value: [file], configurable: true });
+  await act(async () => { fileInput.dispatchEvent(new Event("change", { bubbles: true })); });
+
+  // Image is inserted, selected, and tool switched to "select" with SelectionBar visible
+  expect(elements()).toHaveLength(1);
+  expect(controller.ui.tool).toBe("select");
+  expect(controller.ui.selectedIds.has(elements()[0].id)).toBe(true);
+  expect(container.querySelector('[aria-label="Delete selection"]')).not.toBeNull();
+
+  // Switching to Pen immediately clears selection and hides SelectionBar
+  await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Pen"]')!.click(); });
+  expect(controller.ui.tool).toBe("pen");
+  expect(controller.ui.selectedIds.size).toBe(0);
+  expect(container.querySelector('[aria-label="Delete selection"]')).toBeNull();
+});
+
+it("updates eraser and image drag in real time before lifting the pencil and hides SelectionBar while dragging", () => {
+  const sendEphemeral = vi.spyOn(WhiteboardSyncClient.prototype, "sendEphemeral").mockImplementation(() => {});
+  const { canvas, container, controller, pointer, elements } = mountBoard();
+
+  // Draw a stroke first
+  pointer("pointerdown", "pen", 1, 100);
+  pointer("pointermove", "pen", 1, 200);
+  pointer("pointerup", "pen", 1, 200);
+  expect(elements()).toHaveLength(1);
+  const strokeId = elements()[0].id;
+
+  // Switch to eraser and sweep WITHOUT lifting pointer
+  act(() => controller.setTool("eraser"));
+  pointer("pointerdown", "pen", 2, 100);
+  pointer("pointermove", "pen", 2, 160);
+  // Stroke is hidden from static layer in real time BEFORE pointerup, and erase.preview is emitted!
+  expect(controller.getHiddenStaticIdsForPage(controller.ui.activePageId).has(strokeId)).toBe(true);
+  expect(sendEphemeral).toHaveBeenCalledWith(expect.objectContaining({
+    kind: "erase.preview",
+    active: true,
+    elementIds: [strokeId],
+  }));
+
+  // Lifting commits deletion and clears preview
+  pointer("pointerup", "pen", 2, 160);
+  expect(elements()).toHaveLength(0);
+  expect(sendEphemeral).toHaveBeenCalledWith(expect.objectContaining({
+    kind: "erase.preview",
+    active: false,
+  }));
+
+  // Insert an image and drag it with Apple Pencil while a palm touch arrives
+  act(() => {
+    controller.insertElements(
+      [{
+        id: "img_drag",
+        type: "image",
+        pageId: controller.ui.activePageId,
+        zIndex: "a0",
+        x: 100,
+        y: 80,
+        w: 400,
+        h: 200,
+        rotation: 0,
+        locked: false,
+        assetId: "asset_1",
+        opacity: 1,
+        isPageBackground: false,
+      }],
+      [{ id: "asset_1", src: "whiteboards/test/assets/q16.png", mimeType: "image/png", width: 400, height: 200 }],
+    );
+    controller.select(["img_drag"]);
+  });
+
+  // SelectionBar is visible before drag starts
+  expect(container.querySelector('[aria-label="Delete selection"]')).not.toBeNull();
+  expect(canvas.hasAttribute("data-wb-pen-surface")).toBe(true);
+
+  const down = new PointerEvent("pointerdown", {
+    bubbles: true, cancelable: true, pointerType: "pen", pointerId: 10, clientX: 200, clientY: 160,
+  });
+  act(() => { canvas.dispatchEvent(down); });
+  // Palm contacts while pencil drags in select mode must not abort the drag
+  const palm1 = new PointerEvent("pointerdown", {
+    bubbles: true, cancelable: true, pointerType: "touch", pointerId: 11, clientX: 400, clientY: 400,
+  });
+  const palm2 = new PointerEvent("pointerdown", {
+    bubbles: true, cancelable: true, pointerType: "touch", pointerId: 12, clientX: 460, clientY: 420,
+  });
+  act(() => {
+    canvas.dispatchEvent(palm1);
+    canvas.dispatchEvent(palm2);
+  });
+
+  const move = new PointerEvent("pointermove", {
+    bubbles: true, cancelable: true, pointerType: "pen", pointerId: 10, clientX: 280, clientY: 220,
+  });
+  act(() => { canvas.dispatchEvent(move); });
+
+  // Original is hidden in real time, preview is at moved coordinates, and SelectionBar is hidden during drag
+  expect(controller.getHiddenStaticIdsForPage(controller.ui.activePageId).has("img_drag")).toBe(true);
+  expect(controller.getPreviewOverridesForPage(controller.ui.activePageId).get("img_drag")?.x).toBeGreaterThan(100);
+  expect(container.querySelector('[aria-label="Delete selection"]')).toBeNull();
+
+  const up = new PointerEvent("pointerup", {
+    bubbles: true, cancelable: true, pointerType: "pen", pointerId: 10, clientX: 280, clientY: 220,
+  });
+  act(() => { canvas.dispatchEvent(up); });
+  expect(elements()[0].x).toBeGreaterThan(100);
+  expect(container.querySelector('[aria-label="Delete selection"]')).not.toBeNull();
+});
+
+it("pans with one finger when stylus-only mode is enabled and flips SelectionBar below near the top edge", () => {
+  const { canvas, container, controller } = mountBoard();
+  const world = canvas.closest("[data-whiteboard-page-id]")!.parentElement!;
+
+  // Zoom in so panning has room inside clampCamera, then enable stylus-only mode
+  act(() => {
+    container.querySelector<HTMLButtonElement>('[aria-label="Zoom in"]')!.click();
+    controller.patchUi({ penOnlyTouch: true });
+  });
+  const beforePan = world.style.cssText;
+  act(() => {
+    canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerType: "touch", pointerId: 20, clientX: 300, clientY: 300,
+    }));
+    canvas.dispatchEvent(new PointerEvent("pointermove", {
+      bubbles: true, cancelable: true, pointerType: "touch", pointerId: 20, clientX: 220, clientY: 220,
+    }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerType: "touch", pointerId: 20, clientX: 220, clientY: 220,
+    }));
+  });
+  expect(world.style.cssText).not.toBe(beforePan);
+  expect(Object.values(controller.document.elements)).toHaveLength(0);
+
+  // Reset zoom and select an element right at the top of the page: SelectionBar flips below so it never covers the top toolbar
+  act(() => {
+    container.querySelector<HTMLButtonElement>('[title="Fit page"]')!.click();
+    controller.insertElements([
+      {
+        id: "img_top",
+        type: "image",
+        pageId: controller.ui.activePageId,
+        zIndex: "a0",
+        x: 200,
+        y: 4,
+        w: 300,
+        h: 120,
+        rotation: 0,
+        locked: false,
+        assetId: "asset_top",
+        opacity: 1,
+        isPageBackground: false,
+      },
+    ], [{ id: "asset_top", src: "whiteboards/test/assets/top.png", mimeType: "image/png", width: 300, height: 120 }]);
+    controller.select(["img_top"]);
+  });
+  const bar = container.querySelector<HTMLElement>('[data-placement]')!;
+  expect(bar.dataset.placement).toBe("below");
+});

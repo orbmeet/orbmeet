@@ -166,7 +166,10 @@ type ActiveGesture =
     pointerId: number;
     startX: number;
     startY: number;
+    hitId: ElementId;
+    wasAlreadySelected: boolean;
     originals: Map<ElementId, BoardElement>;
+    lastPreviews: Map<ElementId, BoardElement>;
     moved: boolean;
   }
   | {
@@ -177,6 +180,7 @@ type ActiveGesture =
     startX: number;
     startY: number;
     orig: Rect;
+    lastPreview: BoardElement | null;
     moved: boolean;
   }
   | {
@@ -187,6 +191,7 @@ type ActiveGesture =
     cy: number;
     startAngle: number;
     origRotation: number;
+    lastPreview: BoardElement | null;
     moved: boolean;
   }
   | {
@@ -199,6 +204,7 @@ type ActiveGesture =
     startBinding: ElementBinding | null;
     endBinding: ElementBinding | null;
     bend: number;
+    lastPreview: ShapeElement | null;
     moved: boolean;
   }
   | { kind: "marquee"; pointerId: number; startX: number; startY: number }
@@ -299,29 +305,31 @@ export function PageView({
   const lastPenTimeRef = useRef(-Infinity);
   const lastPresenceAtRef = useRef(0);
   const lastPreviewAtRef = useRef(0);
+  const lastTapRef = useRef<{ time: number; x: number; y: number; elementId: ElementId } | null>(null);
   const rafRef = useRef<number | null>(null);
+  const hadDomPreviewRef = useRef(false);
+  const lastStaticSigRef = useRef<{
+    doc: BoardDocument | null;
+    page: PageRecord | null;
+    resolveImage: ((src: string) => HTMLImageElement | null) | null;
+    settledZoom: number;
+    editingElementId: ElementId | null;
+    hiddenKey: string;
+    boundArrowSig: string;
+  }>({
+    doc: null,
+    page: null,
+    resolveImage: null,
+    settledZoom: 0,
+    editingElementId: null,
+    hiddenKey: "",
+    boundArrowSig: "",
+  });
 
   const [marqueeRect, setMarqueeRect] = useState<Rect | null>(null);
   const [snipRect, setSnipRect] = useState<Rect | null>(null);
-  const [ephemeralTick, setEphemeralTick] = useState(0);
+  const [domPreviewTick, setDomPreviewTick] = useState(0);
   const [settledZoom, setSettledZoom] = useState(zoom);
-
-  // Abort any in-flight gesture if the server resets the document (e.g., snapshot restore).
-  useEffect(() => {
-    return controller.subscribeReset(() => {
-      const active = gestureRef.current;
-      gestureRef.current = null;
-      if (active && activeCanvasRef.current?.hasPointerCapture(active.pointerId)) {
-        try {
-          activeCanvasRef.current.releasePointerCapture(active.pointerId);
-        } catch {
-          // ignore pointer capture race
-        }
-      }
-      setMarqueeRect(null);
-      setSnipRect(null);
-    });
-  }, [controller]);
 
   // Debounce backing-buffer re-rasterization while zooming smoothly
   useEffect(() => {
@@ -339,12 +347,21 @@ export function PageView({
   const inkActive = canEdit
     && !spacePanActive
     && (ui.tool === "pen" || ui.tool === "highlighter" || ui.tool === "eraser");
+  const canvasPointerGuard = canEdit
+    && !spacePanActive
+    && !ui.editingElementId
+    && (inkActive
+      || ui.tool === "select"
+      || ui.tool === "shape"
+      || ui.tool === "laser"
+      || ui.tool === "snip");
 
-  // Safari can turn repeated short strokes into a native selection. React's
-  // touch listeners are passive, so cancel the gesture on the ink canvas itself.
+  // Safari can turn repeated strokes or drags into native text selection / callouts.
+  // React's touch listeners are passive, so cancel native selection on the canvas
+  // across all interactive tools while keeping text/table editing gestures native.
   useEffect(() => {
     const canvas = activeCanvasRef.current;
-    if (!canvas || !inkActive) return;
+    if (!canvas || !canvasPointerGuard) return;
     const preventSelection = (event: Event) => {
       if (event.cancelable) event.preventDefault();
     };
@@ -356,29 +373,28 @@ export function PageView({
       canvas.removeEventListener("selectstart", preventSelection);
       canvas.removeEventListener("contextmenu", preventSelection);
     };
-  }, [inkActive]);
+  }, [canvasPointerGuard]);
 
   const elements = useMemo(() => pageElements(doc, page.id), [doc, page.id]);
-  const previewOverrides = controller.getPreviewOverridesForPage(page.id);
-  const hiddenStaticIds = controller.getHiddenStaticIdsForPage(page.id);
-
-  // Stable string key so static canvas only repaints when hidden IDs actually change
-  const hiddenStaticKey = hiddenStaticIds.size === 0 ? "" : [...hiddenStaticIds].sort().join(",");
+  const domPreviewOverrides = useMemo(() => {
+    void domPreviewTick;
+    return controller.getPreviewOverridesForPage(page.id);
+  }, [controller, page.id, domPreviewTick]);
 
   const textElements = elements
     .filter((el): el is TextElement => el.type === "text")
-    .map((el) => (previewOverrides.get(el.id) as TextElement | undefined) ?? el);
+    .map((el) => (domPreviewOverrides.get(el.id) as TextElement | undefined) ?? el);
   const tableElements = elements
     .filter((el): el is TableElement => el.type === "table")
-    .map((el) => (previewOverrides.get(el.id) as TableElement | undefined) ?? el);
+    .map((el) => (domPreviewOverrides.get(el.id) as TableElement | undefined) ?? el);
   const editingShape = useMemo(() => {
-    if (!ui.editingElementId) return null;
+    if (!ui.editingElementId || ui.tool !== "select") return null;
     const el = doc.elements[ui.editingElementId];
     if (el && el.pageId === page.id && el.type === "shape" && el.kind !== "line" && el.kind !== "arrow") {
       return el;
     }
     return null;
-  }, [doc.elements, page.id, ui.editingElementId]);
+  }, [doc.elements, page.id, ui.editingElementId, ui.tool]);
 
   const isPageEmpty = useMemo(
     () => elements.every((el) => el.type === "image" && el.isPageBackground),
@@ -393,97 +409,183 @@ export function PageView({
     return () => registerSurface?.(page.id, null);
   }, [page.id, registerSurface]);
 
-  // Coalesce ephemeral notifications onto requestAnimationFrame
+  // Keep latest render inputs in a ref (updated inside effects) so the direct-rAF
+  // canvas renderer always paints live strokes, erases, and drags without React
+  // reconciliation or React Compiler stale-closure memoization on mutable controller state.
+  const paintInputsRef = useRef({
+    doc,
+    page,
+    elements,
+    resolveImage,
+    settledZoom,
+    zoom,
+    selectedIds: ui.selectedIds,
+    editingElementId: ui.editingElementId,
+    tool: ui.tool,
+    canEdit,
+    marqueeRect,
+    snipRect,
+  });
+
+  const paintCanvases = useCallback(() => {
+    const inp = paintInputsRef.current;
+    const hiddenIds = controller.getHiddenStaticIdsForPage(inp.page.id);
+    const previewOverrides = controller.getPreviewOverridesForPage(inp.page.id);
+    const hiddenKey = hiddenIds.size === 0 ? "" : [...hiddenIds].sort().join(",");
+
+    // Compute a bound-arrow signature ONLY when a static line/arrow on this page
+    // is bound to an element currently in `previewOverrides`. This avoids
+    // repainting the full static canvas at 120Hz during unbound drags or erases.
+    let boundArrowSig = "";
+    if (previewOverrides.size > 0) {
+      for (const el of inp.elements) {
+        if (el.type !== "shape" || (el.kind !== "line" && el.kind !== "arrow") || hiddenIds.has(el.id)) {
+          continue;
+        }
+        const s = el.startBinding ? previewOverrides.get(el.startBinding.elementId) : undefined;
+        const e = el.endBinding ? previewOverrides.get(el.endBinding.elementId) : undefined;
+        if (s) boundArrowSig += `${s.id}:${s.x},${s.y},${s.w},${s.h},${s.rotation ?? 0};`;
+        if (e) boundArrowSig += `${e.id}:${e.x},${e.y},${e.w},${e.h},${e.rotation ?? 0};`;
+      }
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const scale = Math.max(1, Math.min(dpr * Math.max(1, inp.settledZoom), 3));
+    const pixelW = Math.round(inp.page.width * scale);
+    const pixelH = Math.round(inp.page.height * scale);
+
+    // Layer 1: Static page canvas (repainted only when committed doc, zoom,
+    // hidden static IDs, editing label, or bound-arrow targets actually change).
+    const prevStatic = lastStaticSigRef.current;
+    const staticNeedsPaint =
+      prevStatic.doc !== inp.doc
+      || prevStatic.page !== inp.page
+      || prevStatic.resolveImage !== inp.resolveImage
+      || prevStatic.settledZoom !== inp.settledZoom
+      || prevStatic.editingElementId !== inp.editingElementId
+      || prevStatic.hiddenKey !== hiddenKey
+      || prevStatic.boundArrowSig !== boundArrowSig;
+
+    if (staticNeedsPaint) {
+      const staticCanvas = staticCanvasRef.current;
+      if (staticCanvas) {
+        if (staticCanvas.width !== pixelW || staticCanvas.height !== pixelH) {
+          staticCanvas.width = pixelW;
+          staticCanvas.height = pixelH;
+        }
+        const ctx = staticCanvas.getContext("2d");
+        if (ctx) {
+          ctx.setTransform(scale, 0, 0, scale, 0, 0);
+          renderStaticPageCanvas(ctx, {
+            doc: inp.doc,
+            page: inp.page,
+            resolveImage: inp.resolveImage,
+            hiddenIds,
+            previewOverrides,
+            editingElementId: inp.editingElementId,
+          });
+          lastStaticSigRef.current = {
+            doc: inp.doc,
+            page: inp.page,
+            resolveImage: inp.resolveImage,
+            settledZoom: inp.settledZoom,
+            editingElementId: inp.editingElementId,
+            hiddenKey,
+            boundArrowSig,
+          };
+        }
+      }
+    }
+
+    // Layer 2: Active 60/120fps overlay canvas (direct imperative draw).
+    const activeCanvas = activeCanvasRef.current;
+    if (activeCanvas) {
+      if (activeCanvas.width !== pixelW || activeCanvas.height !== pixelH) {
+        activeCanvas.width = pixelW;
+        activeCanvas.height = pixelH;
+      }
+      const ctx = activeCanvas.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        renderActivePageCanvas(ctx, {
+          doc: inp.doc,
+          page: inp.page,
+          resolveImage: inp.resolveImage,
+          previewElements: [...previewOverrides.values()],
+          previewOverrides,
+          liveStrokes: controller.getLiveStrokesForPage(inp.page.id),
+          liveLasers: controller.getLiveLasersForPage(inp.page.id),
+          remoteCursors: controller.getRemoteCursorsForPage(inp.page.id),
+          eraserCursor: inp.tool === "eraser" ? controller.getEraserCursor() : null,
+          bindingHighlight: controller.getBindingHighlight(),
+          selectedIds: inp.selectedIds,
+          editingElementId: inp.editingElementId,
+          marqueeRect: inp.marqueeRect,
+          snipRect: inp.snipRect,
+          zoom: inp.zoom,
+          isReadonly: !inp.canEdit,
+          showSelection: inp.tool === "select",
+        });
+      }
+    }
+
+    // Only trigger a React update for DOM overlays when a text or table element
+    // on this page is actively being previewed (or just finished previewing).
+    let hasDomPreview = false;
+    for (const el of previewOverrides.values()) {
+      if (el.type === "text" || el.type === "table") {
+        hasDomPreview = true;
+        break;
+      }
+    }
+    if (hasDomPreview || hadDomPreviewRef.current) {
+      hadDomPreviewRef.current = hasDomPreview;
+      setDomPreviewTick((t) => t + 1);
+    }
+  }, [controller]);
+
+  // Coalesce ephemeral notifications onto requestAnimationFrame (no React re-render per ink/drag frame!)
   useEffect(() => {
     return controller.subscribeEphemeral(() => {
       if (rafRef.current !== null) return;
       rafRef.current = requestAnimationFrame(() => {
         rafRef.current = null;
-        setEphemeralTick((t) => t + 1);
+        paintCanvases();
       });
     });
-  }, [controller]);
+  }, [controller, paintCanvases]);
 
-  const abortActiveGestureRef = useRef<() => void>(() => {});
-  useEffect(() => () => {
-    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    abortActiveGestureRef.current();
-  }, []);
-
-  // Layer 1: Static page canvas (background + PDF + non-previewed committed elements)
-  // Include `ephemeralTick` only while preview elements exist so bound arrows track drags live.
-  const previewTick = hiddenStaticKey ? ephemeralTick : 0;
+  // Sync latest paint inputs and repaint canvases whenever React-managed props or selection/zoom change.
   useEffect(() => {
-    const canvas = staticCanvasRef.current;
-    if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    const scale = Math.max(1, Math.min(dpr * Math.max(1, settledZoom), 3));
-    const pixelW = Math.round(page.width * scale);
-    const pixelH = Math.round(page.height * scale);
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(scale, 0, 0, scale, 0, 0);
-    renderStaticPageCanvas(ctx, {
+    paintInputsRef.current = {
       doc,
       page,
+      elements,
       resolveImage,
-      hiddenIds: controller.getHiddenStaticIdsForPage(page.id),
-      previewOverrides: controller.getPreviewOverridesForPage(page.id),
-      editingElementId: ui.editingElementId,
-    });
-  }, [controller, doc, page, resolveImage, settledZoom, hiddenStaticKey, previewTick, ui.editingElementId]);
-
-  // Layer 2: Active 60/120fps overlay canvas (previews, live strokes, lasers, selection, cursors)
-  useEffect(() => {
-    const canvas = activeCanvasRef.current;
-    if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    const scale = Math.max(1, Math.min(dpr * Math.max(1, settledZoom), 3));
-    const pixelW = Math.round(page.width * scale);
-    const pixelH = Math.round(page.height * scale);
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(scale, 0, 0, scale, 0, 0);
-    renderActivePageCanvas(ctx, {
-      doc,
-      page,
-      resolveImage,
-      previewElements: [...previewOverrides.values()],
-      previewOverrides,
-      liveStrokes: controller.getLiveStrokesForPage(page.id),
-      liveLasers: controller.getLiveLasersForPage(page.id),
-      remoteCursors: controller.getRemoteCursorsForPage(page.id),
-      eraserCursor: controller.getEraserCursor(),
-      bindingHighlight: controller.getBindingHighlight(),
+      settledZoom,
+      zoom,
       selectedIds: ui.selectedIds,
       editingElementId: ui.editingElementId,
+      tool: ui.tool,
+      canEdit,
       marqueeRect,
       snipRect,
-      zoom,
-      isReadonly: !canEdit,
-    });
+    };
+    paintCanvases();
   }, [
+    paintCanvases,
     doc,
     page,
+    elements,
     resolveImage,
-    controller,
-    previewOverrides,
+    settledZoom,
+    zoom,
     ui.selectedIds,
     ui.editingElementId,
+    ui.tool,
+    canEdit,
     marqueeRect,
     snipRect,
-    zoom,
-    settledZoom,
-    canEdit,
-    ephemeralTick,
   ]);
 
   const toPagePoint = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
@@ -549,24 +651,49 @@ export function PageView({
     } else if (g.kind === "eraser") {
       controller.clearLocalErasingIds();
       controller.setEraserCursor(null);
+      onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: [], active: false });
     } else if (g.kind === "drag" || g.kind === "resize" || g.kind === "rotate" || g.kind === "lineHandle" || g.kind === "shape") {
       controller.clearLocalPreviews();
       controller.setBindingHighlight(null);
+      controller.setTransforming(false);
       emitThrottledTransformPreview([], false);
     } else if (g.kind === "marquee") {
+      controller.setTransforming(false);
       setMarqueeRect(null);
     } else if (g.kind === "snip") {
       setSnipRect(null);
     }
   }, [controller, onEphemeral, page.id, emitThrottledTransformPreview]);
 
+  const abortActiveGestureRef = useRef<() => void>(abortActiveGesture);
   useEffect(() => {
     abortActiveGestureRef.current = abortActiveGesture;
   }, [abortActiveGesture]);
 
+  // Abort any in-flight gesture if the server resets the document or the user switches tools.
+  useEffect(() => {
+    return controller.subscribeReset(() => {
+      const active = gestureRef.current;
+      if (active && activeCanvasRef.current?.hasPointerCapture(active.pointerId)) {
+        try {
+          activeCanvasRef.current.releasePointerCapture(active.pointerId);
+        } catch {
+          // ignore pointer capture race
+        }
+      }
+      abortActiveGestureRef.current();
+    });
+  }, [controller]);
+
+  useEffect(() => () => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    abortActiveGestureRef.current();
+  }, []);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    controller.notifyCanvasInteraction();
     if (e.button === 1 || ui.tool === "hand" || spacePanActive || readOnly) return;
-    if (inkActive) e.preventDefault();
+    if (canvasPointerGuard) e.preventDefault();
     if (isMultiTouchActive?.()) {
       abortActiveGesture();
       return;
@@ -574,10 +701,14 @@ export function PageView({
 
     if (e.pointerType === "pen") {
       lastPenTimeRef.current = performance.now();
-      if (inkActive && gestureRef.current) abortActiveGesture();
+      if (canvasPointerGuard && gestureRef.current) abortActiveGesture();
     } else if (e.pointerType === "touch") {
-      // Palm rejection: ignore touch drawing when pen-only mode is active or stylus recently touched
+      // Palm rejection: ignore touch drawing when pen-only mode is active or stylus recently touched.
+      // When `penOnlyTouch` is enabled, let the touch bubble to `SyncedWhiteboard` so 1 finger pans smoothly.
       if (inkActive && (ui.penOnlyTouch || performance.now() - lastPenTimeRef.current < PALM_REJECTION_PEN_GRACE_MS)) {
+        return;
+      }
+      if (!inkActive && ui.penOnlyTouch) {
         return;
       }
     }
@@ -652,9 +783,14 @@ export function PageView({
           }
         }
       }
-      if (deleted.size > 0) controller.setLocalErasingIds([...deleted]);
+      if (deleted.size > 0) {
+        const ids = [...deleted];
+        controller.setLocalErasingIds(ids);
+        onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: ids.slice(0, 500), active: true });
+      }
       gestureRef.current = { kind: "eraser", pointerId: e.pointerId, prevX: pt.x, prevY: pt.y, deleted };
       controller.setEraserCursor({ pageId: page.id, x: pt.x, y: pt.y, radius });
+      onPresenterFocus?.(page.id, pt);
       return;
     }
 
@@ -766,6 +902,7 @@ export function PageView({
     if (ui.tool === "select") {
       e.stopPropagation();
       e.currentTarget.setPointerCapture(e.pointerId);
+      const isCoarse = e.pointerType === "touch" || e.pointerType === "pen";
 
       const selected = controller.getSelectedElements().filter((el) => el.pageId === page.id);
       if (selected.length === 1 && !selected[0].locked) {
@@ -773,21 +910,22 @@ export function PageView({
 
         // 1. Line / arrow endpoint & bend handles
         if (single.type === "shape" && (single.kind === "line" || single.kind === "arrow")) {
-          const lh = hitTestLineHandle(doc, single, pt.x, pt.y, zoom);
+          const lh = hitTestLineHandle(doc, single, pt.x, pt.y, zoom, isCoarse);
           if (lh) {
-            const { points } = resolveLinePagePoints(doc, single);
             gestureRef.current = {
               kind: "lineHandle",
               pointerId: e.pointerId,
               element: single,
               handle: lh,
-              startPoint: points[0] ?? [single.x, single.y],
-              endPoint: points[points.length - 1] ?? [single.x + single.w, single.y + single.h],
+              startPoint: resolveLinePagePoints(doc, single).points[0] ?? [single.x, single.y],
+              endPoint: resolveLinePagePoints(doc, single).points.at(-1) ?? [single.x + single.w, single.y + single.h],
               startBinding: single.startBinding ?? null,
               endBinding: single.endBinding ?? null,
               bend: single.bend ?? 0,
+              lastPreview: null,
               moved: false,
             };
+            controller.setTransforming(true);
             return;
           }
         }
@@ -795,7 +933,7 @@ export function PageView({
         // 2. Rotation handle (non-line shapes & images)
         if ((single.type === "shape" && single.kind !== "line" && single.kind !== "arrow") || single.type === "image") {
           const origBounds: Rect = { x: single.x, y: single.y, w: single.w, h: single.h };
-          if (hitTestRotateHandle(origBounds, pt.x, pt.y, zoom, single.rotation)) {
+          if (hitTestRotateHandle(origBounds, pt.x, pt.y, zoom, single.rotation, isCoarse)) {
             const cx = single.x + single.w / 2;
             const cy = single.y + single.h / 2;
             gestureRef.current = {
@@ -806,8 +944,10 @@ export function PageView({
               cy,
               startAngle: Math.atan2(pt.y - cy, pt.x - cx),
               origRotation: single.rotation ?? 0,
+              lastPreview: null,
               moved: false,
             };
+            controller.setTransforming(true);
             return;
           }
         }
@@ -815,7 +955,7 @@ export function PageView({
         // 3. Resize handles (non-stroke, non-line)
         if (single.type !== "stroke" && !(single.type === "shape" && (single.kind === "line" || single.kind === "arrow"))) {
           const origBounds: Rect = { x: single.x, y: single.y, w: single.w, h: single.h };
-          const handle = hitTestResizeHandle(origBounds, pt.x, pt.y, zoom, single.rotation);
+          const handle = hitTestResizeHandle(origBounds, pt.x, pt.y, zoom, single.rotation, isCoarse);
           if (handle) {
             gestureRef.current = {
               kind: "resize",
@@ -825,21 +965,43 @@ export function PageView({
               startX: pt.x,
               startY: pt.y,
               orig: origBounds,
+              lastPreview: null,
               moved: false,
             };
+            controller.setTransforming(true);
             return;
           }
         }
       }
 
-      const hit = hitTestPagePoint(doc, page.id, pt.x, pt.y, 8 / Math.max(0.4, zoom));
+      const hit = hitTestPagePoint(doc, page.id, pt.x, pt.y, (isCoarse ? 12 : 8) / Math.max(0.4, zoom));
       if (hit) {
+        // Custom double-tap editing for touch/Apple Pencil (iPad Safari often drops dblclick on touch-action:none).
+        const now = performance.now();
+        const prevTap = lastTapRef.current;
+        if (
+          isCoarse
+          && prevTap
+          && prevTap.elementId === hit.id
+          && now - prevTap.time < 340
+          && Math.hypot(pt.x - prevTap.x, pt.y - prevTap.y) < 24 / Math.max(0.4, zoom)
+          && (hit.type === "text"
+            || hit.type === "table"
+            || (hit.type === "shape" && hit.kind !== "line" && hit.kind !== "arrow"))
+        ) {
+          lastTapRef.current = null;
+          controller.patchUi({ tool: "select", selectedIds: new Set([hit.id]), editingElementId: hit.id });
+          return;
+        }
+        lastTapRef.current = isCoarse ? { time: now, x: pt.x, y: pt.y, elementId: hit.id } : null;
+
+        const wasAlreadySelected = ui.selectedIds.has(hit.id);
         const nextSelection = e.shiftKey
-          ? (ui.selectedIds.has(hit.id)
+          ? (wasAlreadySelected
             ? new Set([...ui.selectedIds].filter((id) => id !== hit.id))
             : new Set([...ui.selectedIds, hit.id]))
-          : (ui.selectedIds.has(hit.id) ? ui.selectedIds : new Set([hit.id]));
-        controller.patchUi({ selectedIds: nextSelection, editingElementId: null });
+          : (wasAlreadySelected ? ui.selectedIds : new Set([hit.id]));
+        controller.patchUi({ tool: "select", selectedIds: nextSelection, editingElementId: null });
         const originals = new Map<ElementId, BoardElement>();
         for (const id of nextSelection) {
           const el = doc.elements[id];
@@ -852,11 +1014,16 @@ export function PageView({
           pointerId: e.pointerId,
           startX: pt.x,
           startY: pt.y,
+          hitId: hit.id,
+          wasAlreadySelected,
           originals,
+          lastPreviews: new Map(),
           moved: false,
         };
       } else {
+        lastTapRef.current = null;
         controller.clearSelection();
+        controller.setTransforming(true);
         gestureRef.current = { kind: "marquee", pointerId: e.pointerId, startX: pt.x, startY: pt.y };
         setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
       }
@@ -948,7 +1115,11 @@ export function PageView({
           }
         }
       }
-      if (added) controller.setLocalErasingIds([...g.deleted]);
+      if (added) {
+        const ids = [...g.deleted];
+        controller.setLocalErasingIds(ids);
+        onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: ids.slice(0, 500), active: true });
+      }
       g.prevX = pt.x;
       g.prevY = pt.y;
       return;
@@ -1021,9 +1192,14 @@ export function PageView({
       const dx = pt.x - g.startX;
       const dy = pt.y - g.startY;
       if (!g.moved && Math.hypot(dx, dy) < 2) return;
-      g.moved = true;
+      if (!g.moved) {
+        g.moved = true;
+        controller.setTransforming(true);
+      }
       const previews: BoardElement[] = [];
+      g.lastPreviews.clear();
       for (const orig of g.originals.values()) {
+        let nextEl: BoardElement;
         if (orig.type === "shape" && (orig.kind === "line" || orig.kind === "arrow") && (orig.startBinding || orig.endBinding)) {
           const detachStart = orig.startBinding && !g.originals.has(orig.startBinding.elementId);
           const detachEnd = orig.endBinding && !g.originals.has(orig.endBinding.elementId);
@@ -1034,7 +1210,7 @@ export function PageView({
             const minY = Math.min(...nextPts.map(([, py]) => py));
             const maxX = Math.max(...nextPts.map(([px]) => px));
             const maxY = Math.max(...nextPts.map(([, py]) => py));
-            previews.push({
+            nextEl = {
               ...orig,
               x: minX,
               y: minY,
@@ -1043,11 +1219,15 @@ export function PageView({
               points: nextPts.map(([px, py]) => [px - minX, py - minY]),
               startBinding: detachStart ? null : orig.startBinding,
               endBinding: detachEnd ? null : orig.endBinding,
-            });
-            continue;
+            };
+          } else {
+            nextEl = { ...orig, x: orig.x + dx, y: orig.y + dy };
           }
+        } else {
+          nextEl = { ...orig, x: orig.x + dx, y: orig.y + dy };
         }
-        previews.push({ ...orig, x: orig.x + dx, y: orig.y + dy });
+        previews.push(nextEl);
+        g.lastPreviews.set(nextEl.id, nextEl);
       }
       controller.setLocalPreviews(previews);
       emitThrottledTransformPreview(previews, true);
@@ -1079,7 +1259,14 @@ export function PageView({
       if (hasS) nextH = Math.max(24, origH + ldy);
       if (hasN) nextH = Math.max(24, origH - ldy);
 
-      if (e.shiftKey && origW > 0 && origH > 0) {
+      // Lock aspect ratio by default on corner handles of images (so iPad/Pencil
+      // users never distort uploaded screenshots); Shift inverts to free-stretch.
+      const isCorner = (hasE || hasW) && (hasN || hasS);
+      const lockAspect = g.element.type === "image"
+        ? (isCorner && !e.shiftKey)
+        : e.shiftKey;
+
+      if (lockAspect && origW > 0 && origH > 0) {
         const aspect = origW / origH;
         if ((hasE || hasW) && !(hasN || hasS)) {
           nextH = Math.max(24, nextW / aspect);
@@ -1116,6 +1303,7 @@ export function PageView({
         w: nextW,
         h: nextH,
       };
+      g.lastPreview = nextEl;
       controller.setLocalPreviews([nextEl]);
       emitThrottledTransformPreview([nextEl], true);
       return;
@@ -1128,8 +1316,13 @@ export function PageView({
       if (e.shiftKey) {
         const step = Math.PI / 12; // 15° snap
         nextRot = Math.round(nextRot / step) * step;
+      } else {
+        // Gentle snap near 0° / 90° / 180° / 270°
+        const rightAngle = Math.round(nextRot / (Math.PI / 2)) * (Math.PI / 2);
+        if (Math.abs(nextRot - rightAngle) < 0.045) nextRot = rightAngle;
       }
       const nextEl: BoardElement = { ...g.element, rotation: nextRot };
+      g.lastPreview = nextEl;
       controller.setLocalPreviews([nextEl]);
       emitThrottledTransformPreview([nextEl], true);
       return;
@@ -1178,6 +1371,7 @@ export function PageView({
         endBinding: g.endBinding,
         bend: g.bend,
       };
+      g.lastPreview = nextEl;
       controller.setLocalPreviews([nextEl]);
       emitThrottledTransformPreview([nextEl], true);
       return;
@@ -1235,6 +1429,7 @@ export function PageView({
       const ids = [...g.deleted];
       controller.clearLocalErasingIds();
       controller.setEraserCursor(null);
+      onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: [], active: false });
       if (ids.length > 0) {
         controller.deleteElements(ids);
       }
@@ -1273,9 +1468,10 @@ export function PageView({
     }
 
     if (g.kind === "drag") {
-      const previewMap = new Map(controller.getPreviewOverridesForPage(page.id));
+      const previewMap = g.lastPreviews;
       const previews = [...previewMap.values()];
       controller.clearLocalPreviews();
+      controller.setTransforming(false);
       emitThrottledTransformPreview([], false);
       if (g.moved) {
         const ops: AtomicBoardOp[] = [];
@@ -1316,14 +1512,17 @@ export function PageView({
         if (ops.length > 0) {
           controller.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
         }
+      } else if (!e.shiftKey && g.wasAlreadySelected && controller.ui.selectedIds.size > 1) {
+        controller.select([g.hitId]);
       }
       return;
     }
 
     if (g.kind === "resize") {
-      const previewMap = new Map(controller.getPreviewOverridesForPage(page.id));
-      const preview = previewMap.get(g.element.id);
+      const preview = g.lastPreview;
+      const previewMap = preview ? new Map([[preview.id, preview]]) : new Map<ElementId, BoardElement>();
       controller.clearLocalPreviews();
+      controller.setTransforming(false);
       emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
         const affected = new Set([g.element.id]);
@@ -1344,9 +1543,10 @@ export function PageView({
     }
 
     if (g.kind === "rotate") {
-      const previewMap = new Map(controller.getPreviewOverridesForPage(page.id));
-      const preview = previewMap.get(g.element.id);
+      const preview = g.lastPreview;
+      const previewMap = preview ? new Map([[preview.id, preview]]) : new Map<ElementId, BoardElement>();
       controller.clearLocalPreviews();
+      controller.setTransforming(false);
       emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
         const affected = new Set([g.element.id]);
@@ -1367,9 +1567,10 @@ export function PageView({
     }
 
     if (g.kind === "lineHandle") {
-      const preview = controller.getPreviewOverridesForPage(page.id).get(g.element.id) as ShapeElement | undefined;
+      const preview = g.lastPreview;
       controller.clearLocalPreviews();
       controller.setBindingHighlight(null);
+      controller.setTransforming(false);
       emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
         controller.dispatchOp({
@@ -1391,6 +1592,7 @@ export function PageView({
     }
 
     if (g.kind === "marquee") {
+      controller.setTransforming(false);
       const pt = toPagePoint(e.clientX, e.clientY);
       const finalRect: Rect = {
         x: Math.min(g.startX, pt.x),
@@ -1433,7 +1635,7 @@ export function PageView({
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!canEdit || inkActive) return;
+    if (!canEdit || ui.tool !== "select") return;
     const pt = toPagePoint(e.clientX, e.clientY);
     const hit = hitTestPagePoint(doc, page.id, pt.x, pt.y);
     if (
@@ -1442,7 +1644,7 @@ export function PageView({
         || hit.type === "table"
         || (hit.type === "shape" && hit.kind !== "line" && hit.kind !== "arrow"))
     ) {
-      controller.patchUi({ selectedIds: new Set([hit.id]), editingElementId: hit.id });
+      controller.patchUi({ tool: "select", selectedIds: new Set([hit.id]), editingElementId: hit.id });
     }
   };
 
@@ -1470,6 +1672,7 @@ export function PageView({
       <canvas
         ref={activeCanvasRef}
         data-wb-ink={inkActive || undefined}
+        data-wb-pen-surface={canvasPointerGuard || undefined}
         {...stylex.props(styles.activeCanvas(canvasCursor))}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -1507,8 +1710,8 @@ export function PageView({
           <TableBlock
             key={el.id}
             element={el}
-            isSelected={ui.selectedIds.has(el.id)}
-            isEditing={ui.editingElementId === el.id}
+            isSelected={ui.tool === "select" && ui.selectedIds.has(el.id)}
+            isEditing={ui.tool === "select" && ui.editingElementId === el.id}
             canEdit={canEdit}
             onEdit={(op) => controller.dispatchOp(op)}
             onExitEdit={() => controller.patchUi({ editingElementId: null })}

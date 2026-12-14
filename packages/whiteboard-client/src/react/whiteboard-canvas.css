@@ -13,7 +13,8 @@
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
-.om-wb-root canvas[data-wb-ink] {
+.om-wb-root canvas[data-wb-ink],
+.om-wb-root canvas[data-wb-pen-surface] {
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;

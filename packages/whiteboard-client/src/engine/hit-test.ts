@@ -360,11 +360,12 @@ export function hitTestResizeHandle(
   y: number,
   zoom: number,
   rotation = 0,
+  coarse = false,
 ): ResizeHandle | null {
   const test = rotation
     ? rotatePoint(x, y, bounds.x + bounds.w / 2, bounds.y + bounds.h / 2, -rotation)
     : { x, y };
-  const hitRadius = 10 / Math.max(0.25, zoom);
+  const hitRadius = (coarse ? 20 : 10) / Math.max(0.25, zoom);
   const handles: Array<{ handle: ResizeHandle; hx: number; hy: number }> = [
     { handle: "nw", hx: bounds.x, hy: bounds.y },
     { handle: "n", hx: bounds.x + bounds.w / 2, hy: bounds.y },
@@ -399,9 +400,10 @@ export function hitTestRotateHandle(
   y: number,
   zoom: number,
   rotation = 0,
+  coarse = false,
 ): boolean {
   const pos = rotateHandlePosition(bounds, zoom, rotation);
-  const hitRadius = 11 / Math.max(0.25, zoom);
+  const hitRadius = (coarse ? 20 : 11) / Math.max(0.25, zoom);
   return Math.hypot(x - pos.x, y - pos.y) <= hitRadius;
 }
 
@@ -412,11 +414,12 @@ export function hitTestLineHandle(
   x: number,
   y: number,
   zoom: number,
+  coarse = false,
 ): LineHandle | null {
   if (el.kind !== "line" && el.kind !== "arrow") return null;
   const { points, bendControl } = resolveLinePagePoints(doc, el);
   if (points.length < 2) return null;
-  const hitRadius = 12 / Math.max(0.25, zoom);
+  const hitRadius = (coarse ? 22 : 12) / Math.max(0.25, zoom);
   const start = points[0];
   const end = points[points.length - 1];
   if (Math.hypot(x - start[0], y - start[1]) <= hitRadius) return "start";

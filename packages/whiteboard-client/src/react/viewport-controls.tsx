@@ -221,6 +221,11 @@ export function ViewportControls({
   onRejoinFollow,
 }: ViewportControlsProps) {
   const ui = controller.ui;
+  const canEdit = ui.capabilities.canEditWhiteboard;
+  const canMutate =
+    canEdit
+    && ui.syncStatus !== "fatal"
+    && (ui.syncStatus === "online" || controller.store.hydrated);
   const plugins = controller.getPlugins();
 
   const rightGroup = (
@@ -248,7 +253,7 @@ export function ViewportControls({
         </button>
       )}
 
-      {presents && !controller.canEdit && (
+      {presents && !canEdit && (
         <button
           type="button"
           aria-pressed={ui.editRequestPending}
@@ -323,7 +328,7 @@ export function ViewportControls({
             >
               <ChevronRight size={16} />
             </button>
-            {controller.canMutate && (
+            {canMutate && (
               <button
                 type="button"
                 title="Add page"

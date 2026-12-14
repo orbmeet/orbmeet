@@ -48,16 +48,16 @@ const styles = stylex.create({
     color: ink.onDark,
     boxShadow: shadows.float,
   },
-  /** Board: sleek frosted pass-through pill floated over the board — palm & stylus draw straight through. */
+  /** Board: slim frosted pass-through pill tucked cleanly below the top studio bar. */
   board: {
-    maxWidth: "min(620px, calc(100% - 48px))",
-    borderRadius: radii.card,
+    maxWidth: "min(560px, 100%)",
+    borderRadius: radii.control,
     backgroundColor: `color-mix(in oklab, ${surface.raised} 92%, transparent)`,
     backdropFilter: "blur(12px)",
-    paddingInline: space.s4,
-    paddingBlock: space.s2,
+    paddingInline: space.s3,
+    paddingBlock: space.s1_5,
     color: ink.strong,
-    boxShadow: `0 0 0 1px ${neutral.n200}, ${shadows.float}`,
+    boxShadow: `0 0 0 1px ${neutral.n200}, ${shadows.lift1}`,
   },
   /** Phone: a card above the thumb zone, two lines, with what is new. */
   card: {

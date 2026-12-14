@@ -82,6 +82,8 @@ export interface RenderActivePageOptions {
   snipRect?: Rect | null;
   zoom: number;
   isReadonly: boolean;
+  /** Whether selection bounding box & handles should be painted (true only in select tool). */
+  showSelection?: boolean;
   /** Whether to clear the canvas before painting (false when composited onto a static layer). */
   clear?: boolean;
 }
@@ -147,6 +149,21 @@ function drawPageBackground(
   ctx.stroke();
 }
 
+const strokePathCache = new WeakMap<StrokeElement, Path2D>();
+
+function buildPath2DFromOutline(outline: readonly { x: number; y: number }[]): Path2D | null {
+  if (typeof Path2D === "undefined" || outline.length < 3) return null;
+  const path = new Path2D();
+  path.moveTo(outline[0].x, outline[0].y);
+  for (let i = 1; i < outline.length; i += 1) {
+    const curr = outline[i];
+    const next = outline[(i + 1) % outline.length];
+    path.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) / 2, (curr.y + next.y) / 2);
+  }
+  path.closePath();
+  return path;
+}
+
 function drawStrokePoints(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -159,6 +176,11 @@ function drawStrokePoints(
   rotation = 0,
   w = 0,
   h = 0,
+  options: {
+    strokeElement?: StrokeElement;
+    darkBackground?: boolean;
+    overlayLayer?: boolean;
+  } = {},
 ): void {
   if (points.length === 0) return;
   ctx.save();
@@ -172,7 +194,14 @@ function drawStrokePoints(
   ctx.translate(x, y);
 
   if (tool === "highlighter") {
-    ctx.globalAlpha = Math.min(opacity, 0.36);
+    // On the static paper canvas, multiply-blending on light paper keeps black
+    // math text and uploaded screenshots razor-sharp underneath the highlight.
+    if (!options.overlayLayer) {
+      ctx.globalCompositeOperation = options.darkBackground ? "screen" : "multiply";
+      ctx.globalAlpha = options.darkBackground ? Math.min(opacity, 0.34) : Math.min(opacity + 0.08, 0.44);
+    } else {
+      ctx.globalAlpha = Math.min(opacity, 0.36);
+    }
     ctx.strokeStyle = color;
     ctx.lineWidth = size * 3.2;
     ctx.lineCap = "round";
@@ -193,6 +222,24 @@ function drawStrokePoints(
 
   ctx.globalAlpha = opacity;
   ctx.fillStyle = color;
+
+  const cachedEl = options.strokeElement;
+  if (cachedEl && typeof Path2D !== "undefined") {
+    let cached = strokePathCache.get(cachedEl);
+    if (!cached) {
+      const built = buildPath2DFromOutline(buildStrokeOutline(points, size));
+      if (built) {
+        strokePathCache.set(cachedEl, built);
+        cached = built;
+      }
+    }
+    if (cached) {
+      ctx.fill(cached);
+      ctx.restore();
+      return;
+    }
+  }
+
   const outline = buildStrokeOutline(points, size);
   if (outline.length >= 3) {
     ctx.beginPath();
@@ -377,6 +424,7 @@ export function drawCanvasElement(
   resolveImage: (src: string) => HTMLImageElement | null,
   previewOverrides?: ReadonlyMap<ElementId, BoardElement>,
   editingElementId?: ElementId | null,
+  options: { darkBackground?: boolean; overlayLayer?: boolean } = {},
 ): void {
   if (el.type === "image") {
     const asset = doc.assets[el.assetId];
@@ -397,7 +445,11 @@ export function drawCanvasElement(
     }
   } else if (el.type === "stroke") {
     const s: StrokeElement = el;
-    drawStrokePoints(ctx, s.x, s.y, s.points, s.tool, s.color, s.size, s.opacity, s.rotation, s.w, s.h);
+    drawStrokePoints(ctx, s.x, s.y, s.points, s.tool, s.color, s.size, s.opacity, s.rotation, s.w, s.h, {
+      strokeElement: s,
+      darkBackground: options.darkBackground,
+      overlayLayer: options.overlayLayer,
+    });
   } else if (el.type === "shape") {
     drawShape(ctx, doc, el, previewOverrides, editingElementId === el.id);
   }
@@ -560,12 +612,16 @@ export function renderStaticPageCanvas(
 ): void {
   const { doc, page, resolveImage, hiddenIds, previewOverrides, editingElementId } = options;
   ctx.save();
+  const darkBackground = isDarkPageBackground(page.background);
   drawPageBackground(ctx, page.width, page.height, page.background);
 
   const elements = pageElements(doc, page.id);
   for (const el of elements) {
     if (hiddenIds?.has(el.id)) continue;
-    drawCanvasElement(ctx, doc, el, resolveImage, previewOverrides, editingElementId);
+    drawCanvasElement(ctx, doc, el, resolveImage, previewOverrides, editingElementId, {
+      darkBackground,
+      overlayLayer: false,
+    });
   }
   ctx.restore();
 }
@@ -599,14 +655,23 @@ export function renderActivePageCanvas(
     ctx.clearRect(0, 0, page.width, page.height);
   }
 
+  const darkBackground = isDarkPageBackground(page.background);
+  const overlayLayer = options.clear !== false;
+
   for (const el of previewElements) {
     if (el.pageId !== page.id) continue;
-    drawCanvasElement(ctx, doc, el, resolveImage, previewOverrides, editingElementId);
+    drawCanvasElement(ctx, doc, el, resolveImage, previewOverrides, editingElementId, {
+      darkBackground,
+      overlayLayer,
+    });
   }
 
   for (const live of liveStrokes) {
     if (live.pageId === page.id) {
-      drawStrokePoints(ctx, 0, 0, live.points, live.tool, live.color, live.size, live.opacity);
+      drawStrokePoints(ctx, 0, 0, live.points, live.tool, live.color, live.size, live.opacity, 0, 0, 0, {
+        darkBackground,
+        overlayLayer,
+      });
     }
   }
 
@@ -628,7 +693,7 @@ export function renderActivePageCanvas(
     ctx.restore();
   }
 
-  if (selectedIds.size > 0) {
+  if (options.showSelection !== false && selectedIds.size > 0) {
     const selectedElements: BoardElement[] = [];
     for (const id of selectedIds) {
       const el = previewOverrides?.get(id) ?? doc.elements[id];

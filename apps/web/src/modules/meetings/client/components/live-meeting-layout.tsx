@@ -556,7 +556,7 @@ export function LiveMeetingLayout({
         tabs={roomLayout.tabs.map((tab) => sideColumnTabSpec(tab))}
         active={roomLayout.active}
         onClose={meeting.ui.closePanel}
-        speech={{ shown: meeting.captions.showSpeech, arriving: meeting.captions.captions, onToggle: meeting.captions.toggleSpeech }}
+        speech={{ shown: meeting.captions.showSpeech, onToggle: meeting.captions.toggleSpeech }}
         top={placement === "side" ? facesColumn : undefined}
       >
         {roomLayout.active === null ? null : roomLayout.active === "timeline" ? (
@@ -753,8 +753,6 @@ export function LiveMeetingLayout({
             captions={{ shown: meeting.captions.showCaptions, onToggle: meeting.captions.toggleCaptions }}
             timeline={{
               open: openPanel === "timeline",
-              speechArriving: meeting.captions.captions,
-              speechShown: meeting.captions.showSpeech,
               unreadCount: timelineUnreadCount,
               waitingHands: meeting.canModerate ? pendingHandCount : 0,
               onToggle: timelineToggle,
@@ -910,7 +908,7 @@ export function LiveMeetingLayout({
           sideColumnShown && renderPanel("side", facesColumn)
         )
       }
-      boardCaption={!meeting.isPhone ? caption("board") : undefined}
+      boardCaption={!meeting.isPhone && !showRequestTray ? caption("board") : undefined}
       stageCaption={!meeting.isPhone ? caption("stage") : undefined}
       phoneContentFootExtra={
         meeting.isPhone ? (

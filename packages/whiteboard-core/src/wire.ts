@@ -79,6 +79,12 @@ export const ephemeralEventSchema = v.variant("kind", [
     active: v.boolean(),
   }),
   v.strictObject({
+    kind: v.literal("erase.preview"),
+    pageId: idSchema,
+    elementIds: v.pipe(v.array(idSchema), v.maxLength(500)),
+    active: v.boolean(),
+  }),
+  v.strictObject({
     kind: v.literal("edit.request"),
     active: v.boolean(),
   }),

@@ -772,7 +772,8 @@ export class WhiteboardRoomHost {
       event.kind === "stroke.start"
       || event.kind === "stroke.points"
       || event.kind === "stroke.end"
-      || event.kind === "transform.preview";
+      || event.kind === "transform.preview"
+      || event.kind === "erase.preview";
     if (requiresEdit && (!session.capabilities.canEditWhiteboard || session.writesSuspended)) {
       return;
     }

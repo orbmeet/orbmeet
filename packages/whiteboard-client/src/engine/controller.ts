@@ -116,6 +116,7 @@ export interface BoardUiState {
   penOnlyTouch: boolean;
   selectedIds: Set<ElementId>;
   editingElementId: ElementId | null;
+  isTransforming: boolean;
   activePageId: PageId;
   capabilities: WhiteboardCapabilities;
   syncStatus: "connecting" | "online" | "offline" | "fatal";
@@ -211,6 +212,12 @@ interface TrackedRemoteTransformPreview {
   transforms: Map<ElementId, TransformPatch>;
 }
 
+interface TrackedRemoteErasePreview {
+  pageId: PageId;
+  updatedAt: number;
+  elementIds: Set<ElementId>;
+}
+
 const EPHEMERAL_STALE_TTL_MS = 12_000;
 
 export class BoardController {
@@ -219,6 +226,7 @@ export class BoardController {
   private readonly listeners = new Set<() => void>();
   private readonly ephemeralListeners = new Set<() => void>();
   private readonly resetListeners = new Set<() => void>();
+  private readonly canvasInteractionListeners = new Set<() => void>();
   private readonly plugins = new Map<string, BoardPlugin>();
   private readonly remoteStrokes = new Map<string, TrackedRemoteStroke>();
   private readonly remoteLasers = new Map<string, TrackedRemoteLaser>();
@@ -227,6 +235,7 @@ export class BoardController {
   private readonly localPreviewElements = new Map<ElementId, BoardElement>();
   private readonly localErasingIds = new Set<ElementId>();
   private readonly remoteTransformPreviews = new Map<string, TrackedRemoteTransformPreview>();
+  private readonly remoteErasePreviews = new Map<string, TrackedRemoteErasePreview>();
   private localLaser: LiveLaser | null = null;
   private eraserCursor: EraserCursor | null = null;
   private bindingHighlight: BoardElement | null = null;
@@ -263,12 +272,13 @@ export class BoardController {
       shapeKind: "rect",
       strokeColor: BOARD_COLORS[0],
       fillColor: "transparent",
-      strokeSize: 3,
+      strokeSize: 3.5,
       dash: "solid",
       highlighterColor: HIGHLIGHTER_COLORS[0],
       penOnlyTouch: false,
       selectedIds: new Set(),
       editingElementId: null,
+      isTransforming: false,
       activePageId: store.document.pages[0]?.id ?? "page_1",
       capabilities: caps,
       syncStatus: "online",
@@ -351,6 +361,16 @@ export class BoardController {
     return () => this.resetListeners.delete(listener);
   }
 
+  subscribeCanvasInteraction(listener: () => void): () => void {
+    this.canvasInteractionListeners.add(listener);
+    return () => this.canvasInteractionListeners.delete(listener);
+  }
+
+  /** Notify HUD surfaces (e.g. open toolbar popovers) that the user began interacting with the canvas. */
+  notifyCanvasInteraction(): void {
+    for (const fn of this.canvasInteractionListeners) fn();
+  }
+
   /** Notify active input surfaces (e.g. `PageView`) to abort any in-flight gesture after a board reset. */
   notifyDocumentReset(): void {
     this.clearLocalPreviews();
@@ -359,6 +379,9 @@ export class BoardController {
     this.setLocalLaser(null);
     this.setEraserCursor(null);
     this.setBindingHighlight(null);
+    if (this.state.isTransforming) {
+      this.patchUi({ isTransforming: false });
+    }
     for (const fn of this.resetListeners) fn();
   }
 
@@ -381,8 +404,55 @@ export class BoardController {
   }
 
   patchUi(patch: Partial<BoardUiState>): void {
-    this.state = { ...this.state, ...patch };
+    const next: BoardUiState = { ...this.state, ...patch };
+    const explicitTool = patch.tool;
+
+    // Enforce the core Tool <-> Selection state machine invariant:
+    // 1. Switching to any tool other than "select" immediately clears selection,
+    //    inline editing, and transform state so select-mode chrome can never leak.
+    // 2. Selecting elements or entering inline editing promotes the active tool to "select".
+    if (explicitTool !== undefined && explicitTool !== "select") {
+      next.selectedIds = new Set();
+      next.editingElementId = null;
+      next.isTransforming = false;
+    } else if (
+      (patch.selectedIds !== undefined && patch.selectedIds.size > 0)
+      || (patch.editingElementId !== undefined && patch.editingElementId !== null)
+    ) {
+      next.tool = "select";
+    }
+
+    if (next.tool !== "select" && (next.selectedIds.size > 0 || next.editingElementId !== null || next.isTransforming)) {
+      next.selectedIds = new Set();
+      next.editingElementId = null;
+      next.isTransforming = false;
+    }
+
+    if (next.tool !== "eraser" && this.eraserCursor !== null) {
+      this.eraserCursor = null;
+      this.emitEphemeral();
+    }
+
+    const toolChanged = next.tool !== this.state.tool;
+    this.state = next;
+    if (toolChanged) {
+      for (const fn of this.resetListeners) fn();
+    }
     this.emit();
+  }
+
+  /** Switch the active board tool cleanly, enforcing selection/cursor/gesture cleanup. */
+  setTool(tool: BoardTool, options?: { shapeKind?: ShapeKind }): void {
+    this.patchUi({
+      tool,
+      ...(options?.shapeKind ? { shapeKind: options.shapeKind } : {}),
+      ...(tool !== "select" ? { selectedIds: new Set(), editingElementId: null, isTransforming: false } : {}),
+    });
+  }
+
+  setTransforming(active: boolean): void {
+    if (this.state.isTransforming === active) return;
+    this.patchUi({ isTransforming: active });
   }
 
   // --- Plugin Registry ------------------------------------------------------
@@ -557,6 +627,14 @@ export class BoardController {
       if (entry.pageId !== pageId) continue;
       for (const id of entry.transforms.keys()) hidden.add(id);
     }
+    for (const [sid, entry] of this.remoteErasePreviews) {
+      if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+        this.remoteErasePreviews.delete(sid);
+        continue;
+      }
+      if (entry.pageId !== pageId) continue;
+      for (const id of entry.elementIds) hidden.add(id);
+    }
     return hidden;
   }
 
@@ -566,20 +644,23 @@ export class BoardController {
       this.remoteCursors.size > 0
       || this.remoteLasers.size > 0
       || this.remoteTransformPreviews.size > 0
+      || this.remoteErasePreviews.size > 0
       || this.remoteStrokes.size > 0;
     this.remoteCursors.clear();
     this.remoteLasers.clear();
     this.remoteTransformPreviews.clear();
+    this.remoteErasePreviews.clear();
     this.remoteStrokes.clear();
     if (changed) this.emitEphemeral();
   }
 
-  /** Clear all ephemeral overlays (cursor, laser, live strokes, transforms) for a departed peer. */
+  /** Clear all ephemeral overlays (cursor, laser, live strokes, transforms, erases) for a departed peer. */
   clearPeerEphemeral(sessionId: string): void {
     let changed = false;
     if (this.remoteCursors.delete(sessionId)) changed = true;
     if (this.remoteLasers.delete(sessionId)) changed = true;
     if (this.remoteTransformPreviews.delete(sessionId)) changed = true;
+    if (this.remoteErasePreviews.delete(sessionId)) changed = true;
     for (const [strokeId, tracked] of this.remoteStrokes) {
       if (tracked.sessionId === sessionId) {
         this.remoteStrokes.delete(strokeId);
@@ -589,7 +670,7 @@ export class BoardController {
     if (changed) this.emitEphemeral();
   }
 
-  /** Drop remote live stroke/transform previews whose committed op just arrived. */
+  /** Drop remote live stroke/transform/erase previews whose committed op just arrived. */
   reconcileCommittedOp(op: BoardOp): void {
     const subs = op.op === "batch" ? op.ops : [op];
     let changed = false;
@@ -619,6 +700,19 @@ export class BoardController {
         }
         if (entry.transforms.size === 0) {
           this.remoteTransformPreviews.delete(sid);
+        }
+      }
+      for (const [sid, entry] of this.remoteErasePreviews) {
+        if (clearedPages.has(entry.pageId)) {
+          this.remoteErasePreviews.delete(sid);
+          changed = true;
+          continue;
+        }
+        for (const id of touchedIds) {
+          if (entry.elementIds.delete(id)) changed = true;
+        }
+        if (entry.elementIds.size === 0) {
+          this.remoteErasePreviews.delete(sid);
         }
       }
     }
@@ -718,6 +812,18 @@ export class BoardController {
         }
         this.emitEphemeral();
         break;
+      case "erase.preview":
+        if (event.active && event.elementIds.length > 0) {
+          this.remoteErasePreviews.set(sessionId, {
+            pageId: event.pageId,
+            updatedAt: now,
+            elementIds: new Set(event.elementIds),
+          });
+        } else {
+          this.remoteErasePreviews.delete(sessionId);
+        }
+        this.emitEphemeral();
+        break;
       case "edit.request": {
         const key = principalKey ?? `user:${userId}`;
         if (event.active) {
@@ -782,12 +888,17 @@ export class BoardController {
   // --- Selection, Clipboard, Z-Order & High-Level Commands ------------------
 
   select(ids: readonly ElementId[]): void {
-    this.patchUi({ selectedIds: new Set(ids), editingElementId: null });
+    const next = new Set(ids);
+    this.patchUi({
+      ...(next.size > 0 ? { tool: "select" as const } : {}),
+      selectedIds: next,
+      editingElementId: null,
+    });
   }
 
   clearSelection(): void {
-    if (this.state.selectedIds.size === 0 && !this.state.editingElementId) return;
-    this.patchUi({ selectedIds: new Set(), editingElementId: null });
+    if (this.state.selectedIds.size === 0 && !this.state.editingElementId && !this.state.isTransforming) return;
+    this.patchUi({ selectedIds: new Set(), editingElementId: null, isTransforming: false });
   }
 
   getSelectedElements(): BoardElement[] {

@@ -33,7 +33,6 @@ const NOOP_SUBSCRIBE = () => () => {};
 export interface CaptionTranscriptStore {
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => readonly CaptionTranscriptEntry[];
-  hasInterim: () => boolean;
 }
 
 export type CaptionTranscriptSource =
@@ -55,22 +54,6 @@ export function useCaptionEntries(
   const subscribe = enabled && isCaptionStore(source) ? source.subscribe : NOOP_SUBSCRIBE;
   const getSnapshot = () =>
     !enabled ? EMPTY_CAPTION_ENTRIES : isCaptionStore(source) ? source.getSnapshot() : source;
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-}
-
-export function useHasInterimCaption(
-  source: boolean | CaptionTranscriptSource,
-  enabled = true,
-): boolean {
-  const isStore = typeof source !== "boolean" && isCaptionStore(source);
-  const subscribe = enabled && isStore ? source.subscribe : NOOP_SUBSCRIBE;
-  const getSnapshot = () => {
-    if (!enabled) return false;
-    if (typeof source === "boolean") return source;
-    return isCaptionStore(source)
-      ? source.hasInterim()
-      : source.some((entry) => !entry.isFinal);
-  };
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
@@ -133,7 +116,6 @@ export async function readBoundedCaption(reader: TextStreamReader): Promise<stri
 
 function createCaptionTranscriptController() {
   let board: CaptionBoardState = emptyCaptionBoard();
-  let hasInterimCached = false;
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
   const listeners = new Set<() => void>();
 
@@ -161,7 +143,6 @@ function createCaptionTranscriptController() {
     const next = reduceCaptionBoard(board, event);
     if (next === board) return;
     board = next;
-    hasInterimCached = board.transcript.some((entry) => !entry.isFinal);
     scheduleExpiry();
     for (const listener of listeners) listener();
   };
@@ -174,7 +155,6 @@ function createCaptionTranscriptController() {
       };
     },
     getSnapshot: () => board.transcript,
-    hasInterim: () => hasInterimCached,
   };
 
   return { store, dispatch, clearExpiry };

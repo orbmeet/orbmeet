@@ -23,10 +23,6 @@ import { leading, text, tracking, weight } from "@orbmeet/ui/tokens/typography.s
 import * as stylex from "@stylexjs/stylex";
 import { PopoverContent, PopoverRoot, PopoverTrigger, Tooltip } from "@orbmeet/ui/react";
 import type { StreamingPlatform } from "@/modules/meetings/contract/schemas";
-import {
-  useHasInterimCaption,
-  type CaptionTranscriptSource,
-} from "@/modules/meetings/client/captions/use-live-transcriptions";
 import { useNow } from "@/lib/hooks/use-now";
 import { formatClock } from "@/modules/meetings/client/format-duration";
 import type { SharedCountdownState } from "@/modules/meetings/client/use-shared-countdown";
@@ -35,7 +31,6 @@ import { CountdownTimerPanel } from "./countdown-timer-button";
 import {
   DockButton,
   DockMenuRow,
-  SpeechWave,
   dockAccessibleName,
   dockItemStyles,
   dockStyles,
@@ -66,9 +61,6 @@ export interface MeetingRoomActionsProps {
   /** The meeting's running record: chat, what is said, and raised hands. */
   timeline: {
     open: boolean;
-    /** Someone's words are being written into it right now. */
-    speechArriving?: boolean | CaptionTranscriptSource;
-    speechShown?: boolean;
     /** Chat that arrived while it was closed. */
     unreadCount: number;
     /** Raised hands waiting for a moderator; 0 for anyone else. */
@@ -206,17 +198,6 @@ interface RecordButtonProps {
  */
 function RecordButton(props: RecordButtonProps & { observedStartMs: number | null }) {
   return <RecordButtonState {...props} />;
-}
-
-function TimelineSpeechWave({
-  source,
-  enabled = true,
-}: {
-  source?: boolean | CaptionTranscriptSource;
-  enabled?: boolean;
-}) {
-  const arriving = useHasInterimCaption(source ?? false, enabled);
-  return arriving ? <SpeechWave /> : null;
 }
 
 function RecordButtonState({
@@ -589,11 +570,6 @@ export function MeetingRoomActions({
           tooltip={timelineTooltip}
           active={timeline.open}
           badge={timelineBadge}
-          trailing={
-            timeline.speechArriving ? (
-              <TimelineSpeechWave source={timeline.speechArriving} enabled={timeline.speechShown ?? true} />
-            ) : undefined
-          }
           onClick={timeline.onToggle}
         />
         {people && (

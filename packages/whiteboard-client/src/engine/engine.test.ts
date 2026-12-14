@@ -1317,4 +1317,84 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     });
     expect(ctrl.getLiveStrokesForPage("page_1")).toHaveLength(0);
   });
+
+  it("enforces strict tool <-> selection invariants and clears stale eraser cursors", () => {
+    const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    expect(ctrl.ui.tool).toBe("pen");
+    expect(ctrl.ui.strokeSize).toBe(3.5);
+
+    ctrl.setTool("eraser");
+    ctrl.setEraserCursor({ pageId: "page_1", x: 50, y: 50, radius: 14 });
+    expect(ctrl.getEraserCursor()).not.toBeNull();
+
+    // Selecting an element promotes tool to "select" and clears eraser cursor
+    ctrl.select(["img_1"]);
+    expect(ctrl.ui.tool).toBe("select");
+    expect(ctrl.ui.selectedIds.has("img_1")).toBe(true);
+    expect(ctrl.getEraserCursor()).toBeNull();
+
+    // Switching to pen/eraser/laser via setTool or patchUi clears selection & editing immediately
+    ctrl.setTransforming(true);
+    ctrl.setTool("pen");
+    expect(ctrl.ui.tool).toBe("pen");
+    expect(ctrl.ui.selectedIds.size).toBe(0);
+    expect(ctrl.ui.editingElementId).toBeNull();
+    expect(ctrl.ui.isTransforming).toBe(false);
+
+    ctrl.select(["img_1"]);
+    ctrl.patchUi({ tool: "laser" });
+    expect(ctrl.ui.tool).toBe("laser");
+    expect(ctrl.ui.selectedIds.size).toBe(0);
+  });
+
+  it("applies and reconciles remote real-time erase.preview ephemeral events", () => {
+    const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    ctrl.insertElements([
+      {
+        id: "str_erase_1",
+        type: "stroke",
+        pageId: "page_1",
+        zIndex: "a0",
+        x: 10,
+        y: 10,
+        w: 40,
+        h: 40,
+        rotation: 0,
+        locked: false,
+        tool: "pen",
+        color: "#111827",
+        size: 3.5,
+        opacity: 1,
+        points: [[0, 0, 0.5], [40, 40, 0.5]],
+      },
+    ]);
+
+    ctrl.applyRemoteEphemeral("sess_peer", "u_peer", "Peer", {
+      kind: "erase.preview",
+      pageId: "page_1",
+      elementIds: ["str_erase_1"],
+      active: true,
+    });
+    expect(ctrl.getHiddenStaticIdsForPage("page_1").has("str_erase_1")).toBe(true);
+
+    // Reconciling committed delete clears the remote erase preview
+    ctrl.reconcileCommittedOp({ op: "element.delete", elementIds: ["str_erase_1"] });
+    expect(ctrl.getHiddenStaticIdsForPage("page_1").has("str_erase_1")).toBe(false);
+
+    // Peer departure also clears active erase previews
+    ctrl.applyRemoteEphemeral("sess_peer", "u_peer", "Peer", {
+      kind: "erase.preview",
+      pageId: "page_1",
+      elementIds: ["str_erase_1"],
+      active: true,
+    });
+    ctrl.clearPeerEphemeral("sess_peer");
+    expect(ctrl.getHiddenStaticIdsForPage("page_1").size).toBe(0);
+  });
 });

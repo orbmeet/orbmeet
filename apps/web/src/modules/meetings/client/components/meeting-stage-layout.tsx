@@ -77,16 +77,21 @@ const styles = stylex.create({
     justifyContent: "center",
     pointerEvents: "none",
   },
-  /** On the board: floating pass-through caption overlay — zero layout shift and nothing painted when quiet. */
+  /**
+   * On the board: pass-through subtitle tucked directly beneath the board's top
+   * toolbar band, clear of the left page-index pill (`56px`) and below interactive
+   * whiteboard chrome (`SelectionBar` = 30, portaled popovers = 1200).
+   */
   boardCaption: {
     position: "absolute",
     insetInline: 0,
-    bottom: space.s4,
-    zIndex: zIndex.meetingPanel,
+    paddingInline: 56,
+    zIndex: 19,
     display: "flex",
     justifyContent: "center",
     pointerEvents: "none",
   },
+  boardCaptionTop: (top: number) => ({ top }),
   /**
    * Under an upright board: the faces across, then on a phone the
    * Conversation's newest line, both in the height the short page leaves.
@@ -130,6 +135,7 @@ const EMPTY_HANDS: readonly { userId: string; userName: string }[] = [];
 
 export interface MeetingStageSurface {
   content: React.ReactNode;
+  toolbarHeightPx?: number;
   show: boolean;
   canMount: boolean;
   loading?: boolean;
@@ -472,7 +478,14 @@ export function MeetingStageLayout({
                   )}
                 </div>
                 {showSurfaceContent && boardCaption && (
-                  <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>
+                  <div
+                    {...stylex.props(
+                      styles.boardCaption,
+                      styles.boardCaptionTop((stageSurface?.toolbarHeightPx ?? 48) + 6),
+                    )}
+                  >
+                    {boardCaption}
+                  </div>
                 )}
                 {showScreenShareStage && stageCaption && (
                   <div {...stylex.props(styles.stageCaption)}>{stageCaption}</div>

@@ -1004,7 +1004,6 @@ export function MeetingTimeline({
   const orbRun = orb?.runs.find((run) => audienceKey(run.audience) === audienceKey(audience)) ?? null;
   // The newest of Orb's entries is the one it is working on while a run lasts.
   const workingOrbItemId = orbRun ? lastOrbWorkId(items) : undefined;
-  const speechArriving = speech.shown && speechEntries.some((entry) => !entry.isFinal);
   const pendingHands = React.useMemo(
     () => [...(hands?.queue ?? [])].sort((a, b) => a.raisedAt - b.raisedAt),
     [hands?.queue],
@@ -1145,7 +1144,7 @@ export function MeetingTimeline({
             <h2 {...stylex.props(styles.title)}>Conversation</h2>
           </div>
           <div {...stylex.props(styles.headerTools)}>
-            <SpeechSwitch shown={speech.shown} arriving={speechArriving} onToggle={speech.onToggle} />
+            <SpeechSwitch shown={speech.shown} onToggle={speech.onToggle} />
             {onClose && (
               <button
                 type="button"
@@ -1165,14 +1164,14 @@ export function MeetingTimeline({
           {...threads}
           end={
             hideHeader && !embedded ? (
-              <SpeechSwitch shown={speech.shown} arriving={speechArriving} onToggle={speech.onToggle} />
+              <SpeechSwitch shown={speech.shown} onToggle={speech.onToggle} />
             ) : undefined
           }
         />
       )}
       {!threads && hideHeader && !embedded && (
         <div {...stylex.props(styles.chipRow)}>
-          <SpeechSwitch shown={speech.shown} arriving={speechArriving} onToggle={speech.onToggle} />
+          <SpeechSwitch shown={speech.shown} onToggle={speech.onToggle} />
         </div>
       )}
 
