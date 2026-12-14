@@ -1,8 +1,8 @@
 import type * as React from "react";
-import { Lock, MessageSquareLock } from "lucide-react";
-import { Avatar, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuRoot, MenuTrigger, Tooltip } from "@orbmeet/ui/react";
+import { Check, ChevronDown, Lock } from "lucide-react";
+import { Avatar, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuRoot, MenuTrigger } from "@orbmeet/ui/react";
 import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { accent, ink, neutral, surface, violet } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, border, ink, neutral, surface, violet } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
@@ -16,60 +16,59 @@ const styles = stylex.create({
   bar: {
     display: "flex",
     alignItems: "center",
-    gap: space.s1,
+    gap: space.s1_5,
     borderBottomWidth: 1,
     borderBottomStyle: "solid",
-    borderBottomColor: neutral.n100,
+    borderBottomColor: border.subtle,
     paddingInline: space.s3,
     paddingBlock: space.s2,
+    backgroundColor: surface.raised,
   },
-  tabs: {
+  segment: {
     display: "flex",
     minWidth: 0,
     flexGrow: 1,
-    gap: space.s1,
-    overflowX: "auto",
-    scrollbarWidth: "none",
-    // Safari before 18.2 ignores `scrollbar-width`.
-    "::-webkit-scrollbar": { display: "none" },
+    alignItems: "center",
+    gap: space.s1_5,
   },
-  tab: {
+  pill: {
     display: "inline-flex",
     flexShrink: 0,
     alignItems: "center",
     gap: space.s1_5,
     height: 30,
-    maxWidth: "11rem",
-    borderRadius: radii.field,
+    maxWidth: "11.5rem",
+    borderRadius: radii.pill,
     borderWidth: 1,
     borderStyle: "solid",
-    borderColor: "transparent",
-    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n100 } },
+    borderColor: neutral.n200,
+    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n50 } },
     paddingInline: space.s2_5,
+    fontFamily: "inherit",
     fontSize: text.xs,
     fontWeight: weight.semibold,
-    color: ink.muted,
+    color: neutral.n600,
     cursor: "pointer",
   },
-  /** The room's stream: the accent, like every other "everyone" in the room. */
+  /** Everyone: crisp studio ink fill on the active stream. */
   roomOn: {
-    borderColor: accent.a100,
+    borderColor: accent.a200,
     backgroundColor: { default: accent.a50, [env.hoverable]: { default: accent.a50, ":hover": accent.a50 } },
     color: accent.a800,
   },
-  /** A private stream: slate and a lock, the one colour the room spends on privacy. */
+  /** Private with a participant: crisp dark slate pill so privacy is unmistakable. */
   privateOn: {
     borderColor: neutral.n800,
     backgroundColor: { default: neutral.n800, [env.hoverable]: { default: neutral.n800, ":hover": neutral.n800 } },
     color: ink.onDark,
   },
-  /** Your own thread with Orb: Orb's violet, and private all the same. */
+  /** Private with Orb: Orb violet accent pill. */
   orbOn: {
-    borderColor: violet.v800,
-    backgroundColor: { default: violet.v800, [env.hoverable]: { default: violet.v800, ":hover": violet.v800 } },
+    borderColor: violet.v600,
+    backgroundColor: { default: violet.v600, [env.hoverable]: { default: violet.v600, ":hover": violet.v600 } },
     color: ink.onDark,
   },
-  away: { opacity: 0.6 },
+  chevron: { flexShrink: 0, opacity: 0.7 },
   badge: {
     display: "inline-grid",
     minWidth: 16,
@@ -83,30 +82,13 @@ const styles = stylex.create({
     fontVariantNumeric: "tabular-nums",
     color: ink.onAccent,
   },
-  /**
-   * Starting a private thread, said in a word. It was a lock in a dashed box,
-   * which read as a placeholder, not as a way to write to one person.
-   */
-  start: {
-    display: "inline-flex",
-    flexShrink: 0,
-    alignItems: "center",
-    gap: space.s1,
-    height: 30,
-    borderRadius: radii.field,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: neutral.n200,
-    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n50 } },
-    paddingInline: space.s2,
-    fontFamily: "inherit",
-    fontSize: text.xs,
-    fontWeight: weight.semibold,
-    color: neutral.n700,
-    cursor: "pointer",
-  },
-  menu: { minWidth: "14rem", maxHeight: "18rem", overflowY: "auto" },
-  person: { display: "flex", alignItems: "center", gap: space.s2 },
+  menu: { minWidth: "15rem", maxHeight: "20rem", overflowY: "auto" },
+  menuRow: { display: "flex", width: "100%", alignItems: "center", gap: space.s2 },
+  menuText: { display: "flex", minWidth: 0, flexGrow: 1, flexDirection: "column", gap: 1 },
+  menuTitle: { fontSize: text.xs, fontWeight: weight.semibold, color: ink.strong },
+  menuSub: { fontSize: text.xs2, color: ink.muted },
+  away: { opacity: 0.6 },
+  check: { flexShrink: 0, color: accent.a600 },
 });
 
 interface TimelineThreadSummary {
@@ -127,7 +109,7 @@ export interface TimelineThreadsProps {
   people: readonly { id: string; name: string }[];
   onSelect: (thread: TimelineThread) => void;
   onStart: (person: { id: string; name: string }) => void;
-  /** At the bar's end, after the + button: the captions chip, where no header carries it. */
+  /** At the bar's end: the captions chip, where no header carries it. */
   end?: React.ReactNode;
 }
 
@@ -141,93 +123,124 @@ function UnreadBadge({ count }: { count: number }) {
 }
 
 /**
- * The Timeline's streams: the room's, one per private conversation, and your
- * own with Orb. A private thread is between you and one other person; nobody
- * else, the recording included, receives it.
+ * Simplified two-mode conversation bar:
+ * 1. `Everyone` — one unified stream for room messages, live speech, and `@Orb`.
+ * 2. `Private` — one calm menu for private 1-on-1 conversations with participants
+ *    or with Orb (never labels the idle button "Private · Orb").
  */
 export function TimelineThreads({ active, threads, roomUnread, orb, people, onSelect, onStart, end }: TimelineThreadsProps) {
   const inRoom = active.kind === "room";
   const inOrb = active.kind === "orb";
+  const activePrivate = active.kind === "private" ? threads.find((t) => t.withId === active.withId) : undefined;
+
+  const hasPrivateChoices = Boolean(orb) || threads.length > 0 || people.length > 0;
+  const threadById = new Map(threads.map((t) => [t.withId, t]));
+  const otherPeople = people.filter((person) => !threadById.has(person.id));
+
+  // Unread across all private conversations not currently open.
+  const privateUnread =
+    (orb && !inOrb ? orb.unread : 0) +
+    threads.reduce((sum, t) => sum + (active.kind === "private" && active.withId === t.withId ? 0 : t.unread), 0);
+
+  const privateTriggerLabel = inOrb
+    ? ORB_NAME
+    : activePrivate
+      ? activePrivate.withName
+      : "Private";
+
   return (
     <div {...stylex.props(styles.bar)}>
-      <div role="tablist" aria-label="Conversations" {...stylex.props(styles.tabs)}>
+      <div role="tablist" aria-label="Conversations" {...stylex.props(styles.segment)}>
         <button
           type="button"
           role="tab"
           aria-selected={inRoom}
           onClick={() => onSelect({ kind: "room" })}
-          {...stylex.props(pressable.base, motion.tint, focus.ring, styles.tab, inRoom && styles.roomOn)}
+          {...stylex.props(pressable.base, motion.tint, focus.ring, styles.pill, inRoom && styles.roomOn)}
         >
           Everyone
           {!inRoom && <UnreadBadge count={roomUnread} />}
         </button>
-        {threads.map((thread) => {
-          const selected = active.kind === "private" && active.withId === thread.withId;
-          return (
-            <button
-              key={thread.withId}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              aria-label={`Private with ${thread.withName}${thread.present ? "" : ", who has left"}`}
-              onClick={() => onSelect({ kind: "private", withId: thread.withId })}
+
+        {hasPrivateChoices && (
+          <MenuRoot>
+            <MenuTrigger
+              aria-label={inRoom ? "Private conversations" : `Private conversation: ${privateTriggerLabel}`}
               {...stylex.props(
                 pressable.base,
                 motion.tint,
                 focus.ring,
-                styles.tab,
-                selected && styles.privateOn,
-                !thread.present && !selected && styles.away,
+                styles.pill,
+                inOrb && styles.orbOn,
+                active.kind === "private" && styles.privateOn,
               )}
             >
-              <Lock size={11} strokeWidth={2.5} aria-hidden="true" />
-              <span {...stylex.props(layout.truncate)}>{thread.withName}</span>
-              {!selected && <UnreadBadge count={thread.unread} />}
-            </button>
-          );
-        })}
-        {orb && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={inOrb}
-            aria-label={`Private with ${ORB_NAME}`}
-            onClick={() => onSelect({ kind: "orb" })}
-            {...stylex.props(pressable.base, motion.tint, focus.ring, styles.tab, inOrb && styles.orbOn)}
-          >
-            {inOrb ? <Lock size={11} strokeWidth={2.5} aria-hidden="true" /> : <OrbMark sizePx={14} />}
-            {ORB_NAME}
-            {!inOrb && <UnreadBadge count={orb.unread} />}
-          </button>
+              {inOrb ? (
+                <OrbMark sizePx={14} />
+              ) : (
+                <Lock size={12} strokeWidth={2.4} aria-hidden="true" />
+              )}
+              <span {...stylex.props(layout.truncate)}>{privateTriggerLabel}</span>
+              <UnreadBadge count={privateUnread} />
+              <ChevronDown size={13} aria-hidden="true" {...stylex.props(styles.chevron)} />
+            </MenuTrigger>
+
+            <MenuContent side="bottom" align="start" sx={styles.menu}>
+              {orb && (
+                <MenuGroup>
+                  <MenuGroupLabel>Private AI</MenuGroupLabel>
+                  <MenuItem onClick={() => onSelect({ kind: "orb" })}>
+                    <span {...stylex.props(styles.menuRow)}>
+                      <OrbMark sizePx={20} />
+                      <span {...stylex.props(styles.menuText)}>
+                        <span {...stylex.props(styles.menuTitle)}>{ORB_NAME}</span>
+                        <span {...stylex.props(styles.menuSub)}>Only you see this</span>
+                      </span>
+                      {!inOrb && <UnreadBadge count={orb.unread} />}
+                      {inOrb && <Check size={14} aria-hidden="true" {...stylex.props(styles.check)} />}
+                    </span>
+                  </MenuItem>
+                </MenuGroup>
+              )}
+
+              {(threads.length > 0 || otherPeople.length > 0) && (
+                <MenuGroup>
+                  <MenuGroupLabel>Direct messages</MenuGroupLabel>
+                  {threads.map((thread) => {
+                    const selected = active.kind === "private" && active.withId === thread.withId;
+                    return (
+                      <MenuItem
+                        key={thread.withId}
+                        onClick={() => onSelect({ kind: "private", withId: thread.withId })}
+                      >
+                        <span {...stylex.props(styles.menuRow, !thread.present && styles.away)}>
+                          <Avatar name={thread.withName} sizePx={20} />
+                          <span {...stylex.props(styles.menuText)}>
+                            <span {...stylex.props(styles.menuTitle, layout.truncate)}>{thread.withName}</span>
+                            {!thread.present && <span {...stylex.props(styles.menuSub)}>Left the meeting</span>}
+                          </span>
+                          {!selected && <UnreadBadge count={thread.unread} />}
+                          {selected && <Check size={14} aria-hidden="true" {...stylex.props(styles.check)} />}
+                        </span>
+                      </MenuItem>
+                    );
+                  })}
+                  {otherPeople.map((person) => (
+                    <MenuItem key={person.id} onClick={() => onStart(person)}>
+                      <span {...stylex.props(styles.menuRow)}>
+                        <Avatar name={person.name} sizePx={20} />
+                        <span {...stylex.props(styles.menuText)}>
+                          <span {...stylex.props(styles.menuTitle, layout.truncate)}>{person.name}</span>
+                        </span>
+                      </span>
+                    </MenuItem>
+                  ))}
+                </MenuGroup>
+              )}
+            </MenuContent>
+          </MenuRoot>
         )}
       </div>
-      {people.length > 0 && (
-        <MenuRoot>
-          <Tooltip content="Message someone privately" side="bottom">
-            <MenuTrigger
-              // The visible word leads the name, so saying "Private" presses it.
-              aria-label="Private message to someone"
-              {...stylex.props(pressable.base, motion.tint, focus.ring, styles.start)}
-            >
-              <MessageSquareLock size={14} strokeWidth={2} aria-hidden="true" />
-              Private
-            </MenuTrigger>
-          </Tooltip>
-          <MenuContent side="bottom" align="end" sx={styles.menu}>
-            <MenuGroup>
-              <MenuGroupLabel>Message privately</MenuGroupLabel>
-              {people.map((person) => (
-                <MenuItem key={person.id} onClick={() => onStart(person)}>
-                  <span {...stylex.props(styles.person)}>
-                    <Avatar name={person.name} sizePx={20} />
-                    <span {...stylex.props(layout.truncate)}>{person.name}</span>
-                  </span>
-                </MenuItem>
-              ))}
-            </MenuGroup>
-          </MenuContent>
-        </MenuRoot>
-      )}
       {end}
     </div>
   );

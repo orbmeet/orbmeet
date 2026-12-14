@@ -731,45 +731,6 @@ export function LiveMeetingLayout({
               count: meeting.connectedParticipants.length,
               onToggle: peopleToggle,
             }}
-            orb={
-              orbAssistant
-                ? {
-                    boardOpen: showSurfaceContent,
-                    working: orbAssistant.runs.length > 0,
-                    onPrompt: async (question, scope) => {
-                      const error = await orbAssistant.prompt(question, {
-                        audience: { kind: scope === "private" ? "private" : "room" },
-                        said: lately(),
-                      });
-                      if (!error) {
-                        if (scope === "private") showOrbThread();
-                        else showRoomThread();
-                        openTimelinePanel("timeline");
-                      }
-                      return error;
-                    },
-                    onDrawPrompt: async (question) => {
-                      if (!showSurfaceContent) {
-                        (surfaceToolbar?.onShowBoard ?? surfaceToolbar?.onToggle)?.();
-                      }
-                      const error = await orbAssistant.prompt(question, {
-                        audience: { kind: "room" },
-                        said: lately(),
-                      });
-                      if (!error) {
-                        showRoomThread();
-                        openTimelinePanel("timeline");
-                      }
-                      return error;
-                    },
-                    onOpenTimeline: (scope) => {
-                      if (scope === "private") showOrbThread();
-                      else showRoomThread();
-                      openTimelinePanel("timeline");
-                    },
-                  }
-                : undefined
-            }
             layoutMode={
               !hasContent && meeting.connectedParticipants.length >= 2
                 ? {

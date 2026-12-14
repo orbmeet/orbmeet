@@ -34,8 +34,8 @@ import {
   type CameraState,
 } from "../camera/camera.ts";
 import {
+  WHITEBOARD_PAGE_INDEX_BAND_PX,
   WHITEBOARD_PAGE_RAIL_BAND_PX,
-  WHITEBOARD_PAGE_RAIL_WIDTH_PX,
 } from "../camera/viewport-insets.ts";
 import { pastePosition, type PasteTarget } from "../engine/clipboard.ts";
 import { useBoardClipboard } from "./use-board-clipboard.ts";
@@ -58,7 +58,7 @@ import {
   resolveWhiteboardChrome,
   type WhiteboardChromeConfig,
 } from "./chrome.ts";
-import { WhiteboardPageRail } from "./page-rail.tsx";
+import { WhiteboardPageIndex, WhiteboardPageRail } from "./page-rail.tsx";
 import { PageView, type PageSurfaceNodes } from "./page-view.tsx";
 import { SelectionBar } from "./selection-bar.tsx";
 import { WhiteboardToolbar } from "./toolbar.tsx";
@@ -443,11 +443,14 @@ export function SyncedWhiteboard({
   const doc = store.document;
   const ui = controller.ui;
   const showPageRail = !readOnlySurface && chrome.showPageRailToggle && ui.pageRailOpen;
-  const railOffset = showPageRail ? WHITEBOARD_PAGE_RAIL_BAND_PX : 0;
+  const showPageIndex = !readOnlySurface && chrome.showPageRailToggle && !ui.pageRailOpen;
+  // Base insets already include the slim left page index on regular boards;
+  // expanding the full thumbnail rail only adds the delta beyond that index.
+  const railExtraOffset = showPageRail ? Math.max(0, WHITEBOARD_PAGE_RAIL_BAND_PX - WHITEBOARD_PAGE_INDEX_BAND_PX) : 0;
   const insets = useMemo(() => {
     const base = computeBoardCameraInsets(chrome, !readOnlySurface && controller.canEdit);
-    return { ...base, left: base.left + railOffset };
-  }, [chrome, readOnlySurface, controller.canEdit, railOffset]);
+    return { ...base, left: base.left + railExtraOffset };
+  }, [chrome, readOnlySurface, controller.canEdit, railExtraOffset]);
   useEffect(() => {
     insetsRef.current = insets;
   }, [insets]);
@@ -1138,16 +1141,28 @@ export function SyncedWhiteboard({
           />
         )}
 
+        {showPageIndex && (
+          <WhiteboardPageIndex
+            pages={doc.pages}
+            activeIndex={activePageIdx}
+            canEdit={controller.canMutate}
+            onSelectPage={(idx) => navigateToPageIndex(idx)}
+            onOpenThumbnails={() => controller.patchUi({ pageRailOpen: true })}
+            onAddPage={() => void controller.addPage(activePageIdx + 1)}
+          />
+        )}
+
         {!readOnlySurface && (
           <>
-            <WhiteboardToolbar
-              controller={controller}
-              chrome={chrome}
-              railOffsetPx={showPageRail ? WHITEBOARD_PAGE_RAIL_WIDTH_PX : 0}
-              onPaste={() => void clipboard.paste()}
-              onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
-              onTriggerPdfImport={onTriggerPdfImport}
-            />
+            {chrome.variant !== "regular" && (
+              <WhiteboardToolbar
+                controller={controller}
+                chrome={chrome}
+                onPaste={() => void clipboard.paste()}
+                onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
+                onTriggerPdfImport={onTriggerPdfImport}
+              />
+            )}
 
             <ViewportControls
               controller={controller}
@@ -1160,6 +1175,18 @@ export function SyncedWhiteboard({
               following={ui.following}
               showPageRailToggle={chrome.showPageRailToggle}
               compact={chrome.variant !== "regular"}
+              centerSlot={
+                chrome.variant === "regular" ? (
+                  <WhiteboardToolbar
+                    controller={controller}
+                    chrome={chrome}
+                    embedded
+                    onPaste={() => void clipboard.paste()}
+                    onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
+                    onTriggerPdfImport={onTriggerPdfImport}
+                  />
+                ) : undefined
+              }
               onPrevPage={() => navigateToPageIndex(activePageIdx - 1)}
               onNextPage={() => navigateToPageIndex(activePageIdx + 1)}
               onAddPage={() => void controller.addPage(activePageIdx + 1)}

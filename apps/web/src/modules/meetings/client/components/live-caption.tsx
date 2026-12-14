@@ -1,7 +1,7 @@
 import { ChevronUp } from "lucide-react";
 import { enter } from "@orbmeet/ui/styles/animations";
 import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
-import { accent, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, border, ink, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
@@ -48,16 +48,17 @@ const styles = stylex.create({
     color: ink.onDark,
     boxShadow: shadows.float,
   },
-  /** Board: compact bottom-center pass-through subtitle — zero collision with top tools or faces. */
+  /** Board: slim crisp studio bar above the board — zero overlap with tools or pages. */
   board: {
-    width: "min(560px, calc(100% - 48px))",
-    borderRadius: radii.card,
-    backgroundColor: `color-mix(in oklab, ${neutral.n900} 82%, transparent)`,
-    backdropFilter: "blur(16px)",
+    width: "100%",
+    justifyContent: "center",
+    backgroundColor: surface.raised,
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: border.subtle,
     paddingInline: space.s4,
-    paddingBlock: space.s2_5,
-    color: ink.onDark,
-    boxShadow: shadows.float,
+    paddingBlock: space.s1_5,
+    color: ink.strong,
   },
   /** Phone: a card above the thumb zone, two lines, with what is new. */
   card: {
@@ -197,7 +198,7 @@ export function LiveCaption({
   const caption = latestCaption(entries, now);
   if (!caption) return null;
 
-  const onDark = variant === "stage" || variant === "board";
+  const onDark = variant === "stage";
   const fresh = newCount > 0 && (
     <span {...stylex.props(styles.fresh, onDark && styles.freshOnDark)}>{newCount > 9 ? "9+" : newCount} new</span>
   );
@@ -243,7 +244,7 @@ export function LiveCaption({
       aria-label={label}
       {...stylex.props(styles.passThrough, styles[variant], enter.fade)}
     >
-      <span {...stylex.props(styles.name, styles.nameOnDark)}>{firstName(caption.userName)}</span>
+      <span {...stylex.props(styles.name, onDark && styles.nameOnDark)}>{firstName(caption.userName)}</span>
       <span
         aria-hidden="true"
         {...stylex.props(styles.words, variant === "stage" ? styles.wordsStage : [styles.wordsOneLine, layout.minZero])}

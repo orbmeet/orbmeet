@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { BoardDocument, PageRecord } from "@orbmeet/whiteboard-core/document";
 import * as stylex from "@stylexjs/stylex";
-import { ArrowDown, ArrowUp, Copy, Eraser, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Copy, Eraser, PanelLeft, Plus, Trash2, X } from "lucide-react";
 import {
   WHITEBOARD_CONTROLS_BAND_PX,
   WHITEBOARD_PAGE_RAIL_WIDTH_PX,
@@ -16,21 +16,45 @@ const styles = stylex.create({
     top,
     bottom: 0,
     width,
+    boxSizing: "border-box",
     display: "flex",
     flexDirection: "column",
     gap: 8,
-    paddingBlock: 10,
+    paddingBlock: 8,
     paddingInline: 8,
-    backgroundColor: "rgba(248, 250, 252, 0.96)",
-    borderTopWidth: 1,
-    borderTopStyle: "solid",
-    borderTopColor: "rgba(15, 23, 42, 0.08)",
+    backgroundColor: "#fafafa",
     borderRightWidth: 1,
     borderRightStyle: "solid",
-    borderRightColor: "rgba(15, 23, 42, 0.08)",
+    borderRightColor: "rgba(17, 18, 24, 0.08)",
     overflowY: "auto",
     zIndex: 18,
   }),
+  railHead: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingInline: 2,
+    paddingBottom: 2,
+  },
+  railTitle: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: "#52525c",
+    letterSpacing: "0.02em",
+    textTransform: "uppercase",
+  },
+  railClose: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 0,
+    backgroundColor: { default: "transparent", ":hover": "#ebedf3" },
+    color: "#64646f",
+    cursor: "pointer",
+  },
   card: {
     position: "relative",
     display: "flex",
@@ -46,8 +70,8 @@ const styles = stylex.create({
     backgroundColor: "transparent",
   },
   cardActive: {
-    borderColor: "#2563eb",
-    backgroundColor: "rgba(37, 99, 235, 0.06)",
+    borderColor: "#5838ee",
+    backgroundColor: "rgba(88, 56, 238, 0.06)",
   },
   selectBtn: {
     display: "flex",
@@ -64,17 +88,21 @@ const styles = stylex.create({
   thumbCanvas: {
     width: 88,
     height: 66,
-    borderRadius: 4,
+    borderRadius: 5,
     borderWidth: 1,
     borderStyle: "solid",
-    borderColor: "rgba(15, 23, 42, 0.14)",
+    borderColor: "rgba(17, 18, 24, 0.12)",
     display: "block",
     backgroundColor: "#ffffff",
   },
   label: {
     fontSize: 11,
     fontWeight: 500,
-    color: "#475569",
+    color: "#52525c",
+  },
+  labelActive: {
+    fontWeight: 600,
+    color: "#4527d4",
   },
   actions: {
     display: "flex",
@@ -86,12 +114,12 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: 26,
-    height: 26,
+    width: 24,
+    height: 24,
     borderRadius: 6,
     borderWidth: 0,
-    backgroundColor: "rgba(15, 23, 42, 0.06)",
-    color: "#475569",
+    backgroundColor: { default: "rgba(17, 18, 24, 0.05)", ":hover": "rgba(17, 18, 24, 0.1)" },
+    color: "#52525c",
     cursor: "pointer",
   },
   addBtn: {
@@ -99,17 +127,89 @@ const styles = stylex.create({
     alignItems: "center",
     justifyContent: "center",
     gap: 4,
-    paddingBlock: 8,
+    paddingBlock: 7,
     paddingInline: 8,
     borderRadius: 8,
     borderWidth: 1,
     borderStyle: "dashed",
-    borderColor: "rgba(15, 23, 42, 0.2)",
-    backgroundColor: "#ffffff",
-    color: "#0f172a",
+    borderColor: "rgba(17, 18, 24, 0.2)",
+    backgroundColor: { default: "#ffffff", ":hover": "#f5f3ff" },
+    color: "#111218",
     fontSize: 12,
     fontWeight: 500,
     cursor: "pointer",
+  },
+
+  /**
+   * Whisper-thin vertical left-edge page index: [Thumbnails] · 1 … N · +.
+   * Mirrors continuous vertical page scrolling 1-to-1 and hides automatically
+   * whenever the full thumbnail rail is open so two rails never coexist.
+   */
+  indexWrap: (top: number) => ({
+    position: "absolute",
+    left: 10,
+    top,
+    bottom: 10,
+    display: "flex",
+    alignItems: "center",
+    pointerEvents: "none",
+    zIndex: 18,
+  }),
+  indexPill: {
+    pointerEvents: "auto",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 2,
+    width: 34,
+    maxHeight: "100%",
+    overflowY: "auto",
+    scrollbarWidth: "none",
+    paddingBlock: 5,
+    paddingInline: 3,
+    borderRadius: 999,
+    backgroundColor: "rgba(255, 255, 255, 0.94)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "rgba(17, 18, 24, 0.09)",
+    boxShadow: "0 2px 10px rgba(17, 18, 24, 0.07)",
+  },
+  indexDivider: {
+    width: 16,
+    height: 1,
+    backgroundColor: "rgba(17, 18, 24, 0.08)",
+    marginBlock: 2,
+    flexShrink: 0,
+  },
+  indexBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: 26,
+    height: 26,
+    flexShrink: 0,
+    borderRadius: 999,
+    borderWidth: 0,
+    backgroundColor: { default: "transparent", ":hover": "#f1f2f6" },
+    color: "#52525c",
+    fontSize: 11,
+    fontWeight: 600,
+    fontVariantNumeric: "tabular-nums",
+    cursor: "pointer",
+  },
+  indexBtnActive: {
+    backgroundColor: { default: "#5838ee", ":hover": "#4527d4" },
+    color: "#ffffff",
+  },
+  indexEllipsis: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: 26,
+    height: 16,
+    fontSize: 10,
+    color: "#8a8a96",
+    userSelect: "none",
   },
 });
 
@@ -175,6 +275,19 @@ export function WhiteboardPageRail({
       {...stylex.props(styles.rail(WHITEBOARD_PAGE_RAIL_WIDTH_PX, WHITEBOARD_CONTROLS_BAND_PX))}
       aria-label="Pages"
     >
+      <div {...stylex.props(styles.railHead)}>
+        <span {...stylex.props(styles.railTitle)}>Pages</span>
+        <button
+          type="button"
+          title="Collapse pages panel"
+          aria-label="Collapse pages panel"
+          {...stylex.props(styles.railClose)}
+          onClick={() => controller.patchUi({ pageRailOpen: false })}
+        >
+          <X size={13} />
+        </button>
+      </div>
+
       {pages.map((page, index) => {
         const active = page.id === activePageId;
         return (
@@ -189,7 +302,7 @@ export function WhiteboardPageRail({
               onClick={() => controller.navigateToPage(page.id)}
             >
               <PageThumbnail doc={doc} page={page} resolveImage={resolveImage} />
-              <span {...stylex.props(styles.label)}>Page {index + 1}</span>
+              <span {...stylex.props(styles.label, active && styles.labelActive)}>Page {index + 1}</span>
             </button>
             {canEdit && active && (
               <div {...stylex.props(styles.actions)}>
@@ -261,5 +374,101 @@ export function WhiteboardPageRail({
         </button>
       )}
     </aside>
+  );
+}
+
+/**
+ * Computes which page indices to show in the slim vertical index so 1..12 pages
+ * all show directly, and huge boards compress non-adjacent ranges cleanly.
+ */
+function visibleIndexEntries(total: number, activeIndex: number): Array<number | "gap"> {
+  if (total <= 12) return Array.from({ length: total }, (_, i) => i);
+  const keep = new Set<number>([0, total - 1]);
+  for (let i = Math.max(0, activeIndex - 2); i <= Math.min(total - 1, activeIndex + 2); i++) {
+    keep.add(i);
+  }
+  const sorted = [...keep].sort((a, b) => a - b);
+  const out: Array<number | "gap"> = [];
+  for (let i = 0; i < sorted.length; i++) {
+    if (i > 0 && sorted[i] - sorted[i - 1] > 1) out.push("gap");
+    out.push(sorted[i]);
+  }
+  return out;
+}
+
+interface WhiteboardPageIndexProps {
+  pages: readonly PageRecord[];
+  activeIndex: number;
+  canEdit: boolean;
+  onSelectPage: (index: number) => void;
+  onOpenThumbnails: () => void;
+  onAddPage: () => void;
+}
+
+/**
+ * Slim left-edge vertical page scrubber (`[Thumbnails] · 1 … N · +`).
+ * Gives 1-tap jumps across multi-page boards without modals or popovers.
+ */
+export function WhiteboardPageIndex({
+  pages,
+  activeIndex,
+  canEdit,
+  onSelectPage,
+  onOpenThumbnails,
+  onAddPage,
+}: WhiteboardPageIndexProps) {
+  const entries = visibleIndexEntries(pages.length, activeIndex);
+  return (
+    <nav
+      data-wb-hud="true"
+      aria-label="Page index"
+      {...stylex.props(styles.indexWrap(WHITEBOARD_CONTROLS_BAND_PX + 10))}
+    >
+      <div {...stylex.props(styles.indexPill)}>
+        <button
+          type="button"
+          title="Expand page thumbnails"
+          aria-label="Expand page thumbnails"
+          {...stylex.props(styles.indexBtn)}
+          onClick={onOpenThumbnails}
+        >
+          <PanelLeft size={14} />
+        </button>
+        <div {...stylex.props(styles.indexDivider)} />
+        {entries.map((entry, idx) =>
+          entry === "gap" ? (
+            <span key={`gap-${idx}`} aria-hidden="true" {...stylex.props(styles.indexEllipsis)}>
+              ·
+            </span>
+          ) : (
+            <button
+              key={pages[entry]?.id ?? entry}
+              type="button"
+              title={pages[entry]?.name || `Page ${entry + 1}`}
+              aria-label={`Page ${entry + 1}`}
+              aria-current={entry === activeIndex ? "page" : undefined}
+              {...stylex.props(styles.indexBtn, entry === activeIndex && styles.indexBtnActive)}
+              onClick={() => onSelectPage(entry)}
+            >
+              {entry + 1}
+            </button>
+          ),
+        )}
+        {canEdit && (
+          <>
+            <div {...stylex.props(styles.indexDivider)} />
+            <button
+              type="button"
+              title="Add page"
+              aria-label="Add page"
+              {...stylex.props(styles.indexBtn)}
+              onClick={onAddPage}
+            >
+              <Plus size={14} />
+            </button>
+          </>
+        )}
+      </div>
+    </nav>
   );
 }

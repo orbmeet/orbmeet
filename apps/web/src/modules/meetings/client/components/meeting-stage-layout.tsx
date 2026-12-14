@@ -3,7 +3,7 @@ import { progress } from "@orbmeet/ui/styles/animations";
 import { layout } from "@orbmeet/ui/styles/atoms";
 import { surfaces } from "@orbmeet/ui/styles/surfaces";
 import { inStage } from "@orbmeet/ui/styles/stage";
-import { accent, border, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { accent, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { env } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
@@ -77,15 +77,13 @@ const styles = stylex.create({
     justifyContent: "center",
     pointerEvents: "none",
   },
-  /** On the board: pass-through subtitle centered at the bottom — zero overlap with top tools or faces. */
+  /** On the board: dedicated slim caption band above the stage — zero collision with board toolbar or pages. */
   boardCaption: {
-    position: "absolute",
-    bottom: space.s5,
-    insetInline: 0,
-    zIndex: zIndex.meetingPanel,
+    flexShrink: 0,
     display: "flex",
     justifyContent: "center",
     pointerEvents: "none",
+    zIndex: zIndex.meetingPanel,
   },
   /**
    * Under an upright board: the faces across, then on a phone the
@@ -106,30 +104,12 @@ const styles = stylex.create({
     overflow: "hidden",
     backgroundColor: surface.board,
   },
-  surfaceCellTopRightInset: (inset: string) => ({
-    "--wb-top-right-inset": inset,
-  }),
   /**
-   * Compact horizontal face strip tucked into the top-right corner of the
-   * board's 52px header band; its width is measured and published as
-   * `--wb-top-right-inset` so ViewportControls flows cleanly beside it.
-   */
-  boardFacesStrip: {
-    position: "absolute",
-    top: 6,
-    right: 8,
-    zIndex: zIndex.meetingPanel,
-    pointerEvents: "auto",
-  },
-  /**
-   * Off a phone, the board runs edge-to-edge below the floating top bar with
-   * a crisp hairline rather than sacrificing 24px of outer card margins.
+   * Off a phone, the board runs edge-to-edge right up to the crisp hairline
+   * top bar with zero wasted outer margin.
    */
   surfaceCard: {
-    marginTop: space.s2,
-    borderTopWidth: 1,
-    borderTopStyle: "solid",
-    borderTopColor: border.subtle,
+    marginTop: 0,
   },
   surfaceContent: {
     overflow: "hidden",
@@ -292,8 +272,6 @@ export function MeetingStageLayout({
   const surfaceMounted = Boolean(stageSurface?.canMount);
   const surfaceHidden = !showSurfaceContent;
   const surfaceContainerRef = React.useRef<HTMLDivElement | null>(null);
-  const facesStripRef = React.useRef<HTMLDivElement | null>(null);
-  const [facesStripInsetPx, setFacesStripInsetPx] = React.useState(0);
 
   // When a mounted board moves behind Talk or a screen share, blur any focused
   // element inside it so keyboard shortcuts never fire against the hidden canvas.
@@ -332,26 +310,8 @@ export function MeetingStageLayout({
     ? hasContent && hasRemoteParticipants
     : roomLayout.faces === "column";
   const sideColumnShown = roomLayout.placement === "side" || (readOnly && facesInColumn);
-  const showFacesStrip = hasContent && !readOnly && roomLayout.faces === "strip";
-  React.useEffect(() => {
-    if (!showFacesStrip) {
-      setFacesStripInsetPx(0);
-      return;
-    }
-    const el = facesStripRef.current;
-    if (!el) return;
-    const measure = () => {
-      const width = Math.ceil(el.getBoundingClientRect().width);
-      setFacesStripInsetPx(width > 0 ? width + 8 : 0);
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [showFacesStrip, connectedParticipants.length]);
 
-  const defaultPanelWidth = sideColumnShown ? `calc(${SIDE_PANEL_WIDTH} + ${space.s3})` : "0px";
+  const defaultPanelWidth = sideColumnShown ? SIDE_PANEL_WIDTH : "0px";
 
   const facesColumn = facesInColumn && (
     <RoomFaces
@@ -479,12 +439,12 @@ export function MeetingStageLayout({
               !hasContent && styles.hiddenLayer,
             )}
           >
+            {hasContent && boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
             <div {...stylex.props(styles.contentRow)}>
               <div
                 {...stylex.props(
                   styles.surfaceCell,
                   !isPhone && styles.surfaceCard,
-                  facesStripInsetPx > 0 && styles.surfaceCellTopRightInset(`${facesStripInsetPx}px`),
                 )}
               >
                 <div
@@ -508,18 +468,6 @@ export function MeetingStageLayout({
                   {showScreenShareStage && (
                     <div {...stylex.props(layout.fill)}>
                       <ScreenShareStage onStopPresenting={onStopPresenting} />
-                    </div>
-                  )}
-                  {hasContent && boardCaption && <div {...stylex.props(styles.boardCaption)}>{boardCaption}</div>}
-                  {showFacesStrip && (
-                    <div ref={facesStripRef} {...stylex.props(styles.boardFacesStrip, boardControls)}>
-                      <RoomFaces
-                        variant="strip"
-                        roomy={!isNarrow}
-                        readOnly={false}
-                        raisedHands={raisedHands}
-                        onShowEveryone={onShowEveryone}
-                      />
                     </div>
                   )}
                 </div>

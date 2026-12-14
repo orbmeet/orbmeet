@@ -525,4 +525,16 @@ describe("teaching Orb", () => {
     expect(prompt).toHaveBeenCalledTimes(2);
     expect(input().value).toBe("");
   });
+
+  it("labels the Private trigger simply 'Private' in Everyone (never 'Private · Orb')", async () => {
+    const roomThreads: TimelineThreadsProps = {
+      ...privateWithFayaz(),
+      active: { kind: "room" },
+      orb: { unread: 0 },
+    };
+    await mount({ orb: orb(), threads: roomThreads });
+    const privateTrigger = container.querySelector('button[aria-label="Private conversations"]');
+    expect(privateTrigger?.textContent?.trim()).toBe("Private");
+    expect(privateTrigger?.textContent).not.toContain("Orb");
+  });
 });

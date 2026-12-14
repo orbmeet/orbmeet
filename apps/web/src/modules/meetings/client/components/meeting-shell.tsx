@@ -19,7 +19,7 @@ const styles = stylex.create({
    * Pinned to chrome.ts by meeting-top-bar.test.ts.
    */
   topBarHeight: {
-    "--meeting-top-bar-height": { default: "60px", "@media (max-width: 899px)": "108px" },
+    "--meeting-top-bar-height": { default: "52px", "@media (max-width: 899px)": "100px" },
   },
   /** Header band. The band itself is inert; only the header inside it is not. */
   headerBand: {

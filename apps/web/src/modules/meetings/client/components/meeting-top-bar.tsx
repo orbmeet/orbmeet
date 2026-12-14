@@ -1,7 +1,5 @@
 import { BrandMark } from "@orbmeet/ui/react";
-import { surface } from "@orbmeet/ui/tokens/colors.stylex";
-import { radii } from "@orbmeet/ui/tokens/radii.stylex";
-import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
+import { border, surface } from "@orbmeet/ui/tokens/colors.stylex";
 import { topBar } from "@orbmeet/ui/tokens/markers.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import * as stylex from "@stylexjs/stylex";
@@ -36,15 +34,17 @@ const styles = stylex.create({
     // chrome.ts — the band the stage reserves (see MeetingShell). StyleX
     // compiles this file statically, so the numbers are spelled out here and
     // pinned to those constants by meeting-top-bar.test.ts.
-    height: { default: 60, [TWO_ROWS]: 108 },
+    height: { default: 52, [TWO_ROWS]: 100 },
     boxSizing: "border-box",
-    paddingTop: space.s2,
-    paddingInline: space.s3,
-    backgroundColor: surface.canvas,
+    backgroundColor: surface.raised,
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: border.subtle,
   },
   /**
-   * The bar itself: a white card floating in that band, like every other
-   * region of the room, rather than controls printed on the canvas.
+   * Three zones in one crisp full-width studio bar: identity on the left,
+   * stage switch (Talk · Board · Screen) dead centre, and your AV + room
+   * actions on the right.
    */
   card: {
     display: "grid",
@@ -58,12 +58,8 @@ const styles = stylex.create({
     alignContent: "center",
     columnGap: space.s3,
     rowGap: space.s1,
-    paddingInlineStart: space.s3,
-    paddingInlineEnd: space.s2,
-    borderRadius: { default: radii.pill, [TWO_ROWS]: radii.card },
-    backgroundColor: `color-mix(in oklab, ${surface.raised} 90%, transparent)`,
-    backdropFilter: "blur(20px)",
-    boxShadow: shadows.card,
+    paddingInlineStart: space.s3_5,
+    paddingInlineEnd: space.s3,
   },
   lead: {
     gridColumn: { default: "auto", [TWO_ROWS]: "1 / -1" },
@@ -106,7 +102,7 @@ export function MeetingTopBar({
       <div ref={cardRef} {...stylex.props(styles.card, topBar)}>
         <div ref={leadRef} {...stylex.props(styles.lead)}>
           {/* The shared mark, drawn inline: the same one every other surface shows. */}
-          <BrandMark size={32} />
+          <BrandMark size={28} />
           {identity}
         </div>
         <div {...stylex.props(styles.centre)}>{controls}</div>

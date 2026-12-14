@@ -18,24 +18,23 @@ import { SpeechSwitch } from "./speech-switch";
 
 const styles = stylex.create({
   /**
-   * One column, a card beside the stage, made like the board's card beside
-   * it: the same gutter (`space.s3`) from the top bar, the window's edge and
-   * its bottom, the same radius and lift, so their edges line up. The stage
-   * reserves exactly its width and one gutter (`stage.panel`), so the board
-   * and the gallery reflow beside it rather than being covered by it.
+   * One docked studio column beside the stage: flush with the top bar and
+   * viewport edges along a crisp 1px hairline so zero board pixels are lost
+   * to outer card gutters.
    */
   column: {
     position: "absolute",
-    top: `calc(${stage.top} + ${space.s3})`,
-    right: `calc(${stage.right} + ${space.s3})`,
-    bottom: `calc(${stage.bottom} + ${space.s3})`,
+    top: stage.top,
+    right: stage.right,
+    bottom: stage.bottom,
     zIndex: zIndex.meetingPanel,
     display: "flex",
     flexDirection: "column",
     overflow: "hidden",
-    borderRadius: radii.card,
+    borderLeftWidth: 1,
+    borderLeftStyle: "solid",
+    borderLeftColor: border.subtle,
     backgroundColor: surface.raised,
-    boxShadow: shadows.card,
   },
   width: (width: string) => ({ width }),
   /**
@@ -51,6 +50,9 @@ const styles = stylex.create({
     zIndex: "auto",
     marginInline: space.s3,
     marginBottom: space.s3,
+    borderRadius: radii.card,
+    borderLeftWidth: 0,
+    boxShadow: shadows.card,
     flexGrow: 0,
     flexShrink: 0,
     flexBasis: "clamp(180px, 24%, 260px)",

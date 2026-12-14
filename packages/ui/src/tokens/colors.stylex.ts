@@ -211,10 +211,10 @@ export const decor = stylex.defineVars({
   /** The auth orb's satellites — a cooler violet than the accent they orbit. */
   orbSky: "#a996ff",
   orbSkyLight: "#d4caff",
-  /** Warm paper: the whiteboard desk, the entry card, the handoff sheet. */
-  paper: "light-dark(#f2f0ec, #16151a)",
-  paperWarm: "light-dark(#f7f3ee, #1a191e)",
-  paperCool: "light-dark(#f7f7f6, #18181c)",
+  /** Studio paper grounds: entry card, handoff sheet, subtle surfaces. */
+  paper: "light-dark(#f1f2f6, #16151a)",
+  paperWarm: "light-dark(#f5f6fa, #1a191e)",
+  paperCool: "light-dark(#f7f8fb, #18181c)",
   /** The recorder's dead-screen ground — near-black, but not the scrim. */
   voidGround: "#111111",
 });
@@ -261,7 +261,7 @@ export const surface = stylex.defineVars({
   /** Cards, dialogs, inputs: white, or the dark theme's lifted grey. */
   raised: "light-dark(#ffffff, #121217)",
   /** The app's page ground (pre-join, loading, meeting backdrop). */
-  canvas: "light-dark(#f3f2ee, #0e0e11)",
+  canvas: "light-dark(#f1f2f6, #0e0e11)",
   /**
    * The desk a whiteboard page lies on, and every band of meeting chrome that
    * touches it. One colour, so a room with a board open reads as two surfaces
@@ -286,11 +286,11 @@ export const surface = stylex.defineVars({
    * One value in both themes: the board is paper on a desk, and paper is
    * light whatever the room around it is.
    */
-  board: "#e8e8ec",
+  board: "#eceef3",
   /** Transient notice shells: lighter than canvas so they read as raised. */
   elevated: "light-dark(#fcfcfd, #1b1b22)",
   /** A quiet inset well — code blocks, empty states, disabled fields. */
-  sunken: "light-dark(#f4f4f7, #0d0d11)",
+  sunken: "light-dark(#f3f4f8, #0d0d11)",
   /** Dark glass over a light ground (loading overlays on video). */
   inverse: "light-dark(#131218, #26262e)",
 });

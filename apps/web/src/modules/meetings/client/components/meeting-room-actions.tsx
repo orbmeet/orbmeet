@@ -40,7 +40,6 @@ import {
   dockItemStyles,
   dockStyles,
 } from "./dock-primitives";
-import { OrbPopoverButton, type OrbPopoverControls } from "./orb-popover";
 import { PeopleFacepile } from "./people-facepile";
 import { commandKLabel } from "@/lib/command-k";
 
@@ -78,8 +77,6 @@ export interface MeetingRoomActionsProps {
   };
   /** The people in the room. Omit where there is no People panel. */
   people?: { open: boolean; count: number; onToggle: () => void };
-  /** First-class Orb popover launcher in the top rail. */
-  orb?: OrbPopoverControls;
   /** Talk stage layout toggle (Auto gallery vs Spotlight). */
   layoutMode?: { spotlight: boolean; onToggle: () => void };
   /** Opens the command palette. Omit where there is no keyboard to drive it. */
@@ -521,7 +518,6 @@ export function MeetingRoomActions({
   captions,
   timeline,
   people,
-  orb,
   layoutMode,
   onOpenCommands,
   leavePending = false,
@@ -577,7 +573,6 @@ export function MeetingRoomActions({
           onToggle={recording.onToggle}
         />
       )}
-      {orb && <OrbPopoverButton {...orb} />}
       <div {...stylex.props(dockStyles.cluster)}>
         <DockButton
           icon={Captions}

@@ -85,12 +85,14 @@ function selectFacesPlacement(
   active: MeetingSideColumnTab | null,
 ): FacesPlacement {
   if (!input.contentOnStage) return "stage";
-  if (side) return active !== null ? "column" : "strip";
+  // On wide screens, faces dock cleanly at the top of the ONE right column when
+  // Chat or People is open, and leave the board 100% unobstructed when closed
+  // (never floating a dark strip over the whiteboard canvas).
+  if (side) return active !== null ? "column" : "none";
   // Under an upright board, People is where the faces live as full tiles;
-  // otherwise keep compact faces in the board's top-right band so the writing
-  // surface keeps the full vertical height on an iPad in portrait.
+  // otherwise keep the writing surface 100% clear on an upright tablet.
   if (active === "people") return "panel";
-  if (!input.isPhone) return "strip";
+  if (!input.isPhone) return "none";
   if (input.isLandscape) return "none";
   return "row";
 }

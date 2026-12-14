@@ -47,7 +47,7 @@ export const PHONE_DOCK_HEIGHT_PX = 64;
  * came out of the drawing surface. Up here the bottom of the screen carries
  * nothing that can be pressed.
  */
-export const DESKTOP_TOP_BAR_HEIGHT_PX = 60;
+export const DESKTOP_TOP_BAR_HEIGHT_PX = 52;
 
 /**
  * Below this width (a portrait tablet) the top bar cannot hold the room's name
@@ -59,7 +59,7 @@ export const DESKTOP_TOP_BAR_TWO_ROW_MAX_WIDTH_PX = 899;
  * The top bar's height in that two-row layout. The stage reserves it too:
  * reserving the one-row height let the bar cover the board's page and zoom bar.
  */
-export const DESKTOP_TOP_BAR_TWO_ROW_HEIGHT_PX = 108;
+export const DESKTOP_TOP_BAR_TWO_ROW_HEIGHT_PX = 100;
 
 /**
  * Breathing room between a piece of chrome and the stage content it floats

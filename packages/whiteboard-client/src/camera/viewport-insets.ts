@@ -1,12 +1,14 @@
 // The permanent tool dock occupies a stable band above the canvas document.
 
 /**
- * Height reserved below the top controls band for the palm-safe horizontal
- * studio ribbon (`44px` ribbon + `8px` breathing room). Keeping tools at the
- * top gives full horizontal page width and keeps the bottom edge 100% clear
- * for a resting wrist on iPad.
+ * Unified top board studio bar height on desktop & iPad: page indicator left,
+ * drawing tools centered, presenting/zoom controls right — all in one 48px
+ * non-overlapping horizontal bar. Bottom edge remains 100% clear for palm rest.
  */
-export const WHITEBOARD_RIBBON_BAND_PX = 52;
+export const WHITEBOARD_CONTROLS_BAND_PX = 48;
+
+/** Left-edge whisper-thin vertical page index scrubber gutter (34px pill + 12px edge). */
+export const WHITEBOARD_PAGE_INDEX_BAND_PX = 46;
 
 /** The least a regular board keeps between the page and an edge with nothing on it. */
 export const WHITEBOARD_EDGE_INSET_PX = 10;
@@ -40,32 +42,18 @@ export const WHITEBOARD_TOOLBAR_HEIGHT = {
 
 /** The compact pager dock: h-11 buttons + container padding/border. */
 export const VIEWPORT_CONTROLS_HEIGHT_PX = 56;
-/** A regular board's control capsules: 30px buttons in a 36px capsule. */
-const REGULAR_CONTROLS_HEIGHT_PX = 36;
 /** Breathing room between the pager dock and the page content. */
 export const VIEWPORT_CONTROLS_GAP_PX = 12;
 /** Pager dock offset from the cell bottom (0.75rem). */
 export const VIEWPORT_CONTROLS_BOTTOM_OFFSET_PX = 12;
-/** A regular board's capsules: their offset from the cell's bottom edge, and the gap above them. */
-const REGULAR_CONTROLS_OFFSET_PX = 8;
-
-/**
- * The band at the top of a regular board that holds its page and zoom
- * controls: the capsules, their offset from the cell's top edge, and the gap
- * under them. The camera centres the page in what the bands leave.
- */
-export const WHITEBOARD_CONTROLS_BAND_PX =
-  REGULAR_CONTROLS_OFFSET_PX * 2 + REGULAR_CONTROLS_HEIGHT_PX;
 
 /**
  * The top band as the controls actually stand, given their measured height.
- * On a board too narrow for the page controls and the status (presenting,
- * following) on one line they wrap to a second, and a band held at one row
- * left that row standing on the page's top-left corner. Never below one row.
+ * Never below the unified 48px bar.
  */
 export function whiteboardControlsBandPx(controlsHeightPx: number | undefined): number {
   if (controlsHeightPx === undefined) return WHITEBOARD_CONTROLS_BAND_PX;
-  return Math.max(WHITEBOARD_CONTROLS_BAND_PX, REGULAR_CONTROLS_OFFSET_PX * 2 + controlsHeightPx);
+  return Math.max(WHITEBOARD_CONTROLS_BAND_PX, controlsHeightPx);
 }
 
 /**

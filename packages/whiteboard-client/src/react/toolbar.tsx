@@ -16,6 +16,7 @@ import {
   Highlighter,
   ImagePlus,
   Minus,
+  MousePointer2,
   Pen,
   Plus,
   Redo2,
@@ -59,17 +60,30 @@ const styles = stylex.create({
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    gap: 3,
+    gap: 2,
     maxWidth: "100%",
-    paddingBlock: 5,
+    paddingBlock: 4,
     paddingInline: 6,
-    borderRadius: 15,
+    borderRadius: 12,
     backgroundColor: "rgba(255, 255, 255, 0.96)",
     backdropFilter: "blur(16px)",
     borderWidth: 1,
     borderStyle: "solid",
-    borderColor: "rgba(20, 20, 24, 0.09)",
-    boxShadow: "0 6px 24px rgba(20, 20, 24, 0.09)",
+    borderColor: "rgba(17, 18, 24, 0.09)",
+    boxShadow: "0 4px 16px rgba(17, 18, 24, 0.08)",
+  },
+  /** Inline mode inside the unified 48px top studio bar: flush, zero box shadow or floating overlap. */
+  inlineRibbon: {
+    pointerEvents: "auto",
+    display: "inline-flex",
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    gap: 2,
+    overflowX: "auto",
+    scrollbarWidth: "none",
+    paddingBlock: 2,
+    paddingInline: 2,
   },
   strip: {
     position: "absolute",
@@ -97,18 +111,18 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: 34,
-    height: 34,
-    borderRadius: 10,
+    width: 32,
+    height: 32,
+    borderRadius: 8,
     borderWidth: 0,
-    backgroundColor: "transparent",
-    color: "#3f3f46",
+    backgroundColor: { default: "transparent", ":hover": "#f1f2f6" },
+    color: "#3f3f48",
     cursor: "pointer",
     flexShrink: 0,
   },
   btnActive: {
-    backgroundColor: "#efeaff",
-    color: "#5630eb",
+    backgroundColor: { default: "#f0ecff", ":hover": "#f0ecff" },
+    color: "#5838ee",
   },
   btnDisabled: {
     opacity: 0.36,
@@ -262,6 +276,8 @@ interface WhiteboardToolbarProps {
   controller: BoardController;
   chrome: WhiteboardChromeConfig;
   railOffsetPx?: number;
+  /** Renders inline inside the unified 48px top studio bar rather than floating over the canvas. */
+  embedded?: boolean;
   onPaste: () => void;
   onTriggerImageUpload?: () => void;
   onTriggerPdfImport?: () => void;
@@ -292,6 +308,7 @@ export function WhiteboardToolbar({
   controller,
   chrome,
   railOffsetPx = 0,
+  embedded = false,
   onPaste,
   onTriggerImageUpload,
   onTriggerPdfImport,
@@ -316,7 +333,7 @@ export function WhiteboardToolbar({
   const toolbarContent = (
     <div
       data-wb-hud="true"
-      {...stylex.props(isRegular ? styles.ribbon : styles.strip)}
+      {...stylex.props(embedded ? styles.inlineRibbon : isRegular ? styles.ribbon : styles.strip)}
       role="toolbar"
       aria-label="Whiteboard tools"
     >
@@ -328,9 +345,7 @@ export function WhiteboardToolbar({
         {...stylex.props(styles.btn, ui.tool === "select" && styles.btnActive)}
         onClick={() => selectTool("select")}
       >
-        <svg width={18} height={18} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M5 2.5v17l4.5-4.25 3.5 7 3.5-1.75-3.5-7h6.5L5 2.5Z" stroke="currentColor" strokeLinejoin="round" />
-        </svg>
+        <MousePointer2 size={17} />
       </button>
 
       {canEdit && (
@@ -633,7 +648,7 @@ export function WhiteboardToolbar({
     </div>
   );
 
-  if (isRegular) {
+  if (isRegular && !embedded) {
     return (
       <div {...stylex.props(styles.ribbonWrap(12 + railOffsetPx, WHITEBOARD_CONTROLS_BAND_PX))}>
         {toolbarContent}

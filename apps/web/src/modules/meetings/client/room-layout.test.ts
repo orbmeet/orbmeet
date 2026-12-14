@@ -32,9 +32,9 @@ describe("selectRoomLayout", () => {
     });
   });
 
-  it("puts faces in the top-right board strip while no panel is open on a wide screen", () => {
+  it("leaves the board unobstructed while no panel is open on a wide screen", () => {
     const board = { ...desktop, contentOnStage: true };
-    expect(selectRoomLayout(board)).toMatchObject({ active: null, placement: null, faces: "strip" });
+    expect(selectRoomLayout(board)).toMatchObject({ active: null, placement: null, faces: "none" });
   });
 
   it("puts the faces over whichever panel is open beside the board", () => {
@@ -52,7 +52,7 @@ describe("selectRoomLayout", () => {
     });
   });
 
-  it("keeps an upright tablet's faces in the top-right strip unless People is docked below", () => {
+  it("keeps an upright tablet's board unobstructed unless People is docked below", () => {
     const upright = { ...desktop, usesBottomSheets: true, isLandscape: false, contentOnStage: true };
     expect(selectRoomLayout({ ...upright, panel: "people" })).toEqual({
       tabs: ["people", "timeline"],
@@ -60,10 +60,10 @@ describe("selectRoomLayout", () => {
       placement: "below",
       faces: "panel",
     });
-    // The Conversation under the board or no panel at all: faces stay in the
-    // board's top-right strip so no bottom face row steals vertical writing space.
-    expect(selectRoomLayout({ ...upright, panel: "timeline" })).toMatchObject({ placement: "below", faces: "strip" });
-    expect(selectRoomLayout(upright)).toMatchObject({ placement: null, faces: "strip" });
+    // The Conversation under the board or no panel at all: keep the board
+    // 100% clear of floating face overlays on an upright tablet.
+    expect(selectRoomLayout({ ...upright, panel: "timeline" })).toMatchObject({ placement: "below", faces: "none" });
+    expect(selectRoomLayout(upright)).toMatchObject({ placement: null, faces: "none" });
   });
 
   it("docks an upright tablet's Conversation under Talk's stage, and keeps People a sheet", () => {

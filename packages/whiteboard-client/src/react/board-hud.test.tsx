@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { BoardController } from "../engine/controller.ts";
 import { BoardStore } from "../engine/store.ts";
 import { resolveWhiteboardChrome } from "./chrome.ts";
-import { WhiteboardPageRail } from "./page-rail.tsx";
+import { WhiteboardPageIndex, WhiteboardPageRail } from "./page-rail.tsx";
 import { WhiteboardToolbar } from "./toolbar.tsx";
 import { ViewportControls } from "./viewport-controls.tsx";
 
@@ -93,5 +93,28 @@ describe("Whiteboard HUD accessibility", () => {
     expect(html).not.toContain('role="button"');
     expect(html).toContain('aria-label="Duplicate page"');
     expect(html).toContain('aria-label="Delete page"');
+  });
+
+  it("renders WhiteboardPageIndex with left-edge page numbers and active aria-current", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    doc.pages.push(createPageRecord({ id: "page_2", name: "Page 2" }));
+    doc.pages.push(createPageRecord({ id: "page_3", name: "Page 3" }));
+
+    const html = renderToStaticMarkup(
+      <WhiteboardPageIndex
+        pages={doc.pages}
+        activeIndex={1}
+        canEdit
+        onSelectPage={() => {}}
+        onOpenThumbnails={() => {}}
+        onAddPage={() => {}}
+      />,
+    );
+
+    expect(html).toContain('data-wb-hud="true"');
+    expect(html).toContain('aria-label="Page index"');
+    expect(html).toContain('aria-label="Expand page thumbnails"');
+    expect(html).toContain('aria-label="Page 2" aria-current="page"');
+    expect(html).toContain('aria-label="Add page"');
   });
 });

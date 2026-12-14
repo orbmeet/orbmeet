@@ -4,11 +4,14 @@ import { BrandMark } from "@orbmeet/ui/react";
 import * as React from "react";
 import {
   CameraOff,
+  Check,
+  ChevronDown,
   Mic,
   MicOff,
   Settings2,
   Sparkles,
   Video,
+  Volume2,
 } from "lucide-react";
 import { spinner as spinnerRing } from "@orbmeet/ui/styles/animations";
 import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
@@ -19,23 +22,34 @@ import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
 import { fonts, text, tracking, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
-import { Button } from "@orbmeet/ui/react";
-import { Avatar } from "@orbmeet/ui/react";
-import { BottomSheet } from "@orbmeet/ui/react";
+import {
+  Avatar,
+  BottomSheet,
+  Button,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuRoot,
+  MenuTrigger,
+} from "@orbmeet/ui/react";
 import { ADMISSION_PENDING_TTL_MS } from "@/modules/meetings/contract/constants";
 import { BackgroundEffectPicker } from "@/modules/meetings/client/components/background-effect-picker";
 import { CopyLinkButton } from "@/modules/meetings/client/components/meeting-identity";
 import { useCopyToClipboard } from "@/lib/hooks/use-copy-to-clipboard";
+import { MicrophoneLevelMeter } from "@/modules/meetings/client/components/microphone-level-meter";
+import { PreJoinCaptionRow } from "@/modules/meetings/client/components/pre-join-caption-row";
 import { PreJoinDeviceForm, PreJoinDeviceNotice } from "@/modules/meetings/client/components/pre-join-device-form";
 import { useRotationRepaintRef } from "@/modules/meetings/client/components/meeting-video-track";
 import { videoTrack } from "@/modules/meetings/client/meeting-styles";
 import type { MeetingWaitingReason } from "@/modules/meetings/client/entry/join-outcome";
 import type { PreJoinSubmission } from "@/modules/meetings/client/types";
-import { selectedDeviceLabel } from "@/modules/meetings/client/media/devices";
+import { cleanMediaDeviceLabel, selectedDeviceLabel } from "@/modules/meetings/client/media/devices";
 import {
   getDevicePickerPlaceholder,
   getToggleBlockedReason,
 } from "@/modules/meetings/client/pre-join-device-status";
+import { canSelectAudioOutput, playSpeakerTestTone } from "@/modules/meetings/client/speaker-test";
 import { glass, inkWash } from "@orbmeet/ui/tokens/wash.stylex";
 import {
   loadStoredMeetingDisplayName,
@@ -49,7 +63,7 @@ import {
   speechLanguageDisplayName,
 } from "@/modules/meetings/client/captions/languages";
 import type { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
-import { usePreJoinMedia } from "@/modules/meetings/client/media/use-meeting-media";
+import { usePreJoinMedia, type PreJoinDevicesView } from "@/modules/meetings/client/media/use-meeting-media";
 
 const styles = stylex.create({
   /**
@@ -98,44 +112,48 @@ const styles = stylex.create({
   },
 
   /**
-   * The doorway, in the room's language: one flat card with a hairline edge
-   * and a contact shadow, not a slab lifted off the page.
+   * Studio greenroom layout: camera stage + compact hardware strip on the left,
+   * clean join card on the right. On a phone it collapses into a single
+   * viewport-fitting column where the preview absorbs remaining height.
    */
   card: {
     display: "flex",
     minHeight: 0,
     width: "100%",
-    maxWidth: { default: null, [bp.sm]: "60rem" },
+    maxWidth: { default: null, [bp.sm]: "66rem" },
     flexGrow: { default: 1, [bp.sm]: 0 },
     flexDirection: { default: "column", [bp.sm]: "row" },
     alignItems: { default: "stretch", [bp.sm]: "center" },
-    gap: { default: space.s4, [bp.sm]: space.s8 },
-    borderRadius: { default: 0, [bp.sm]: radii.card },
-    borderWidth: { default: 0, [bp.sm]: 1 },
-    borderStyle: "solid",
-    borderColor: neutral.n150,
-    backgroundColor: { default: "transparent", [bp.sm]: surface.raised },
-    padding: { default: 0, [bp.sm]: space.s6 },
-    boxShadow: { default: "none", [bp.sm]: `0 1px 2px ${inkWash.x04}, 0 16px 40px -24px ${inkWash.x10}` },
+    gap: { default: space.s4, [bp.sm]: space.s6 },
+  },
+
+  /** Left studio stage: preview tile stacked cleanly above the hardware strip. */
+  previewCol: {
+    display: "flex",
+    flexDirection: "column",
+    gap: space.s3,
+    minWidth: 0,
+    minHeight: 0,
+    flexGrow: { default: 1, [bp.sm]: 0 },
+    flexShrink: 0,
+    flexBasis: { default: null, [bp.sm]: "57%" },
   },
 
   /**
    * You, as the room will see you — built like a room tile, so the preview
-   * and the tile you appear in a second later are the same object: black
-   * under a live camera, the light avatar ground when it is off, the same
-   * hairline edge either way.
+   * and the tile you appear in a second later are the same object: dark
+   * under a live camera, the crisp cool-neutral avatar ground when off.
    */
   preview: {
     position: "relative",
-    minHeight: 260,
+    minHeight: 240,
     flexGrow: { default: 1, [bp.sm]: 0 },
-    flexShrink: 0,
-    flexBasis: { default: null, [bp.sm]: "54%" },
     overflow: "hidden",
     isolation: "isolate",
-    borderRadius: radii.control,
+    borderRadius: radii.card,
     backgroundColor: neutral.n900,
-    aspectRatio: { default: null, [bp.sm]: "16 / 11" },
+    aspectRatio: { default: null, [bp.sm]: "16 / 10" },
+    boxShadow: { default: "none", [bp.sm]: `0 1px 2px ${inkWash.x04}, 0 18px 40px -24px ${inkWash.x12}` },
   },
   /** The tile's edge, drawn over its contents so video cannot cover it. */
   previewEdge: {
@@ -241,50 +259,201 @@ const styles = stylex.create({
     boxShadow: `0 20px 25px -5px ${inkWash.x10}, 0 8px 10px -6px ${inkWash.x10}`,
   },
 
-  // It grows across the row beside the preview; down a phone, the preview takes the slack.
-  aside: { display: "flex", minWidth: 0, flexGrow: { default: 0, [bp.sm]: 1 }, flexDirection: "column" },
+  // Right join card: crisp white studio panel on tablet/desktop, seamless column on phone.
+  aside: {
+    display: "flex",
+    minWidth: 0,
+    flexGrow: { default: 0, [bp.sm]: 1 },
+    flexDirection: "column",
+    borderRadius: { default: 0, [bp.sm]: radii.card },
+    borderWidth: { default: 0, [bp.sm]: 1 },
+    borderStyle: "solid",
+    borderColor: neutral.n150,
+    backgroundColor: { default: "transparent", [bp.sm]: surface.raised },
+    padding: { default: 0, [bp.sm]: space.s6 },
+    boxShadow: { default: "none", [bp.sm]: `0 1px 2px ${inkWash.x04}, 0 18px 40px -24px ${inkWash.x10}` },
+  },
   eyebrow: { margin: 0, fontSize: text.xs, fontWeight: weight.semibold, color: accent.a700 },
   heading: {
     margin: 0,
     marginTop: space.s1,
     fontFamily: fonts.heading,
-    fontSize: { default: "1.75rem", [bp.sm]: "2.25rem" },
-    lineHeight: 1.05,
+    fontSize: { default: "1.625rem", [bp.sm]: "2rem" },
+    lineHeight: 1.08,
     fontWeight: weight.semibold,
-    letterSpacing: "-0.045em",
+    letterSpacing: "-0.04em",
     color: ink.strong,
   },
   meta: {
     margin: 0,
-    marginTop: space.s2_5,
+    marginTop: space.s3,
     display: "flex",
     flexWrap: "wrap",
     alignItems: "center",
     columnGap: space.s2,
-    rowGap: space.s1,
-    fontSize: text.sm,
-    color: neutral.n500,
+    rowGap: space.s1_5,
+    fontSize: text.xs,
+    color: ink.muted,
   },
   /** The code, set as the room sets its clock: a mono readout in a hairline chip. */
   code: {
     display: "inline-flex",
-    height: 22,
+    height: 24,
     alignItems: "center",
     borderRadius: radii.field,
-    paddingInline: space.s1_5,
+    paddingInline: space.s2,
+    fontFamily: fonts.mono,
     fontVariantNumeric: "tabular-nums",
     fontSize: text.xs2,
     letterSpacing: tracking.wide,
-    color: neutral.n600,
-    backgroundColor: neutral.n50,
+    color: neutral.n700,
+    backgroundColor: surface.sunken,
     boxShadow: `inset 0 0 0 1px ${neutral.n150}`,
   },
-  /** Whether the room is live: green while it is, amber while it is not open, grey otherwise. */
-  status: { display: "inline-flex", alignItems: "center", gap: space.s1_5 },
-  statusDot: { height: 7, width: 7, flexShrink: 0, borderRadius: radii.pill, backgroundColor: neutral.n300 },
-  statusLive: { backgroundColor: live.l500, boxShadow: `0 0 0 3px color-mix(in oklab, ${live.l500} 18%, transparent)` },
+  /** Whether the room is live: crisp status pill. */
+  status: {
+    display: "inline-flex",
+    height: 24,
+    alignItems: "center",
+    gap: space.s1_5,
+    borderRadius: radii.pill,
+    backgroundColor: surface.sunken,
+    paddingInline: space.s2_5,
+    fontSize: text.xs2,
+    fontWeight: weight.semibold,
+    color: neutral.n700,
+    boxShadow: `inset 0 0 0 1px ${neutral.n150}`,
+  },
+  statusPillLive: {
+    backgroundColor: live.l50,
+    color: live.l800,
+    boxShadow: `inset 0 0 0 1px ${live.l200}`,
+  },
+  statusPillClosed: {
+    backgroundColor: warning.w50,
+    color: warning.w800,
+    boxShadow: `inset 0 0 0 1px ${warning.w200}`,
+  },
+  statusDot: { height: 6, width: 6, flexShrink: 0, borderRadius: radii.pill, backgroundColor: neutral.n400 },
+  statusLive: { backgroundColor: live.l500 },
   statusClosed: { backgroundColor: warning.w500 },
   dot: { height: 3, width: 3, borderRadius: radii.pill, backgroundColor: neutral.n300 },
+
+  /** Desktop/tablet hardware strip under the camera preview: Mic · Camera · Speaker. */
+  hardwareWrap: {
+    display: { default: "none", [bp.sm]: "flex" },
+    flexDirection: "column",
+    gap: space.s2,
+  },
+  hardwareGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+    gap: space.s2,
+  },
+  hardwareChip: {
+    display: "flex",
+    minWidth: 0,
+    height: 40,
+    alignItems: "center",
+    gap: space.s2,
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: { default: neutral.n150, [env.hoverable]: { default: neutral.n150, ":hover": neutral.n200 } },
+    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": neutral.n50 } },
+    paddingInline: space.s2_5,
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    fontWeight: weight.medium,
+    color: neutral.n800,
+    textAlign: "start",
+    cursor: "pointer",
+  },
+  hardwareChipDisabled: {
+    opacity: 0.65,
+    cursor: "default",
+  },
+  hardwareChipIcon: { flexShrink: 0, color: neutral.n500 },
+  hardwareChipIconOff: { color: danger.d500 },
+  hardwareChipLabel: { minWidth: 0, flexGrow: 1 },
+  hardwareChevron: { flexShrink: 0, color: neutral.n400 },
+  speakerChipWrap: {
+    display: "flex",
+    minWidth: 0,
+    height: 40,
+    alignItems: "center",
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n150,
+    backgroundColor: surface.raised,
+    overflow: "hidden",
+  },
+  speakerChipTrigger: {
+    display: "flex",
+    minWidth: 0,
+    flexGrow: 1,
+    height: "100%",
+    alignItems: "center",
+    gap: space.s1_5,
+    borderWidth: 0,
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n50 } },
+    paddingInlineStart: space.s2_5,
+    paddingInlineEnd: space.s1_5,
+    fontFamily: "inherit",
+    fontSize: text.xs,
+    fontWeight: weight.medium,
+    color: neutral.n800,
+    textAlign: "start",
+    cursor: "pointer",
+  },
+  speakerStatic: {
+    display: "flex",
+    minWidth: 0,
+    flexGrow: 1,
+    alignItems: "center",
+    gap: space.s1_5,
+    paddingInlineStart: space.s2_5,
+    paddingInlineEnd: space.s1_5,
+    fontSize: text.xs,
+    fontWeight: weight.medium,
+    color: neutral.n600,
+  },
+  speakerTestBtn: {
+    display: "inline-flex",
+    height: "100%",
+    flexShrink: 0,
+    alignItems: "center",
+    borderWidth: 0,
+    borderLeftWidth: 1,
+    borderLeftStyle: "solid",
+    borderLeftColor: neutral.n150,
+    backgroundColor: { default: "transparent", [env.hoverable]: { default: "transparent", ":hover": neutral.n50 } },
+    paddingInline: space.s2_5,
+    fontFamily: "inherit",
+    fontSize: text.xs2,
+    fontWeight: weight.semibold,
+    color: accent.a700,
+    cursor: { default: "pointer", ":disabled": "wait" },
+    opacity: { default: 1, ":disabled": 0.6 },
+  },
+  hardwareMenu: { minWidth: "15rem", maxWidth: "20rem", maxHeight: "16rem", overflowY: "auto" },
+  hardwareMenuItem: { display: "flex", width: "100%", alignItems: "center", justifyContent: "space-between", gap: space.s2 },
+  hardwareCheck: { flexShrink: 0, color: accent.a600 },
+  hardwareMeterCard: {
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: neutral.n150,
+    backgroundColor: surface.raised,
+    paddingInline: space.s3,
+    paddingTop: space.s0_5,
+    paddingBottom: space.s2,
+  },
+  desktopCaptionRow: {
+    display: { default: "none", [bp.sm]: "block" },
+    marginTop: space.s4,
+  },
 
   /** What happened last time, so walking back in is a return, not a restart. */
 
@@ -342,24 +511,10 @@ const styles = stylex.create({
     fontFamily: "inherit",
     cursor: "pointer",
   },
-  devicesInline: { display: { default: "none", [bp.sm]: "flex" } },
   devicesSheet: { display: { default: "flex", [bp.sm]: "none" } },
   devicesText: { minWidth: 0, flexGrow: 1, fontSize: text.xs, lineHeight: 1.5, color: neutral.n600 },
   devicesAction: { flexShrink: 0, fontSize: text.xs, fontWeight: weight.semibold, color: accent.a700 },
   devicesIcon: { flexShrink: 0, color: neutral.n400 },
-  inlineDevices: {
-    marginTop: space.s3,
-    display: { default: "none", [bp.sm]: "block" },
-    maxHeight: "min(220px, 32dvh)",
-    overflowY: "auto",
-    overscrollBehavior: "contain",
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: neutral.n150,
-    backgroundColor: neutral.n50,
-    padding: space.s3,
-  },
   notice: { marginTop: space.s3 },
 
   /** Amber, not red: waiting is expected, not broken. */
@@ -575,7 +730,6 @@ export function PreJoinScreen({
   const { copy: copyToClipboard } = useCopyToClipboard();
   const [nameError, setNameError] = React.useState<string | null>(null);
   const [showSettings, setShowSettings] = React.useState(false);
-  const [showDevices, setShowDevices] = React.useState(false);
   const nameInputRef = React.useRef<HTMLInputElement>(null);
   const submissionLockedRef = React.useRef(false);
 
@@ -767,96 +921,102 @@ export function PreJoinScreen({
         Orb Meet
       </a>
       <main {...stylex.props(styles.card)}>
-        {/* You, as the room will see you. */}
-        <div {...stylex.props(styles.preview)}>
-          {devices.videoEnabled && devices.localVideoTrack ? (
-            <video
-              ref={previewVideoRef}
-              autoPlay
-              playsInline
-              muted
-              disablePictureInPicture
-              {...stylex.props(
-                videoTrack.fill,
-                devices.isCameraMirrored && videoTrack.mirrored,
-                styles.previewFill,
-              )}
-            />
-          ) : (
-            <div {...stylex.props(styles.cameraOff, styles.previewFill)}>
-              <Avatar name={shownName} size="xl" sx={styles.cameraOffAvatar} />
-              <p {...stylex.props(styles.cameraOffLabel)}>{cameraPreviewLabel}</p>
-            </div>
-          )}
-          <span aria-hidden="true" {...stylex.props(styles.previewEdge)} />
-          <span {...stylex.props(styles.previewName, layout.truncate)}>{shownName}</span>
+        {/* Left studio column: live camera stage + always-accessible hardware strip. */}
+        <div {...stylex.props(styles.previewCol)}>
+          <div {...stylex.props(styles.preview)}>
+            {devices.videoEnabled && devices.localVideoTrack ? (
+              <video
+                ref={previewVideoRef}
+                autoPlay
+                playsInline
+                muted
+                disablePictureInPicture
+                {...stylex.props(
+                  videoTrack.fill,
+                  devices.isCameraMirrored && videoTrack.mirrored,
+                  styles.previewFill,
+                )}
+              />
+            ) : (
+              <div {...stylex.props(styles.cameraOff, styles.previewFill)}>
+                <Avatar name={shownName} size="xl" sx={styles.cameraOffAvatar} />
+                <p {...stylex.props(styles.cameraOffLabel)}>{cameraPreviewLabel}</p>
+              </div>
+            )}
+            <span aria-hidden="true" {...stylex.props(styles.previewEdge)} />
+            <span {...stylex.props(styles.previewName, layout.truncate)}>{shownName}</span>
 
-          {devices.bgError && (
-            <div {...stylex.props(styles.bgError)}>
-              Background effect failed: {devices.bgError}
-            </div>
-          )}
+            {devices.bgError && (
+              <div {...stylex.props(styles.bgError)}>
+                Background effect failed: {devices.bgError}
+              </div>
+            )}
 
-          <div {...stylex.props(styles.avBand)}>
-            <div role="group" aria-label="Your camera and microphone" {...stylex.props(styles.avCapsule)}>
-            <PreviewToggle
-              on={devices.audioEnabled}
-              onClick={devices.onAudioToggle}
-              onIcon={Mic}
-              offIcon={MicOff}
-              label={devices.audioEnabled ? "Mute microphone" : "Unmute microphone"}
-              blockedReason={microphoneBlockedReason}
-            />
-            <PreviewToggle
-              on={devices.videoEnabled}
-              onClick={devices.onVideoToggle}
-              onIcon={Video}
-              offIcon={CameraOff}
-              label={devices.videoEnabled ? "Turn off camera" : "Turn on camera"}
-              blockedReason={cameraBlockedReason}
-            />
-            {devices.videoEnabled && <span aria-hidden="true" {...stylex.props(styles.avRule)} />}
-            {devices.videoEnabled && (
-              <div ref={bgPicker} {...stylex.props(styles.bgSlot)}>
+            <div {...stylex.props(styles.avBand)}>
+              <div role="group" aria-label="Your camera and microphone" {...stylex.props(styles.avCapsule)}>
                 <PreviewToggle
-                  on={devices.bgMode !== "none"}
-                  accent
-                  disabled={devices.bgProcessing}
-                  onClick={devices.onBgPickerToggle}
-                  onIcon={Sparkles}
-                  offIcon={Sparkles}
-                  label="Background effects"
+                  on={devices.audioEnabled}
+                  onClick={devices.onAudioToggle}
+                  onIcon={Mic}
+                  offIcon={MicOff}
+                  label={devices.audioEnabled ? "Mute microphone" : "Unmute microphone"}
+                  blockedReason={microphoneBlockedReason}
                 />
-                {devices.showBgPicker && (
-                  <div {...stylex.props(styles.bgPopover)}>
-                    <div {...stylex.props(styles.bgPopoverCard)}>
-                      <BackgroundEffectPicker
-                        mode={devices.bgMode}
-                        imagePath={devices.bgImagePath}
-                        isProcessing={devices.bgProcessing}
-                        variant="light"
-                        onSelectNone={devices.onBgNone}
-                        onSelectBlur={devices.onBgBlur}
-                        onSelectImage={devices.onBgImage}
-                      />
-                    </div>
+                <PreviewToggle
+                  on={devices.videoEnabled}
+                  onClick={devices.onVideoToggle}
+                  onIcon={Video}
+                  offIcon={CameraOff}
+                  label={devices.videoEnabled ? "Turn off camera" : "Turn on camera"}
+                  blockedReason={cameraBlockedReason}
+                />
+                {devices.videoEnabled && <span aria-hidden="true" {...stylex.props(styles.avRule)} />}
+                {devices.videoEnabled && (
+                  <div ref={bgPicker} {...stylex.props(styles.bgSlot)}>
+                    <PreviewToggle
+                      on={devices.bgMode !== "none"}
+                      accent
+                      disabled={devices.bgProcessing}
+                      onClick={devices.onBgPickerToggle}
+                      onIcon={Sparkles}
+                      offIcon={Sparkles}
+                      label="Background effects"
+                    />
+                    {devices.showBgPicker && (
+                      <div {...stylex.props(styles.bgPopover)}>
+                        <div {...stylex.props(styles.bgPopoverCard)}>
+                          <BackgroundEffectPicker
+                            mode={devices.bgMode}
+                            imagePath={devices.bgImagePath}
+                            isProcessing={devices.bgProcessing}
+                            variant="light"
+                            onSelectNone={devices.onBgNone}
+                            onSelectBlur={devices.onBgBlur}
+                            onSelectImage={devices.onBgImage}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
-            )}
             </div>
           </div>
+
+          <PreJoinHardwareStrip devices={devices} />
         </div>
 
         <div {...stylex.props(styles.aside)}>
           {eyebrow && <p {...stylex.props(styles.eyebrow, layout.truncate)}>{eyebrow}</p>}
           <h1 {...stylex.props(styles.heading)}>{heading}</h1>
-          <p {...stylex.props(styles.meta)}>
-            {meetingCode && <span {...stylex.props(styles.code)}>{meetingCode}</span>}
-            {meetingCode && (
-              <CopyLinkButton onCopy={() => copyToClipboard(`${window.location.origin}/${meetingCode}`)} />
-            )}
-            <span {...stylex.props(styles.status)}>
+          <div {...stylex.props(styles.meta)}>
+            <span
+              {...stylex.props(
+                styles.status,
+                statusTone === "live" && styles.statusPillLive,
+                statusTone === "closed" && styles.statusPillClosed,
+              )}
+            >
               <span
                 aria-hidden="true"
                 {...stylex.props(
@@ -867,13 +1027,17 @@ export function PreJoinScreen({
               />
               {status}
             </span>
+            {meetingCode && <span {...stylex.props(styles.code)}>{meetingCode}</span>}
+            {meetingCode && (
+              <CopyLinkButton onCopy={() => copyToClipboard(`${window.location.origin}/${meetingCode}`)} />
+            )}
             {scheduledTimeLabel && !scheduledNotOpenYet && (
               <>
                 <span aria-hidden="true" {...stylex.props(styles.dot)} />
                 <span>{scheduledTimeLabel}</span>
               </>
             )}
-          </p>
+          </div>
 
           {!user && (
             <>
@@ -915,19 +1079,17 @@ export function PreJoinScreen({
             </>
           )}
 
-          {/* One sentence for the devices; the pickers open beside it on a
-              tablet or desktop, and in a sheet on a phone. */}
-          <button
-            type="button"
-            aria-expanded={showDevices}
-            aria-controls="prejoin-inline-devices"
-            onClick={() => setShowDevices((open) => !open)}
-            {...stylex.props(pressable.base, motion.tint, focus.ring, styles.devices, styles.devicesInline)}
-          >
-            <Settings2 size={16} {...stylex.props(styles.devicesIcon)} />
-            <span {...stylex.props(styles.devicesText)}>{deviceSummary}</span>
-            <span {...stylex.props(styles.devicesAction)}>{showDevices ? "Done" : "Change"}</span>
-          </button>
+          {/* Desktop/tablet: spoken language right in the join card; hardware
+              pickers live cleanly below the preview so opening them never shifts
+              the Join button below the fold. */}
+          <div {...stylex.props(styles.desktopCaptionRow)}>
+            <PreJoinCaptionRow
+              language={captionLanguage}
+              onLanguageChange={setCaptionLanguage}
+            />
+          </div>
+
+          {/* Phone: compact summary button that opens the full settings sheet. */}
           <button
             type="button"
             onClick={() => setShowSettings(true)}
@@ -937,17 +1099,9 @@ export function PreJoinScreen({
             <span {...stylex.props(styles.devicesText)}>{deviceSummary}</span>
             <span {...stylex.props(styles.devicesAction)}>Change</span>
           </button>
-          {showDevices ? (
-            <div id="prejoin-inline-devices" {...stylex.props(styles.inlineDevices)}>
-              <PreJoinDeviceForm
-                devices={devices}
-                captionLanguage={captionLanguage}
-                onCaptionLanguageChange={setCaptionLanguage}
-                idPrefix="prejoin-inline"
-              />
-            </div>
-          ) : (
-            // A device problem is never folded away with the pickers.
+
+          {/* A device problem is never folded away with the pickers. */}
+          {(devices.deviceNotice || devices.deviceNote) && (
             <div {...stylex.props(styles.notice)}>
               <PreJoinDeviceNotice devices={devices} />
             </div>
@@ -1023,6 +1177,205 @@ export function PreJoinScreen({
   );
 }
 /* oxlint-enable react/immutability, react/refs */
+
+function PreJoinHardwareStrip({ devices }: { devices: PreJoinDevicesView }) {
+  const [speakerTestPending, setSpeakerTestPending] = React.useState(false);
+
+  const concreteAudioDevices = devices.audioDevices.filter((d) => d.deviceId !== "default");
+  const concreteVideoDevices = devices.videoDevices.filter((d) => d.deviceId !== "default");
+  const concreteOutputDevices = devices.audioOutputDevices.filter((d) => d.deviceId !== "default");
+  const outputSelectable = canSelectAudioOutput() && devices.audioOutputDevices.length > 0;
+
+  const micLabel =
+    devices.audioDevices.length === 0
+      ? getDevicePickerPlaceholder("microphone", devices.microphoneStatus)
+      : selectedDeviceLabel(devices.audioDevices, devices.effectiveAudioDeviceId, "microphone");
+  const camLabel =
+    devices.videoDevices.length === 0
+      ? getDevicePickerPlaceholder("camera", devices.cameraStatus)
+      : selectedDeviceLabel(devices.videoDevices, devices.effectiveVideoDeviceId, "camera");
+  const selectedOutput = devices.selectedAudioOutputDevice
+    ? devices.audioOutputDevices.find((d) => d.deviceId === devices.selectedAudioOutputDevice)
+    : undefined;
+  const speakerLabel =
+    outputSelectable && selectedOutput
+      ? cleanMediaDeviceLabel(selectedOutput.label) || "Speaker"
+      : "System speaker";
+
+  const handleSpeakerTest = async () => {
+    if (speakerTestPending) return;
+    setSpeakerTestPending(true);
+    try {
+      await playSpeakerTestTone(devices.selectedAudioOutputDevice);
+    } catch {
+      // Non-fatal in preview strip.
+    } finally {
+      setSpeakerTestPending(false);
+    }
+  };
+
+  return (
+    <div {...stylex.props(styles.hardwareWrap)}>
+      <div {...stylex.props(styles.hardwareGrid)}>
+        {/* Microphone */}
+        <MenuRoot>
+          <MenuTrigger
+            disabled={devices.audioDevices.length === 0 || devices.isLoadingDevices}
+            aria-label={`Microphone: ${micLabel}`}
+            title={micLabel}
+            {...stylex.props(
+              pressable.base,
+              motion.tint,
+              focus.ring,
+              styles.hardwareChip,
+              (devices.audioDevices.length === 0 || devices.isLoadingDevices) && styles.hardwareChipDisabled,
+            )}
+          >
+            {devices.audioEnabled ? (
+              <Mic size={14} aria-hidden="true" {...stylex.props(styles.hardwareChipIcon)} />
+            ) : (
+              <MicOff size={14} aria-hidden="true" {...stylex.props(styles.hardwareChipIcon, styles.hardwareChipIconOff)} />
+            )}
+            <span {...stylex.props(styles.hardwareChipLabel, layout.truncate)}>{micLabel}</span>
+            <ChevronDown size={13} aria-hidden="true" {...stylex.props(styles.hardwareChevron)} />
+          </MenuTrigger>
+          <MenuContent side="top" align="start" sx={styles.hardwareMenu}>
+            <MenuGroup>
+              <MenuGroupLabel>Microphone</MenuGroupLabel>
+              <MenuItem onClick={() => devices.onAudioDeviceChange(undefined)}>
+                <span {...stylex.props(styles.hardwareMenuItem)}>
+                  <span {...stylex.props(layout.truncate)}>System default</span>
+                  {!devices.selectedAudioDevice && <Check size={14} {...stylex.props(styles.hardwareCheck)} />}
+                </span>
+              </MenuItem>
+              {concreteAudioDevices.map((d) => (
+                <MenuItem key={d.deviceId} onClick={() => devices.onAudioDeviceChange(d.deviceId)}>
+                  <span {...stylex.props(styles.hardwareMenuItem)}>
+                    <span {...stylex.props(layout.truncate)}>
+                      {cleanMediaDeviceLabel(d.label) || `Mic ${d.deviceId.slice(0, 8)}`}
+                    </span>
+                    {devices.selectedAudioDevice === d.deviceId && (
+                      <Check size={14} {...stylex.props(styles.hardwareCheck)} />
+                    )}
+                  </span>
+                </MenuItem>
+              ))}
+            </MenuGroup>
+          </MenuContent>
+        </MenuRoot>
+
+        {/* Camera */}
+        <MenuRoot>
+          <MenuTrigger
+            disabled={devices.videoDevices.length === 0 || devices.isLoadingDevices}
+            aria-label={`Camera: ${camLabel}`}
+            title={camLabel}
+            {...stylex.props(
+              pressable.base,
+              motion.tint,
+              focus.ring,
+              styles.hardwareChip,
+              (devices.videoDevices.length === 0 || devices.isLoadingDevices) && styles.hardwareChipDisabled,
+            )}
+          >
+            {devices.videoEnabled ? (
+              <Video size={14} aria-hidden="true" {...stylex.props(styles.hardwareChipIcon)} />
+            ) : (
+              <CameraOff size={14} aria-hidden="true" {...stylex.props(styles.hardwareChipIcon, styles.hardwareChipIconOff)} />
+            )}
+            <span {...stylex.props(styles.hardwareChipLabel, layout.truncate)}>{camLabel}</span>
+            <ChevronDown size={13} aria-hidden="true" {...stylex.props(styles.hardwareChevron)} />
+          </MenuTrigger>
+          <MenuContent side="top" align="start" sx={styles.hardwareMenu}>
+            <MenuGroup>
+              <MenuGroupLabel>Camera</MenuGroupLabel>
+              <MenuItem onClick={() => devices.onVideoDeviceChange(undefined)}>
+                <span {...stylex.props(styles.hardwareMenuItem)}>
+                  <span {...stylex.props(layout.truncate)}>System default</span>
+                  {!devices.selectedVideoDevice && <Check size={14} {...stylex.props(styles.hardwareCheck)} />}
+                </span>
+              </MenuItem>
+              {concreteVideoDevices.map((d) => (
+                <MenuItem key={d.deviceId} onClick={() => devices.onVideoDeviceChange(d.deviceId)}>
+                  <span {...stylex.props(styles.hardwareMenuItem)}>
+                    <span {...stylex.props(layout.truncate)}>
+                      {cleanMediaDeviceLabel(d.label) || `Camera ${d.deviceId.slice(0, 8)}`}
+                    </span>
+                    {devices.selectedVideoDevice === d.deviceId && (
+                      <Check size={14} {...stylex.props(styles.hardwareCheck)} />
+                    )}
+                  </span>
+                </MenuItem>
+              ))}
+            </MenuGroup>
+          </MenuContent>
+        </MenuRoot>
+
+        {/* Speaker + 1-click Test */}
+        <div {...stylex.props(styles.speakerChipWrap)}>
+          {outputSelectable ? (
+            <MenuRoot>
+              <MenuTrigger
+                aria-label={`Speaker: ${speakerLabel}`}
+                title={speakerLabel}
+                {...stylex.props(pressable.base, motion.tint, focus.ring, styles.speakerChipTrigger)}
+              >
+                <Volume2 size={14} aria-hidden="true" {...stylex.props(styles.hardwareChipIcon)} />
+                <span {...stylex.props(styles.hardwareChipLabel, layout.truncate)}>{speakerLabel}</span>
+                <ChevronDown size={13} aria-hidden="true" {...stylex.props(styles.hardwareChevron)} />
+              </MenuTrigger>
+              <MenuContent side="top" align="end" sx={styles.hardwareMenu}>
+                <MenuGroup>
+                  <MenuGroupLabel>Speaker</MenuGroupLabel>
+                  <MenuItem onClick={() => devices.onAudioOutputDeviceChange(undefined)}>
+                    <span {...stylex.props(styles.hardwareMenuItem)}>
+                      <span {...stylex.props(layout.truncate)}>System default</span>
+                      {!devices.selectedAudioOutputDevice && (
+                        <Check size={14} {...stylex.props(styles.hardwareCheck)} />
+                      )}
+                    </span>
+                  </MenuItem>
+                  {concreteOutputDevices.map((d) => (
+                    <MenuItem key={d.deviceId} onClick={() => devices.onAudioOutputDeviceChange(d.deviceId)}>
+                      <span {...stylex.props(styles.hardwareMenuItem)}>
+                        <span {...stylex.props(layout.truncate)}>
+                          {cleanMediaDeviceLabel(d.label) || `Speaker ${d.deviceId.slice(0, 8)}`}
+                        </span>
+                        {devices.selectedAudioOutputDevice === d.deviceId && (
+                          <Check size={14} {...stylex.props(styles.hardwareCheck)} />
+                        )}
+                      </span>
+                    </MenuItem>
+                  ))}
+                </MenuGroup>
+              </MenuContent>
+            </MenuRoot>
+          ) : (
+            <span {...stylex.props(styles.speakerStatic)}>
+              <Volume2 size={14} aria-hidden="true" {...stylex.props(styles.hardwareChipIcon)} />
+              <span {...stylex.props(styles.hardwareChipLabel, layout.truncate)}>{speakerLabel}</span>
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleSpeakerTest()}
+            disabled={speakerTestPending}
+            aria-label="Test speaker"
+            {...stylex.props(pressable.base, motion.tint, focus.ring, styles.speakerTestBtn)}
+          >
+            {speakerTestPending ? "Playing…" : "Test"}
+          </button>
+        </div>
+      </div>
+
+      {devices.audioEnabled && (
+        <div {...stylex.props(styles.hardwareMeterCard)}>
+          <MicrophoneLevelMeter track={devices.audioPreviewTrack} enabled={devices.audioEnabled} />
+        </div>
+      )}
+    </div>
+  );
+}
 
 function PreviewToggle({
   on,
