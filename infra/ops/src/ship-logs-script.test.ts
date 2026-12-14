@@ -137,7 +137,7 @@ describe("ship-logs.sh", () => {
 
   it("sends a backlog in chunks, keeping what each delivered when a later one fails", () => {
     const crash = (index: number) => JSON.stringify({
-      __CURSOR: `c${++cursor}`, __REALTIME_TIMESTAMP: "1791908966123456", CONTAINER_NAME: "orbmeet-ams1-whiteboard-1",
+      __CURSOR: `c${++cursor}`, __REALTIME_TIMESTAMP: "1791908966123456", CONTAINER_NAME: "orbmeet-ams1-whiteboard-pdf-1",
       PRIORITY: "3", MESSAGE: `crash ${index}`,
     });
     const lines = Array.from({ length: 5 }, (_, index) => crash(index));
@@ -181,7 +181,7 @@ describe("ship-logs.sh", () => {
       MESSAGE: message, CONTAINER_PARTIAL_ID: "p-long", CONTAINER_PARTIAL_ORDINAL: String(ordinal), CONTAINER_PARTIAL_LAST: String(last),
     });
     const other = JSON.stringify({
-      __CURSOR: `c${++cursor}`, __REALTIME_TIMESTAMP: at, CONTAINER_NAME: "orbmeet-ams1-whiteboard-1", PRIORITY: "3", MESSAGE: "crash",
+      __CURSOR: `c${++cursor}`, __REALTIME_TIMESTAMP: at, CONTAINER_NAME: "orbmeet-ams1-whiteboard-pdf-1", PRIORITY: "3", MESSAGE: "crash",
     });
     // Two lines a chunk: the other container's line would end the first one
     // between the long line's parts.
@@ -192,7 +192,7 @@ describe("ship-logs.sh", () => {
   it("keeps a change of health a delivered chunk reported when a later chunk fails", () => {
     run(health("PASS ams1: ok"));
     const crash = (index: number) => JSON.stringify({
-      __CURSOR: `c${++cursor}`, __REALTIME_TIMESTAMP: "1791908966123456", CONTAINER_NAME: "orbmeet-ams1-whiteboard-1",
+      __CURSOR: `c${++cursor}`, __REALTIME_TIMESTAMP: "1791908966123456", CONTAINER_NAME: "orbmeet-ams1-whiteboard-pdf-1",
       PRIORITY: "3", MESSAGE: `crash ${index}`,
     });
     const lines = [health("FAIL readiness: livekit is unhealthy"), crash(1), crash(2), crash(3)];
@@ -204,6 +204,6 @@ describe("ship-logs.sh", () => {
     // The next run reads on from the delivered chunk, and knows the node is failing.
     writeFileSync(join(dir, "curl-fail-at"), "0");
     const resumed = runWith({ SHIP_LOGS_CHUNK_LINES: "2" }, ...lines.slice(2));
-    expect(summary(resumed.sent)).toEqual(["whiteboard error: crash 2", "whiteboard error: crash 3", "heartbeat healthy=false"]);
+    expect(summary(resumed.sent)).toEqual(["whiteboard-pdf error: crash 2", "whiteboard-pdf error: crash 3", "heartbeat healthy=false"]);
   });
 });

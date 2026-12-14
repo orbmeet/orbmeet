@@ -40,15 +40,15 @@ describe("ship-logs.jq", () => {
 
   it("keeps our services' warnings, errors and crashes, their own fields folded into one", () => {
     const events = ship(
-      container("whiteboard", { ts: "t", level: "error", msg: "[room] save failed", roomId: "r1", args: [{ name: "Error" }] }),
-      container("whiteboard", { ts: "t", level: "info", msg: "[whiteboard] listening" }, "6"),
+      container("whiteboard-pdf", { ts: "t", level: "error", msg: "[whiteboard-pdf] rasterize failed", path: "/rasterize", args: [{ name: "Error" }] }),
+      container("whiteboard-pdf", { ts: "t", level: "info", msg: "[whiteboard-pdf] listening" }, "6"),
       container("transcription", { level: 40, time: 1, pid: 7, hostname: "h", msg: "deepgram slow" }),
       container("transcription", "TypeError: x is not a function"),
       container("transcription", "plain output", "6"),
     );
     expect(events.map(({ service, level, msg, detail }) => ({ service, level, msg, detail }))).toEqual([
-      { service: "whiteboard", level: "error", msg: "[room] save failed",
-        detail: JSON.stringify({ roomId: "r1", args: [{ name: "Error" }] }) },
+      { service: "whiteboard-pdf", level: "error", msg: "[whiteboard-pdf] rasterize failed",
+        detail: JSON.stringify({ path: "/rasterize", args: [{ name: "Error" }] }) },
       { service: "transcription", level: "warn", msg: "deepgram slow", detail: undefined },
       { service: "transcription", level: "error", msg: "TypeError: x is not a function", detail: undefined },
     ]);
@@ -77,13 +77,13 @@ describe("ship-logs.jq", () => {
     // A failing filter fails the run, and the next run reads the same entry:
     // one such line would stop the node's shipping for good.
     const events = ship(
-      container("whiteboard", { foo: "bar" }),
-      container("whiteboard", { level: true, msg: "odd" }, "6"),
+      container("whiteboard-pdf", { foo: "bar" }),
+      container("whiteboard-pdf", { level: true, msg: "odd" }, "6"),
       container("livekit", { level: { name: "error" }, msg: "odder" }),
       container("livekit", { level: "error", msg: "numbered room", room: 5 }),
     );
     expect(events.map(({ service, level, msg, meetingId }) => ({ service, level, msg, meetingId }))).toEqual([
-      { service: "whiteboard", level: "error", msg: JSON.stringify({ foo: "bar" }), meetingId: undefined },
+      { service: "whiteboard-pdf", level: "error", msg: JSON.stringify({ foo: "bar" }), meetingId: undefined },
       { service: "livekit", level: "error", msg: JSON.stringify({ level: { name: "error" }, msg: "odder" }),
         meetingId: undefined },
       { service: "livekit", level: "error", msg: "numbered room", meetingId: undefined },
@@ -103,7 +103,7 @@ describe("ship-logs.jq", () => {
       { SYSLOG_IDENTIFIER: "systemd", _PID: "1", MESSAGE: "Startup finished in 13.2s." },
       { SYSLOG_IDENTIFIER: "systemd", _PID: "1", MESSAGE: "Started orbmeet-health.service." },
       container("caddy", { level: "error", msg: "matching connection" }),
-      { CONTAINER_NAME: "orbmeet-sg1-whiteboard-1", PRIORITY: "3", MESSAGE: "another node's container" },
+      { CONTAINER_NAME: "orbmeet-sg1-whiteboard-pdf-1", PRIORITY: "3", MESSAGE: "another node's container" },
     );
     expect(events.map(({ service, level }) => [service, level])).toEqual([["kernel", "error"], ["boot", "info"]]);
   });

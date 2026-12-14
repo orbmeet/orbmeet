@@ -2,7 +2,7 @@
 # ship-logs.sh sends to Axiom out. What is kept is what goes wrong, not what
 # goes on:
 #
-# - warnings and errors from our services (whiteboard, transcription), and
+# - warnings and errors from our services (whiteboard-pdf, transcription), and
 #   whatever they print that is not a log line (a crash);
 # - LiveKit's errors. Its warnings are mostly clients going away, and its
 #   participants' comings and goings are in the Worker's log already, from
@@ -88,8 +88,8 @@ def container_event($service):
 
 def event:
   if .CONTAINER_NAME then
-    (.CONTAINER_NAME | capture("^orbmeet-\($node)-(?<service>[a-z]+)-[0-9]+$").service) as $service
-    | select(IN($service; "whiteboard", "transcription", "livekit"))
+    (.CONTAINER_NAME | capture("^orbmeet-\($node)-(?<service>[a-z-]+)-[0-9]+$").service) as $service
+    | select(IN($service; "whiteboard-pdf", "transcription", "livekit"))
     | container_event($service)
   elif ._TRANSPORT == "kernel" then
     message | select(test("Out of memory|oom-kill"; "i")) | {service: "kernel", level: "error", msg: .}
