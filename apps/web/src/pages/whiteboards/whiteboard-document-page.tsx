@@ -265,12 +265,38 @@ export function WhiteboardDocumentPage() {
   // dehydrated into the client cache, so this rarely re-rolls the server fn.
   const access = useQuery(standaloneWhiteboardAccessQueryOptions(document.id));
   const boardRef = React.useRef<SyncedWhiteboardHandle | null>(null);
-  const pdfInputRef = React.useRef<HTMLInputElement | null>(null);
+  const standaloneToken = access.data?.token ?? "";
+  const getStandaloneToken = React.useCallback(() => standaloneToken, [standaloneToken]);
   const { uploadImage, importPdf, uploads } = useWhiteboardDocumentAssets({
     whiteboardId: document.id,
+    getToken: getStandaloneToken,
   });
-  const standaloneToken = access.data?.token ?? "";
-  const plugins = React.useMemo(() => [createMathInkPlugin(() => standaloneToken)], [standaloneToken]);
+  const handleImportPdfFile = React.useCallback(
+    (file: File) => {
+      if (!getStandaloneToken()) return;
+      const handle = boardRef.current;
+      const doc = handle?.getDocument();
+      const activeId = handle?.controller.ui.activePageId;
+      const activeIdx = doc ? doc.pages.findIndex((p) => p.id === activeId) : -1;
+      void importPdf(file, activeIdx >= 0 ? activeIdx + 1 : undefined)
+        .then((res) => {
+          const firstId = res.insertedPageIds[0];
+          if (firstId) handle?.controller.navigateToPageWhenReady(firstId);
+          handle?.controller.showToast(
+            `Imported ${res.insertedPageIds.length} PDF page${res.insertedPageIds.length === 1 ? "" : "s"}`,
+            "success",
+          );
+        })
+        .catch((err: unknown) => {
+          handle?.controller.showToast(
+            err instanceof Error ? err.message : "PDF import failed",
+            "error",
+          );
+        });
+    },
+    [getStandaloneToken, importPdf],
+  );
+  const plugins = React.useMemo(() => [createMathInkPlugin(getStandaloneToken)], [getStandaloneToken]);
   const handleAddPage = React.useCallback(async (afterPageNumber?: number) => {
     const res = await addStandaloneWhiteboardPage({
       data: {
@@ -476,37 +502,10 @@ export function WhiteboardDocumentPage() {
                 getWebSocketUri={getStandaloneWebSocketUri}
                 plugins={plugins}
                 onAddPage={handleAddPage}
-                onTriggerPdfImport={() => pdfInputRef.current?.click()}
+                onImportPdfFile={handleImportPdfFile}
                 uploadImage={uploadImage}
                 surfaceOverlay={<WhiteboardUploadProgress uploads={uploads} />}
                 chrome={chrome}
-              />
-              <input
-                ref={pdfInputRef}
-                type="file"
-                accept="application/pdf"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = "";
-                  if (!file || !access.data?.token) return;
-                  const handle = boardRef.current;
-                  const doc = handle?.getDocument();
-                  const activeId = handle?.controller.ui.activePageId;
-                  const activeIdx = doc ? doc.pages.findIndex((p) => p.id === activeId) : -1;
-                  void importPdf(file, access.data.token, activeIdx >= 0 ? activeIdx + 1 : undefined)
-                    .then((res) => {
-                      const firstId = res.insertedPageIds[0];
-                      if (firstId) handle?.controller.navigateToPage(firstId);
-                      handle?.controller.showToast(`Imported ${res.insertedPageIds.length} PDF page${res.insertedPageIds.length === 1 ? "" : "s"}`, "success");
-                    })
-                    .catch((err: unknown) => {
-                      handle?.controller.showToast(
-                        err instanceof Error ? err.message : "PDF import failed",
-                        "error",
-                      );
-                    });
-                }}
               />
             </div>
           )}

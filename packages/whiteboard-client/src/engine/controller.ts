@@ -1161,12 +1161,7 @@ export class BoardController {
       try {
         const res = await this.onAddPageRpc(afterPageNumber);
         if (res) {
-          if (this.store.document.pages.some((p) => p.id === res.pageId)) {
-            this.navigateToPage(res.pageId);
-          } else {
-            // HTTP response arrived before the DO WebSocket broadcast; navigate once `page.insert` lands.
-            this.pendingNavigatePageId = res.pageId;
-          }
+          this.navigateToPageWhenReady(res.pageId);
           return res.pageId;
         }
         return null;
@@ -1264,6 +1259,19 @@ export class BoardController {
       ...(changed ? { selectedIds: new Set(), editingElementId: null } : {}),
     });
     this.navigateToPageHandler?.(pageId);
+  }
+
+  /**
+   * Navigates immediately if `pageId` is already present in the local document;
+   * otherwise queues navigation for the moment its `page.insert` frame arrives.
+   */
+  navigateToPageWhenReady(pageId: PageId): void {
+    if (this.store.document.pages.some((p) => p.id === pageId)) {
+      this.pendingNavigatePageId = null;
+      this.navigateToPage(pageId);
+    } else {
+      this.pendingNavigatePageId = pageId;
+    }
   }
 
   focusElements(pageId: PageId, ids: readonly ElementId[]): void {

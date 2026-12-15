@@ -80,7 +80,6 @@ export function MeetingWhiteboard({
   );
 
   const boardRef = useRef<SyncedWhiteboardHandle | null>(null);
-  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const getToken = useCallback(() => token, [token]);
 
   const [live, setLive] = useState(false);
@@ -97,8 +96,33 @@ export function MeetingWhiteboard({
 
   const { uploadImage, importPdf, uploads } = useWhiteboardDocumentAssets({
     whiteboardId,
-    meeting: { meetingId, connectionId },
+    getToken,
   });
+
+  const handleImportPdfFile = useCallback(
+    (file: File) => {
+      const handle = boardRef.current;
+      const doc = handle?.getDocument();
+      const activeId = handle?.controller.ui.activePageId;
+      const activeIdx = doc ? doc.pages.findIndex((p) => p.id === activeId) : -1;
+      void importPdf(file, activeIdx >= 0 ? activeIdx + 1 : undefined)
+        .then((res) => {
+          const firstId = res.insertedPageIds[0];
+          if (firstId) handle?.controller.navigateToPageWhenReady(firstId);
+          handle?.controller.showToast(
+            `Imported ${res.insertedPageIds.length} PDF page${res.insertedPageIds.length === 1 ? "" : "s"}`,
+            "success",
+          );
+        })
+        .catch((err: unknown) => {
+          handle?.controller.showToast(
+            err instanceof Error ? err.message : "PDF import failed",
+            "error",
+          );
+        });
+    },
+    [importPdf],
+  );
 
   const assistantValue = useMeetingOrb({
     boardRef,
@@ -122,7 +146,11 @@ export function MeetingWhiteboard({
     assistantHost?.onChange(null);
   }, [assistantHost]);
 
-  const mathaticPlugin = useMathaticPlugin(getToken, true);
+  const mathaticPlugin = useMathaticPlugin({
+    getToken,
+    enabled: true,
+    uploadImage,
+  });
   const mathInkPlugin = useMemo(() => createMathInkPlugin(getToken), [getToken]);
   const plugins = useMemo<BoardPlugin[]>(
     () => [mathInkPlugin, ...(mathaticPlugin ? [mathaticPlugin] : [])],
@@ -175,7 +203,7 @@ export function MeetingWhiteboard({
         plugins={plugins}
         uploadImage={uploadImage}
         onAddPage={handleAddPage}
-        onTriggerPdfImport={() => pdfInputRef.current?.click()}
+        onImportPdfFile={handleImportPdfFile}
         editRequest={editRequest}
         onAskOrb={
           aiEnabled
@@ -194,33 +222,6 @@ export function MeetingWhiteboard({
         onFollowStateChange={onFollowStateChange}
         onCanMutateChange={setCanMutate}
         surfaceOverlay={<WhiteboardUploadProgress uploads={uploads} />}
-      />
-      <input
-        ref={pdfInputRef}
-        type="file"
-        accept="application/pdf"
-        style={{ display: "none" }}
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          e.target.value = "";
-          if (!file) return;
-          const handle = boardRef.current;
-          const doc = handle?.getDocument();
-          const activeId = handle?.controller.ui.activePageId;
-          const activeIdx = doc ? doc.pages.findIndex((p) => p.id === activeId) : -1;
-          void importPdf(file, getToken(), activeIdx >= 0 ? activeIdx + 1 : undefined)
-            .then((res) => {
-              const firstId = res.insertedPageIds[0];
-              if (firstId) handle?.controller.navigateToPage(firstId);
-              handle?.controller.showToast(`Imported ${res.insertedPageIds.length} PDF page${res.insertedPageIds.length === 1 ? "" : "s"}`, "success");
-            })
-            .catch((err: unknown) => {
-              handle?.controller.showToast(
-                err instanceof Error ? err.message : "PDF import failed",
-                "error",
-              );
-            });
-        }}
       />
     </div>
   );

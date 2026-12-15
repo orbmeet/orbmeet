@@ -38,7 +38,13 @@ import {
   WHITEBOARD_PAGE_INDEX_BAND_PX,
   WHITEBOARD_PAGE_RAIL_BAND_PX,
 } from "../camera/viewport-insets.ts";
-import { pastePosition, type PasteTarget } from "../engine/clipboard.ts";
+import {
+  isImageFile,
+  isPdfFile,
+  pastedImageFilename,
+  pastePosition,
+  type PasteTarget,
+} from "../engine/clipboard.ts";
 import { useBoardClipboard } from "./use-board-clipboard.ts";
 import { compositePageToCanvas } from "../engine/capture.ts";
 import {
@@ -185,6 +191,7 @@ export interface SyncedWhiteboardProps {
   plugins?: readonly BoardPlugin[];
   uploadImage?: (file: Blob, fileName?: string) => Promise<WhiteboardUploadResult>;
   onAddPage?: (afterPageNumber?: number) => Promise<{ pageId: PageId } | null>;
+  onImportPdfFile?: (file: File) => void;
   onTriggerPdfImport?: () => void;
   onAskOrb?: (selected: readonly BoardElement[], controller: BoardController) => void;
   onStatusChange?: (status: "loading" | "ready" | "fatal") => void;
@@ -221,6 +228,7 @@ export function SyncedWhiteboard({
   plugins = [],
   uploadImage,
   onAddPage,
+  onImportPdfFile,
   onTriggerPdfImport,
   onAskOrb,
   onStatusChange,
@@ -237,6 +245,7 @@ export function SyncedWhiteboard({
   const { resolveImage, seedImage } = useBoardImageCache(whiteboardId);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const [dragDropActive, setDragDropActive] = useState(false);
   const surfaceMapRef = useRef<Map<string, PageSurfaceNodes>>(new Map());
   const [camera, setCamera] = useState<CameraState>({ panX: 40, panY: 56, zoom: 1 });
@@ -1151,36 +1160,75 @@ export function SyncedWhiteboard({
     };
   }, [controller, viewportRef]);
 
-  // Image file insertion helper
-  const insertUploadedImage = useCallback(
-    async (file: Blob, fileName?: string, targetPageId = controller.ui.activePageId, target?: PasteTarget) => {
-      if (!uploadImage || !controller.canMutate) return;
+  // Single or multi-image upload & placement helper
+  const insertUploadedImages = useCallback(
+    async (
+      items: ReadonlyArray<{ blob: Blob; fileName?: string }>,
+      targetPageId = controller.ui.activePageId,
+      baseTarget?: PasteTarget,
+    ) => {
+      if (!uploadImage || !controller.canMutate || items.length === 0) return;
       const taskId = `img_upload_${Date.now()}`;
-      controller.setProgressTask({ id: taskId, label: "Uploading image…" }, taskId);
+      const label = items.length === 1 ? "Uploading image…" : `Uploading ${items.length} images…`;
+      controller.setProgressTask({ id: taskId, label }, taskId);
+      const insertedIds: ElementId[] = [];
+      let failed = 0;
+      let lastErrorMessage: string | null = null;
       try {
-        const uploaded = await uploadImage(file, fileName);
+        const uploadedResults = await Promise.allSettled(
+          items.map(async ({ blob, fileName }) => ({
+            blob,
+            fileName,
+            uploaded: await uploadImage(blob, fileName),
+          })),
+        );
         const page = store.document.pages.find((p) => p.id === targetPageId);
         if (!page || !controller.canMutate || !rootRef.current) return;
-        seedImage(uploaded.src, file);
-        const natW = uploaded.width ?? 600;
-        const natH = uploaded.height ?? 450;
-        const scale = Math.min(1, (page.width * 0.7) / natW, (page.height * 0.7) / natH);
-        const w = Math.max(40, Math.round(natW * scale));
-        const h = Math.max(40, Math.round(natH * scale));
-        const assetId = `asset_${crypto.randomUUID().slice(0, 12)}`;
-        const elementId = `img_${crypto.randomUUID().slice(0, 12)}`;
-        const fallbackTarget = getPasteTarget();
-        const placement = target
-          ?? (fallbackTarget.pageId === page.id
-            ? fallbackTarget
-            : { pageId: page.id, x: page.width / 2, y: page.height / 2 });
-        const inserted = controller.insertElements(
-          [
-            {
+
+        const succeeded = uploadedResults.flatMap((res) => {
+          if (res.status === "fulfilled") return [res.value];
+          failed += 1;
+          lastErrorMessage = res.reason instanceof Error ? res.reason.message : "Image upload failed";
+          return [];
+        });
+
+        if (succeeded.length > 0) {
+          const fallbackTarget = getPasteTarget();
+          const anchor = baseTarget
+            ?? (fallbackTarget.pageId === page.id
+              ? fallbackTarget
+              : { pageId: page.id, x: page.width / 2, y: page.height / 2 });
+          const zIndices = controller.nextZIndices(page.id, succeeded.length);
+          const elements: BoardElement[] = [];
+          const assets: Array<{
+            id: string;
+            src: string;
+            mimeType: string;
+            width: number;
+            height: number;
+            name?: string;
+          }> = [];
+
+          succeeded.forEach(({ blob, fileName, uploaded }, index) => {
+            seedImage(uploaded.src, blob);
+            const natW = uploaded.width ?? 600;
+            const natH = uploaded.height ?? 450;
+            const scale = Math.min(1, (page.width * 0.7) / natW, (page.height * 0.7) / natH);
+            const w = Math.max(40, Math.round(natW * scale));
+            const h = Math.max(40, Math.round(natH * scale));
+            const assetId = `asset_${crypto.randomUUID().slice(0, 12)}`;
+            const elementId = `img_${crypto.randomUUID().slice(0, 12)}`;
+            const offset = index * 28;
+            const placement: PasteTarget = {
+              pageId: page.id,
+              x: anchor.x + offset,
+              y: anchor.y + offset,
+            };
+            elements.push({
               id: elementId,
               type: "image",
               pageId: page.id,
-              zIndex: controller.topZIndex(page.id),
+              zIndex: zIndices[index],
               ...pastePosition(page, placement, w, h),
               w,
               h,
@@ -1189,22 +1237,32 @@ export function SyncedWhiteboard({
               assetId,
               opacity: 1,
               isPageBackground: false,
-            },
-          ],
-          [
-            {
+            });
+            assets.push({
               id: assetId,
               src: uploaded.src,
-              mimeType: file.type || "image/png",
+              mimeType: blob.type || "image/png",
               width: natW,
               height: natH,
               ...(fileName ? { name: fileName } : {}),
-            },
-          ],
-        );
-        if (!inserted) throw new Error("Couldn’t insert image");
-        // Always select the inserted image AND switch to Select mode so the user can move/resize immediately.
-        controller.select([elementId]);
+            });
+            insertedIds.push(elementId);
+          });
+
+          const inserted = controller.insertElements(elements, assets);
+          if (!inserted) throw new Error("Couldn’t insert image");
+          // Always select the inserted image(s) AND switch to Select mode so the user can move/resize immediately.
+          controller.select(insertedIds);
+        }
+
+        if (failed > 0) {
+          controller.showToast(
+            succeeded.length > 0
+              ? `Placed ${succeeded.length} image${succeeded.length === 1 ? "" : "s"}, ${failed} failed`
+              : (lastErrorMessage ?? "Image upload failed"),
+            "error",
+          );
+        }
       } catch (error) {
         controller.showToast(
           error instanceof Error ? error.message : "Image upload failed",
@@ -1217,17 +1275,33 @@ export function SyncedWhiteboard({
     [uploadImage, controller, store, rootRef, seedImage, getPasteTarget],
   );
 
-  const pasteImage = useCallback(async (blob: Blob, target: PasteTarget) => {
+  const insertUploadedImage = useCallback(
+    async (file: Blob, fileName?: string, targetPageId = controller.ui.activePageId, target?: PasteTarget) => {
+      await insertUploadedImages([{ blob: file, fileName }], targetPageId, target);
+    },
+    [controller, insertUploadedImages],
+  );
+
+  const pasteImages = useCallback(async (blobs: readonly Blob[], target: PasteTarget) => {
     if (!uploadImage) {
       controller.showToast("Image uploads are unavailable on this board.", "error");
       return;
     }
-    await insertUploadedImage(blob, `pasted-image.${blob.type.split("/")[1]}`, target.pageId, target);
-  }, [controller, insertUploadedImage, uploadImage]);
+    await insertUploadedImages(
+      blobs.map((blob) => ({ blob, fileName: pastedImageFilename(blob) })),
+      target.pageId,
+      target,
+    );
+  }, [controller, insertUploadedImages, uploadImage]);
 
   const clipboard = useBoardClipboard({
-    controller, rootRef, resolveImage, readOnly: readOnlySurface,
-    getTarget: getPasteTarget, insertImage: pasteImage,
+    controller,
+    rootRef,
+    resolveImage,
+    readOnly: readOnlySurface,
+    getTarget: getPasteTarget,
+    insertImages: pasteImages,
+    importPdfFile: onImportPdfFile,
   });
 
   // Keyboard shortcuts + Space-to-pan
@@ -1415,8 +1489,12 @@ export function SyncedWhiteboard({
     );
   };
 
+  const triggerPdfImport = onImportPdfFile
+    ? () => pdfInputRef.current?.click()
+    : onTriggerPdfImport;
+
   const handleStageDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!uploadImage || readOnlySurface || !controller.canMutate) return;
+    if ((!uploadImage && !onImportPdfFile) || readOnlySurface || !controller.canMutate) return;
     if (!e.dataTransfer.types.includes("Files")) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
@@ -1431,12 +1509,32 @@ export function SyncedWhiteboard({
 
   const handleStageDrop = (e: React.DragEvent<HTMLDivElement>) => {
     setDragDropActive(false);
-    if (!uploadImage || readOnlySurface || !controller.canMutate) return;
-    const file = [...e.dataTransfer.files].find((f) =>
-      f.type === "image/png" || f.type === "image/jpeg" || f.type === "image/webp" || f.type === "image/gif",
-    );
-    if (!file) return;
+    if ((!uploadImage && !onImportPdfFile) || readOnlySurface || !controller.canMutate) return;
+    const dropped = Array.from(e.dataTransfer.files);
+    if (dropped.length === 0) return;
     e.preventDefault();
+
+    const pdfFile = dropped.find((f) => isPdfFile(f));
+    const imageFiles = dropped.filter((f) => isImageFile(f));
+
+    if (pdfFile) {
+      if (onImportPdfFile) {
+        onImportPdfFile(pdfFile);
+      } else {
+        controller.showToast("PDF import is unavailable on this board.", "error");
+      }
+      if (imageFiles.length === 0) return;
+    }
+
+    if (imageFiles.length === 0) {
+      controller.showToast("Unsupported file type. Drop an image or PDF.", "info");
+      return;
+    }
+    if (!uploadImage) {
+      controller.showToast("Image uploads are unavailable on this board.", "error");
+      return;
+    }
+
     const rect = rootRef.current?.getBoundingClientRect();
     const cam = cameraRef.current;
     const sx = rect ? (e.clientX - rect.left - cam.panX) / cam.zoom : 0;
@@ -1450,7 +1548,11 @@ export function SyncedWhiteboard({
       x: Math.max(0, Math.min(targetEntry.width, sx - targetEntry.x)),
       y: Math.max(0, Math.min(targetEntry.height, sy - targetEntry.y)),
     };
-    void insertUploadedImage(file, file.name, targetEntry.id, target);
+    void insertUploadedImages(
+      imageFiles.map((file) => ({ blob: file, fileName: file.name })),
+      targetEntry.id,
+      target,
+    );
   };
 
   return (
@@ -1532,7 +1634,7 @@ export function SyncedWhiteboard({
                 chrome={chrome}
                 onPaste={() => void clipboard.paste()}
                 onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
-                onTriggerPdfImport={onTriggerPdfImport}
+                onTriggerPdfImport={triggerPdfImport}
               />
             )}
 
@@ -1555,7 +1657,7 @@ export function SyncedWhiteboard({
                     embedded
                     onPaste={() => void clipboard.paste()}
                     onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
-                    onTriggerPdfImport={onTriggerPdfImport}
+                    onTriggerPdfImport={triggerPdfImport}
                   />
                 ) : undefined
               }
@@ -1617,22 +1719,40 @@ export function SyncedWhiteboard({
 
         {dragDropActive && (
           <div {...stylex.props(styles.dropOverlay)}>
-            Drop image to place on page
+            {onImportPdfFile ? "Drop images or PDF to add to board" : "Drop images to place on page"}
           </div>
         )}
 
-        {/* Hidden file picker for image uploads */}
+        {/* Hidden file picker for single or multi-image uploads */}
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          accept="image/*"
           style={{ display: "none" }}
           onChange={(e) => {
-            const file = e.target.files?.[0];
+            const files = Array.from(e.target.files ?? []);
             e.target.value = "";
-            if (file) void insertUploadedImage(file, file.name);
+            if (files.length > 0) {
+              void insertUploadedImages(files.map((file) => ({ blob: file, fileName: file.name })));
+            }
           }}
         />
+
+        {/* Hidden file picker for PDF imports */}
+        {onImportPdfFile && (
+          <input
+            ref={pdfInputRef}
+            type="file"
+            accept="application/pdf,.pdf"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) onImportPdfFile(file);
+            }}
+          />
+        )}
 
         {/* Plugin overlays (e.g. Mathatic modal, MathInk preview) */}
         {controller.getPlugins().map((plugin) =>

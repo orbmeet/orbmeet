@@ -56,6 +56,30 @@ describe("Mathatic proxy", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it("forwards paper-first browsing endpoints (sittings, paper, problem)", async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      requestedUrls.push(String(input));
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cases: Array<[string, string, string]> = [
+      ["bdmo/sittings", "?year=2024", "https://mathatic.com/api/bdmo/sittings?year=2024"],
+      ["bdmo/paper", "?id=2024%2Fnational%2Fjunior&lang=en", "https://mathatic.com/api/bdmo/paper?id=2024%2Fnational%2Fjunior&lang=en"],
+      ["bdmo/problem", "?id=p1&lang=bn&answer=1&solution=1", "https://mathatic.com/api/bdmo/problem?id=p1&lang=bn&answer=1&solution=1"],
+    ];
+    for (const [subPath, search] of cases) {
+      const response = await handleMathaticProxyRequest(
+        mathaticRequest(subPath, search),
+        testEnv(),
+        subPath,
+      );
+      expect(response.status).toBe(200);
+    }
+    expect(requestedUrls).toEqual(cases.map((c) => c[2]));
+  });
+
   it("forwards figure image requests under files/ and checks content-type", async () => {
     const pngBytes = new Uint8Array([137, 80, 78, 71]);
     const fetchMock = vi.fn(async (input: string | URL | Request) => {

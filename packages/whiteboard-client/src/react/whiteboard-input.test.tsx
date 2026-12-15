@@ -13,7 +13,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function mountBoard(uploadImage?: SyncedWhiteboardProps["uploadImage"]) {
+function mountBoard(
+  uploadImage?: SyncedWhiteboardProps["uploadImage"],
+  onImportPdfFile?: SyncedWhiteboardProps["onImportPdfFile"],
+) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class {
     observe() {}
@@ -25,7 +28,17 @@ function mountBoard(uploadImage?: SyncedWhiteboardProps["uploadImage"]) {
   const container = document.createElement("div");
   const ref = createRef<SyncedWhiteboardHandle>();
   root = createRoot(container);
-  act(() => root.render(<SyncedWhiteboard ref={ref} token="" whiteboardUrl="" uploadImage={uploadImage} />));
+  act(() =>
+    root.render(
+      <SyncedWhiteboard
+        ref={ref}
+        token=""
+        whiteboardUrl=""
+        uploadImage={uploadImage}
+        onImportPdfFile={onImportPdfFile}
+      />,
+    ),
+  );
   const { controller, getDocument } = ref.current!;
   act(() => controller.setCapabilities({
     canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true,
@@ -399,4 +412,34 @@ it("pans with one finger when stylus-only mode is enabled and flips SelectionBar
   });
   const bar = container.querySelector<HTMLElement>('[data-placement]')!;
   expect(bar.dataset.placement).toBe("below");
+});
+
+it("keeps in-board copy/paste working when system clipboard access is denied, and supports typeless pasted images and PDF drops", async () => {
+  const upload = vi.fn().mockResolvedValue({ src: "whiteboards/test/assets/pasted.png", width: 200, height: 100 });
+  const onImportPdfFile = vi.fn();
+  const { container, elements } = mountBoard(upload, onImportPdfFile);
+
+  // Copy works in-board even when navigator.clipboard rejects
+  mockClipboard({
+    writeText: vi.fn().mockRejectedValue(new Error("denied")),
+    readText: vi.fn().mockRejectedValue(new Error("denied")),
+  });
+  pasteEvent("local note");
+  expect(elements()).toHaveLength(1);
+  await act(async () => { shortcut("c"); });
+  await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Paste"]')!.click(); });
+  expect(elements()).toHaveLength(2);
+
+  // Pasting a typeless image blob never produces "pasted-image.undefined"
+  const typeless = new File(["pixels"], "clip.png", { type: "" });
+  await act(async () => { pasteEvent("", typeless); });
+  expect(upload).toHaveBeenCalledWith(typeless, "pasted-image.png");
+
+  // Dropping a PDF triggers onImportPdfFile instead of silently ignoring it
+  const pdf = new File(["%PDF-1.4"], "worksheet.pdf", { type: "application/pdf" });
+  const stage = container.querySelector<HTMLDivElement>("[data-orbmeet-whiteboard-canvas]")!.firstElementChild!.firstElementChild!;
+  const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(dropEvent, "dataTransfer", { value: { files: [pdf], types: ["Files"] } });
+  act(() => { stage.dispatchEvent(dropEvent); });
+  expect(onImportPdfFile).toHaveBeenCalledWith(pdf);
 });

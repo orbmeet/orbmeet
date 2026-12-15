@@ -5,6 +5,7 @@ import {
   type PageRecord,
 } from "@orbmeet/whiteboard-core/document";
 import { MAX_RICH_TEXT_CHARS, plainTextToRichText, isValidRichTextDoc } from "@orbmeet/whiteboard-core/math";
+import { isDarkPageBackground } from "@orbmeet/whiteboard-core/page-background";
 import type { BoardController } from "./controller.ts";
 import { resolveLinePagePoints, selectionBounds } from "./hit-test.ts";
 import { drawCanvasElement, renderDomElementsFallbackToCanvas } from "./renderer.ts";
@@ -18,7 +19,41 @@ export interface PasteTarget {
 export interface ClipboardContent {
   marker?: string;
   text?: string;
-  image?: Blob;
+  images: Blob[];
+  pdfFile?: File;
+}
+
+const PREFERRED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+const IMAGE_EXTENSION_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?|heic|heif|avif|svg)$/i;
+
+const EXT_BY_MIME: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/bmp": "bmp",
+  "image/tiff": "tiff",
+  "image/heic": "heic",
+  "image/heif": "heif",
+  "image/avif": "avif",
+  "image/svg+xml": "svg",
+};
+
+export function isImageFile(file: Pick<File, "type" | "name">): boolean {
+  const mime = (file.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mime.startsWith("image/")) return true;
+  return IMAGE_EXTENSION_RE.test(file.name);
+}
+
+export function isPdfFile(file: Pick<File, "type" | "name">): boolean {
+  const mime = (file.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  return mime === "application/pdf" || /\.pdf$/i.test(file.name);
+}
+
+export function pastedImageFilename(blob: Blob): string {
+  const mime = (blob.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const ext = EXT_BY_MIME[mime] ?? "png";
+  return `pasted-image.${ext}`;
 }
 
 export function pastePosition(page: PageRecord, target: PasteTarget, w: number, h: number) {
@@ -39,10 +74,11 @@ export function pasteText(controller: BoardController, text: string, target: Pas
   const rows = lines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length * 11 / (w - 12))), 0);
   const h = Math.min(page.height, Math.max(48, rows * 34 + 8));
   const id = `txt_${crypto.randomUUID().slice(0, 12)}`;
+  const color = isDarkPageBackground(page.background) ? "#f8fafc" : "#0f172a";
   const ok = controller.insertElements([{
     id, type: "text", pageId: page.id, zIndex: controller.topZIndex(page.id),
     ...pastePosition(page, target, w, h), w, h, rotation: 0, locked: false,
-    content, color: controller.ui.strokeColor, fontSize: 20, align: "left", autoHeight: true,
+    content, color, fontSize: 20, align: "left", autoHeight: true,
   }]);
   if (ok) controller.select([id]);
   return ok;
@@ -154,30 +190,66 @@ export async function writeSelection(
   await Promise.all([clipboard.write([new ClipboardItem({ "image/png": png, "text/html": html })]), html]);
 }
 
-const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+function pickBestImageType(types: readonly string[]): string | undefined {
+  for (const preferred of PREFERRED_IMAGE_TYPES) {
+    if (types.includes(preferred)) return preferred;
+  }
+  return types.find((t) => t.toLowerCase().startsWith("image/"));
+}
 
 export function readPasteEvent(data: DataTransfer): ClipboardContent {
   const marker = markerFromHtml(data.getData("text/html"));
-  const image = Array.from(data.items ?? []).find(item => IMAGE_TYPES.includes(item.type))?.getAsFile()
-    ?? Array.from(data.files ?? []).find(file => IMAGE_TYPES.includes(file.type));
-  return { marker, image, text: data.getData("text/plain") };
+  const images: Blob[] = [];
+  let pdfFile: File | undefined;
+
+  const seenFiles = new Set<File>();
+  for (const item of Array.from(data.items ?? [])) {
+    const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+    if (!file || seenFiles.has(file)) continue;
+    seenFiles.add(file);
+    if (isPdfFile(file)) {
+      pdfFile ??= file;
+    } else if (item.type.toLowerCase().startsWith("image/") || isImageFile(file)) {
+      images.push(file);
+    }
+  }
+  for (const file of Array.from(data.files ?? [])) {
+    if (seenFiles.has(file)) continue;
+    seenFiles.add(file);
+    if (isPdfFile(file)) {
+      pdfFile ??= file;
+    } else if (isImageFile(file)) {
+      images.push(file);
+    }
+  }
+
+  return { marker, images, pdfFile, text: data.getData("text/plain") };
 }
 
 export async function readSystemClipboard(): Promise<ClipboardContent> {
   if (!navigator.clipboard?.read) {
     if (!navigator.clipboard?.readText) throw new Error("Clipboard unavailable");
-    return { text: await navigator.clipboard.readText() };
+    return { images: [], text: await navigator.clipboard.readText() };
   }
-  for (const item of await navigator.clipboard.read()) {
-    const html = item.types.includes("text/html")
-      ? await item.getType("text/html").then(blob => blob.text()).catch(() => "")
-      : "";
-    const marker = markerFromHtml(html);
-    const type = IMAGE_TYPES.find(t => item.types.includes(t));
-    if (type) return { marker, image: await item.getType(type) };
-    if (item.types.includes("text/plain")) {
-      return { marker, text: await (await item.getType("text/plain")).text() };
+  const items = await navigator.clipboard.read();
+  let marker: string | undefined;
+  let text: string | undefined;
+  const images: Blob[] = [];
+
+  for (const item of items) {
+    if (!marker && item.types.includes("text/html")) {
+      const html = await item.getType("text/html").then((blob) => blob.text()).catch(() => "");
+      marker = markerFromHtml(html);
+    }
+    const imageType = pickBestImageType(item.types);
+    if (imageType) {
+      images.push(await item.getType(imageType));
+      continue;
+    }
+    if (!text && item.types.includes("text/plain")) {
+      text = await (await item.getType("text/plain")).text();
     }
   }
-  return {};
+
+  return { marker, images, text };
 }

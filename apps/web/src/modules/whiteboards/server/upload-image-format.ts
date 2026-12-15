@@ -21,10 +21,3 @@ export function isWhiteboardImageHeader(mimeType: string, bytes: Uint8Array): bo
       return false;
   }
 }
-
-export function whiteboardImageHeaderValidation(mimeType: string) {
-  return {
-    length: 12,
-    validate: (bytes: Uint8Array) => isWhiteboardImageHeader(mimeType, bytes),
-  };
-}

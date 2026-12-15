@@ -101,4 +101,23 @@ describe("immutable upload promotion", () => {
     })).rejects.toThrow("invalid signature");
     expect(store.mocks.put).not.toHaveBeenCalled();
   });
+
+  it("retries transient R2 10001 internal errors when promoting an upload", async () => {
+    const store = storage();
+    store.write(input.stagingKey, "%PDF-A");
+    const realPut = store.mocks.put.getMockImplementation()!;
+    let attempts = 0;
+    store.mocks.put.mockImplementation(async (key, value, options) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("put: We encountered an internal error. Please try again. (10001)");
+      }
+      return realPut(key, value, options);
+    });
+
+    const object = await promoteImmutableUpload(store.bucket, input);
+    expect(attempts).toBe(2);
+    expect(object.size).toBe(6);
+    expect(new TextDecoder().decode(store.objects.get(input.finalKey)!.bytes)).toBe("%PDF-A");
+  });
 });

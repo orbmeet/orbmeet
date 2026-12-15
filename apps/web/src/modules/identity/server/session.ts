@@ -264,7 +264,7 @@ export async function getAccountDeletionSessionFromRequest(): Promise<SessionWit
   return cached.session;
 }
 
-export async function requireAuth(): Promise<AuthenticatedUser> {
+async function requireAuth(): Promise<AuthenticatedUser> {
   // Use session resolution directly so infrastructure failures propagate
   // as server errors instead of being collapsed into UNAUTHORIZED.
   const session = await getSessionFromRequest();

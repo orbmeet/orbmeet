@@ -1,11 +1,6 @@
-import { useCallback, useState } from "react";
-import { buildWhiteboardAssetViewerUrl } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { WhiteboardUploadResult } from "@orbmeet/whiteboard-client/react";
-import {
-  finalizeWhiteboardUpload,
-  getWhiteboardUploadUrl,
-} from "@/modules/whiteboards/server/uploads.functions";
-import { getServerErrorStatusCode } from "@/lib/error-inspection";
+import { prepareImageForWhiteboard } from "./prepare-image";
 
 export type WhiteboardUploadItem = {
   id: string;
@@ -15,144 +10,169 @@ export type WhiteboardUploadItem = {
 
 interface WhiteboardDocumentAssetsOptions {
   whiteboardId: string;
-  meeting?: {
-    meetingId: string;
-    connectionId: string;
-  };
+  getToken: () => string;
 }
 
-async function readImageDimensions(blob: Blob): Promise<{ width: number; height: number }> {
-  if (typeof createImageBitmap === "function") {
-    try {
-      const bmp = await createImageBitmap(blob);
-      const dims = { width: bmp.width, height: bmp.height };
-      bmp.close();
-      return dims;
-    } catch {
-      // fall through
-    }
+class HttpUploadError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
   }
-  return { width: 800, height: 600 };
+}
+
+function sendXhrBinary<T>(options: {
+  url: string;
+  token: string;
+  contentType: string;
+  body: Blob;
+  timeoutMs: number;
+  onProgress?: (percent: number) => void;
+  onUploadComplete?: () => void;
+}): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.upload.addEventListener("progress", (event) => {
+      if (!event.lengthComputable || event.total <= 0) return;
+      const pct = Math.min(99, Math.round((event.loaded / event.total) * 100));
+      options.onProgress?.(pct);
+    });
+    xhr.upload.addEventListener("load", () => {
+      options.onUploadComplete?.();
+    });
+    xhr.addEventListener("load", () => {
+      let parsed: unknown = null;
+      try {
+        parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        // Non-JSON response body.
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(parsed as T);
+        return;
+      }
+      const message =
+        parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
+          ? (parsed as { error: string }).error
+          : `Upload failed (${xhr.status})`;
+      reject(new HttpUploadError(message, xhr.status));
+    });
+    xhr.addEventListener("error", () => reject(new HttpUploadError("Network error while uploading", 0)));
+    xhr.addEventListener("abort", () => reject(new HttpUploadError("Upload aborted", 0)));
+    xhr.addEventListener("timeout", () => reject(new HttpUploadError("Upload timed out", 504)));
+    xhr.timeout = options.timeoutMs;
+    xhr.open("POST", options.url);
+    xhr.setRequestHeader("Authorization", `Bearer ${options.token}`);
+    xhr.setRequestHeader("Content-Type", options.contentType);
+    xhr.send(options.body);
+  });
+}
+
+function isRetryableUploadError(error: unknown): boolean {
+  return error instanceof HttpUploadError && (error.status === 0 || error.status >= 500);
 }
 
 /**
- * Document-scoped two-phase presigned R2 asset upload & viewer URL resolver.
- * Commits metadata in D1 strictly before returning `src` to the canvas.
+ * Single-round-trip whiteboard image and PDF uploads authorized by the live
+ * whiteboard bearer JWT (works identically in meetings and standalone boards).
  */
 export function useWhiteboardDocumentAssets({
   whiteboardId,
-  meeting,
+  getToken,
 }: WhiteboardDocumentAssetsOptions) {
   const [uploads, setUploads] = useState<WhiteboardUploadItem[]>([]);
-  const meetingId = meeting?.meetingId;
-  const connectionId = meeting?.connectionId;
+  const getTokenRef = useRef(getToken);
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
 
   const uploadImage = useCallback(
-    async (blob: Blob, fileName = "image.png"): Promise<WhiteboardUploadResult> => {
-      const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const mimeType = blob.type || "image/png";
-      const dims = await readImageDimensions(blob);
-      setUploads((current) => [...current, { id: uploadId, name: fileName, progress: null }]);
+    async (blob: Blob, rawFileName = "image.png"): Promise<WhiteboardUploadResult> => {
+      const uploadId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setUploads((current) => [...current, { id: uploadId, name: rawFileName, progress: null }]);
 
-      let rollbackUpload: (() => Promise<void>) | null = null;
       try {
-        const documentAuthority = meetingId ? { meetingId, connectionId } : {};
-        const { uploadUrl, assetUrl } = await getWhiteboardUploadUrl({
-          data: {
-            filename: fileName,
-            mimeType,
-            fileSize: blob.size,
-            whiteboardId,
-            ...documentAuthority,
-          },
-        });
-
-        let finalizing: Promise<void> | null = null;
-        let chosenAction: "commit" | "rollback" | null = null;
-        const finalize = (action: "commit" | "rollback"): Promise<void> => {
-          if (chosenAction && chosenAction !== action) {
-            return chosenAction === "commit"
-              ? Promise.resolve()
-              : Promise.reject(new Error("Whiteboard upload was rolled back"));
-          }
-          chosenAction = action;
-          finalizing ??= finalizeWhiteboardUpload({
-            data: { action, assetUrl, whiteboardId, ...documentAuthority },
-          })
-            .then(() => undefined)
-            .catch((error: unknown) => {
-              finalizing = null;
-              if (action === "rollback" || getServerErrorStatusCode(error) !== undefined) {
-                chosenAction = null;
-              }
-              throw error;
-            });
-          return finalizing;
-        };
-        rollbackUpload = () => finalize("rollback");
-
+        const prepared = await prepareImageForWhiteboard(blob, rawFileName);
         setUploads((current) =>
-          current.map((u) => (u.id === uploadId ? { ...u, progress: 0 } : u)),
+          current.map((u) => (u.id === uploadId ? { ...u, name: prepared.filename, progress: 0 } : u)),
         );
 
-        await new Promise<void>((resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.upload.addEventListener("progress", (event) => {
-            if (!event.lengthComputable) return;
-            const progress = Math.round((event.loaded / event.total) * 100);
-            setUploads((current) =>
-              current.map((u) => (u.id === uploadId ? { ...u, progress } : u)),
-            );
-          });
-          xhr.addEventListener("load", () => {
-            if (xhr.status >= 200 && xhr.status < 300) resolve();
-            else reject(new Error(`Upload failed: ${xhr.status}`));
-          });
-          xhr.addEventListener("error", () => reject(new Error("Upload failed")));
-          xhr.addEventListener("abort", () => reject(new Error("Upload aborted")));
-          xhr.addEventListener("timeout", () => reject(new Error("Upload timed out")));
-          xhr.timeout = 120_000;
-          xhr.open("PUT", uploadUrl);
-          xhr.setRequestHeader("Content-Type", mimeType);
-          xhr.send(blob);
+        const params = new URLSearchParams({
+          whiteboardId,
+          filename: prepared.filename,
         });
+        const url = `/api/whiteboard/image-upload?${params.toString()}`;
 
-        await finalize("commit");
-        return { src: assetUrl, width: dims.width, height: dims.height };
-      } catch (error) {
-        await rollbackUpload?.().catch(() => {});
-        throw error;
+        const attemptUpload = () =>
+          sendXhrBinary<{ assetUrl: string; mimeType: string; size: number }>({
+            url,
+            token: getTokenRef.current(),
+            contentType: prepared.mimeType,
+            body: prepared.blob,
+            timeoutMs: 60_000,
+            onProgress: (progress) => {
+              setUploads((current) =>
+                current.map((u) => (u.id === uploadId ? { ...u, progress } : u)),
+              );
+            },
+            onUploadComplete: () => {
+              setUploads((current) =>
+                current.map((u) => (u.id === uploadId ? { ...u, progress: 100 } : u)),
+              );
+            },
+          });
+
+        let result: { assetUrl: string; mimeType: string; size: number };
+        try {
+          result = await attemptUpload();
+        } catch (error) {
+          if (!isRetryableUploadError(error)) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          result = await attemptUpload();
+        }
+
+        return {
+          src: result.assetUrl,
+          width: prepared.width,
+          height: prepared.height,
+        };
       } finally {
         setUploads((current) => current.filter((u) => u.id !== uploadId));
       }
     },
-    [connectionId, meetingId, whiteboardId],
+    [whiteboardId],
   );
 
   const importPdf = useCallback(
     async (
       file: File,
-      token: string,
       afterPageNumber?: number,
     ): Promise<{ insertedPageIds: string[]; firstPageNumber: number }> => {
-      const uploadId = `pdf-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      setUploads((current) => [...current, { id: uploadId, name: `Importing ${file.name}…`, progress: null }]);
+      const uploadId = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setUploads((current) => [...current, { id: uploadId, name: file.name, progress: 0 }]);
+
       try {
         const params = new URLSearchParams({ whiteboardId });
         if (afterPageNumber !== undefined) params.set("afterPageNumber", String(afterPageNumber));
-        const res = await fetch(`/api/whiteboard/pdf-import?${params.toString()}`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/pdf",
-            Authorization: `Bearer ${token}`,
-          },
+        return await sendXhrBinary<{ insertedPageIds: string[]; firstPageNumber: number }>({
+          url: `/api/whiteboard/pdf-import?${params.toString()}`,
+          token: getTokenRef.current(),
+          contentType: "application/pdf",
           body: file,
+          timeoutMs: 180_000,
+          onProgress: (progress) => {
+            setUploads((current) =>
+              current.map((u) => (u.id === uploadId ? { ...u, progress } : u)),
+            );
+          },
+          onUploadComplete: () => {
+            setUploads((current) =>
+              current.map((u) =>
+                u.id === uploadId ? { ...u, name: "Rendering PDF…", progress: null } : u,
+              ),
+            );
+          },
         });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(body.error ?? `PDF import failed (${res.status})`);
-        }
-        return await res.json<{ insertedPageIds: string[]; firstPageNumber: number }>();
       } finally {
         setUploads((current) => current.filter((u) => u.id !== uploadId));
       }
@@ -160,13 +180,7 @@ export function useWhiteboardDocumentAssets({
     [whiteboardId],
   );
 
-  const resolveAssetUrl = useCallback(
-    (src: string) => buildWhiteboardAssetViewerUrl(src, whiteboardId),
-    [whiteboardId],
-  );
-
   return {
-    resolveAssetUrl,
     uploadImage,
     importPdf,
     uploads,

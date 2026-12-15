@@ -14,14 +14,23 @@ interface BoardClipboardOptions {
   controller: BoardController;
   resolveImage: (src: string) => HTMLImageElement | null;
   getTarget: () => PasteTarget;
-  insertImage: (blob: Blob, target: PasteTarget) => Promise<void>;
+  insertImages: (blobs: readonly Blob[], target: PasteTarget) => Promise<void>;
+  importPdfFile?: (file: File) => void;
   readOnly: boolean;
 }
 
 export function useBoardClipboard({
-  rootRef, controller, resolveImage, getTarget, insertImage, readOnly,
+  rootRef,
+  controller,
+  resolveImage,
+  getTarget,
+  insertImages,
+  importPdfFile,
+  readOnly,
 }: BoardClipboardOptions) {
   const lastCopy = useRef<string | null>(null);
+  const localOnlyCopy = useRef(false);
+
   const active = useCallback(() => {
     const root = rootRef.current;
     return !readOnly && controller.canMutate && root && !root.closest('[inert], [hidden], [aria-hidden="true"]');
@@ -31,14 +40,21 @@ export function useBoardClipboard({
     if (!active() || !controller.copySelected()) return;
     const marker = crypto.randomUUID();
     lastCopy.current = marker;
+    localOnlyCopy.current = false;
     const elements = controller.copiedElements;
     const doc = controller.document;
     try {
       await writeSelection(doc, elements, resolveImage, marker);
     } catch {
       if (lastCopy.current !== marker) return;
-      lastCopy.current = null;
-      controller.showToast(cut ? "Couldn’t copy. Nothing was cut." : "Couldn’t copy. Allow clipboard access and try again.", "error");
+      if (cut) {
+        lastCopy.current = null;
+        controller.showToast("Couldn’t copy. Nothing was cut.", "error");
+        return;
+      }
+      // Keep the in-board copy usable even when the browser blocks system clipboard writes.
+      localOnlyCopy.current = true;
+      controller.showToast("Copied on board", "info");
       return;
     }
     if (!active() || lastCopy.current !== marker) return;
@@ -59,27 +75,48 @@ export function useBoardClipboard({
   const paste = useCallback(async (content?: ClipboardContent) => {
     if (!active()) return;
     const target = getTarget();
+    let data: ClipboardContent;
     try {
-      const data = content ?? await readSystemClipboard();
-      if (!active() || !controller.document.pages.some(p => p.id === target.pageId)) return;
-      if (data.marker && data.marker === lastCopy.current && controller.pasteClipboard(target.pageId, target)) {
+      data = content ?? await readSystemClipboard();
+    } catch {
+      // System clipboard read denied/unavailable: fall back to our in-board copy if present.
+      if (localOnlyCopy.current && controller.pasteClipboard(target.pageId, target)) {
         controller.patchUi({ tool: "select" });
         return;
       }
-      if (data.image) {
-        await insertImage(data.image, target);
-        return;
-      }
-      if (data.text?.trim()) {
-        if (pasteText(controller, data.text, target)) controller.patchUi({ tool: "select" });
-        else controller.showToast("Couldn’t paste that much text. Try a smaller section.", "error");
-        return;
-      }
-      controller.showToast("Copy some text or an image first.");
-    } catch {
       controller.showToast("Couldn’t paste. Allow clipboard access or use the paste shortcut.", "error");
+      return;
     }
-  }, [active, controller, getTarget, insertImage]);
+
+    if (!active() || !controller.document.pages.some(p => p.id === target.pageId)) return;
+
+    if (data.marker && data.marker === lastCopy.current && controller.pasteClipboard(target.pageId, target)) {
+      controller.patchUi({ tool: "select" });
+      return;
+    }
+    if (data.pdfFile) {
+      if (importPdfFile) {
+        importPdfFile(data.pdfFile);
+      } else {
+        controller.showToast("PDF import is unavailable on this board.", "error");
+      }
+      return;
+    }
+    if (data.images.length > 0) {
+      await insertImages(data.images, target);
+      return;
+    }
+    if (data.text?.trim()) {
+      if (pasteText(controller, data.text, target)) controller.patchUi({ tool: "select" });
+      else controller.showToast("Couldn’t paste that much text. Try a smaller section.", "error");
+      return;
+    }
+    if (localOnlyCopy.current && controller.pasteClipboard(target.pageId, target)) {
+      controller.patchUi({ tool: "select" });
+      return;
+    }
+    controller.showToast("Copy some text or an image first.");
+  }, [active, controller, getTarget, importPdfFile, insertImages]);
 
   useEffect(() => {
     if (readOnly) return;
@@ -101,7 +138,8 @@ export function useBoardClipboard({
     const onPaste = (event: ClipboardEvent) => {
       if (!handles(event) || !event.clipboardData) return;
       const data = readPasteEvent(event.clipboardData);
-      if (!data.image && !data.text && !data.marker) return;
+      const hasExternal = data.images.length > 0 || Boolean(data.pdfFile) || Boolean(data.text) || Boolean(data.marker);
+      if (!hasExternal && !localOnlyCopy.current) return;
       event.preventDefault();
       void paste(data);
     };

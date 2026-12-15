@@ -34,26 +34,37 @@ export interface WhiteboardAssetCommit {
   now?: Date;
 }
 
-/** Build the guarded commit UPDATE so it can participate in a larger D1 batch. */
-export function commitWhiteboardAssetStatement(
+/** Build an idempotent direct-commit INSERT so single-round-trip uploads commit in one D1 batch. */
+export function insertCommittedWhiteboardAssetStatement(
   db: Database,
-  input: WhiteboardAssetCommit,
-  writeFence?: SQL,
+  input: {
+    id: string;
+    whiteboardId: string;
+    spaceId: string;
+    r2Key: string;
+    filename: string;
+    mimeType: string;
+    size: number;
+    uploader: WhiteboardAssetUploader;
+    now?: Date;
+  },
 ) {
   const now = input.now ?? new Date();
-  return db.update(whiteboardAssets).set({
-    status: "committed",
+  return db.insert(whiteboardAssets).values({
+    id: input.id,
+    whiteboardId: input.whiteboardId,
+    spaceId: input.spaceId,
+    r2Key: input.r2Key,
+    filename: input.filename,
+    mimeType: input.mimeType,
     size: input.size,
+    status: "committed",
+    uploadedByUserId: input.uploader.uploadedByUserId,
+    guestAdmissionId: input.uploader.guestAdmissionId,
     expiresAt: null,
     committedAt: now,
-  }).where(and(
-    eq(whiteboardAssets.id, input.id),
-    eq(whiteboardAssets.whiteboardId, input.whiteboardId),
-    eq(whiteboardAssets.r2Key, input.r2Key),
-    eq(whiteboardAssets.status, "pending"),
-    eq(whiteboardAssets.size, input.size),
-    writeFence,
-  ));
+    createdAt: now,
+  }).onConflictDoNothing();
 }
 
 export async function createPendingWhiteboardAsset(
