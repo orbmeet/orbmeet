@@ -6,9 +6,6 @@
 
 import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
-import { meetingWhiteboardPages } from "@orbmeet/db/schema";
-import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
-import { and, count, eq, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { parseWhiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
 import { createWhiteboardJWT } from "@orbmeet/whiteboard-core/whiteboard-jwt";
@@ -26,7 +23,7 @@ import { resolveActiveWhiteboardCallerIdentity } from "@/modules/whiteboards/ser
 import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { isWhiteboardConfigured } from "./config.server";
 import { setMeetingSurface } from "@/modules/whiteboards/server/surface-state.server";
-import type { AddWhiteboardPageInput, DenyWhiteboardEditAccessInput, GetWhiteboardTokenInput, GrantWhiteboardEditAccessInput, RecordWhiteboardPageEditInput, RetryWhiteboardCaptureInput, RevokeWhiteboardEditAccessInput, SetWhiteboardSurfaceStateInput, RecordWhiteboardPagePresentedInput } from "./meeting-actions.functions";
+import type { AddWhiteboardPageInput, DenyWhiteboardEditAccessInput, GetWhiteboardTokenInput, GrantWhiteboardEditAccessInput, RequestWhiteboardEditAccessInput, RetryWhiteboardCaptureInput, RevokeWhiteboardEditAccessInput, SetWhiteboardSurfaceStateInput } from "./meeting-actions.functions";
 
 type WhiteboardCallerInput = { meetingId: string; connectionId?: string };
 type WhiteboardBoardCallerInput = WhiteboardCallerInput & { whiteboardId?: string };
@@ -82,58 +79,6 @@ async function resolveWhiteboardDocumentCaller(
   };
 }
 
-/** Generous ceiling on tracked page markers per meeting whiteboard to bound table growth. */
-const MAX_TRACKED_MEETING_WHITEBOARD_PAGES = WHITEBOARD_CONFIG.MAX_PAGES * 2;
-
-export async function recordMeetingWhiteboardPage(
-  db: Database,
-  meetingWhiteboardId: string,
-  pageId: string,
-  kind: "presented" | "edited",
-): Promise<void> {
-  const now = new Date();
-  const nowSeconds = Math.floor(now.getTime() / 1000);
-  const updated = await db
-    .update(meetingWhiteboardPages)
-    .set(
-      kind === "presented"
-        ? { firstPresentedAt: sql`coalesce(${meetingWhiteboardPages.firstPresentedAt}, ${nowSeconds})` }
-        : { firstEditedAt: sql`coalesce(${meetingWhiteboardPages.firstEditedAt}, ${nowSeconds})` },
-    )
-    .where(and(
-      eq(meetingWhiteboardPages.meetingWhiteboardId, meetingWhiteboardId),
-      eq(meetingWhiteboardPages.pageId, pageId),
-    ))
-    .returning({ pageId: meetingWhiteboardPages.pageId });
-  if (updated.length > 0) return;
-
-  const [existing] = await db
-    .select({ total: count() })
-    .from(meetingWhiteboardPages)
-    .where(eq(meetingWhiteboardPages.meetingWhiteboardId, meetingWhiteboardId));
-  if ((existing?.total ?? 0) >= MAX_TRACKED_MEETING_WHITEBOARD_PAGES) return;
-
-  await db
-    .insert(meetingWhiteboardPages)
-    .values({
-      meetingWhiteboardId,
-      pageId,
-      firstPresentedAt: kind === "presented" ? now : null,
-      firstEditedAt: kind === "edited" ? now : null,
-    })
-    .onConflictDoUpdate({
-      target: [meetingWhiteboardPages.meetingWhiteboardId, meetingWhiteboardPages.pageId],
-      set:
-        kind === "presented"
-          ? {
-              firstPresentedAt: sql`coalesce(${meetingWhiteboardPages.firstPresentedAt}, excluded.first_presented_at)`,
-            }
-          : {
-              firstEditedAt: sql`coalesce(${meetingWhiteboardPages.firstEditedAt}, excluded.first_edited_at)`,
-            },
-    });
-}
-
 export async function getWhiteboardTokenImpl({
   data,
   context,
@@ -152,7 +97,7 @@ export async function getWhiteboardTokenImpl({
     "whiteboard:token",
   );
   const document = await findMeetingWhiteboardDocument(db, meeting.id);
-  if (!document || document.status !== "active") {
+  if (!document || document.status !== "active" || !document.surfaceOpen) {
     throw Errors.CONFLICT("The shared Whiteboard surface is closed");
   }
   return mintMeetingWhiteboardAccess(context, meeting, callerIdentity, document);
@@ -169,6 +114,7 @@ async function mintMeetingWhiteboardAccess(
   const opened = await sendSyncCommand(env, "open", {
     whiteboardRoomId,
     whiteboardId: document.whiteboardId,
+    meetingId: meeting.id,
     commandId: newCommandId(),
   });
   if (!opened.ok) {
@@ -186,6 +132,7 @@ async function mintMeetingWhiteboardAccess(
     connectionId: callerIdentity.connectionId,
     grantPrincipal: callerIdentity.grantPrincipal,
     service: "meeting",
+    meetingId: meeting.id,
     documentId: document.whiteboardId,
   });
 
@@ -202,6 +149,34 @@ async function mintMeetingWhiteboardAccess(
   };
 }
 
+export async function requestWhiteboardEditAccessImpl({
+  data,
+  context,
+}: {
+  data: RequestWhiteboardEditAccessInput;
+  context: RequestFnContext;
+}) {
+  const { db, env, meeting, callerIdentity } = await resolveWhiteboardCaller(
+    "whiteboard:edit-access-request",
+    data,
+    context,
+  );
+  const subject = await requestSubject(db, meeting.id, context.user, {
+    attemptId: callerIdentity.connectionId,
+  });
+  await callCoordinator(env, {
+    kind: "command",
+    meetingId: meeting.id,
+    command: {
+      kind: "requestBoardEdit",
+      subject,
+      attemptId: callerIdentity.connectionId,
+      requested: data.requested,
+    },
+  });
+  return { success: true, requested: data.requested };
+}
+
 export async function grantWhiteboardEditAccessImpl({
   data,
   context,
@@ -209,8 +184,11 @@ export async function grantWhiteboardEditAccessImpl({
   data: GrantWhiteboardEditAccessInput;
   context: RequestFnContext;
 }) {
-  const { db, env, meeting, whiteboardRoomId, callerIdentity } =
-    await resolveWhiteboardDocumentCaller("whiteboard:edit-access-grant", data, context);
+  const { db, env, meeting, callerIdentity } = await resolveWhiteboardCaller(
+    "whiteboard:edit-access-grant",
+    data,
+    context,
+  );
   const principal = parseWhiteboardGrantPrincipalKey(data.targetPrincipalKey);
   if (!principal) {
     throw Errors.VALIDATION("Invalid whiteboard grant principal");
@@ -224,16 +202,19 @@ export async function grantWhiteboardEditAccessImpl({
   // Push in-place permission update ONLY for attendees, scoped to meeting sessions
   // so hosts, moderators, and standalone solo tabs are never downgraded.
   if (reply.kind === "boardEdit" && reply.targetRole === "attendee") {
-    await runSyncCommand(env, "updatePermissions", {
-      whiteboardRoomId,
-      principalKey: data.targetPrincipalKey,
-      service: "meeting",
-      capabilities: {
-        canEditWhiteboard: reply.canEditWhiteboard,
-        canControlSurface: false,
-        canManageWhiteboard: false,
-      },
-    }).catch(() => undefined);
+    const activeBoard = await findMeetingWhiteboardDocument(db, meeting.id);
+    if (activeBoard && activeBoard.status === "active") {
+      await runSyncCommand(env, "updatePermissions", {
+        whiteboardRoomId: toWhiteboardRoomId(activeBoard.syncRoomId),
+        meetingId: meeting.id,
+        principalKey: data.targetPrincipalKey,
+        capabilities: {
+          canEditWhiteboard: reply.canEditWhiteboard,
+          canControlSurface: false,
+          canManageWhiteboard: false,
+        },
+      }).catch(() => undefined);
+    }
   }
   return { success: true, status: "approved" as const };
 }
@@ -245,17 +226,23 @@ export async function denyWhiteboardEditAccessImpl({
   data: DenyWhiteboardEditAccessInput;
   context: RequestFnContext;
 }) {
-  const { callerIdentity } = await resolveWhiteboardDocumentCaller(
+  const { db, env, meeting, callerIdentity } = await resolveWhiteboardCaller(
     "whiteboard:edit-access-deny",
     data,
     context,
   );
-  if (!callerIdentity.capabilities.canManageWhiteboard) {
-    throw Errors.FORBIDDEN();
-  }
-  if (!parseWhiteboardGrantPrincipalKey(data.targetPrincipalKey)) {
+  const principal = parseWhiteboardGrantPrincipalKey(data.targetPrincipalKey);
+  if (!principal) {
     throw Errors.VALIDATION("Invalid whiteboard grant principal");
   }
+  const subject = await requestSubject(db, meeting.id, context.user, {
+    attemptId: callerIdentity.connectionId,
+  });
+  await callCoordinator(env, {
+    kind: "command",
+    meetingId: meeting.id,
+    command: { kind: "denyBoardEdit", subject, principal },
+  });
   return { success: true, status: "denied" as const };
 }
 
@@ -290,8 +277,8 @@ export async function revokeWhiteboardEditAccessImpl({
     if (activeBoard && activeBoard.status === "active") {
       await runSyncCommand(env, "updatePermissions", {
         whiteboardRoomId: toWhiteboardRoomId(activeBoard.syncRoomId),
+        meetingId: meeting.id,
         principalKey: data.targetPrincipalKey,
-        service: "meeting",
         capabilities: {
           canEditWhiteboard: reply.canEditWhiteboard,
           canControlSurface: false,
@@ -353,52 +340,6 @@ export async function setWhiteboardSurfaceStateImpl({
   return { ...surface, access };
 }
 
-/**
- * Records a page shown during the Meeting (filtered against the captured
- * snapshot when generating handouts). Gated on active surface-control or
- * whiteboard-edit capability and capped per meeting whiteboard.
- */
-export async function recordWhiteboardPagePresentedImpl({
-  data,
-  context,
-}: {
-  data: RecordWhiteboardPagePresentedInput;
-  context: RequestFnContext;
-}) {
-  const { db, whiteboardDocument, callerIdentity } =
-    await resolveWhiteboardDocumentCaller("whiteboard:page-presented", data, context);
-  if (!callerIdentity.capabilities.canControlSurface && !callerIdentity.capabilities.canEditWhiteboard) {
-    throw Errors.FORBIDDEN();
-  }
-  await recordMeetingWhiteboardPage(db, whiteboardDocument.meetingWhiteboardId, data.pageId, "presented");
-  return { recorded: true };
-}
-
-/** Records at most one local edit marker per page and client session. */
-export async function recordWhiteboardPageEditImpl({
-  data,
-  context,
-}: {
-  data: RecordWhiteboardPageEditInput;
-  context: RequestFnContext;
-}) {
-  const { db, whiteboardDocument, callerIdentity } =
-    await resolveWhiteboardDocumentCaller("whiteboard:page-edit", data, context);
-  // "This page was edited" is only true of someone who can edit the whiteboard.
-  // View-only participants reach this server fn like any other active
-  // participant, so the capability — not merely being connected — is the gate.
-  if (!callerIdentity.canEditWhiteboard) {
-    throw Errors.FORBIDDEN();
-  }
-  await recordMeetingWhiteboardPage(
-    db,
-    whiteboardDocument.meetingWhiteboardId,
-    data.pageId,
-    "edited",
-  );
-  return { recorded: true };
-}
-
 export async function addWhiteboardPageImpl({
   data,
   context,
@@ -406,7 +347,7 @@ export async function addWhiteboardPageImpl({
   data: AddWhiteboardPageInput;
   context: RequestFnContext;
 }) {
-  const { env, whiteboardRoomId, callerIdentity } = await resolveWhiteboardDocumentCaller(
+  const { env, meeting, whiteboardRoomId, callerIdentity } = await resolveWhiteboardDocumentCaller(
     "whiteboard:page-add",
     data,
     context,
@@ -418,6 +359,7 @@ export async function addWhiteboardPageImpl({
     whiteboardRoomId,
     userId: callerIdentity.identity,
     afterPageNumber: data.afterPageNumber,
+    meetingId: meeting.id,
   });
   return { success: true, status, page };
 }

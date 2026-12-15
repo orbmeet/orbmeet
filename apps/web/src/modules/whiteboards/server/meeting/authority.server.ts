@@ -13,11 +13,16 @@ import { runSyncCommand } from "../sync-commands.server";
 export async function refreshBoardAuthority(
   env: Env,
   syncRoomId: string,
-  narrowedPrincipalKey?: string,
+  options?: { meetingId?: string; principalKey?: string; suspendWrites?: boolean } | string,
 ): Promise<void> {
   if (!isWhiteboardConfigured(env)) return;
+  const resolved = typeof options === "string"
+    ? { principalKey: options }
+    : options ?? {};
   await runSyncCommand(env, "refreshAuthority", {
     whiteboardRoomId: toWhiteboardRoomId(syncRoomId),
-    ...(narrowedPrincipalKey === undefined ? {} : { principalKey: narrowedPrincipalKey }),
+    ...(resolved.meetingId === undefined ? {} : { meetingId: resolved.meetingId }),
+    ...(resolved.principalKey === undefined ? {} : { principalKey: resolved.principalKey }),
+    ...(resolved.suspendWrites === undefined ? {} : { suspendWrites: resolved.suspendWrites }),
   });
 }

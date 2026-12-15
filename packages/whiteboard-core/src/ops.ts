@@ -1,5 +1,6 @@
 import * as v from "valibot";
 import { WHITEBOARD_CONFIG } from "./config.ts";
+import { isSafeClientFractionalIndex } from "./fractional-index.ts";
 import {
   boardAssetSchema,
   boardElementSchema,
@@ -187,6 +188,8 @@ export interface OpActor {
   userName: string;
   /** When true, server preserves existing/explicit `createdBy` (e.g., Orb AI or replay). */
   trustAuthorship?: boolean;
+  /** When true, replaying already-persisted operations skips stricter client ingress ceilings. */
+  isReplay?: boolean;
   /**
    * Optional server-tracked authors of recently deleted elements so undoing a
    * delete restores the original `createdBy` without allowing arbitrary spoofing.
@@ -331,6 +334,9 @@ function applyAtomicOp(
         return fail("invalid", parsed.issues[0]?.message ?? "Invalid element");
       }
       const incoming = parsed.output;
+      if (!actor?.isReplay && !isSafeClientFractionalIndex(incoming.zIndex)) {
+        return fail("invalid", "Element zIndex exceeds safe bounds");
+      }
       if (!doc.pages.some((p) => p.id === incoming.pageId)) {
         return fail("not_found", `Target page ${incoming.pageId} not found`);
       }
@@ -447,6 +453,9 @@ function applyAtomicOp(
         return fail("invalid", parsed.issues[0]?.message ?? "Invalid element patch");
       }
       const next = parsed.output;
+      if (!actor?.isReplay && op.patch.zIndex !== undefined && !isSafeClientFractionalIndex(next.zIndex)) {
+        return fail("invalid", "Element zIndex exceeds safe bounds");
+      }
       if (estimateJsonBytes(next) > WHITEBOARD_CONFIG.MAX_ELEMENT_BYTES) {
         return fail("limit_exceeded", "Element exceeds maximum size limit");
       }
@@ -850,6 +859,32 @@ export function resolveCollaborativeUndoOp(
       }
       if (Object.keys(filtered).length > 0) {
         kept.push({ op: "page.update", pageId: sub.pageId, patch: filtered });
+      }
+      continue;
+    }
+
+    if (sub.op === "page.reorder") {
+      // Reconcile the recorded page order against the current page list so
+      // pages added or deleted by peers never deadlock Undo/Redo.
+      const currentIds = currentDoc.pages.map((p) => p.id);
+      const currentSet = new Set(currentIds);
+      const reconciled: PageId[] = [];
+      const placed = new Set<PageId>();
+      for (const pid of sub.pageIds) {
+        if (currentSet.has(pid) && !placed.has(pid)) {
+          reconciled.push(pid);
+          placed.add(pid);
+        }
+      }
+      for (const pid of currentIds) {
+        if (!placed.has(pid)) {
+          reconciled.push(pid);
+          placed.add(pid);
+        }
+      }
+      const changedOrder = reconciled.some((pid, i) => pid !== currentIds[i]);
+      if (changedOrder) {
+        kept.push({ op: "page.reorder", pageIds: reconciled });
       }
       continue;
     }

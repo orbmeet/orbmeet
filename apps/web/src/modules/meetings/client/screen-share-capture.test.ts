@@ -496,4 +496,51 @@ describe("ScreenShareCapture, whatever arrives first", () => {
       },
     );
   });
+
+  it("awaits a slow cancel withdraw before sending a subsequent screen-share request", async () => {
+    vi.useFakeTimers();
+    try {
+      let finishWithdraw!: () => void;
+      const order: string[] = [];
+      const { capture, port, state } = started({
+        withdraw: vi.fn(() => {
+          order.push("withdraw:start");
+          return new Promise<void>((resolve) => {
+            finishWithdraw = () => {
+              order.push("withdraw:end");
+              resolve();
+            };
+          });
+        }),
+        request: vi.fn(async () => {
+          order.push("request");
+        }),
+      });
+
+      await capture.toggle();
+      expect(order).toEqual(["request"]);
+
+      // Cancel starts a slow withdraw RPC, then user immediately requests again
+      capture.cancel();
+      expect(order).toEqual(["request", "withdraw:start"]);
+
+      await capture.toggle();
+      expect(state()).toBe("pending");
+      // Second request must NOT be sent until the earlier withdraw settles on the server
+      expect(port.request).toHaveBeenCalledTimes(1);
+
+      // Waiting on the slow withdraw must NOT burn the moderator decision timeout before dispatch
+      await vi.advanceTimersByTimeAsync(SCREEN_SHARE_DECISION_TIMEOUT_MS + 1_000);
+      expect(state()).toBe("pending");
+      expect(port.notify).not.toHaveBeenCalledWith("decision-timed-out");
+
+      finishWithdraw();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(order).toEqual(["request", "withdraw:start", "withdraw:end", "request"]);
+      expect(port.request).toHaveBeenCalledTimes(2);
+      capture.deactivate();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

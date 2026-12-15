@@ -44,8 +44,13 @@ const EMAIL_DELIVERY_COOLDOWN_MS = 60_000;
 // own budget; mail to an address grows only with the networks a sender has.
 // Passkey and Google sign-in are unaffected, and the day-bucketed key lets the
 // window reset without any timestamp arithmetic in SQL.
-export const EMAIL_DELIVERY_DAILY_CAP = 5;
+export const EMAIL_DELIVERY_DAILY_CAP = 20;
 const DELIVERY_DAY_MS = 24 * 60 * 60 * 1000;
+
+interface DeliveryClaim {
+  lease: OtpDeliveryLease;
+  dailyIdentifier: string;
+}
 
 /**
  * The requester of a delivery, as an opaque key: their network, keyed by a
@@ -55,12 +60,12 @@ function deliveryRequester(env: Env): Promise<string> {
   return hmacSha256Hex(env.AUTH_SECRET, `otp-delivery-requester:${getClientNetwork()}`);
 }
 
-async function withinDailyDeliveryCap(
+async function incrementDailyDeliveryCount(
   db: Database,
   purpose: string,
   subject: string,
   requester: string,
-): Promise<boolean> {
+): Promise<{ allowed: boolean; dailyIdentifier: string }> {
   const now = new Date();
   const dayBucket = Math.floor(now.getTime() / DELIVERY_DAY_MS);
   const identifier = `daily:${dayBucket}:${purpose}:${subject}:${requester}`;
@@ -89,8 +94,29 @@ async function withinDailyDeliveryCap(
     .returning({ value: verifications.value });
   const count = row ? Number.parseInt(row.value, 10) : 1;
   // Never lock a real person out over a counter that cannot be read.
-  if (!Number.isFinite(count)) return true;
-  return count <= EMAIL_DELIVERY_DAILY_CAP;
+  if (!Number.isFinite(count)) return { allowed: true, dailyIdentifier: identifier };
+  return { allowed: count <= EMAIL_DELIVERY_DAILY_CAP, dailyIdentifier: identifier };
+}
+
+async function refundDailyDeliveryCount(db: Database, dailyIdentifier: string): Promise<void> {
+  await withD1Retry(
+    () =>
+      db
+        .update(verifications)
+        .set({
+          value: sql`cast(max(0, cast(${verifications.value} as integer) - 1) as text)`,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(verifications.type, "otp_delivery"), eq(verifications.identifier, dailyIdentifier))),
+    { idempotent: true },
+  ).catch(() => undefined);
+}
+
+async function releaseDeliveryClaim(db: Database, claim: DeliveryClaim): Promise<void> {
+  await Promise.all([
+    releaseOtpDeliveryLease(db, claim.lease),
+    refundDailyDeliveryCount(db, claim.dailyIdentifier),
+  ]);
 }
 
 export type EmailAuthFlowType = "otp_signup" | "otp_login";
@@ -139,7 +165,7 @@ async function claimDeliveryLease(
   env: Env,
   purpose: string,
   subject: string,
-): Promise<OtpDeliveryLease | null> {
+): Promise<DeliveryClaim | null> {
   const requester = await deliveryRequester(env);
   const lease = await claimOtpDeliveryLease(
     db,
@@ -148,14 +174,14 @@ async function claimDeliveryLease(
   );
   if (!lease) return null;
   // The per-minute lease is held; now enforce the per-day volume cap. If the
-  // requester is over its daily budget for the address, release the lease so
-  // the throttle state reflects the real reason delivery was refused, and
-  // report no lease.
-  if (!(await withinDailyDeliveryCap(db, purpose, subject, requester))) {
-    await releaseOtpDeliveryLease(db, lease);
+  // requester is over its daily budget for the address, release the lease and
+  // undo the failed increment so the counter stays accurate.
+  const daily = await incrementDailyDeliveryCount(db, purpose, subject, requester);
+  if (!daily.allowed) {
+    await releaseDeliveryClaim(db, { lease, dailyIdentifier: daily.dailyIdentifier });
     return null;
   }
-  return lease;
+  return { lease, dailyIdentifier: daily.dailyIdentifier };
 }
 
 export async function createEmailAuthFlow(
@@ -168,8 +194,8 @@ export async function createEmailAuthFlow(
     data: Omit<EmailAuthFlowData, "version" | "secretHash" | "failedAttempts">;
   },
 ): Promise<{ flowId: string; flowToken: string }> {
-  const lease = await claimDeliveryLease(db, env, input.deliveryPurpose, input.deliverySubject);
-  if (!lease) {
+  const claim = await claimDeliveryLease(db, env, input.deliveryPurpose, input.deliverySubject);
+  if (!claim) {
     throw createValidationError(
       "Please wait before requesting another code, or sign in with a passkey or Google.",
     );
@@ -228,7 +254,7 @@ export async function createEmailAuthFlow(
       ctx.waitUntil(
         deliver().catch(async (error) => {
           logError("[auth] Verification delivery failed", error);
-          await releaseOtpDeliveryLease(db, lease);
+          await releaseDeliveryClaim(db, claim);
         }),
       );
     } else {
@@ -238,7 +264,7 @@ export async function createEmailAuthFlow(
     await withD1Retry(() => db.delete(verifications).where(eq(verifications.id, flowId)), {
       idempotent: true,
     }).catch(() => undefined);
-    await releaseOtpDeliveryLease(db, lease);
+    await releaseDeliveryClaim(db, claim);
     throw error;
   }
 
@@ -350,10 +376,10 @@ export async function resendEmailAuthFlowCode(
   const flow = await loadEmailAuthFlow(db, input.type, input.flowToken);
   if (!flow) throw createValidationError("Authentication flow expired. Please start again.");
 
-  const lease = await claimDeliveryLease(db, env, input.deliveryPurpose, flow.data.normalizedEmail);
-  if (!lease) return false;
+  const claim = await claimDeliveryLease(db, env, input.deliveryPurpose, flow.data.normalizedEmail);
+  if (!claim) return false;
   if (flow.data.recipientEmail && !isEmailConfigured(env.EMAIL)) {
-    await releaseOtpDeliveryLease(db, lease);
+    await releaseDeliveryClaim(db, claim);
     throw new Error("Email authentication is not configured");
   }
 
@@ -380,9 +406,16 @@ export async function resendEmailAuthFlowCode(
     )
     .run();
   if (getRunChanges(updated) !== 1) {
-    await releaseOtpDeliveryLease(db, lease);
+    await releaseDeliveryClaim(db, claim);
     throw createValidationError("Authentication flow expired. Please start again.");
   }
+
+  let claimReleased = false;
+  const releaseClaimOnce = async () => {
+    if (claimReleased) return;
+    claimReleased = true;
+    await releaseDeliveryClaim(db, claim);
+  };
 
   // Deferred for the same reason as the initial send: the caller must not be
   // able to time the provider and learn whether the address exists. Failure
@@ -411,19 +444,25 @@ export async function resendEmailAuthFlowCode(
             .where(and(eq(verifications.id, flow.id), eq(verifications.value, codeHash))),
         { idempotent: true },
       );
-      await releaseOtpDeliveryLease(db, lease);
+      await releaseClaimOnce();
       throw createValidationError("Failed to send verification email. Please try again.");
     }
   };
   const ctx = readCloudflareContext()?.ctx;
   if (ctx) {
     ctx.waitUntil(
-      deliver().catch((error) => {
+      deliver().catch(async (error) => {
         logError("[auth] Verification redelivery failed", error);
+        await releaseClaimOnce();
       }),
     );
   } else {
-    await deliver();
+    try {
+      await deliver();
+    } catch (error) {
+      await releaseClaimOnce();
+      throw error;
+    }
   }
   return true;
 }

@@ -6,9 +6,7 @@ import {
 } from "@/app/bootstrap/middleware";
 import * as v from "valibot";
 import { idSchema, integerSchema, timeZoneHintSchema } from "@orbmeet/public-api-contract/fields";
-import { getWhiteboardTokenImpl, grantWhiteboardEditAccessImpl, denyWhiteboardEditAccessImpl, revokeWhiteboardEditAccessImpl, setWhiteboardSurfaceStateImpl, recordWhiteboardPagePresentedImpl, recordWhiteboardPageEditImpl, addWhiteboardPageImpl, retryWhiteboardCaptureImpl } from "./meeting-actions.server";
-
-const pageIdSchema = v.pipe(v.string(), v.trim(), v.nonEmpty(), v.maxLength(128));
+import { getWhiteboardTokenImpl, requestWhiteboardEditAccessImpl, grantWhiteboardEditAccessImpl, denyWhiteboardEditAccessImpl, revokeWhiteboardEditAccessImpl, setWhiteboardSurfaceStateImpl, addWhiteboardPageImpl, retryWhiteboardCaptureImpl } from "./meeting-actions.server";
 
 /**
  * Every in-meeting whiteboard action names its Meeting; a caller joined from a
@@ -31,13 +29,19 @@ const boardActionEntries = {
 };
 
 const editAccessDecisionSchema = v.object({
-  ...boardActionEntries,
+  ...meetingActionEntries,
+  whiteboardId: v.optional(idSchema),
   targetPrincipalKey: idSchema,
 });
 
 const retryWhiteboardCaptureSchema = v.object({ meetingId: idSchema });
 
 const getWhiteboardTokenSchema = meetingActionSchema;
+
+const requestWhiteboardEditAccessSchema = v.object({
+  ...meetingActionEntries,
+  requested: v.boolean(),
+});
 
 const grantWhiteboardEditAccessSchema = editAccessDecisionSchema;
 const denyWhiteboardEditAccessSchema = editAccessDecisionSchema;
@@ -49,16 +53,6 @@ const revokeWhiteboardEditAccessSchema = v.object({
 const addWhiteboardPageSchema = v.object({
   ...boardActionEntries,
   afterPageNumber: v.optional(integerSchema(0)),
-});
-
-const recordWhiteboardPageEditSchema = v.object({
-  ...boardActionEntries,
-  pageId: pageIdSchema,
-});
-
-const recordWhiteboardPagePresentedSchema = v.object({
-  ...boardActionEntries,
-  pageId: pageIdSchema,
 });
 
 const setWhiteboardSurfaceStateSchema = v.object({
@@ -77,6 +71,13 @@ export const getWhiteboardToken = createServerFn({ method: "POST" })
   });
 
 const whiteboardActionPreAuth = preAuthRateLimitedRequestMiddleware("whiteboard:action-preauth");
+
+export const requestWhiteboardEditAccess = createServerFn({ method: "POST" })
+  .validator(serverInput(requestWhiteboardEditAccessSchema))
+  .middleware([whiteboardActionPreAuth])
+  .handler(async ({ data, context }) => {
+    return requestWhiteboardEditAccessImpl({ data, context });
+  });
 
 export const grantWhiteboardEditAccess = createServerFn({ method: "POST" })
   .validator(serverInput(grantWhiteboardEditAccessSchema))
@@ -106,20 +107,6 @@ export const setWhiteboardSurfaceState = createServerFn({ method: "POST" })
     return setWhiteboardSurfaceStateImpl({ data, context });
   });
 
-export const recordWhiteboardPagePresented = createServerFn({ method: "POST" })
-  .validator(serverInput(recordWhiteboardPagePresentedSchema))
-  .middleware([whiteboardActionPreAuth])
-  .handler(async ({ data, context }) => {
-    return recordWhiteboardPagePresentedImpl({ data, context });
-  });
-
-export const recordWhiteboardPageEdit = createServerFn({ method: "POST" })
-  .validator(serverInput(recordWhiteboardPageEditSchema))
-  .middleware([whiteboardActionPreAuth])
-  .handler(async ({ data, context }) => {
-    return recordWhiteboardPageEditImpl({ data, context });
-  });
-
 export const addWhiteboardPage = createServerFn({ method: "POST" })
   .validator(serverInput(addWhiteboardPageSchema))
   .middleware([whiteboardActionPreAuth])
@@ -136,10 +123,9 @@ export const retryWhiteboardCapture = createServerFn({ method: "POST" })
 
 export type RetryWhiteboardCaptureInput = v.InferOutput<typeof retryWhiteboardCaptureSchema>;
 export type GetWhiteboardTokenInput = v.InferOutput<typeof getWhiteboardTokenSchema>;
+export type RequestWhiteboardEditAccessInput = v.InferOutput<typeof requestWhiteboardEditAccessSchema>;
 export type GrantWhiteboardEditAccessInput = v.InferOutput<typeof grantWhiteboardEditAccessSchema>;
 export type DenyWhiteboardEditAccessInput = v.InferOutput<typeof denyWhiteboardEditAccessSchema>;
 export type RevokeWhiteboardEditAccessInput = v.InferOutput<typeof revokeWhiteboardEditAccessSchema>;
 export type AddWhiteboardPageInput = v.InferOutput<typeof addWhiteboardPageSchema>;
-export type RecordWhiteboardPageEditInput = v.InferOutput<typeof recordWhiteboardPageEditSchema>;
-export type RecordWhiteboardPagePresentedInput = v.InferOutput<typeof recordWhiteboardPagePresentedSchema>;
 export type SetWhiteboardSurfaceStateInput = v.InferOutput<typeof setWhiteboardSurfaceStateSchema>;

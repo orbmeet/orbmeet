@@ -42,6 +42,7 @@ const CAPTURE_TIMEOUT_MS = 10_000;
  * LiveKit's private `_mediaStreamTrack` property.
  */
 const rawTracksByLocalVideo = new WeakMap<LocalVideoTrack, MediaStreamTrack>();
+const trackChangeListeners = new WeakMap<LocalVideoTrack, Set<() => void>>();
 
 function getRawVideoTrack(track: LocalVideoTrack): MediaStreamTrack {
   return rawTracksByLocalVideo.get(track) ?? track.mediaStreamTrack;
@@ -50,6 +51,39 @@ function getRawVideoTrack(track: LocalVideoTrack): MediaStreamTrack {
 export function shouldMirrorCameraTrack(track: LocalVideoTrack | null | undefined): boolean {
   if (!track) return true;
   return getRawVideoTrack(track).getSettings?.()?.facingMode !== "environment";
+}
+
+/**
+ * Subscribe to raw hardware track swaps on a `LocalVideoTrack` (such as
+ * `replaceTrack` between front and rear cameras, where LiveKit does not emit
+ * `TrackEvent.Restarted`).
+ */
+export function subscribeCameraTrackChange(track: LocalVideoTrack, listener: () => void): () => void {
+  let listeners = trackChangeListeners.get(track);
+  if (!listeners) {
+    listeners = new Set();
+    trackChangeListeners.set(track, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners?.delete(listener);
+    if (listeners && listeners.size === 0) trackChangeListeners.delete(track);
+  };
+}
+
+function notifyCameraTrackChanged(track: LocalVideoTrack): void {
+  const listeners = trackChangeListeners.get(track);
+  if (!listeners) return;
+  for (const listener of listeners) listener();
+}
+
+function sameBackgroundEffect(a: BackgroundEffectSelection, b: BackgroundEffectSelection): boolean {
+  return a.mode === b.mode && (a.mode !== "image" || a.imagePath === b.imagePath);
+}
+
+function isHardwareUnavailableFailure(error: unknown): boolean {
+  const failure = MediaDeviceFailure.getFailure(error);
+  return failure === MediaDeviceFailure.NotFound || failure === MediaDeviceFailure.DeviceInUse;
 }
 
 export type CameraFailureKind =
@@ -90,11 +124,14 @@ interface Camera {
   raw: MediaStreamTrack;
   local: LocalVideoTrack;
   processor: BackgroundProcessorWrapper | null;
-  effect: BackgroundEffectSelection;
+  appliedEffect: BackgroundEffectSelection;
 }
 
-function hasLiveCamera(camera: Camera): boolean {
-  return camera.raw.readyState === "live" && (camera.processor !== null || camera.local.mediaStreamTrack === camera.raw);
+function hasLiveCamera(camera: Camera, desiredEffect?: BackgroundEffectSelection): boolean {
+  if (camera.raw.readyState !== "live") return false;
+  if (camera.processor === null && camera.local.mediaStreamTrack !== camera.raw) return false;
+  if (desiredEffect && !sameBackgroundEffect(camera.appliedEffect, desiredEffect)) return false;
+  return true;
 }
 
 const cameraOptions = () => ({ ...getCameraPublishOptions(), source: Track.Source.Camera });
@@ -169,7 +206,7 @@ export class CameraChannel {
     this.detachRoom(this.room);
     this.room = room;
     const reconnect = () => {
-      if (!this.desiredEnabled || (this.active && hasLiveCamera(this.active) && published(room, this.active.local))) return;
+      if (!this.desiredEnabled || (this.active && hasLiveCamera(this.active, this.preference) && published(room, this.active.local))) return;
       this.cancelHiddenRetry?.();
       this.cancelHiddenRetry = whenPageVisible(() => {
         if (this.room === room) this.recoverActiveCamera("reconnect");
@@ -191,11 +228,8 @@ export class CameraChannel {
     this.emit();
   }
 
-  /** Stop active and candidate tracks synchronously, before any SDK cleanup. */
-  private close(): Promise<void> {
-    this.cancelHiddenRetry?.();
-    this.cancelHiddenRetry = null;
-    this.queue.cancel();
+  /** Stop active tracks synchronously without cancelling subsequent queued operations. */
+  private releaseActive(): Promise<void> {
     this.unbindCamera?.();
     this.unbindCamera = null;
     const old = this.active;
@@ -205,6 +239,14 @@ export class CameraChannel {
     const remove = old && unpublish(this.room, old.local);
     this.emit();
     return Promise.allSettled([release, remove]).then(() => undefined);
+  }
+
+  /** Stop active and candidate tracks synchronously, before any SDK cleanup. */
+  private close(): Promise<void> {
+    this.cancelHiddenRetry?.();
+    this.cancelHiddenRetry = null;
+    this.queue.cancel();
+    return this.releaseActive();
   }
 
   stopHardwareNow(): void {
@@ -225,7 +267,7 @@ export class CameraChannel {
     return this.run(async op => {
       if (!this.desiredEnabled) return;
       try {
-        if (kind !== "restore" && this.active && hasLiveCamera(this.active)) {
+        if (kind !== "restore" && this.active && hasLiveCamera(this.active, this.preference)) {
           if (this.room) await op.publish(this.room, this.active.local, cameraOptions());
         } else {
           await this.replace(op, this.deviceId, false);
@@ -238,6 +280,17 @@ export class CameraChannel {
         }
       } catch (error) {
         if (op.signal.aborted) return;
+        if (kind === "restore" && isHardwareUnavailableFailure(error)) {
+          // Camera hardware was unplugged or is still re-enumerating: preserve
+          // desiredEnabled = true and lostToDevice = true so reconcileInventory
+          // auto-restores as soon as a camera comes back. Use releaseActive()
+          // so a newer queued restore from reconcileInventory is never cancelled.
+          this.lostToDevice = true;
+          void this.releaseActive();
+          if (reason) this.callbacks.onFailure?.(kind, error, { reason });
+          else this.callbacks.onFailure?.(kind, error);
+          return;
+        }
         const retry = kind === "initial" && (hidden || !isPageVisible()) &&
           error instanceof Error && MediaDeviceFailure.getFailure(error) === MediaDeviceFailure.PermissionDenied;
         this.desiredEnabled = retry;
@@ -295,21 +348,42 @@ export class CameraChannel {
       }
       const raw = await op.capture({ video: constraints }, this.captureTimeoutMs);
       op.signal.throwIfAborted();
-      if (previous && !previous.processor && !processor && room && published(room, previous.local)) {
-        await previous.local.replaceTrack(raw, true);
-        op.take(raw);
-        this.install({ ...previous, raw });
+      if (
+        previous &&
+        !previous.processor &&
+        !processor &&
+        !isBackgroundEffectActive(effect) &&
+        room &&
+        published(room, previous.local)
+      ) {
+        try {
+          await previous.local.replaceTrack(raw, true);
+          op.take(raw);
+        } catch (error) {
+          if (this.active === previous && previous.local.mediaStreamTrack !== previous.raw) {
+            this.unbindCamera?.();
+            this.unbindCamera = null;
+            this.active = null;
+            await unpublish(room, previous.local).catch(() => undefined);
+            await releaseCamera(previous);
+          }
+          throw error;
+        }
+        this.install({ ...previous, raw, appliedEffect: effect });
         stopTrack(previous.raw);
         return;
       }
       const local = new LocalVideoTrack(raw, constraints, true);
-      candidate = { raw, local, processor, effect };
+      candidate = { raw, local, processor, appliedEffect: { mode: "none", imagePath: effect.imagePath } };
       if (processor) {
         try {
           await local.setProcessor(processor);
+          candidate.appliedEffect = effect;
         } catch (error) {
           throw new BackgroundProcessorError(describeProcessorError(error), error);
         }
+      } else {
+        candidate.appliedEffect = effect;
       }
       if (room) await op.publish(room, local, cameraOptions(), previous?.local);
       op.take(raw);
@@ -319,8 +393,12 @@ export class CameraChannel {
       if (previous) void releaseCamera(previous);
       this.bgError = null;
     } finally {
-      if (candidate) await releaseCamera(candidate);
-      else if (processor) await destroyBackgroundProcessor(processor);
+      if (candidate) {
+        if (room) await unpublish(room, candidate.local).catch(() => undefined);
+        await releaseCamera(candidate);
+      } else if (processor) {
+        await destroyBackgroundProcessor(processor);
+      }
       if (!op.signal.aborted) this.bgProcessing = false;
     }
   }
@@ -329,12 +407,14 @@ export class CameraChannel {
     this.unbindCamera?.();
     this.active = camera;
     rawTracksByLocalVideo.set(camera.local, camera.raw);
+    notifyCameraTrackChanged(camera.local);
     const ended = () => {
       if (this.active !== camera || !this.desiredEnabled) return;
-      this.lostToDevice = Boolean(this.room);
+      this.lostToDevice = true;
       void this.close();
-      if (!this.room) void this.open("toggle");
-      else {
+      if (!this.room) {
+        void this.open("restore");
+      } else {
         emitMeetingEntryDiagnostic("local_camera_device_lost");
         this.callbacks.onDeviceLost?.();
       }
@@ -368,7 +448,7 @@ export class CameraChannel {
     }
     return this.run(async op => {
       const camera = this.active;
-      if (!camera || this.preference !== effect || camera.effect === effect) return;
+      if (!camera || !sameBackgroundEffect(this.preference, effect) || sameBackgroundEffect(camera.appliedEffect, effect)) return;
       this.bgProcessing = true;
       this.emit();
       try {
@@ -376,9 +456,12 @@ export class CameraChannel {
         if (!isBackgroundEffectActive(effect)) {
           if (processor) await camera.local.stopProcessor();
           processor = null;
+          camera.processor = null;
+          camera.appliedEffect = effect;
         } else if (processor) {
-          const fallback = isBackgroundEffectActive(camera.effect) ? camera.effect : null;
+          const fallback = isBackgroundEffectActive(camera.appliedEffect) ? camera.appliedEffect : null;
           await switchBackgroundProcessor(processor, effect, fallback, this.markUnsupported);
+          camera.appliedEffect = effect;
         } else {
           processor = await createBackgroundProcessor(effect, this.markUnsupported);
           try {
@@ -390,12 +473,14 @@ export class CameraChannel {
             else await destroyBackgroundProcessor(processor);
             throw error;
           }
+          camera.processor = processor;
+          camera.appliedEffect = effect;
         }
-        if (!op.signal.aborted) this.install({ ...camera, processor, effect });
+        if (!op.signal.aborted) this.install({ ...camera, processor, appliedEffect: effect });
       } catch (error) {
-        if (op.signal.aborted || this.preference !== effect) return;
-        this.preference = camera.effect;
-        saveBackgroundPreference(camera.effect.mode, camera.effect.imagePath);
+        if (op.signal.aborted || !sameBackgroundEffect(this.preference, effect)) return;
+        this.preference = camera.appliedEffect;
+        saveBackgroundPreference(camera.appliedEffect.mode, camera.appliedEffect.imagePath);
         this.bgError = describeProcessorError(error);
         this.callbacks.onFailure?.("background", error);
       } finally {

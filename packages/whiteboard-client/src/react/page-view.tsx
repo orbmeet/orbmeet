@@ -151,7 +151,7 @@ type ActiveGesture =
     size: number;
     opacity: number;
   }
-  | { kind: "eraser"; pointerId: number; prevX: number; prevY: number; deleted: Set<string> }
+  | { kind: "eraser"; pointerId: number; prevX: number; prevY: number; deleted: Set<string>; lastPreviewSentAt: number }
   | { kind: "laser"; pointerId: number; points: [number, number][] }
   | {
     kind: "shape";
@@ -227,10 +227,22 @@ function InlineShapeLabelEditor({
   const [draft, setDraft] = useState(initial);
   const draftRef = useRef(draft);
   const dirtyRef = useRef(false);
+  const onCommitRef = useRef(onCommit);
+  useEffect(() => {
+    onCommitRef.current = onCommit;
+  }, [onCommit]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
+    return () => {
+      // Canvas `pointerdown` unmounts the inline editor before `blur` fires;
+      // flush any dirty draft on unmount so label edits are never lost.
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        onCommitRef.current(draftRef.current);
+      }
+    };
   }, []);
 
   const isSticky = element.kind === "sticky";
@@ -783,12 +795,20 @@ export function PageView({
           }
         }
       }
+      const now = performance.now();
       if (deleted.size > 0) {
         const ids = [...deleted];
         controller.setLocalErasingIds(ids);
         onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: ids.slice(0, 500), active: true });
       }
-      gestureRef.current = { kind: "eraser", pointerId: e.pointerId, prevX: pt.x, prevY: pt.y, deleted };
+      gestureRef.current = {
+        kind: "eraser",
+        pointerId: e.pointerId,
+        prevX: pt.x,
+        prevY: pt.y,
+        deleted,
+        lastPreviewSentAt: deleted.size > 0 ? now : 0,
+      };
       controller.setEraserCursor({ pageId: page.id, x: pt.x, y: pt.y, radius });
       onPresenterFocus?.(page.id, pt);
       return;
@@ -1115,9 +1135,11 @@ export function PageView({
           }
         }
       }
-      if (added) {
+      const now = performance.now();
+      if (added || (g.deleted.size > 0 && now - g.lastPreviewSentAt >= 4_000)) {
         const ids = [...g.deleted];
-        controller.setLocalErasingIds(ids);
+        if (added) controller.setLocalErasingIds(ids);
+        g.lastPreviewSentAt = now;
         onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: ids.slice(0, 500), active: true });
       }
       g.prevX = pt.x;
@@ -1427,12 +1449,12 @@ export function PageView({
 
     if (g.kind === "eraser") {
       const ids = [...g.deleted];
-      controller.clearLocalErasingIds();
-      controller.setEraserCursor(null);
-      onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: [], active: false });
       if (ids.length > 0) {
         controller.deleteElements(ids);
       }
+      controller.clearLocalErasingIds();
+      controller.setEraserCursor(null);
+      onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: [], active: false });
       return;
     }
 

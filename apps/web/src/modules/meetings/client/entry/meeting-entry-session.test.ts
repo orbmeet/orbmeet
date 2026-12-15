@@ -1104,4 +1104,14 @@ describe("pageShown and bfcache recovery (N2-5, N2-6/C5)", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(h.requests).toHaveLength(1);
   });
+
+  it("resets cleanly to prejoin on bfcache pageshow if the page was frozen in leaving phase", async () => {
+    const h = createHarness();
+    await joinAndConnect(h);
+    h.session.beginLeave();
+    expect(h.snapshot().phase).toBe("leaving");
+
+    h.session.pageRestoredFromBfcache();
+    expect(h.snapshot()).toMatchObject({ phase: "prejoin", link: null, access: null });
+  });
 });

@@ -38,7 +38,7 @@ describe("Whiteboard HUD accessibility", () => {
     const controller = new BoardController(store, {
       initialCapabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
     });
-    controller.patchUi({ pageRailOpen: true, editRequestPending: true });
+    controller.patchUi({ pageRailOpen: true });
 
     const html = renderToStaticMarkup(
       <ViewportControls
@@ -51,6 +51,7 @@ describe("Whiteboard HUD accessibility", () => {
         roam={false}
         following={false}
         showPageRailToggle
+        editRequest={{ pending: true, onToggle: () => {} }}
         onPrevPage={() => {}}
         onNextPage={() => {}}
         onAddPage={() => {}}

@@ -30,7 +30,7 @@ export interface MeetingWhiteboardDocument {
   title: string;
   spaceId: string;
   status: "active" | "archived";
-  captureStatus: "live" | "capturing" | "captured" | "failed";
+  captureStatus: "live" | "capturing" | "captured" | "skipped" | "failed";
   finalRevisionId: string | null;
   surfaceOpen: boolean;
 }
@@ -454,7 +454,7 @@ export async function createFirstMeetingWhiteboard(
 export async function attachExistingWhiteboardToMeeting(
   db: Database,
   input: { meetingId: string; whiteboardId: string; presentedByUserId: string },
-): Promise<MeetingWhiteboardDocument> {
+): Promise<MeetingWhiteboardDocument & { createdUsage: boolean }> {
   const [row] = await db
     .select({
       meetingId: meetings.id,
@@ -491,7 +491,7 @@ export async function attachExistingWhiteboardToMeeting(
   });
   const document = await findMeetingWhiteboardUsage(db, input.meetingId, usageId);
   if (!document) throw new Error("Whiteboard attachment was not persisted");
-  return document;
+  return { ...document, createdUsage: !existing };
 }
 
 export async function findWhiteboardIdForSyncRoom(
@@ -593,14 +593,19 @@ export async function canUserReadWhiteboardDocument(
         eq(meetingAdmissions.admissionStatus, "approved"),
       ),
     )
-    .innerJoin(meetingWhiteboards, eq(meetingWhiteboards.meetingId, meetingConnections.meetingId))
+    .innerJoin(
+      meetingWhiteboards,
+      and(
+        eq(meetingWhiteboards.meetingId, meetingConnections.meetingId),
+        eq(meetingWhiteboards.whiteboardId, whiteboardId),
+      ),
+    )
     .innerJoin(meetings, eq(meetings.id, meetingConnections.meetingId))
     .where(and(
-      eq(meetingWhiteboards.whiteboardId, whiteboardId),
       eq(meetingConnections.userId, userId),
       connectionIsUnfinished(),
       eq(meetings.spaceKind, "personal"),
-      and(eq(meetings.status, "open"), sql`${meetings.closingAt} is null`),
+      and(eq(meetings.status, "open"), isNull(meetings.closingAt)),
     ))
     .limit(1);
   return Boolean(connection);

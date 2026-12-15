@@ -17,14 +17,13 @@ import type {
   JoinRequest,
   SubjectInput,
 } from "./api";
-import { spaceRoleFor } from "./client.server";
+import { spaceAuthorityFor } from "./client.server";
 import { executeEffect, publishSources, type MeetingWhiteboardEffects } from "./effects.server";
 import {
   EFFECT_RETRY_BASE_MS,
   initialState,
   isOpen,
   placementOf,
-  upgradeState,
   type MeetingSnapshot,
   type MeetingState,
 } from "./model";
@@ -137,6 +136,25 @@ export class MeetingRoomHost {
           // A meeting that moved no longer hears from the node it left.
           state.meta.nodeId === request.nodeId ? [request.observation] : []);
         return { kind: "ok" };
+      case "recorderStatus":
+        return this.peek((state) => {
+          if (!state || !isOpen(state)) {
+            return { kind: "recorderStatus" as const, activeEgress: false, surfaceOpen: false, focus: null };
+          }
+          const activeEgress = Boolean(
+            state.egress.op !== null
+            || state.egress.egressId !== null
+            || state.egress.desired !== null,
+          );
+          return {
+            kind: "recorderStatus" as const,
+            activeEgress,
+            surfaceOpen: state.surface.open,
+            focus: state.surface.focus
+              ? { whiteboardId: state.surface.focus.whiteboardId, syncRoomId: state.surface.focus.syncRoomId }
+              : null,
+          };
+        });
     }
   }
 
@@ -252,13 +270,15 @@ export class MeetingRoomHost {
       }
       if (!("subject" in command)) return [command];
       const attemptAdmission = "attemptId" in command && command.attemptId
-        ? state.attempts[command.attemptId]?.admissionId ?? null
+        ? (state.attempts[command.attemptId]?.admissionId ?? state.prunedAttempts[command.attemptId]?.admissionId ?? null)
         : null;
+      const attemptId = "attemptId" in command ? command.attemptId : null;
       const { subject, inputs } = await this.resolveSubject(
         state,
         command.subject,
         attemptAdmission,
         preloadedAuthority,
+        attemptId,
       );
       return [...inputs, { ...command, subject }];
     }, { deadline });
@@ -379,8 +399,10 @@ export class MeetingRoomHost {
     if (this.state !== undefined) return this.state;
     this.loadPromise ??= (async () => {
       const stored = await this.storage.load();
-      this.state = stored?.state ? upgradeState(stored.state) : null;
-      this.projectedFrom = stored?.projectedFrom ? upgradeState(stored.projectedFrom) : stored?.projectedFrom;
+      this.state = stored?.state ? upgradeMeetingState(stored.state) : null;
+      this.projectedFrom = stored?.projectedFrom
+        ? upgradeMeetingState(stored.projectedFrom)
+        : stored?.projectedFrom;
       return this.state;
     })().finally(() => {
       this.loadPromise = null;
@@ -540,6 +562,7 @@ export class MeetingRoomHost {
     input: SubjectInput,
     admissionId: string | null,
     preloadedAuthority: Extract<Input, { kind: "authority" }> | null,
+    attemptId: string | null = null,
   ): Promise<{ subject: Subject; inputs: Input[] }> {
     switch (input.kind) {
       case "system":
@@ -557,8 +580,10 @@ export class MeetingRoomHost {
       case "guest": {
         const named = input.admissionId ?? admissionId;
         const admission = named ? state.admissions[named] : undefined;
+        const secretHash = admission?.guestSecretHash
+          ?? (attemptId ? state.prunedAttempts[attemptId]?.guestSecretHash : undefined);
         const verified = Boolean(
-          admission?.guestSecretHash && input.secret && await verifyGuestSecret(admission.guestSecretHash, input.secret),
+          secretHash && input.secret && await verifyGuestSecret(secretHash, input.secret),
         );
         return { subject: { kind: "guest", admissionId: named, verified }, inputs: [] };
       }
@@ -591,9 +616,24 @@ export class MeetingRoomHost {
     reason: string,
   ): Promise<Extract<Input, { kind: "authority" }>> {
     const readAt = this.now();
-    const spaceRole = await spaceRoleFor(this.db, meta, userId);
-    return { kind: "authority", userId, spaceRole, reason, readAt };
+    const { spaceRole, accountDeleted } = await spaceAuthorityFor(this.db, meta, userId);
+    return {
+      kind: "authority",
+      userId,
+      spaceRole,
+      ...(accountDeleted ? { accountDeleted: true } : {}),
+      reason: accountDeleted ? "account_deleted" : reason,
+      readAt,
+    };
   }
+}
+
+function upgradeMeetingState(state: MeetingState): MeetingState {
+  state.surface.pendingRevocations ??= {};
+  for (const admission of Object.values(state.admissions)) {
+    admission.boardEditRequested ??= false;
+  }
+  return state;
 }
 
 function effectSlot(effect: Effect): string {

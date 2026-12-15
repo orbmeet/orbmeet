@@ -11,8 +11,12 @@ import { applyBoardOp, type BoardOp } from "@orbmeet/whiteboard-core/ops";
 import type { ShapeAuthor } from "@orbmeet/whiteboard-core/shape-author";
 import { validateBoardDocument } from "@orbmeet/whiteboard-core/snapshot";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
+import type { TouchedMeetingPage } from "@orbmeet/whiteboard-core/sync-commands";
+
 import type { SequencedOp } from "@orbmeet/whiteboard-core/wire";
 
+const MAX_TRACKED_MEETING_PAGES = WHITEBOARD_CONFIG.MAX_PAGES * 2;
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder();
 
@@ -81,6 +85,7 @@ function replay(document: BoardDocument, seq: number, entry: SequencedOp): Board
     userId: entry.actorId,
     userName: "",
     trustAuthorship: true,
+    isReplay: true,
   });
   if (!applied.ok) throw new Error(`Invalid whiteboard operation at ${entry.seq}. ${applied.message}`);
   return applied.doc;
@@ -167,6 +172,15 @@ export class WhiteboardRoomStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS room_commands_created_at ON room_commands(created_at);
+      CREATE TABLE IF NOT EXISTS room_meeting_pages (
+        meeting_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        first_presented_at INTEGER,
+        first_edited_at INTEGER,
+        handout_order INTEGER NOT NULL,
+        PRIMARY KEY (meeting_id, page_id)
+      );
+      CREATE INDEX IF NOT EXISTS room_meeting_pages_order ON room_meeting_pages(meeting_id, handout_order);
     `);
     this.backfillLegacyReceiptsIfNeeded();
   }
@@ -319,6 +333,15 @@ export class WhiteboardRoomStore {
       clientOpId,
     ).toArray();
     return rows[0]?.seq ?? null;
+  }
+
+  readRecentClientOpIds(actorId: string, limit = 500): string[] {
+    const rows = this.storage.exec<{ client_op_id: string }>(
+      "SELECT client_op_id FROM room_op_receipts WHERE actor_id = ? ORDER BY seq DESC LIMIT ?",
+      actorId,
+      limit,
+    ).toArray();
+    return rows.map((row) => row.client_op_id);
   }
 
   loadDeletedAuthors(): Map<ElementId, ShapeAuthor> {
@@ -506,6 +529,72 @@ export class WhiteboardRoomStore {
       actorId: row.actor_id,
       ...(row.client_op_id ? { clientOpId: row.client_op_id } : {}),
       op: JSON.parse(row.op_json) as BoardOp,
+    }));
+  }
+
+  recordMeetingPage(
+    meetingId: string,
+    pageId: string,
+    kind: "presented" | "edited",
+    nowMs = Date.now(),
+  ): void {
+    if (!meetingId || !pageId) return;
+    const nowSeconds = Math.floor(nowMs / 1000);
+    const existing = this.storage.exec<{ first_presented_at: number | null; first_edited_at: number | null }>(
+      "SELECT first_presented_at, first_edited_at FROM room_meeting_pages WHERE meeting_id = ? AND page_id = ?",
+      meetingId,
+      pageId,
+    ).toArray()[0];
+    if (existing) {
+      if (kind === "presented" && existing.first_presented_at === null) {
+        this.storage.exec(
+          "UPDATE room_meeting_pages SET first_presented_at = ? WHERE meeting_id = ? AND page_id = ?",
+          nowSeconds,
+          meetingId,
+          pageId,
+        );
+      } else if (kind === "edited" && existing.first_edited_at === null) {
+        this.storage.exec(
+          "UPDATE room_meeting_pages SET first_edited_at = ? WHERE meeting_id = ? AND page_id = ?",
+          nowSeconds,
+          meetingId,
+          pageId,
+        );
+      }
+      return;
+    }
+
+    const stats = this.storage.exec<{ cnt: number; max_order: number | null }>(
+      "SELECT COUNT(*) AS cnt, MAX(handout_order) AS max_order FROM room_meeting_pages WHERE meeting_id = ?",
+      meetingId,
+    ).toArray()[0];
+    if ((stats?.cnt ?? 0) >= MAX_TRACKED_MEETING_PAGES) return;
+    const nextOrder = (stats?.max_order ?? -1) + 1;
+    this.storage.exec(
+      "INSERT OR IGNORE INTO room_meeting_pages (meeting_id, page_id, first_presented_at, first_edited_at, handout_order) VALUES (?, ?, ?, ?, ?)",
+      meetingId,
+      pageId,
+      kind === "presented" ? nowSeconds : null,
+      kind === "edited" ? nowSeconds : null,
+      nextOrder,
+    );
+  }
+
+  readMeetingPages(meetingId: string): TouchedMeetingPage[] {
+    const rows = this.storage.exec<{
+      page_id: string;
+      first_presented_at: number | null;
+      first_edited_at: number | null;
+      handout_order: number;
+    }>(
+      "SELECT page_id, first_presented_at, first_edited_at, handout_order FROM room_meeting_pages WHERE meeting_id = ? ORDER BY handout_order ASC",
+      meetingId,
+    ).toArray();
+    return rows.map((row) => ({
+      pageId: row.page_id,
+      firstPresentedAt: row.first_presented_at,
+      firstEditedAt: row.first_edited_at,
+      handoutOrder: row.handout_order,
     }));
   }
 

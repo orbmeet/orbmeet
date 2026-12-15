@@ -181,7 +181,8 @@ async function verifyWhiteboardAssetToken(
     return (await canWhiteboardTokenReadAsset(db, {
       whiteboardId,
       syncRoomId,
-      service: claims.service === "recorder" ? "recorder" : undefined,
+      meetingId: claims.meetingId,
+      service: claims.service,
       connectionId: claims.connectionId,
       participantIdentity: claims.sub,
     }))

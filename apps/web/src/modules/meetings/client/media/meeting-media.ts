@@ -135,11 +135,17 @@ export class MeetingMedia {
         description: "Your video is off. It turns back on when a camera is connected.",
         data: { variant: "error" },
       }),
-      onDeviceRestored: () => this.toast({
-        title: "Camera back on",
-        description: "A camera was connected, so your video is on again.",
-        data: { variant: "info" },
-      }),
+      onDeviceRestored: () => {
+        if (!this.room && this.cameraStatus.state !== "ready") {
+          this.cameraStatus = { state: "ready" };
+          this.notify();
+        }
+        this.toast({
+          title: "Camera back on",
+          description: "A camera was connected, so your video is on again.",
+          data: { variant: "info" },
+        });
+      },
     });
 
     this.unsubInventory = this.inventory.subscribe((inv) => this.onInventoryChanged(inv));

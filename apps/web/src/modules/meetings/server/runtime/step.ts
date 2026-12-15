@@ -34,7 +34,7 @@ import type {
   Outcome,
   Reply,
 } from "./protocol";
-import { wantedEffectKeys } from "./plan";
+import { readyToDrain, wantedEffectKeys } from "./plan";
 import {
   addStrayEgress,
   bumpRoom,
@@ -83,6 +83,7 @@ import {
 import {
   answerAsks,
   giveUpStalePins,
+  giveUpStaleRevocations,
   present,
   setSurface,
 } from "./state/surface";
@@ -201,6 +202,7 @@ function dispatch(
     case "postTasksDone":
     case "whiteboardPinned":
     case "whiteboardAuthorityApplied":
+    case "whiteboardMeetingRevoked":
     case "whiteboardCaptureStarted":
     case "drained":
     case "effectFailed":
@@ -335,8 +337,15 @@ function pruneSettled(state: MeetingState, now: number): void {
   }
   for (const [id, attempt] of Object.entries(state.attempts)) {
     if (attempt.endedAt !== null && attempt.removed && now - attempt.endedAt >= SETTLED_ATTEMPT_RETENTION_MS) {
+      const admission = state.admissions[attempt.admissionId];
       delete state.attempts[id];
-      state.prunedAttempts[id] = { admissionId: attempt.admissionId, endReason: attempt.endReason };
+      state.prunedAttempts[id] = {
+        admissionId: attempt.admissionId,
+        endReason: attempt.endReason,
+        ...(admission?.userId === null && admission.guestSecretHash
+          ? { guestSecretHash: admission.guestSecretHash }
+          : {}),
+      };
     }
   }
   const pruned = Object.keys(state.prunedAttempts);
@@ -547,15 +556,32 @@ function command(
       }
       // Hosts and moderators edit already; there is nothing to grant them.
       const targetRole = roleOf(state, target);
+      let changed = false;
       if (targetRole === "attendee" && !target.boardEdit) {
         target.boardEdit = true;
-        touch(target, now);
+        changed = true;
       }
+      if (target.boardEditRequested) {
+        target.boardEditRequested = false;
+        changed = true;
+      }
+      if (changed) touch(target, now);
       return {
         kind: "boardEdit",
         targetRole,
         canEditWhiteboard: targetRole !== "attendee" || target.boardEdit,
       };
+    }
+    case "denyBoardEdit": {
+      requireModerator(state, input.subject);
+      const target = input.principal.type === "user"
+        ? liveAdmissionOf(state, input.principal.id)
+        : state.admissions[input.principal.id];
+      if (target?.boardEditRequested) {
+        target.boardEditRequested = false;
+        touch(target, now);
+      }
+      return { kind: "ok" };
     }
     case "revokeBoardEdit": {
       requireModerator(state, input.subject);
@@ -566,8 +592,9 @@ function command(
         throw Errors.VALIDATION("The revoke target is not an admitted participant of this Meeting");
       }
       const targetRole = roleOf(state, target);
-      if (target.boardEdit) {
+      if (target.boardEdit || target.boardEditRequested) {
         target.boardEdit = false;
+        target.boardEditRequested = false;
         touch(target, now);
       }
       return {
@@ -575,6 +602,15 @@ function command(
         targetRole,
         canEditWhiteboard: targetRole !== "attendee" || target.boardEdit,
       };
+    }
+    case "requestBoardEdit": {
+      const admission = ownApprovedAdmission(state, input.subject, input.attemptId);
+      const requested = input.requested && roleOf(state, admission) === "attendee" && !admission.boardEdit;
+      if (admission.boardEditRequested !== requested) {
+        admission.boardEditRequested = requested;
+        touch(admission, now);
+      }
+      return { kind: "ok" };
     }
     case "requestBoard": {
       const admission = ownApprovedAdmission(state, input.subject, input.attemptId);
@@ -680,7 +716,15 @@ function command(
       return { kind: "ok" };
     }
     case "authority": {
-      applyAuthority(state, input.userId, input.spaceRole, input.reason, Math.min(input.readAt, now), now);
+      applyAuthority(
+        state,
+        input.userId,
+        input.spaceRole,
+        input.reason,
+        Math.min(input.readAt, now),
+        now,
+        input.accountDeleted === true,
+      );
       return { kind: "ok" };
     }
     case "revoke": {
@@ -763,6 +807,7 @@ function join(
       screenShareRevision: 0,
       screenShareAsk: null,
       boardEdit: false,
+      boardEditRequested: false,
       boardRequested: false,
       transcriptionStopRequested: false,
       hand: null,
@@ -781,7 +826,9 @@ function join(
     }
     admission = created;
     // A whiteboard token minted from here on reads this authority from D1.
-    admission.whiteboardAuthority = whiteboardAuthorityHash(state, admission);
+    admission.whiteboardAuthority = state.surface.focus
+      ? whiteboardAuthorityHash(state, admission, state.surface.focus.syncRoomId)
+      : "";
     state.admissions[admission.id] = admission;
     newGuestAdmission = subject.kind === "guest";
     if (!approved) {
@@ -890,8 +937,16 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
       return;
     case "authorityChecked":
       state.room.lastAuthorityCheckAt = now;
-      for (const { userId, spaceRole } of input.roles) {
-        applyAuthority(state, userId, spaceRole, "space_membership_removed", input.requestedAt, now);
+      for (const { userId, spaceRole, accountDeleted } of input.roles) {
+        applyAuthority(
+          state,
+          userId,
+          spaceRole,
+          accountDeleted ? "account_deleted" : "space_membership_removed",
+          input.requestedAt,
+          now,
+          accountDeleted === true,
+        );
       }
       return;
     case "metadataApplied":
@@ -962,18 +1017,27 @@ function applyResult(state: MeetingState, input: EffectResult, now: number): voi
     }
     case "whiteboardAuthorityApplied": {
       const admission = state.admissions[input.admissionId];
-      if (admission) admission.whiteboardAuthority = input.hash;
+      if (admission && state.surface.focus?.syncRoomId === input.syncRoomId) {
+        admission.whiteboardAuthority = input.hash;
+      }
+      return;
+    }
+    case "whiteboardMeetingRevoked": {
+      if (state.surface.pendingRevocations[input.syncRoomId] === input.revision) {
+        delete state.surface.pendingRevocations[input.syncRoomId];
+      }
       return;
     }
     case "whiteboardCaptureStarted":
       state.surface.captureStarted = true;
       return;
     case "drained":
-      state.meta.phase = "drained";
+      if (readyToDrain(state, now)) state.meta.phase = "drained";
       return;
     case "effectFailed": {
       recordFailure(state, input.key, now);
       giveUpStalePins(state, now);
+      giveUpStaleRevocations(state, now);
       if (countsTowardNodeUnreachable(input.key)) state.room.unreachableSince ??= now;
       // A start that failed without an answer may still have created an
       // egress: its op stays, and the room lookup adopts or clears it.

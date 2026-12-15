@@ -2,7 +2,7 @@ import { createDb } from "@orbmeet/db";
 import { assistantPromptRequestSchema } from "@orbmeet/whiteboard-core/assistant";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import type { BoardElement } from "@orbmeet/whiteboard-core/document";
-import { generateKeyBetween, isFractionalIndex } from "@orbmeet/whiteboard-core/fractional-index";
+import { generateKeyAfter, isSafeClientFractionalIndex } from "@orbmeet/whiteboard-core/fractional-index";
 import { markdownToRichText } from "@orbmeet/whiteboard-core/math";
 import type { BoardOp } from "@orbmeet/whiteboard-core/ops";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
@@ -13,8 +13,6 @@ import {
   generateGeminiJson,
   type GeminiInlineImage,
 } from "@/platform/ai/gemini";
-import { clientNetworkFromRequest } from "@/platform/http/client-ip";
-import { deploymentOf } from "@/platform/http/deployment";
 import {
   enforceOrbRateLimit,
   rateLimitErrorResponse,
@@ -89,11 +87,11 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
   const auth = await verifyActiveWhiteboardBearer(request, env, db);
   if (auth instanceof Response) return auth;
 
-  // Signed-in users are budgeted per userId; guests are budgeted by network + room
-  // so clearing cookies/rejoining cannot mint fresh AI quotas.
+  // Budget per authenticated user or per admitted guest so classrooms on shared
+  // Wi-Fi / NAT don't share one 12/min AI quota.
   const rateKey = auth.access.userId
     ? `orb:user:${auth.access.userId}`
-    : `orb:guest:${clientNetworkFromRequest(request, deploymentOf(env))}:${auth.syncRoomId}`;
+    : `orb:guest:${auth.access.admissionId ?? auth.access.connectionId}:${auth.syncRoomId}`;
   try {
     await enforceOrbRateLimit(env, rateKey);
   } catch (error) {
@@ -201,8 +199,8 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
   if (mayDraw && drawItems.length > 0 && !request.signal.aborted) {
     const ops: BoardOp[] = [];
     const candidateIds: string[] = [];
-    const baseZ = input.topZIndex && isFractionalIndex(input.topZIndex) ? input.topZIndex : "a5";
-    let z = generateKeyBetween(baseZ, null);
+    const baseZ = input.topZIndex && isSafeClientFractionalIndex(input.topZIndex) ? input.topZIndex : "a5";
+    let z = generateKeyAfter(baseZ);
     const maxX = Math.max(120, pageWidth - 120);
     const maxY = Math.max(100, pageHeight - 100);
 
@@ -325,7 +323,7 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
       if (element) {
         candidateIds.push(id);
         ops.push({ op: "element.upsert", element });
-        z = generateKeyBetween(z, null);
+        z = generateKeyAfter(z);
       }
     }
 
@@ -350,6 +348,7 @@ export async function handleOrbPrompt(request: Request, env: Env): Promise<Respo
             whiteboardId: board.id,
             actorId: "assistant:orb",
             actorName: "Orb",
+            ...(recheck.meetingId ? { meetingId: recheck.meetingId } : {}),
             ops,
           });
           createdIds = candidateIds;

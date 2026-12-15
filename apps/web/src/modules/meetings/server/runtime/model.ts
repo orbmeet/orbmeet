@@ -210,6 +210,8 @@ export interface Admission {
    * attending finds it as it was.
    */
   boardEdit: boolean;
+  /** An attendee asked to edit the meeting's boards. Cleared on grant, deny, revoke, or leaving approved. */
+  boardEditRequested: boolean;
   /**
    * An attendee asked for the board to open for everyone. A moderator opens
    * it (which answers every ask) or declines this one.
@@ -264,6 +266,8 @@ interface SurfaceState {
    * replaces an earlier one, since the pin captures the room as it is.
    */
   pins: Record<string, WhiteboardPin>;
+  /** Rooms whose sessions for this meeting must re-validate after close, switch-away, or end. */
+  pendingRevocations: Record<string, number>;
   /** The ended meeting's whiteboard capture job has been started. */
   captureStarted: boolean;
 }
@@ -319,10 +323,11 @@ export interface Attempt {
   removed: boolean;
 }
 
-/** What is remembered of a forgotten attempt: whose it was, and how it ended. */
+/** What is remembered of a forgotten attempt: whose it was, how it ended, and (for guests) its secret hash. */
 interface PrunedAttempt {
   admissionId: string;
   endReason: string | null;
+  guestSecretHash?: string | null;
 }
 
 export interface EgressState {
@@ -491,7 +496,7 @@ export function initialState(snapshot: MeetingSnapshot, now: number): MeetingSta
       transition: "sync",
       lastFailure: null,
     },
-    surface: { open: false, focus: null, revision: 0, openRevision: 0, pins: {}, captureStarted: false },
+    surface: { open: false, focus: null, revision: 0, openRevision: 0, pins: {}, pendingRevocations: {}, captureStarted: false },
     countdown: { endsAt: null, version: 0 },
     admissionsVersion: 0,
     barred: { userIds: [], guestNetworks: [] },
@@ -513,48 +518,6 @@ export function initialState(snapshot: MeetingSnapshot, now: number): MeetingSta
     postMeetingDone: false,
     retries: {},
   };
-}
-
-/**
- * Brings a state stored by an earlier version up to this one. Each field
- * added since takes the value that describes what the meeting was already
- * doing: every meeting transcribed before the switch existed.
- */
-export function upgradeState(state: MeetingState): MeetingState {
-  state.meta.transcription ??= true;
-  for (const admission of Object.values(state.admissions)) {
-    admission.transcriptionStopRequested ??= false;
-    admission.screenShareRevision ??= 0;
-    admission.screenShareAsk ??= null;
-    // Edit grants lived in D1 before; a meeting open across that change
-    // starts without them, and a moderator grants again.
-    admission.boardEdit ??= false;
-    // Space standing was named for what it once implied: `manager` for the
-    // owner and admins, `none` for everyone else.
-    const legacy: string = admission.spaceRole;
-    if (legacy === "manager") admission.spaceRole = "admin";
-    if (legacy === "none") admission.spaceRole = "visitor";
-  }
-  // The room took over the title in a release deployed while no meeting was
-  // open, so state without one belongs to a meeting that had already ended,
-  // and an ended meeting is never renamed.
-  state.meta.title ??= null;
-  state.meta.organizerUserId ??= null;
-  // Attempts that ended before roles were kept resolve as they did then.
-  for (const attempt of Object.values(state.attempts)) attempt.endedRole ??= null;
-  state.egress.knownSince ??= null;
-  // Authority was kept on admissions alone: each user's starts from theirs.
-  if (!state.authorityReads) {
-    state.authorityReads = {};
-    for (const admission of Object.values(state.admissions)) {
-      if (!admission.userId) continue;
-      const known = state.authorityReads[admission.userId];
-      if (!known || known.readAt < admission.spaceRoleAt) {
-        state.authorityReads[admission.userId] = { spaceRole: admission.spaceRole, readAt: admission.spaceRoleAt };
-      }
-    }
-  }
-  return state;
 }
 
 // ─── Derived rules ───────────────────────────────────────────────────────────
@@ -715,6 +678,8 @@ export function grantFor(
         role === "attendee" ? formatScreenShareAsk(admission.screenShare, admission.screenShareRevision) : "",
       [PARTICIPANT_ATTRIBUTE.board]: role === "attendee" && admission.boardRequested ? "requested" : "",
       [PARTICIPANT_ATTRIBUTE.boardEdit]: role === "attendee" && admission.boardEdit ? "1" : "",
+      [PARTICIPANT_ATTRIBUTE.boardEditRequest]:
+        role === "attendee" && !admission.boardEdit && admission.boardEditRequested ? "requested" : "",
       [PARTICIPANT_ATTRIBUTE.transcriptionStop]:
         role === "attendee" && admission.transcriptionStopRequested ? "requested" : "",
       ...(captionLanguage !== undefined ? { [PARTICIPANT_ATTRIBUTE.captionLanguage]: captionLanguage } : {}),
@@ -727,12 +692,12 @@ export function grantHash(grant: ParticipantGrant): string {
 }
 
 /**
- * What a whiteboard sync room reads about an admission from D1: whether it is
- * still admitted, the role its capabilities come from, and whether it may edit
- * the meeting's boards. Any change is announced to the presented board's room.
+ * What a whiteboard sync room reads about an admission from D1: the focused
+ * sync room, whether the admission is still approved, its role, and whether
+ * it may edit the meeting's boards. Any change is announced to that room.
  */
-export function whiteboardAuthorityHash(state: MeetingState, admission: Admission): string {
-  return JSON.stringify([admission.status, roleOf(state, admission), admission.boardEdit]);
+export function whiteboardAuthorityHash(state: MeetingState, admission: Admission, syncRoomId: string): string {
+  return JSON.stringify([syncRoomId, admission.status, roleOf(state, admission), admission.boardEdit]);
 }
 
 /** Whether an admission's current authority includes whiteboard management. */

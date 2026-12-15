@@ -41,7 +41,11 @@ function originConfig(env: Env): { url: string; secret: string } | null {
   }
 }
 
-export async function handleMathInkRequest(request: Request, env: Env): Promise<Response> {
+export async function handleMathInkRequest(
+  request: Request,
+  env: Env,
+  rateLimitKey?: string,
+): Promise<Response> {
   if (request.method !== "POST") {
     return new Response("Method not allowed", {
       status: 405,
@@ -52,7 +56,7 @@ export async function handleMathInkRequest(request: Request, env: Env): Promise<
   const limited = await enforceBindingRateLimit(
     env,
     env.MATHINK_RATE_LIMITER,
-    `mathink:${clientNetworkFromRequest(request, deploymentOf(env))}`,
+    rateLimitKey ?? `mathink:${clientNetworkFromRequest(request, deploymentOf(env))}`,
     "[mathink]",
   );
   if (limited) return limited;
@@ -132,5 +136,5 @@ export async function handleAuthenticatedMathInkRequest(
   if (!auth.access.canEditWhiteboard) {
     return new Response("Whiteboard edit access is required", { status: 403 });
   }
-  return handleMathInkRequest(request, env);
+  return handleMathInkRequest(request, env, `mathink:${auth.access.participantIdentity}`);
 }

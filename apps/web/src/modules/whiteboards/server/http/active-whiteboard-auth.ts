@@ -96,13 +96,13 @@ export async function verifyActiveWhiteboardBearer(
       },
     };
   }
-  if (claims.service !== undefined && claims.service !== "meeting") {
+  if (claims.service !== "meeting") {
     return new Response("Forbidden", { status: 403 });
   }
   const [lookup] = await lookupWhiteboardSocketAccesses(
     db,
     syncRoomId,
-    [{ connectionId: claims.connectionId, documentId: claims.documentId }],
+    [{ connectionId: claims.connectionId, documentId: claims.documentId, meetingId: claims.meetingId }],
     { allowClosing: false },
   );
   if (

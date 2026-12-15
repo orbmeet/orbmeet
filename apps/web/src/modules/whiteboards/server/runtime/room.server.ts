@@ -16,6 +16,7 @@ import {
   estimateJsonBytes,
   opContainsNavSet,
   opIsNavOnly,
+  resolveCollaborativeUndoOp,
   type AtomicBoardOp,
   type BoardOp,
   type OpActor,
@@ -38,12 +39,14 @@ import {
   type SyncCommandName,
   type SyncCommandRequest,
   type SyncCommandResult,
+  type TouchedMeetingPage,
 } from "@orbmeet/whiteboard-core/sync-commands";
 import { buildWhiteboardAssetApiPath } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { whiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
 import type {
   WhiteboardCapabilities,
   WhiteboardJWTClaims,
+  WhiteboardService,
 } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import {
   syncRoomIdFromWhiteboardRoomId,
@@ -71,7 +74,7 @@ import {
 
 const UTF8_ENCODER = new TextEncoder();
 const MAX_CONNECTIONS_PER_ROOM = 500;
-const MAX_CONNECTIONS_PER_USER = 3;
+const MAX_CONNECTIONS_PER_USER = 10;
 export const WHITEBOARD_AUTHORITY_INTERVAL_MS = 60_000;
 const AUTHORITY_STALE_ALLOW_MS = 90_000;
 const WS_OPEN = 1;
@@ -84,8 +87,9 @@ export interface WhiteboardSessionAttachment {
   role: string;
   connectionId: string;
   principalKey: string;
-  service?: string;
-  documentId?: string;
+  service: WhiteboardService;
+  documentId: string;
+  meetingId?: string;
   capabilities: WhiteboardCapabilities;
   welcomed: boolean;
   writesSuspended: boolean;
@@ -242,8 +246,9 @@ export function authorityClaimForToken(claims: WhiteboardJWTClaims): AuthorityCl
     connectionId: claims.connectionId,
     grantPrincipalKey: whiteboardGrantPrincipalKey(claims.grantPrincipal),
     capabilities: { ...claims.capabilities },
-    ...(claims.service ? { service: claims.service } : {}),
-    ...(claims.documentId ? { documentId: claims.documentId } : {}),
+    service: claims.service,
+    documentId: claims.documentId,
+    ...(claims.service !== "solo" ? { meetingId: claims.meetingId } : {}),
   };
 }
 
@@ -254,8 +259,9 @@ function authorityClaimForSession(session: WhiteboardSessionAttachment): Authori
     connectionId: session.connectionId,
     grantPrincipalKey: session.principalKey,
     capabilities: { ...session.capabilities },
-    ...(session.service ? { service: session.service } : {}),
-    ...(session.documentId ? { documentId: session.documentId } : {}),
+    service: session.service,
+    documentId: session.documentId,
+    ...(session.meetingId !== undefined ? { meetingId: session.meetingId } : {}),
   };
 }
 
@@ -326,11 +332,18 @@ export class WhiteboardRoomHost {
    * lightweight across DO hibernation.
    */
   private async ensureSessionsLoaded(expectedRoomId?: WhiteboardRoomId): Promise<WhiteboardRoomStore> {
+    const purgeEpochAtStart = this.purgeEpoch;
+    if (this.purging) {
+      throw new Error("Whiteboard room is purging");
+    }
     if (expectedRoomId && !this.roomId) {
       this.roomId = expectedRoomId;
     }
     if (this.store && this.sessionsHydrated) return this.store;
     const roomId = expectedRoomId ?? this.roomId ?? await this.runtime.getRoomId();
+    if (this.purging || this.purgeEpoch !== purgeEpochAtStart) {
+      throw new Error("Whiteboard room was purged during session load");
+    }
     if (!roomId) {
       throw new Error("WhiteboardRoom has no stored room id");
     }
@@ -383,12 +396,21 @@ export class WhiteboardRoomHost {
   }
 
   private async loadInternal(expectedRoomId?: WhiteboardRoomId): Promise<void> {
+    const purgeEpochAtStart = this.purgeEpoch;
+    const assertNotPurged = () => {
+      if (this.purging || this.purgeEpoch !== purgeEpochAtStart) {
+        throw new Error("Whiteboard room was purged during load");
+      }
+    };
+    assertNotPurged();
     const roomId = expectedRoomId ?? this.roomId ?? await this.runtime.getRoomId();
+    assertNotPurged();
     if (!roomId) {
       throw new Error("WhiteboardRoom has no stored room id");
     }
     this.roomId = roomId;
     await this.runtime.setRoomId(roomId);
+    assertNotPurged();
 
     const store = this.store ?? new WhiteboardRoomStore(roomId, this.runtime.sql);
     let meta = store.readMeta();
@@ -399,6 +421,7 @@ export class WhiteboardRoomHost {
       const currentState = store.loadState();
       if (currentState.seq === 0 && this.env.R2_BUCKET) {
         const hydrated = await hydrateLegacyRoomFromR2(this.env.R2_BUCKET, roomId);
+        assertNotPurged();
         if (hydrated) {
           if (hydrated.whiteboardId) store.setWhiteboardId(hydrated.whiteboardId);
           store.setNavController(hydrated.navControllerUserId);
@@ -416,6 +439,7 @@ export class WhiteboardRoomHost {
       meta = store.readMeta();
     }
 
+    assertNotPurged();
     const state = store.loadState();
     this._document = state.document;
     this._seq = state.seq;
@@ -584,11 +608,32 @@ export class WhiteboardRoomHost {
       principalKey: whiteboardGrantPrincipalKey(claims.grantPrincipal),
       service: claims.service,
       documentId: claims.documentId,
+      ...(claims.service !== "solo" ? { meetingId: claims.meetingId } : {}),
       capabilities: { ...claims.capabilities },
       welcomed: false,
       writesSuspended: false,
       authorityEpoch: 0,
     };
+
+    // `/api/whiteboard/connect` just ran a fresh D1 authority check for this
+    // upgrade. Initialize the room's authority clock when waking an idle room,
+    // but never reset it when other sessions are already connected (otherwise
+    // new connections could postpone the 90s stale-access cutoff for existing
+    // sockets during intermittent D1 failures).
+    const now = Date.now();
+    if (this.sessions.size === 0) {
+      this.lastAuthoritySuccessAt = now;
+      this.store!.setLastAuthoritySuccessAt(now);
+    }
+
+    // Server-authoritative handout tracking: record the board's initial active
+    // page for this meeting as soon as a meeting participant opens it.
+    if (claims.service === "meeting") {
+      const initialPageId = this._document.nav.pageId ?? this._document.pages[0]?.id;
+      if (initialPageId) {
+        this.store!.recordMeetingPage(claims.meetingId, initialPageId, "presented", now);
+      }
+    }
 
     this.runtime.acceptWebSocket(server);
     this.persistSession(server, session);
@@ -673,6 +718,9 @@ export class WhiteboardRoomHost {
               documentEpoch: this._documentEpoch,
               ...(epochMismatch ? { reset: true } : {}),
               document: this._document,
+              ...(!epochMismatch
+                ? { committedClientOpIds: this.store!.readRecentClientOpIds(session.userId) }
+                : {}),
               capabilities: session.capabilities,
               roomState: this.buildRoomState(session),
             };
@@ -700,7 +748,7 @@ export class WhiteboardRoomHost {
           });
           return;
         }
-        this.handleClientOp(ws, session, msg.clientOpId, msg.op, msg.documentEpoch);
+        this.handleClientOp(ws, session, msg.clientOpId, msg.op, msg.documentEpoch, msg.collaborativeGuard);
         return;
       }
     }
@@ -742,25 +790,6 @@ export class WhiteboardRoomHost {
   // ── Internal message & commit pipeline ────────────────────────────────────
 
   private handleEphemeral(ws: WebSocket, session: WhiteboardSessionAttachment, event: EphemeralEvent): void {
-    if (event.kind === "edit.request") {
-      if (session.capabilities.canEditWhiteboard) return;
-      const out: ServerWireMessage = {
-        type: "ephemeral",
-        sessionId: session.sessionId,
-        userId: session.userId,
-        userName: session.userName,
-        principalKey: session.principalKey,
-        event,
-      };
-      const encoded = JSON.stringify(out);
-      for (const [peerWs, peer] of this.sessions) {
-        if (peerWs !== ws && peer.welcomed && peer.capabilities.canManageWhiteboard) {
-          this.sendRaw(peerWs, encoded);
-        }
-      }
-      return;
-    }
-
     if (event.kind === "presenter.view") {
       const isNavController = this._navControllerUserId !== null
         ? session.userId === this._navControllerUserId
@@ -769,7 +798,8 @@ export class WhiteboardRoomHost {
     }
 
     const requiresEdit =
-      event.kind === "stroke.start"
+      event.kind === "laser"
+      || event.kind === "stroke.start"
       || event.kind === "stroke.points"
       || event.kind === "stroke.end"
       || event.kind === "transform.preview"
@@ -798,6 +828,7 @@ export class WhiteboardRoomHost {
     clientOpId: string,
     op: BoardOp,
     documentEpoch?: number,
+    collaborativeGuard?: { expectedOp: BoardOp },
   ): void {
     if (this.restoring) {
       this.sendMessage(ws, {
@@ -864,8 +895,22 @@ export class WhiteboardRoomHost {
       return;
     }
 
+    let effectiveOp = op;
+    if (collaborativeGuard) {
+      const resolved = resolveCollaborativeUndoOp(this._document, collaborativeGuard.expectedOp, op);
+      if (resolved.kind === "conflict") {
+        this.sendMessage(ws, { type: "nack", clientOpId, reason: "conflict", message: resolved.message });
+        return;
+      }
+      if (resolved.kind === "obsolete") {
+        this.sendMessage(ws, { type: "nack", clientOpId, reason: "not_found", message: "Nothing left to undo or redo" });
+        return;
+      }
+      effectiveOp = resolved.op;
+    }
+
     const result = this.commit(
-      op,
+      effectiveOp,
       { userId: session.userId, userName: session.userName, deletedAuthors: this.deletedAuthors },
       { ws, session, clientOpId },
     );
@@ -877,7 +922,7 @@ export class WhiteboardRoomHost {
   private commit(
     op: BoardOp,
     actor: OpActor,
-    origin: { ws: WebSocket; session: WhiteboardSessionAttachment; clientOpId: string } | { command?: CommandReceipt },
+    origin: { ws: WebSocket; session: WhiteboardSessionAttachment; clientOpId: string } | { command?: CommandReceipt; meetingId?: string },
   ): { ok: true; seq: number; changedPageIds: PageId[] } | { ok: false; reason: OpRejectReason; message: string } {
     const result = applyBoardOp(this._document, op, actor);
     if (!result.ok) return result;
@@ -911,6 +956,28 @@ export class WhiteboardRoomHost {
     this._seq = seq;
     this._document = result.doc;
     this.captureDeletedAuthors(prevDoc, result.doc, result.normalizedOp);
+    const activeMeetingId = "ws" in origin
+      ? (origin.session.service === "meeting" ? origin.session.meetingId : undefined)
+      : origin.meetingId;
+    if (activeMeetingId) {
+      const nowMs = Date.now();
+      const atomicOps: readonly AtomicBoardOp[] = result.normalizedOp.op === "batch"
+        ? result.normalizedOp.ops
+        : [result.normalizedOp];
+      for (const sub of atomicOps) {
+        if (sub.op === "nav.set" && sub.pageId) {
+          this.store!.recordMeetingPage(activeMeetingId, sub.pageId, "presented", nowMs);
+        }
+      }
+      // Also record implicit navigation changes (e.g. deleting the active page
+      // automatically advances `doc.nav.pageId` to the neighboring page).
+      if (result.doc.nav.pageId && result.doc.nav.pageId !== prevDoc.nav.pageId) {
+        this.store!.recordMeetingPage(activeMeetingId, result.doc.nav.pageId, "presented", nowMs);
+      }
+      for (const pageId of result.changedPageIds) {
+        this.store!.recordMeetingPage(activeMeetingId, pageId, "edited", nowMs);
+      }
+    }
     if (client) {
       this.sendMessage(client.ws, { type: "op", ...entry, clientOpId: client.clientOpId });
     }
@@ -1126,7 +1193,14 @@ export class WhiteboardRoomHost {
   // ── RPC Commands ──────────────────────────────────────────────────────────
 
   async getDocument(roomId: WhiteboardRoomId): Promise<BoardDocument> {
+    const purgeEpochAtEntry = this.purgeEpoch;
+    if (this.purging) {
+      throw new Error("Whiteboard room is purging");
+    }
     await this.ensureLoaded(roomId);
+    if (this.purging || this.purgeEpoch !== purgeEpochAtEntry) {
+      throw new Error("Whiteboard room was purged");
+    }
     return structuredClone(this._document);
   }
 
@@ -1208,6 +1282,12 @@ export class WhiteboardRoomHost {
       return syncCommandFailure("expired", "Command expired before start");
     }
     const status = this._seq === 0 && this._document.pages.length === 1 ? "initialized" : "already_initialized";
+    if (req.meetingId) {
+      const initialPageId = this._document.nav.pageId ?? this._document.pages[0]?.id;
+      if (initialPageId) {
+        this.store!.recordMeetingPage(req.meetingId, initialPageId, "presented");
+      }
+    }
     const result: SyncCommandResult<"open"> = { ok: true, status };
     this.store!.saveCommandResult(req.commandId, result);
     return result;
@@ -1222,9 +1302,9 @@ export class WhiteboardRoomHost {
     await this.ensureSessionsLoaded(req.whiteboardRoomId);
     let updated = 0;
     for (const [ws, session] of this.sessions) {
+      if (session.service !== "meeting") continue;
+      if (session.meetingId !== req.meetingId) continue;
       if (session.principalKey !== req.principalKey) continue;
-      const sessionService = session.service ?? "meeting";
-      if (req.service !== undefined && sessionService !== req.service) continue;
       session.capabilities = { ...req.capabilities };
       session.writesSuspended = false;
       session.authorityEpoch += 1;
@@ -1244,12 +1324,17 @@ export class WhiteboardRoomHost {
     const cached = this.store!.getCommandResult<SyncCommandResult<"capture">>(req.commandId);
     if (cached) return cached;
 
+    const touchedPagesReceiptKey = `${req.commandId}:pages`;
     const existingObj = await this.env.R2_BUCKET.get(req.toKey);
     if (existingObj) {
       const bodyBytes = new Uint8Array(await existingObj.arrayBuffer());
       const validated = validateBoardDocument(new TextDecoder().decode(bodyBytes));
       if (validated.ok) {
         const hash = await computeBoardContentHash(validated.document);
+        const recoveredPages = req.meetingId
+          ? (this.store!.getCommandResult<TouchedMeetingPage[]>(touchedPagesReceiptKey)
+              ?? this.store!.readMeetingPages(req.meetingId))
+          : undefined;
         const result: SyncCommandResult<"capture"> = {
           ok: true,
           copy: {
@@ -1259,6 +1344,7 @@ export class WhiteboardRoomHost {
             size: bodyBytes.byteLength,
             assetKeys: extractBoardAssetKeys(validated.document),
           },
+          ...(recoveredPages !== undefined ? { touchedPages: recoveredPages } : {}),
         };
         this.store!.saveCommandResult(req.commandId, result);
         return result;
@@ -1269,8 +1355,16 @@ export class WhiteboardRoomHost {
       return syncCommandFailure("expired", "Capture expired before start");
     }
 
+    const touchedPages = req.meetingId ? this.store!.readMeetingPages(req.meetingId) : undefined;
+    if (touchedPages !== undefined) {
+      this.store!.saveCommandResult(touchedPagesReceiptKey, touchedPages);
+    }
     const copy = await this.writeSnapshotObject(req.toKey, this._document, this._seq);
-    const result: SyncCommandResult<"capture"> = { ok: true, copy };
+    const result: SyncCommandResult<"capture"> = {
+      ok: true,
+      copy,
+      ...(touchedPages !== undefined ? { touchedPages } : {}),
+    };
     this.store!.saveCommandResult(req.commandId, result);
     return result;
   }
@@ -1393,9 +1487,14 @@ export class WhiteboardRoomHost {
       return { ok: true, status: "not_resident" };
     }
     await this.ensureSessionsLoaded(req.whiteboardRoomId);
-    if (req.principalKey) {
+    const shouldSuspend = req.suspendWrites ?? Boolean(req.principalKey);
+    if (shouldSuspend && (req.meetingId || req.principalKey)) {
       for (const [ws, session] of this.sessions) {
-        if (session.principalKey === req.principalKey) {
+        const matchesMeeting = req.meetingId === undefined
+          || ((session.service === "meeting" || session.service === "recorder") && session.meetingId === req.meetingId);
+        const matchesPrincipal = req.principalKey === undefined
+          || session.principalKey === req.principalKey;
+        if (matchesMeeting && matchesPrincipal) {
           session.writesSuspended = true;
           session.authorityEpoch += 1;
           this.persistSession(ws, session);
@@ -1434,7 +1533,7 @@ export class WhiteboardRoomHost {
     const applied = this.commit(
       ops.length === 1 ? ops[0] : { op: "batch", ops },
       { userId: req.userId, userName: "", trustAuthorship: true },
-      {},
+      { meetingId: req.meetingId },
     );
     if (!applied.ok) {
       return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "conflict", applied.message);
@@ -1528,6 +1627,9 @@ export class WhiteboardRoomHost {
     }
 
     const result = { ok: true, insertedPageIds, firstPageNumber } as const;
+    // Importing a PDF adds source pages; do not pass `meetingId` so unshown
+    // imported pages (e.g. upcoming slides or answer keys) aren't marked as
+    // edited and leaked into participant handouts before being presented.
     const applied = this.commit(
       { op: "batch", ops },
       { userId: "system:pdf", userName: "PDF Import", trustAuthorship: true },
@@ -1560,7 +1662,7 @@ export class WhiteboardRoomHost {
     const applied = this.commit(
       combined,
       { userId: req.actorId, userName: req.actorName, trustAuthorship: false },
-      {},
+      { meetingId: req.meetingId },
     );
     if (!applied.ok) {
       return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "invalid", applied.message);

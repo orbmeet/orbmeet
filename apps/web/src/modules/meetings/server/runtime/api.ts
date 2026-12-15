@@ -48,7 +48,9 @@ export type CoordinatorRequest =
   | { kind: "command"; meetingId: string; command: CoordinatorCommand; deadline?: number }
   | { kind: "observe"; meetingId: string; nodeId: string; observation: Observation }
   /** Let time pass for the meeting, creating its room state from D1 if it has none. */
-  | { kind: "wake"; meetingId: string };
+  | { kind: "wake"; meetingId: string }
+  /** Authoritative live recorder status (bypasses D1 egress/surface projection lag). */
+  | { kind: "recorderStatus"; meetingId: string };
 
 export type JoinReply =
   | {
@@ -61,4 +63,11 @@ export type JoinReply =
     }
   | { kind: "waiting"; admissionId: string; newGuestAdmission: boolean };
 
-export type CoordinatorReply = JoinReply | Reply;
+export interface RecorderStatusReply {
+  kind: "recorderStatus";
+  activeEgress: boolean;
+  surfaceOpen: boolean;
+  focus: { whiteboardId: string; syncRoomId: string } | null;
+}
+
+export type CoordinatorReply = JoinReply | Reply | RecorderStatusReply;

@@ -2,6 +2,7 @@ import { Errors } from "@/lib/app-errors";
 import {
   WHITEBOARD_PIN_GIVE_UP_MS,
   isOpen,
+  whiteboardAuthorityHash,
   type MeetingState,
   type SurfaceFocus,
 } from "../model";
@@ -17,10 +18,17 @@ export function setSurface(state: MeetingState, open: boolean, fallback: Surface
   if (surface.open) return;
   const focus = surface.focus ?? fallback;
   if (!focus) throw Errors.VALIDATION("There is no whiteboard to show yet.");
+  const previousFocus = surface.focus;
   surface.focus = focus;
   surface.open = true;
   surface.revision += 1;
   surface.openRevision = surface.revision;
+  // First open or switching to a different board: anyone connecting to the new
+  // room reads fresh authority from D1. When reopening the *same* board, keep
+  // existing watermarks so authority changes made while closed are still pushed.
+  if (previousFocus?.syncRoomId !== focus.syncRoomId) {
+    baselineWhiteboardAuthority(state, focus.syncRoomId);
+  }
   answerAsks(state, "boardRequested", now);
   bumpRoom(state);
 }
@@ -29,17 +37,27 @@ export function present(state: MeetingState, focus: SurfaceFocus, now: number): 
   if (!isOpen(state)) throw Errors.MEETING_ENDED();
   const { surface } = state;
   if (surface.open && surface.focus?.usageId === focus.usageId) return;
+  const previousFocus = surface.focus;
   // Leaving a shared board is its boundary. A closed one was pinned when it closed.
-  if (surface.open && surface.focus) owePin(state, surface.focus, now);
+  if (surface.open && previousFocus) owePin(state, previousFocus, now);
   const wasOpen = surface.open;
   surface.focus = focus;
   surface.open = true;
   surface.revision += 1;
+  if (previousFocus?.syncRoomId !== focus.syncRoomId) {
+    baselineWhiteboardAuthority(state, focus.syncRoomId);
+  }
   // Switching boards while open is not a new opening: whoever hid the surface
   // for themselves stays hidden.
   if (!wasOpen) surface.openRevision = surface.revision;
   answerAsks(state, "boardRequested", now);
   bumpRoom(state);
+}
+
+function baselineWhiteboardAuthority(state: MeetingState, syncRoomId: string): void {
+  for (const admission of Object.values(state.admissions)) {
+    admission.whiteboardAuthority = whiteboardAuthorityHash(state, admission, syncRoomId);
+  }
 }
 
 /**
@@ -64,6 +82,21 @@ export function closeSurface(state: MeetingState, now: number): void {
   surface.open = false;
   surface.revision += 1;
   bumpRoom(state);
+}
+
+const WHITEBOARD_REVOCATION_GIVE_UP_MS = 5 * 60_000;
+
+/**
+ * Give up on an ended meeting's whiteboard revocation push once the whiteboard
+ * room's own periodic authority sweep has had multiple chances to evict any
+ * remaining sockets, so an unreachable room cannot block drainage forever.
+ */
+export function giveUpStaleRevocations(state: MeetingState, now: number): void {
+  const endedAt = state.meta.endedAt;
+  if (endedAt === null || now - endedAt < WHITEBOARD_REVOCATION_GIVE_UP_MS) return;
+  for (const syncRoomId of Object.keys(state.surface.pendingRevocations)) {
+    delete state.surface.pendingRevocations[syncRoomId];
+  }
 }
 
 function owePin(state: MeetingState, focus: SurfaceFocus, now: number): void {

@@ -16,9 +16,6 @@ const CAPTURE_STEP: JobStepConfig = {
 
 const NOT_CONFIGURED_REASON = "Whiteboard capture is not configured";
 
-/** Why a presented Whiteboard produced no Meeting-history revision. */
-export const NOTHING_SHARED_CAPTURE_REASON = "Nothing was ever shared from this Whiteboard";
-
 export type WhiteboardCaptureState = "none" | "capturing" | "captured" | "failed";
 
 /**
@@ -27,7 +24,7 @@ export type WhiteboardCaptureState = "none" | "capturing" | "captured" | "failed
  */
 export function deriveWhiteboardCaptureState(input: {
   hasWhiteboardState: boolean;
-  captureStatuses: ReadonlyArray<"live" | "capturing" | "captured" | "failed">;
+  captureStatuses: ReadonlyArray<"live" | "capturing" | "captured" | "skipped" | "failed">;
 }): WhiteboardCaptureState {
   const statuses = input.captureStatuses;
   if (!input.hasWhiteboardState && statuses.length === 0) return "none";
@@ -80,11 +77,24 @@ export async function captureMeetingWhiteboards(
         )),
       db
         .update(meetingWhiteboards)
-        .set({ captureStatus: "failed", captureFailureReason: NOTHING_SHARED_CAPTURE_REASON })
+        .set({ captureStatus: "skipped", captureFailureReason: null })
         .where(and(
           eq(meetingWhiteboards.meetingId, meetingId),
           eq(meetingWhiteboards.captureStatus, "live"),
           isNull(meetingWhiteboards.lastSharedSnapshotR2Key),
+          isNull(meetingWhiteboards.lastPresentedAt),
+        )),
+      db
+        .update(meetingWhiteboards)
+        .set({
+          captureStatus: "failed",
+          captureFailureReason: "Whiteboard snapshot could not be pinned before capture",
+        })
+        .where(and(
+          eq(meetingWhiteboards.meetingId, meetingId),
+          eq(meetingWhiteboards.captureStatus, "live"),
+          isNull(meetingWhiteboards.lastSharedSnapshotR2Key),
+          isNotNull(meetingWhiteboards.lastPresentedAt),
         )),
     ]);
     return null;

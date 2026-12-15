@@ -608,8 +608,15 @@ describe("every command, repeated", () => {
     grantBoardEdit: {
       "a grant": () => ({ kind: "grantBoardEdit", subject: host, principal: { type: "user", id: "ada" } }),
     },
+    denyBoardEdit: {
+      "a denial": () => ({ kind: "denyBoardEdit", subject: host, principal: { type: "user", id: "ada" } }),
+    },
     revokeBoardEdit: {
       "a revoke": () => ({ kind: "revokeBoardEdit", subject: host, principal: { type: "user", id: "ada" } }),
+    },
+    requestBoardEdit: {
+      "an edit ask": ({ a }) => ({ kind: "requestBoardEdit", subject: ada, attemptId: a.attemptId, requested: true }),
+      "withdrawing an edit ask": ({ a }) => ({ kind: "requestBoardEdit", subject: ada, attemptId: a.attemptId, requested: false }),
     },
     stopScreenShare: { "a stop": ({ a }) => ({ kind: "stopScreenShare", subject: ada, attemptId: a.attemptId }) },
     requestBoard: {

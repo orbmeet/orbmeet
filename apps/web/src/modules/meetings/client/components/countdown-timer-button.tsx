@@ -79,6 +79,14 @@ const styles = stylex.create({
   },
 });
 
+function parseWholeMinutes(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const minutes = Number(trimmed);
+  if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 999) return null;
+  return minutes;
+}
+
 /** The shared-countdown controls, embeddable outside the button's own popover. */
 export function CountdownTimerPanel({
   countdown,
@@ -89,6 +97,8 @@ export function CountdownTimerPanel({
 }) {
   const [customMinutes, setCustomMinutes] = useState("");
   const remainingSeconds = useCountdownRemainingSeconds(countdown, countdown.active);
+  const parsedMinutes = parseWholeMinutes(customMinutes);
+  const customInvalid = customMinutes.trim().length > 0 && parsedMinutes === null;
 
   const start = (minutes: number) => {
     if (!countdown.canControl || minutes <= 0) return;
@@ -130,31 +140,35 @@ export function CountdownTimerPanel({
       <div {...stylex.props(row.x1, styles.customRow)}>
         <input
           type="number"
+          inputMode="numeric"
           min="1"
           max="999"
+          step="1"
           value={customMinutes}
           onChange={(e) => setCustomMinutes(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              const m = parseInt(customMinutes, 10);
-              if (!isNaN(m) && m > 0) start(m);
+            if (e.key === "Enter" && parsedMinutes !== null) {
+              start(parsedMinutes);
             }
           }}
           placeholder="Custom (min)"
+          aria-invalid={customInvalid || undefined}
           {...stylex.props(dockPopover.field, styles.customField)}
         />
         <button
           type="button"
           onClick={() => {
-            const m = parseInt(customMinutes, 10);
-            if (!isNaN(m) && m > 0) start(m);
+            if (parsedMinutes !== null) start(parsedMinutes);
           }}
-          disabled={!customMinutes || parseInt(customMinutes, 10) <= 0}
+          disabled={parsedMinutes === null}
           {...stylex.props(pressable.base, motion.tint, styles.startButton)}
         >
           Start
         </button>
       </div>
+      {customInvalid && (
+        <p {...stylex.props(styles.note)}>Enter whole minutes (1–999).</p>
+      )}
       {(countdown.active || countdown.done) && (
         <button
           type="button"

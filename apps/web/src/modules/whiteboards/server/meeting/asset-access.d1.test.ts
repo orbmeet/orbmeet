@@ -5,6 +5,7 @@ import {
   meetingConnections,
   meetingLinks,
   meetings,
+  meetingWhiteboardSurfaces,
   spaceMembers,
   users,
 } from "@orbmeet/db/schema";
@@ -65,6 +66,12 @@ async function seedMeeting(options: {
     recordingEnabled: false,
     joinPolicy: "open",
     startedAt: now,
+    updatedAt: now,
+  });
+  await db.insert(meetingWhiteboardSurfaces).values({
+    meetingId: options.meetingId,
+    open: true,
+    revision: 1,
     updatedAt: now,
   });
 }

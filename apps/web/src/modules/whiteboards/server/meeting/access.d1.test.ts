@@ -5,6 +5,7 @@ import {
   meetingConnections,
   meetings,
   meetingLinks,
+  meetingWhiteboardSurfaces,
   spaceMembers,
   spaces,
   users,
@@ -78,6 +79,12 @@ async function insertMeeting(meetingId: string, ownerUserId: string) {
     startedAt: now,
     endedAt: null,
     activeEgressId: null,
+    updatedAt: now,
+  });
+  await db.insert(meetingWhiteboardSurfaces).values({
+    meetingId,
+    open: true,
+    revision: 1,
     updatedAt: now,
   });
 }

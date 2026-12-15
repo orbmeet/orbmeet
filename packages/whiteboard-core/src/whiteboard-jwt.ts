@@ -63,51 +63,78 @@ function text(min: number, max: number, message: string) {
 const IDENTITY_MESSAGE = "JWT sub and connectionId claims must be valid non-empty identities";
 
 /**
- * The claims a verified token may carry. Parsing builds a new object of
- * exactly these keys, so a field an issuer added and this verifier does not
- * know never becomes a trusted input downstream.
+ * The claims a verified token may carry. Discriminated by `service` so every
+ * token statically carries the exact scope bindings its service requires:
+ * - `meeting`: bound to `meetingId` and `documentId`
+ * - `recorder`: bound to `meetingId` and `documentId`
+ * - `solo`: bound to `documentId` with a `solo_*` connectionId
+ *
+ * Parsing builds a new object of exactly these keys, so unknown fields never
+ * become trusted inputs downstream.
  */
-const claimsSchema = v.object(
-  {
-    sub: text(1, 256, IDENTITY_MESSAGE),
-    name: text(0, MAX_NAME_LENGTH, "JWT name claim contains invalid characters or is too long"),
-    role: v.picklist(WHITEBOARD_ROLES, "Invalid JWT role"),
-    capabilities: v.object(
-      {
-        canEditWhiteboard: v.boolean(),
-        canControlSurface: v.boolean(),
-        canManageWhiteboard: v.boolean(),
-      },
-      "JWT missing required capabilities",
-    ),
-    // Every caller uses `sid` as a room identity, and some reach storage paths
-    // with it, so only a well-formed room id is accepted.
-    sid: v.custom<WhiteboardRoomId>(
-      (value) => typeof value === "string" && isWhiteboardRoomId(value),
-      "Invalid JWT whiteboard room id",
-    ),
-    connectionId: text(1, 256, IDENTITY_MESSAGE),
-    grantPrincipal: v.pipe(
-      v.custom<WhiteboardGrantPrincipal>(isWhiteboardGrantPrincipal, "Invalid JWT grant principal"),
-      v.transform(({ type, id }): WhiteboardGrantPrincipal => ({ type, id })),
-    ),
-    service: v.optional(v.picklist(WHITEBOARD_SERVICES, "Invalid JWT service claim")),
-    /** Durable document identity used to bind storage-backed asset writes. */
-    documentId: v.optional(text(1, 128, "Invalid JWT document id")),
-    exp: v.pipe(v.number(), v.safeInteger("JWT timestamps must be safe integers")),
-    iat: v.pipe(v.number(), v.safeInteger("JWT timestamps must be safe integers")),
-    iss: v.string(),
-    aud: v.union([
-      v.string(),
-      v.pipe(v.array(v.pipe(v.string(), v.maxLength(128))), v.maxLength(16)),
-    ], "Invalid JWT audience"),
-  },
-  "JWT missing required claims (sub, name, role, capabilities, sid, grantPrincipal, exp, iat, iss, aud)",
+const baseClaimEntries = {
+  sub: text(1, 256, IDENTITY_MESSAGE),
+  name: text(0, MAX_NAME_LENGTH, "JWT name claim contains invalid characters or is too long"),
+  role: v.picklist(WHITEBOARD_ROLES, "Invalid JWT role"),
+  capabilities: v.object(
+    {
+      canEditWhiteboard: v.boolean(),
+      canControlSurface: v.boolean(),
+      canManageWhiteboard: v.boolean(),
+    },
+    "JWT missing required capabilities",
+  ),
+  // Every caller uses `sid` as a room identity, and some reach storage paths
+  // with it, so only a well-formed room id is accepted.
+  sid: v.custom<WhiteboardRoomId>(
+    (value) => typeof value === "string" && isWhiteboardRoomId(value),
+    "Invalid JWT whiteboard room id",
+  ),
+  connectionId: text(1, 256, IDENTITY_MESSAGE),
+  grantPrincipal: v.pipe(
+    v.custom<WhiteboardGrantPrincipal>(isWhiteboardGrantPrincipal, "Invalid JWT grant principal"),
+    v.transform(({ type, id }): WhiteboardGrantPrincipal => ({ type, id })),
+  ),
+  /** Durable document identity used to bind storage-backed asset writes and WS sessions. */
+  documentId: text(1, 128, "Invalid JWT document id"),
+  exp: v.pipe(v.number(), v.safeInteger("JWT timestamps must be safe integers")),
+  iat: v.pipe(v.number(), v.safeInteger("JWT timestamps must be safe integers")),
+  iss: v.string(),
+  aud: v.union([
+    v.string(),
+    v.pipe(v.array(v.pipe(v.string(), v.maxLength(128))), v.maxLength(16)),
+  ], "Invalid JWT audience"),
+};
+
+const claimsSchema = v.variant(
+  "service",
+  [
+    v.object({
+      ...baseClaimEntries,
+      service: v.literal("meeting"),
+      meetingId: text(1, 128, "Invalid JWT meeting id"),
+    }),
+    v.object({
+      ...baseClaimEntries,
+      service: v.literal("recorder"),
+      meetingId: text(1, 128, "Invalid JWT meeting id"),
+    }),
+    v.object({
+      ...baseClaimEntries,
+      service: v.literal("solo"),
+      connectionId: v.pipe(
+        text(1, 256, IDENTITY_MESSAGE),
+        v.check(isStandaloneWhiteboardConnectionId, "Invalid standalone connection id"),
+      ),
+    }),
+  ],
+  "Invalid JWT service claim",
 );
 
 export type WhiteboardJWTClaims = v.InferOutput<typeof claimsSchema>;
 
-export type WhiteboardJWTPayload = Omit<WhiteboardJWTClaims, "exp" | "iat" | "iss" | "aud">;
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type WhiteboardJWTPayload = DistributiveOmit<WhiteboardJWTClaims, "exp" | "iat" | "iss" | "aud">;
 
 /**
  * Create a signed JWT for whiteboard server authentication, with the

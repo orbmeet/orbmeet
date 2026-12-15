@@ -280,6 +280,7 @@ export const meetingWhiteboards = sqliteTable(
       sql`(
         (${table.captureStatus} IN ('live', 'capturing') AND ${table.capturedAt} IS NULL AND ${table.capturedRevisionId} IS NULL)
         OR (${table.captureStatus} = 'captured' AND ${table.capturedAt} IS NOT NULL AND ${table.capturedRevisionId} IS NOT NULL AND ${table.captureFailureReason} IS NULL)
+        OR (${table.captureStatus} = 'skipped' AND ${table.capturedAt} IS NULL AND ${table.capturedRevisionId} IS NULL AND ${table.captureFailureReason} IS NULL)
         OR (${table.captureStatus} = 'failed' AND ${table.capturedAt} IS NULL AND ${table.capturedRevisionId} IS NULL AND ${table.captureFailureReason} IS NOT NULL)
       )`,
     ),

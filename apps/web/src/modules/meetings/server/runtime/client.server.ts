@@ -1,11 +1,12 @@
 import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
-import { spaceMembers, spaces } from "@orbmeet/db/schema";
+import { spaceMembers, spaces, users } from "@orbmeet/db/schema";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { sendMeetingRoomRpc } from "@/platform/realtime/meeting-room-rpc.server";
 import { getGuestCookieSecret } from "../access/guest-cookie.server";
-import type { CoordinatorReply, CoordinatorRequest, SubjectInput } from "./api";
+import type { CoordinatorReply, CoordinatorRequest, JoinReply, RecorderStatusReply, SubjectInput } from "./api";
+import type { Reply } from "./protocol";
 import type { SpaceRole } from "./model";
 
 /**
@@ -20,6 +21,19 @@ import type { SpaceRole } from "./model";
  * step-ending.test.ts, "every command, repeated"); observations and wakes are
  * idempotent. An overloaded room is not retried.
  */
+export function callCoordinator(
+  env: Env,
+  request: Extract<CoordinatorRequest, { kind: "join" }>,
+): Promise<JoinReply>;
+export function callCoordinator(
+  env: Env,
+  request: Extract<CoordinatorRequest, { kind: "recorderStatus" }>,
+): Promise<RecorderStatusReply>;
+export function callCoordinator(
+  env: Env,
+  request: Extract<CoordinatorRequest, { kind: "command" | "observe" | "wake" }>,
+): Promise<Reply>;
+export function callCoordinator(env: Env, request: CoordinatorRequest): Promise<CoordinatorReply>;
 export function callCoordinator(env: Env, request: CoordinatorRequest): Promise<CoordinatorReply> {
   return sendMeetingRoomRpc(env, request);
 }
@@ -30,24 +44,37 @@ export function callCoordinator(env: Env, request: CoordinatorRequest): Promise<
  * a shared-Space meeting (and may stand in as host, see `roleOf`); `visitor`
  * for anyone else, who enters a personal meeting through its link policy.
  */
-export async function spaceRoleFor(db: Database, meeting: { spaceId: string }, userId: string): Promise<SpaceRole> {
+export async function spaceAuthorityFor(
+  db: Database,
+  meeting: { spaceId: string },
+  userId: string,
+): Promise<{ spaceRole: SpaceRole; accountDeleted: boolean }> {
   const [entry] = await spaceRolesFor(db, meeting, [userId]);
-  return entry?.spaceRole ?? "visitor";
+  return entry
+    ? { spaceRole: entry.spaceRole, accountDeleted: entry.accountDeleted }
+    : { spaceRole: "visitor", accountDeleted: true };
+}
+
+export async function spaceRoleFor(db: Database, meeting: { spaceId: string }, userId: string): Promise<SpaceRole> {
+  const { spaceRole } = await spaceAuthorityFor(db, meeting, userId);
+  return spaceRole;
 }
 
 /**
- * Batch form of {@link spaceRoleFor} for periodic authority checks: reads
- * every seated user's standing in one query (chunked only at D1's bound
- * parameter cap) instead of one query per participant.
+ * Batch form of {@link spaceAuthorityFor} for periodic authority checks: reads
+ * every seated user's standing and account-deletion state in one round trip
+ * (chunked only at D1's bound parameter cap).
  */
 export async function spaceRolesFor(
   db: Database,
   meeting: { spaceId: string },
   userIds: readonly string[],
-): Promise<Array<{ userId: string; spaceRole: SpaceRole }>> {
+): Promise<Array<{ userId: string; spaceRole: SpaceRole; accountDeleted: boolean }>> {
   if (userIds.length === 0) return [];
+  const uniqueIds = [...new Set(userIds)];
   const roleByUser = new Map<string, SpaceRole>();
-  const statements = boundedStatements([...new Set(userIds)], (ids) =>
+  const liveUsers = new Set<string>();
+  const membershipStatements = boundedStatements(uniqueIds, (ids) =>
     db
       .select({
         userId: spaceMembers.userId,
@@ -63,7 +90,20 @@ export async function spaceRolesFor(
         inArray(spaceMembers.userId, ids),
       )),
   );
-  for (const chunkRows of await Promise.all(statements)) {
+  const userStatements = boundedStatements(uniqueIds, (ids) =>
+    db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(inArray(users.id, ids), isNull(users.deletionStartedAt))),
+  );
+  const [membershipChunks, userChunks] = await Promise.all([
+    Promise.all(membershipStatements),
+    Promise.all(userStatements),
+  ]);
+  for (const chunkRows of userChunks) {
+    for (const row of chunkRows) liveUsers.add(row.id);
+  }
+  for (const chunkRows of membershipChunks) {
     for (const row of chunkRows) {
       const spaceRole: SpaceRole = row.spaceKind === "personal"
         ? (row.ownerUserId === row.userId ? "admin" : "visitor")
@@ -71,10 +111,14 @@ export async function spaceRolesFor(
       roleByUser.set(row.userId, spaceRole);
     }
   }
-  return userIds.map((userId) => ({
-    userId,
-    spaceRole: roleByUser.get(userId) ?? "visitor",
-  }));
+  return userIds.map((userId) => {
+    const accountDeleted = !liveUsers.has(userId);
+    return {
+      userId,
+      spaceRole: accountDeleted ? "visitor" : (roleByUser.get(userId) ?? "visitor"),
+      accountDeleted,
+    };
+  });
 }
 
 /**

@@ -15,6 +15,7 @@ import {
   invertBoardOpFull,
   opContainsNavSet,
   opIsNavOnly,
+  resolveCollaborativeUndoOp,
   splitBoardOpForWire,
 } from "./ops.ts";
 import {
@@ -251,7 +252,15 @@ describe("BoardDocument, Ops, and Snapshot invariants", () => {
           event: { kind: "edit.request", active: true },
         }),
       ).ok,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      parseClientWireMessage(
+        JSON.stringify({
+          type: "ephemeral",
+          event: { kind: "presence", pageId: "page_1", cursor: null, viewportCenter: { x: 1, y: 2 }, active: true },
+        }),
+      ).ok,
+    ).toBe(false);
   });
 
   it("clears optional fields on null element.patch, inverts page.reorder, and round-trips Markdown+math", () => {
@@ -557,5 +566,67 @@ describe("BoardDocument, Ops, and Snapshot invariants", () => {
     expect(spoofed.ok).toBe(true);
     if (!spoofed.ok) return;
     expect(spoofed.doc.elements.t_depth?.createdBy).toEqual({ id: "u_bob", name: "Bob" });
+  });
+
+  it("rejects oversized client zIndex keys and reconciles page.reorder undo after page add/delete", () => {
+    const doc0 = createEmptyBoardDocument("page_1");
+    const longZ = `a0${"1".repeat(200)}`;
+    const baseRect: ShapeElement = {
+      id: "r_z",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: longZ,
+      x: 0,
+      y: 0,
+      w: 50,
+      h: 50,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    expect(applyBoardOp(doc0, { op: "element.upsert", element: baseRect })).toMatchObject({
+      ok: false,
+      reason: "invalid",
+    });
+
+    const okInsert = applyBoardOp(doc0, { op: "element.upsert", element: { ...baseRect, zIndex: "a0" } });
+    expect(okInsert.ok).toBe(true);
+    if (!okInsert.ok) return;
+    expect(
+      applyBoardOp(okInsert.doc, { op: "element.patch", elementId: "r_z", patch: { zIndex: longZ } }),
+    ).toMatchObject({ ok: false, reason: "invalid" });
+
+    // Reorder [p1, p2, p3] -> [p2, p1, p3], then collaborator adds p4 and deletes p3
+    let d = createEmptyBoardDocument("p1");
+    for (const id of ["p2", "p3"]) {
+      const r = applyBoardOp(d, { op: "page.insert", page: createPageRecord({ id }) });
+      expect(r.ok).toBe(true);
+      if (r.ok) d = r.doc;
+    }
+    const forward = { op: "page.reorder" as const, pageIds: ["p2", "p1", "p3"] };
+    const inverse = { op: "page.reorder" as const, pageIds: ["p1", "p2", "p3"] };
+    const reordered = applyBoardOp(d, forward);
+    expect(reordered.ok).toBe(true);
+    if (!reordered.ok) return;
+    const withP4 = applyBoardOp(reordered.doc, { op: "page.insert", page: createPageRecord({ id: "p4" }) });
+    expect(withP4.ok).toBe(true);
+    if (!withP4.ok) return;
+    const withoutP3 = applyBoardOp(withP4.doc, { op: "page.delete", pageId: "p3" });
+    expect(withoutP3.ok).toBe(true);
+    if (!withoutP3.ok) return;
+
+    // Resolving undo must reconcile against current pages [p2, p1, p4] -> [p1, p2, p4] instead of deadlocking
+    const resolved = resolveCollaborativeUndoOp(withoutP3.doc, forward, inverse);
+    expect(resolved).toEqual({ kind: "apply", op: { op: "page.reorder", pageIds: ["p1", "p2", "p4"] } });
+    if (resolved.kind !== "apply") throw new Error("expected apply");
+    const undone = applyBoardOp(withoutP3.doc, resolved.op);
+    expect(undone.ok).toBe(true);
+    if (!undone.ok) throw new Error("expected undone ok");
+    expect(undone.doc.pages.map((p) => p.id)).toEqual(["p1", "p2", "p4"]);
   });
 });

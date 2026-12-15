@@ -23,6 +23,8 @@ const BASE_PAYLOAD = {
   sid: "meet-xyz" as WhiteboardRoomId,
   connectionId: "conn-1",
   grantPrincipal: { type: "user", id: "user-abc" } as const,
+  service: "meeting" as const,
+  meetingId: "meeting_1",
   documentId: "whiteboard_1",
 };
 
@@ -79,6 +81,9 @@ describe("createWhiteboardJWT / verifyWhiteboardJWT", () => {
     expect(claims.sid).toBe("meet-xyz");
     expect(claims.connectionId).toBe("conn-1");
     expect(claims.grantPrincipal).toEqual({ type: "user", id: "user-abc" });
+    expect(claims.service).toBe("meeting");
+    if (claims.service !== "meeting") throw new Error("expected meeting claims");
+    expect(claims.meetingId).toBe("meeting_1");
     expect(claims.documentId).toBe("whiteboard_1");
     expect(claims.iss).toBe("orbmeet");
     expect(claims.aud).toBe("whiteboard");
@@ -316,10 +321,40 @@ describe("createWhiteboardJWT / verifyWhiteboardJWT", () => {
     await expect(verifyWhiteboardJWT(`${message}.${sigB64}`, KEYRING)).rejects.toThrow("Invalid JWT algorithm");
   });
 
-  it("includes optional service claim when provided", async () => {
-    const token = await createWhiteboardJWT(KEYRING, { ...BASE_PAYLOAD, service: "recorder" });
-    const claims = await verifyWhiteboardJWT(token, KEYRING);
-    expect(claims.service).toBe("recorder");
+  it("validates recorder and solo service claims strictly", async () => {
+    const recorderToken = await createWhiteboardJWT(KEYRING, { ...BASE_PAYLOAD, service: "recorder" });
+    const recorderClaims = await verifyWhiteboardJWT(recorderToken, KEYRING);
+    expect(recorderClaims.service).toBe("recorder");
+    if (recorderClaims.service !== "recorder") throw new Error("expected recorder claims");
+    expect(recorderClaims.meetingId).toBe("meeting_1");
+
+    const soloToken = await createWhiteboardJWT(KEYRING, {
+      sub: "user-abc",
+      name: "Alice",
+      role: "participant",
+      capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+      sid: "meet-xyz",
+      connectionId: createStandaloneWhiteboardConnectionId(),
+      grantPrincipal: { type: "user", id: "user-abc" },
+      service: "solo",
+      documentId: "whiteboard_1",
+    });
+    const soloClaims = await verifyWhiteboardJWT(soloToken, KEYRING);
+    expect(soloClaims.service).toBe("solo");
+
+    // Reject missing meetingId on meeting token and non-solo connectionId on solo token
+    const missingMeeting = await createWhiteboardJWT(KEYRING, {
+      ...BASE_PAYLOAD,
+      meetingId: "",
+    });
+    await expect(verifyWhiteboardJWT(missingMeeting, KEYRING)).rejects.toThrow("Invalid JWT meeting id");
+
+    const badSoloConn = await createWhiteboardJWT(KEYRING, {
+      ...BASE_PAYLOAD,
+      service: "solo",
+      connectionId: "conn-1",
+    } as never);
+    await expect(verifyWhiteboardJWT(badSoloConn, KEYRING)).rejects.toThrow("Invalid standalone connection id");
   });
 
   it("rejects an empty document identity", async () => {

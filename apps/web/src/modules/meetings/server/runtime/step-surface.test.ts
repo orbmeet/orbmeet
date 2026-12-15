@@ -180,6 +180,8 @@ describe("whiteboard surface", () => {
     m.apply({ kind: "roomDeleted", placement: m.here() });
     expect(readyToDrain(m.state)).toBe(false);
     m.apply({ kind: "whiteboardCaptureStarted" });
+    expect(readyToDrain(m.state)).toBe(false);
+    m.apply({ kind: "whiteboardMeetingRevoked", syncRoomId: "room_a", revision: m.state.surface.revision });
     expect(readyToDrain(m.state)).toBe(true);
   });
 
@@ -204,7 +206,12 @@ describe("whiteboard surface", () => {
     const [promoted] = m.plan().filter((effect) => effect.kind === "whiteboard.authority");
     expect(promoted).toMatchObject({ syncRoomId: "room_a", principalKey: "user:ada", narrowed: false });
     if (promoted.kind !== "whiteboard.authority") throw new Error("expected authority");
-    m.apply({ kind: "whiteboardAuthorityApplied", admissionId: promoted.admissionId, hash: promoted.hash });
+    m.apply({
+      kind: "whiteboardAuthorityApplied",
+      admissionId: promoted.admissionId,
+      syncRoomId: promoted.syncRoomId,
+      hash: promoted.hash,
+    });
     expect(m.plan().filter((effect) => effect.kind === "whiteboard.authority")).toEqual([]);
 
     // A demotion suspends their board writes until the room re-reads it.
@@ -243,5 +250,96 @@ describe("room metadata version", () => {
     // The state is lost and recreated from D1 a moment later.
     const recreated = step(null, { kind: "init", snapshot: { ...snapshot, firstJoinedAt: T0 } }, m.now + 1_000).state;
     expect(recreated.room.version).toBeGreaterThan(shown);
+  });
+});
+
+describe("authoritative whiteboard edit requests and meeting-wide revocations", () => {
+  const boardA: SurfaceFocus = { usageId: "usage_a", whiteboardId: "wb_a", syncRoomId: "room_a" };
+  const boardB: SurfaceFocus = { usageId: "usage_b", whiteboardId: "wb_b", syncRoomId: "room_b" };
+
+  it("tracks board edit requests in MeetingRoom state and clears them on grant or deny", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    m.joined(h.identity);
+    const a = m.admitted(ada);
+    m.joined(a.identity);
+    const adaPrincipal = { type: "user" as const, id: ada.kind === "user" ? ada.userId : "" };
+
+    m.apply({ kind: "setSurface", subject: host, open: true, fallback: boardA });
+    const req = m.apply({ kind: "requestBoardEdit", subject: ada, attemptId: a.attemptId, requested: true });
+    expect(req.reply).toEqual({ kind: "ok" });
+    expect(m.state.admissions[a.admissionId]?.boardEditRequested).toBe(true);
+
+    // Denying clears the request without granting edit access
+    const denied = m.apply({ kind: "denyBoardEdit", subject: host, principal: adaPrincipal });
+    expect(denied.reply).toEqual({ kind: "ok" });
+    expect(m.state.admissions[a.admissionId]?.boardEditRequested).toBe(false);
+    expect(m.state.admissions[a.admissionId]?.boardEdit).toBe(false);
+
+    // Re-requesting then granting clears boardEditRequested and grants edit access
+    m.apply({ kind: "requestBoardEdit", subject: ada, attemptId: a.attemptId, requested: true });
+    expect(m.state.admissions[a.admissionId]?.boardEditRequested).toBe(true);
+    m.apply({ kind: "grantBoardEdit", subject: host, principal: adaPrincipal });
+    expect(m.state.admissions[a.admissionId]?.boardEditRequested).toBe(false);
+    expect(m.state.admissions[a.admissionId]?.boardEdit).toBe(true);
+  });
+
+  it("emits whiteboard.revokeMeeting on meeting end and waits for it before draining", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    m.joined(h.identity);
+    m.apply({ kind: "setSurface", subject: host, open: true, fallback: boardA });
+
+    // Switching boards or closing the surface while open is a UI change, not a hard revocation.
+    m.apply({ kind: "present", subject: host, focus: boardB });
+    expect(m.plan().filter((e) => e.kind === "whiteboard.revokeMeeting")).toEqual([]);
+    m.apply({ kind: "setSurface", subject: host, open: false, fallback: null });
+    expect(m.plan().filter((e) => e.kind === "whiteboard.revokeMeeting")).toEqual([]);
+
+    // Reopening the same board preserves authority watermarks so changes while closed still push.
+    const a = m.admitted(ada);
+    m.joined(a.identity);
+    m.apply({ kind: "setSurface", subject: host, open: true, fallback: boardB });
+    m.apply({ kind: "setSurface", subject: host, open: false, fallback: null });
+    m.apply({ kind: "setModerator", subject: host, identity: a.identity, moderator: true });
+    m.apply({ kind: "setSurface", subject: host, open: true, fallback: boardB });
+    expect(m.plan()).toContainEqual(
+      expect.objectContaining({ kind: "whiteboard.authority", admissionId: a.admissionId, syncRoomId: "room_b" }),
+    );
+
+    // Ending the meeting schedules revocation of the focused board and gates readyToDrain.
+    m.apply({ kind: "end", subject: host, reason: "host" });
+    expect(m.plan()).toContainEqual(
+      expect.objectContaining({ kind: "whiteboard.revokeMeeting", syncRoomId: "room_b" }),
+    );
+    const pinA = m.state.surface.pins.usage_a;
+    m.apply({ kind: "whiteboardPinned", usageId: "usage_a", commandId: pinA.commandId });
+    const pinB = m.state.surface.pins.usage_b;
+    m.apply({ kind: "whiteboardPinned", usageId: "usage_b", commandId: pinB.commandId });
+    m.apply({ kind: "finalized" });
+    m.apply({ kind: "postTasksDone" });
+    m.apply({ kind: "whiteboardCaptureStarted" });
+    m.apply({ kind: "roomDeleted", placement: m.here() });
+    expect(readyToDrain(m.state)).toBe(false);
+
+    // Once the revocation settles, the meeting is ready to drain.
+    m.apply({
+      kind: "effectSucceeded",
+      key: "whiteboard.revokeMeeting:room_b",
+      result: { kind: "whiteboardMeetingRevoked", syncRoomId: "room_b", revision: m.state.surface.revision },
+    });
+    expect(readyToDrain(m.state)).toBe(true);
+  });
+
+  it("refuses to drain when readyToDrain is false", () => {
+    const m = new Meeting();
+    m.joined(m.admitted(host).identity);
+    const beforeVersion = m.state.room.version;
+    expect(readyToDrain(m.state)).toBe(false);
+    m.apply({ kind: "drained" });
+    // Meeting is still active/open, so drained must be a no-op
+    expect(m.state.meta.phase).toBe("live");
+    expect(m.state.meta.endedAt).toBeNull();
+    expect(m.state.room.version).toBe(beforeVersion);
   });
 });

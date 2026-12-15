@@ -144,10 +144,10 @@ class Run {
           }],
           check: (before) => {
             const reply = this.lastReply;
-            if (!reply || (reply.kind !== "admitted" && reply.kind !== "waiting") || !network) return;
-            if (!before.barred?.guestNetworks.includes(network)) return;
-            const admission = this.state.admissions[reply.kind === "admitted" ? reply.participant.admissionId : reply.admissionId];
-            if (!admission.moderator) throw new Error(`attendee guest let in from barred ${network}`);
+            if (!reply || (reply.kind !== "admitted" && reply.kind !== "waiting") || !existing) return;
+            if (before.admissions[existing.admissionId]?.status === "revoked") {
+              throw new Error(`revoked guest admission ${existing.admissionId} was let back in`);
+            }
           },
         };
       }

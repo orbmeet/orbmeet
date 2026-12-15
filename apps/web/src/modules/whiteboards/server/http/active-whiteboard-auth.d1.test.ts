@@ -74,7 +74,7 @@ describe("verifyActiveWhiteboardBearer solo access", () => {
     );
 
     expect(result).toBeInstanceOf(Response);
-    expect((result as Response).status).toBe(403);
+    expect((result as Response).status).toBe(401);
   });
 
   it("authorizes per-tab solo_<uuid> tokens and keeps distinct connectionIds (n#1.3)", async () => {

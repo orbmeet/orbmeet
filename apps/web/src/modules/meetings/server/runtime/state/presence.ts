@@ -224,8 +224,11 @@ export function endMeeting(state: MeetingState, reason: EndReason, now: number):
   stopEgressWhenEnded(state);
   // The end is a boundary like a close: what the board showed is owed a pin.
   // A surface already closed was pinned when it closed; edits since are not
-  // the meeting's.
+  // the meeting's. Revoke meeting-bound sockets on the focused board on end.
   if (state.surface.open) closeSurface(state, now);
+  if (state.surface.focus) {
+    state.surface.pendingRevocations[state.surface.focus.syncRoomId] = state.surface.revision;
+  }
 }
 
 export function place(state: MeetingState, nodeId: string, now: number): void {

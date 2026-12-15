@@ -421,14 +421,14 @@ function RecorderMeetingContent({
   const stageSurface = React.useMemo<MeetingStageSurface>(
     () => ({
       show: showWhiteboard,
-      canMount: hasWhiteboard,
+      canMount: showWhiteboard,
       loading: showWhiteboard && wbStatus === "loading",
       error: showWhiteboard && wbStatus === "error",
       disabledByConfig: !hasWhiteboard,
       disabledReason: hasWhiteboard ? null : "Whiteboard is unavailable.",
       content: (
         <RecorderWhiteboardErrorBoundary
-          key={`${presentedWhiteboardId ?? "whiteboard"}:${showWhiteboard ? "open" : "closed"}`}
+          key={presentedWhiteboardId ?? "whiteboard"}
           onError={handleWhiteboardError}
         >
           <React.Suspense fallback={<div {...stylex.props(styles.stage)} />}>

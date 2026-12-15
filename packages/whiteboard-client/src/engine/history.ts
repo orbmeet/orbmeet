@@ -2,10 +2,20 @@ import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { invertBoardOpFull, type AtomicBoardOp, type BoardOp } from "@orbmeet/whiteboard-core/ops";
 
 const LIMIT = 100;
+let nextHistoryEntrySeq = 0;
 
 export interface HistoryEntry {
+  readonly id: string;
   forward: BoardOp;
   inverse: BoardOp;
+}
+
+export function createHistoryEntry(forward: BoardOp, inverse: BoardOp, id?: string): HistoryEntry {
+  return {
+    id: id ?? `hist_${++nextHistoryEntrySeq}`,
+    forward,
+    inverse,
+  };
 }
 
 export type HistoryChange = { kind: "edit" | "undo" | "redo" | "forget"; entry: HistoryEntry };
@@ -23,15 +33,15 @@ export function applyHistoryChange(stacks: HistoryStacks, { kind, entry }: Histo
     return;
   }
   if (kind === "forget") {
-    stacks.undo = stacks.undo.filter((item) => item !== entry);
-    stacks.redo = stacks.redo.filter((item) => item !== entry);
+    stacks.undo = stacks.undo.filter((item) => item.id !== entry.id);
+    stacks.redo = stacks.redo.filter((item) => item.id !== entry.id);
     return;
   }
   const from = stacks[kind];
-  const index = from.indexOf(entry);
+  const index = from.findIndex((item) => item.id === entry.id);
   if (index === -1) return;
-  from.splice(index, 1);
-  stacks[kind === "undo" ? "redo" : "undo"].push(entry);
+  const [matched] = from.splice(index, 1);
+  stacks[kind === "undo" ? "redo" : "undo"].push(matched);
 }
 
 interface PendingHistoryAction {
@@ -43,7 +53,8 @@ interface PendingHistoryAction {
 
 /**
  * History has the same confirmed / pending boundary as the document. Each edit,
- * undo, or redo tracks its own wire chunk IDs so:
+ * undo, or redo tracks its own wire chunk IDs and stable `HistoryEntry.id` so:
+ * - Previewed deferred edits and their submitted entries share one identity.
  * - Multi-chunk ops retain per-chunk inverses even when a chunk settles via a
  *   duplicate reconnect acknowledgement (`seq <= confirmedSeq`).
  * - Both original edits and redos rebase their undo inverse against the
@@ -66,12 +77,16 @@ export class BoardHistory {
     };
   }
 
+  findEntry(kind: "undo" | "redo", entryId: string): HistoryEntry | undefined {
+    return this.visible[kind].find((item) => item.id === entryId);
+  }
+
   hasEntry(kind: "undo" | "redo", entry: HistoryEntry): boolean {
-    return this.visible[kind].includes(entry);
+    return this.visible[kind].some((item) => item.id === entry.id);
   }
 
   isEntryPending(entry: HistoryEntry): boolean {
-    return this.pending.some((item) => item.change.entry === entry && item.waiting.size > 0);
+    return this.pending.some((item) => item.change.entry.id === entry.id && item.waiting.size > 0);
   }
 
   record(

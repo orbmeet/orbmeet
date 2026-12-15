@@ -81,13 +81,17 @@ export async function handlePdfUpload(request: Request, env: Env): Promise<Respo
     where: { meetingId },
     columns: { whiteboardId: true, captureStatus: true, capturedRevisionId: true },
   });
-  if (
-    meeting.status !== "ended" ||
-    usages.length === 0 ||
-    usages.some((usage) =>
-      usage.captureStatus !== "captured" || !usage.capturedRevisionId
-    )
-  ) {
+  const hasBlockingUsage = usages.some(
+    (usage) =>
+      usage.captureStatus === "live"
+      || usage.captureStatus === "capturing"
+      || usage.captureStatus === "failed"
+      || (usage.captureStatus === "captured" && !usage.capturedRevisionId),
+  );
+  const hasCapturedUsage = usages.some(
+    (usage) => usage.captureStatus === "captured" && Boolean(usage.capturedRevisionId),
+  );
+  if (meeting.status !== "ended" || hasBlockingUsage || !hasCapturedUsage) {
     return new Response("Meeting Whiteboards are not captured", { status: 409 });
   }
   let body: Record<string, unknown> | null;

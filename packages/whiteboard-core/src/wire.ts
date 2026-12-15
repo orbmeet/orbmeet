@@ -14,8 +14,6 @@ export const ephemeralEventSchema = v.variant("kind", [
     kind: v.literal("presence"),
     pageId: idSchema,
     cursor: v.nullable(v.strictObject({ x: finiteNumber, y: finiteNumber })),
-    /** @deprecated Legacy field kept for rolling-deploy wire compatibility; presenters now emit `presenter.view`. */
-    viewportCenter: v.optional(v.nullable(v.strictObject({ x: finiteNumber, y: finiteNumber }))),
     selectedIds: v.optional(v.pipe(v.array(idSchema), v.maxLength(200))),
     active: v.boolean(),
   }),
@@ -84,10 +82,6 @@ export const ephemeralEventSchema = v.variant("kind", [
     elementIds: v.pipe(v.array(idSchema), v.maxLength(500)),
     active: v.boolean(),
   }),
-  v.strictObject({
-    kind: v.literal("edit.request"),
-    active: v.boolean(),
-  }),
 ]);
 
 export type EphemeralEvent = v.InferOutput<typeof ephemeralEventSchema>;
@@ -105,6 +99,8 @@ export const clientWireMessageSchema = v.variant("type", [
     clientOpId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
     documentEpoch: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(0))),
     op: boardOpSchema,
+    /** Server-verified precondition for collaborative Undo/Redo to prevent TOCTOU overwrites. */
+    collaborativeGuard: v.optional(v.strictObject({ expectedOp: boardOpSchema })),
   }),
   v.strictObject({
     type: v.literal("ephemeral"),
@@ -154,6 +150,8 @@ export type ServerWireMessage =
     reset?: boolean;
     /** Present on full hydration; omitted when delta `ops` suffices. */
     document?: BoardDocument;
+    /** Recent committed `clientOpId`s for the connecting actor on full hydration. */
+    committedClientOpIds?: string[];
     /** Present on fast delta catch-up when client's `lastSeq` is within the server's op window. */
     ops?: SequencedOp[];
     capabilities: WhiteboardCapabilities;

@@ -2,7 +2,10 @@ import * as React from "react";
 import { useCommittedRef } from "@orbmeet/ui/react";
 import { ParticipantEvent, Track, TrackEvent, type LocalVideoTrack } from "livekit-client";
 import type { TrackReference } from "@/modules/meetings/client/livekit-react";
-import { shouldMirrorCameraTrack } from "@/modules/meetings/client/media/camera-channel";
+import {
+  shouldMirrorCameraTrack,
+  subscribeCameraTrackChange,
+} from "@/modules/meetings/client/media/camera-channel";
 import { isWebKit } from "@/modules/meetings/client/media/constraints";
 
 /**
@@ -150,10 +153,15 @@ export function MeetingVideoTrack({ trackRef, ...videoProps }: MeetingVideoTrack
       el.style.transform = shouldMirrorTrackRef(current) ? "scaleX(-1)" : "none";
     };
     syncMirror();
+    const unsubscribeCameraTrack =
+      trackRefLatest.current.participant.isLocal && trackRefLatest.current.source === Track.Source.Camera
+        ? subscribeCameraTrackChange(track as LocalVideoTrack, syncMirror)
+        : undefined;
     if (typeof track.on === "function") {
       track.on(TrackEvent.Restarted, syncMirror);
     }
     return () => {
+      unsubscribeCameraTrack?.();
       if (typeof track.off === "function") {
         track.off(TrackEvent.Restarted, syncMirror);
       }

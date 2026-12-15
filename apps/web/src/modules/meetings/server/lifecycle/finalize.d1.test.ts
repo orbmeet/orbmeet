@@ -1,15 +1,17 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { relations, type Database } from "@orbmeet/db";
+import { and, eq } from "drizzle-orm";
 import { drizzle as drizzleD1 } from "drizzle-orm/d1";
 import {
   meetings,
   meetingLinks,
+  meetingWhiteboards,
   users,
 } from "@orbmeet/db/schema";
 import { createTestDb, type TestDb } from "@/test/db";
 import { seedMeetingWhiteboard, seedPersonalSpace } from "@/test/fixtures";
 import { beginMeetingCloseStatement, finalizeMeetingEnd } from "./finalize";
-import { captureMeetingWhiteboards, NOTHING_SHARED_CAPTURE_REASON } from "@/modules/whiteboards/server/meeting/capture";
+import { captureMeetingWhiteboards } from "@/modules/whiteboards/server/meeting/capture";
 import { immediateJobStep } from "@/test/jobs";
 import { attachExistingWhiteboardToMeeting } from "@/modules/whiteboards/server/documents";
 
@@ -164,22 +166,31 @@ describe("finalizeMeetingEnd", () => {
     })).resolves.toBe(true);
   });
 
-  it("records a presented-but-never-shared Whiteboard as failed instead of owing a capture", async () => {
-    // A board opened and closed without a stroke has no persisted generation,
-    // so the checkpoint pins nothing. Owing a capture for it would fail every
-    // attempt — capture refuses to read the living document after the
-    // boundary, and the boundary writer needs an open Meeting — before
-    // landing on this same terminal state.
+  it("records a presented Whiteboard whose pin never landed as failed, and an unpresented one as skipped", async () => {
     await insertUser("host");
     await insertMeeting("meeting_1", "host", null, null);
     await seedMeetingWhiteboard(db, {
       meetingId: "meeting_1",
       spaceId: "host_space",
       whiteboardId: "whiteboard_1",
-      title: "Meeting Whiteboard",
+      title: "Presented Whiteboard",
       createdByUserId: "host",
       now: new Date("2026-01-01T00:15:00.000Z"),
     });
+    await seedMeetingWhiteboard(db, {
+      meetingId: "meeting_1",
+      spaceId: "host_space",
+      whiteboardId: "whiteboard_2",
+      meetingWhiteboardId: "meeting_whiteboard_meeting_1_2",
+      focused: false,
+      title: "Unpresented Whiteboard",
+      createdByUserId: "host",
+      now: new Date("2026-01-01T00:15:00.000Z"),
+    });
+    await db
+      .update(meetingWhiteboards)
+      .set({ lastPresentedAt: null, focusedAt: null })
+      .where(and(eq(meetingWhiteboards.meetingId, "meeting_1"), eq(meetingWhiteboards.whiteboardId, "whiteboard_2")));
 
     await expect(finalizeMeetingEnd(db, {
       reason: "host",
@@ -194,7 +205,15 @@ describe("finalizeMeetingEnd", () => {
       columns: { captureStatus: true, captureFailureReason: true, capturedRevisionId: true },
     })).resolves.toEqual({
       captureStatus: "failed",
-      captureFailureReason: NOTHING_SHARED_CAPTURE_REASON,
+      captureFailureReason: "Whiteboard snapshot could not be pinned before capture",
+      capturedRevisionId: null,
+    });
+    await expect(db.query.meetingWhiteboards.findFirst({
+      where: { meetingId: "meeting_1", whiteboardId: "whiteboard_2" },
+      columns: { captureStatus: true, captureFailureReason: true, capturedRevisionId: true },
+    })).resolves.toEqual({
+      captureStatus: "skipped",
+      captureFailureReason: null,
       capturedRevisionId: null,
     });
   });

@@ -730,4 +730,64 @@ describe("WhiteboardSession timers", () => {
       session.deactivate();
     });
   });
+
+  it("stays hidden when hideLocally runs while openShared is in flight, clears fatal on remote close, and resets mint backoff on board switch", async () => {
+    let finishOpen!: (value: MeetingSurfaceState) => void;
+    const server = fakeServer(surfaceState({ open: false, whiteboardId: "wb_1", revision: 1, openRevision: 1 }));
+    server.writeSurface.mockImplementationOnce(
+      () => new Promise<MeetingSurfaceState>((resolve) => { finishOpen = resolve; }),
+    );
+    const session = await createSession({ api: server });
+    session.setSurface(surfaceState({ open: false, whiteboardId: "wb_1", revision: 1, openRevision: 1 }));
+
+    // 1. User starts opening, then switches back to Talk before writeSurface resolves
+    const opening = session.openShared();
+    session.showTalk();
+    finishOpen(surfaceState({ open: true, whiteboardId: "wb_1", revision: 2, openRevision: 2 }));
+    await opening;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.getSnapshot().locallyVisible).toBe(false);
+
+    // 2. Remote close clears an open-stall fatal state immediately
+    server.writeSurface.mockImplementationOnce(() => new Promise<MeetingSurfaceState>(() => {}));
+    session.setSurface(surfaceState({ open: false, whiteboardId: "wb_1", revision: 3, openRevision: 2 }));
+    void session.openShared();
+    await vi.advanceTimersByTimeAsync(OPEN_TIMEOUT_MS + 1);
+    expect(session.getSnapshot().view).toBe("fatal");
+    session.setSurface(surfaceState({ open: false, whiteboardId: "wb_1", revision: 4, openRevision: 2 }));
+    expect(session.getSnapshot().view).toBe("idle");
+
+    // 3. Switching to wb_2 resets mint backoff from wb_1 failures and mints immediately
+    server.failMints = 3;
+    session.setSurface(surfaceState({ open: true, whiteboardId: "wb_1", revision: 5, openRevision: 5 }));
+    await vi.advanceTimersByTimeAsync(0);
+    const callsBeforeSwitch = server.mintAccess.mock.calls.length;
+    server.failMints = 0;
+    server.setSurface(surfaceState({ open: true, whiteboardId: "wb_2", revision: 6, openRevision: 5 }));
+    session.setSurface(surfaceState({ open: true, whiteboardId: "wb_2", revision: 6, openRevision: 5 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.mintAccess.mock.calls.length).toBeGreaterThan(callsBeforeSwitch);
+    expect(session.getSnapshot()).toMatchObject({ accessReady: true, documentId: "wb_2" });
+    session.deactivate();
+  });
+
+  it("clears hiddenPendingOpen when an in-flight openShared fails so a later remote open is shown", async () => {
+    let rejectOpen!: (error: unknown) => void;
+    const server = fakeServer(surfaceState({ open: false, whiteboardId: "wb_1", revision: 1, openRevision: 1 }));
+    server.writeSurface.mockImplementationOnce(
+      () => new Promise<MeetingSurfaceState>((_resolve, reject) => { rejectOpen = reject; }),
+    );
+    const session = await createSession({ api: server });
+    session.setSurface(surfaceState({ open: false, whiteboardId: "wb_1", revision: 1, openRevision: 1 }));
+
+    const opening = session.openShared();
+    session.showTalk();
+    rejectOpen(new Error("network failed"));
+    await expect(opening).rejects.toThrow("network failed");
+
+    // Another moderator later opens a board: it must be shown rather than stuck hidden.
+    session.setSurface(surfaceState({ open: true, whiteboardId: "wb_1", revision: 2, openRevision: 2 }));
+    expect(session.getSnapshot().locallyVisible).toBe(true);
+    session.deactivate();
+  });
 });

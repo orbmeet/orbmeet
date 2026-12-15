@@ -4,6 +4,7 @@ import { ParticipantKind, RoomEvent } from "livekit-client";
 import { isGuestIdentity, type MeetingRole } from "@/modules/meetings/contract/constants";
 import {
   PARTICIPANT_ATTRIBUTE,
+  parseBoardEditRequest,
   parseParticipantRole,
   participantKeyOfAttributes,
 } from "@/modules/meetings/contract/live-state";
@@ -22,6 +23,7 @@ export interface ParticipantConnection {
   role: MeetingRole;
   isGuest: boolean;
   canEditBoard?: boolean;
+  boardEditRequested?: boolean;
   joinedAt: number;
   isActive: boolean;
   isCameraEnabled?: boolean;
@@ -52,6 +54,7 @@ function toConnection(participant: Participant): ParticipantConnection {
     role: parseParticipantRole(participant.attributes[PARTICIPANT_ATTRIBUTE.role]) ?? "attendee",
     isGuest: isGuestIdentity(identity),
     canEditBoard: participant.attributes[PARTICIPANT_ATTRIBUTE.boardEdit] === "1",
+    boardEditRequested: parseBoardEditRequest(participant.attributes[PARTICIPANT_ATTRIBUTE.boardEditRequest]),
     joinedAt: participant.joinedAt?.getTime() ?? 0,
     isActive: participant.isActive,
     isCameraEnabled: participant.isCameraEnabled,

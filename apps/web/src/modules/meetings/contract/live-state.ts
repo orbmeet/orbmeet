@@ -30,6 +30,8 @@ export const PARTICIPANT_ATTRIBUTE = {
   board: "orbmeet.board",
   /** `1` while an attendee has been granted edit access to the meeting's boards, else empty. */
   boardEdit: "orbmeet.board_edit",
+  /** `requested` while an attendee asks for edit access to the meeting's boards, else empty. */
+  boardEditRequest: "orbmeet.board_edit_req",
   /** `requested` while an attendee asks for transcription to stop, else empty. */
   transcriptionStop: "orbmeet.transcription_stop",
   captionLanguage: "orbmeet.caption_language",
@@ -200,6 +202,11 @@ export function parseScreenShareAsk(value: string | undefined): ScreenShareAsk |
 
 /** Whether a participant's attributes carry a request to open the board. */
 export function parseBoardRequest(value: string | undefined): boolean {
+  return value === "requested";
+}
+
+/** Whether a participant's attributes carry a request to edit the board. */
+export function parseBoardEditRequest(value: string | undefined): boolean {
   return value === "requested";
 }
 

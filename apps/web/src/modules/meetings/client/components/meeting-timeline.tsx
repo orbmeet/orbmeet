@@ -668,6 +668,7 @@ function TimelineComposer({
     threadKey: string;
   }>({
     orbReady,
+    busy: sending,
     onSubmitPayload: submitQueuedOrb,
     onTimeout: (message, payload) => {
       setErrorsByThread((prev) => ({ ...prev, [payload.threadKey]: message }));
@@ -677,7 +678,7 @@ function TimelineComposer({
   const boardAsk = pendingBoardAsk?.payload.threadKey === threadKey ? pendingBoardAsk.state : null;
 
   const submit = async () => {
-    if (sendingRef.current) return;
+    if (sendingRef.current || boardAsk === "opening") return;
     const sentText = inputValue;
     const trimmed = sentText.trim();
     if (!trimmed || trimmed.length > MAX_MESSAGE_LENGTH) return;
@@ -844,7 +845,7 @@ function TimelineComposer({
           <button
             type="submit"
             aria-label={addressingOrb ? `Ask ${ORB_NAME}` : "Send message"}
-            disabled={!inputValue.trim() || partnerAway || sending}
+            disabled={!inputValue.trim() || partnerAway || sending || boardAsk === "opening"}
             {...stylex.props(
               pressable.base,
               motion.tint,

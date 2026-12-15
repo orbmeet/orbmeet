@@ -168,14 +168,22 @@ export async function exportMeetingWhiteboardPdfImpl({
   }
 
   // Always export the meeting's full captured board set (never a partial single-board subset).
+  // Boards classified as `"skipped"` had nothing shared and never block export of captured boards.
   const usages = await db.query.meetingWhiteboards.findMany({
     where: { meetingId: data.meetingId },
     columns: { captureStatus: true, capturedRevisionId: true },
   });
-  if (
-    usages.length === 0
-    || usages.some((usage) => usage.captureStatus !== "captured" || !usage.capturedRevisionId)
-  ) {
+  const hasBlockingUsage = usages.some(
+    (usage) =>
+      usage.captureStatus === "live"
+      || usage.captureStatus === "capturing"
+      || usage.captureStatus === "failed"
+      || (usage.captureStatus === "captured" && !usage.capturedRevisionId),
+  );
+  const hasCapturedUsage = usages.some(
+    (usage) => usage.captureStatus === "captured" && Boolean(usage.capturedRevisionId),
+  );
+  if (hasBlockingUsage || !hasCapturedUsage) {
     throw Errors.CONFLICT("Meeting Whiteboards are not fully captured yet");
   }
   const captured = await findCapturedWhiteboardRevisions(db, data.meetingId);

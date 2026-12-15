@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { roomAllowsTranscription } from "@orbmeet/caption-protocol/room-transcription";
 import { PARTICIPANT_ATTRIBUTE } from "@/modules/meetings/contract/live-state";
-import { grantFor, roomMetadataFor, upgradeState, type MeetingState } from "./model";
+import { grantFor, roomMetadataFor } from "./model";
 import { ada, bob, host, kinds, Meeting } from "./step-test-support";
 
 describe("transcription", () => {
@@ -91,16 +91,5 @@ describe("transcription", () => {
       m.apply({ kind: "setModerator", subject: host, identity: a.identity, moderator: false });
       expect(shown()).toBe("requested");
     });
-  });
-
-  it("reads a meeting stored before the switch existed as transcribing, with nobody asking", () => {
-    const { m, a } = meeting();
-    const stored = JSON.parse(JSON.stringify(m.state)) as MeetingState;
-    delete (stored.meta as Partial<MeetingState["meta"]>).transcription;
-    delete (stored.admissions[a.admissionId] as Partial<(typeof stored.admissions)[string]>).transcriptionStopRequested;
-
-    const upgraded = upgradeState(stored);
-    expect(upgraded.meta.transcription).toBe(true);
-    expect(upgraded.admissions[a.admissionId].transcriptionStopRequested).toBe(false);
   });
 });

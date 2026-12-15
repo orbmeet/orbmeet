@@ -44,7 +44,6 @@ import { compositePageToCanvas } from "../engine/capture.ts";
 import {
   BoardController,
   type BoardPlugin,
-  type PendingEditRequest,
 } from "../engine/controller.ts";
 import { selectionBounds } from "../engine/hit-test.ts";
 import { BoardStore } from "../engine/store.ts";
@@ -166,7 +165,6 @@ export interface SyncedWhiteboardHandle {
   capturePagePng: (pageId: PageId) => Promise<string | null>;
   getDocument: () => BoardDocument;
   reconnect: (markTokenStale?: boolean) => void;
-  clearPendingEditRequest: (principalKey: string) => void;
   presentCurrentPage: () => boolean;
 }
 
@@ -192,11 +190,9 @@ export interface SyncedWhiteboardProps {
   onStatusChange?: (status: "loading" | "ready" | "fatal") => void;
   onConnectionStatusChange?: (status: "online" | "offline") => void;
   onContentStateChange?: (hasContent: boolean) => void;
-  onLocalPageEdited?: (pageIds: readonly PageId[]) => void;
-  onPagePresented?: (pageId: PageId) => void;
   onFollowStateChange?: (state: WhiteboardFollowState | null) => void;
   onCanMutateChange?: (canMutate: boolean) => void;
-  onPendingEditRequestsChange?: (requests: PendingEditRequest[]) => void;
+  editRequest?: { pending: boolean; onToggle: (active: boolean) => void };
   onToast?: (message: string, tone?: "info" | "success" | "error") => void;
   surfaceOverlay?: ReactNode;
 }
@@ -230,11 +226,9 @@ export function SyncedWhiteboard({
   onStatusChange,
   onConnectionStatusChange,
   onContentStateChange,
-  onLocalPageEdited,
-  onPagePresented,
   onFollowStateChange,
   onCanMutateChange,
-  onPendingEditRequestsChange,
+  editRequest,
   onToast,
   surfaceOverlay,
 }: SyncedWhiteboardProps) {
@@ -353,8 +347,6 @@ export function SyncedWhiteboard({
   const tokenRef = useRef(token);
   const whiteboardUrlRef = useRef(whiteboardUrl);
   const getUriPropRef = useRef(getWebSocketUri);
-  const onLocalPageEditedRef = useRef(onLocalPageEdited);
-  const onPagePresentedRef = useRef(onPagePresented);
   const onStatusChangeRef = useRef(onStatusChange);
   const onConnectionStatusChangeRef = useRef(onConnectionStatusChange);
   const syncClientRef = useRef<WhiteboardSyncClient | null>(null);
@@ -373,18 +365,15 @@ export function SyncedWhiteboard({
     tokenRef.current = token;
     whiteboardUrlRef.current = whiteboardUrl;
     getUriPropRef.current = getWebSocketUri;
-    onLocalPageEditedRef.current = onLocalPageEdited;
-    onPagePresentedRef.current = onPagePresented;
     onStatusChangeRef.current = onStatusChange;
     onConnectionStatusChangeRef.current = onConnectionStatusChange;
-    store.setLocalOpSink((clientOpId, op) => {
-      syncClientRef.current?.sendOp(clientOpId, op);
+    store.setLocalOpSink((clientOpId, op, collaborativeGuard) => {
+      syncClientRef.current?.sendOp(clientOpId, op, collaborativeGuard);
     });
     store.setActorProvider(() => ({ userId: identity.userId, userName: identity.userName }));
     controller.setHostCallbacks({
       onAddPageRpc: onAddPage,
       onToast,
-      sendEphemeral: (event) => syncClientRef.current?.sendEphemeral(event),
     });
   }, [
     store,
@@ -392,8 +381,6 @@ export function SyncedWhiteboard({
     token,
     whiteboardUrl,
     getWebSocketUri,
-    onLocalPageEdited,
-    onPagePresented,
     onStatusChange,
     onConnectionStatusChange,
     onAddPage,
@@ -411,13 +398,10 @@ export function SyncedWhiteboard({
 
   // Subscribe to store & controller changes
   useEffect(() => {
-    const u1 = store.subscribe((doc, changedPageIds, isLocal) => {
+    const u1 = store.subscribe((doc) => {
       bumpRender();
       const hasContent = Object.keys(doc.elements).length > 0 || doc.pages.length > 1;
       onContentStateChange?.(hasContent);
-      if (isLocal && changedPageIds.length > 0) {
-        onLocalPageEditedRef.current?.(changedPageIds);
-      }
     });
     const u2 = controller.subscribe(bumpRender);
     return () => {
@@ -425,12 +409,6 @@ export function SyncedWhiteboard({
       u2();
     };
   }, [store, controller, bumpRender, onContentStateChange]);
-
-  // Forward pending edit-access requests to meeting host
-  const pendingEditRequests = controller.ui.pendingEditRequests;
-  useEffect(() => {
-    onPendingEditRequestsChange?.(pendingEditRequests);
-  }, [pendingEditRequests, onPendingEditRequestsChange]);
 
   // Determine presenter state
   const navControllerId = controller.ui.roomState?.navigationControllerUserId ?? null;
@@ -481,10 +459,11 @@ export function SyncedWhiteboard({
         onWelcome: (welcome) => {
           const wasHydrated = store.hydrated;
           const isReset = Boolean(welcome.reset);
-          let toResend: ReadonlyArray<{ clientOpId: string; op: import("@orbmeet/whiteboard-core/ops").BoardOp }> = [];
+          let toResend: ReadonlyArray<import("../engine/store.ts").PendingOp> = [];
           if (welcome.document) {
             toResend = store.hydrate(welcome.seq, welcome.document, {
               preservePending: wasHydrated && !isReset,
+              committedClientOpIds: welcome.committedClientOpIds,
             });
           } else if (welcome.ops) {
             const delta = store.applyWelcomeDelta(welcome.seq, welcome.ops);
@@ -515,7 +494,7 @@ export function SyncedWhiteboard({
           setHydrated(true);
           // Resend any still-unacknowledged local pending ops idempotently on the fresh socket
           for (const pending of toResend) {
-            client.sendOp(pending.clientOpId, pending.op);
+            client.sendOp(pending.clientOpId, pending.op, pending.collaborativeGuard);
           }
         },
         onOp: (seq, actorId, op, clientOpId) => {
@@ -542,15 +521,11 @@ export function SyncedWhiteboard({
             msg.userId,
             msg.userName,
             msg.event,
-            msg.principalKey,
           );
           // Dedicated presenter camera follow (`presenter.view`), strictly decoupled from cursor presence.
-          // Also accepts legacy active `presence.viewportCenter` frames during rolling deploys, never `cursor` or `active: false`.
           const followPayload = msg.event.kind === "presenter.view"
             ? { pageId: msg.event.pageId, focus: msg.event.focus }
-            : (msg.event.kind === "presence" && msg.event.active && msg.event.viewportCenter != null)
-              ? { pageId: msg.event.pageId, focus: msg.event.viewportCenter }
-              : null;
+            : null;
           if (!followPayload || !presentsRef.current || isPresenterRef.current) return;
 
           const activePresenterId =
@@ -765,7 +740,6 @@ export function SyncedWhiteboard({
           { op: "nav.set", pageId, presenterId: identity.userId },
           { recordHistory: false },
         );
-        onPagePresentedRef.current?.(pageId);
       }, 350);
     },
     [cancelPresenterNavSync, store, controller, identity.userId],
@@ -849,13 +823,12 @@ export function SyncedWhiteboard({
           { op: "nav.set", pageId: target.id, presenterId: identity.userId },
           { recordHistory: false },
         );
-        onPagePresented?.(target.id);
       } else if (presents) {
         hasPeekedAwayRef.current = true;
         controller.patchUi({ following: false });
       }
     },
-    [store, controller, presents, identity.userId, onPagePresented, viewportRef, setCameraImmediate, cancelPresenterNavSync],
+    [store, controller, presents, identity.userId, viewportRef, setCameraImmediate, cancelPresenterNavSync],
   );
 
   useEffect(() => {
@@ -894,7 +867,6 @@ export function SyncedWhiteboard({
       capturePagePng: (pageId) => controller.capturePagePng(pageId),
       getDocument: () => store.document,
       reconnect: (markTokenStale) => syncClientRef.current?.reconnectNow(markTokenStale),
-      clearPendingEditRequest: (principalKey) => controller.clearPendingEditRequest(principalKey),
       presentCurrentPage: () => {
         if (!isPresenterRef.current) return false;
         const pageId = controller.ui.activePageId;
@@ -973,19 +945,21 @@ export function SyncedWhiteboard({
   const pinchRef = useRef<PinchState | null>(null);
   const isMultiTouchActive = useCallback(() => touchPointersRef.current.size >= 2, []);
 
-  // Clean up touch/pen pointer tracking even if a non-captured finger lifts over
-  // the toolbar or outside the whiteboard container.
-  useEffect(() => {
-    const releasePointer = (e: PointerEvent) => {
-      if (inkPenIdRef.current === e.pointerId) inkPenIdRef.current = null;
-      if (e.pointerType === "touch" && touchPointersRef.current.delete(e.pointerId)) {
+  // Single source of truth for releasing touch/pen pointers and completing
+  // 2/3-finger tap Undo/Redo. Called from both the stage handler and the window
+  // fallback; `Map.delete` returns `true` only once so each lift is processed
+  // exactly once regardless of whether the pointer lifted inside or outside.
+  const releaseTrackedPointer = useCallback(
+    (pointerId: number, pointerType: string, isPointerUp: boolean) => {
+      if (inkPenIdRef.current === pointerId) inkPenIdRef.current = null;
+      if (pointerType === "touch" && touchPointersRef.current.delete(pointerId)) {
         if (touchPointersRef.current.size < 2) {
           pinchRef.current = null;
         }
         if (touchPointersRef.current.size === 0 && tapGestureRef.current) {
           const tap = tapGestureRef.current;
           tapGestureRef.current = null;
-          if (!tap.moved && e.type === "pointerup" && performance.now() - tap.startTime < 280 && controller.canMutate) {
+          if (!tap.moved && isPointerUp && performance.now() - tap.startTime < 280 && controller.canMutate) {
             if (tap.maxFingers === 2 && store.undo()) {
               controller.showToast("Undone", "info");
             } else if (tap.maxFingers >= 3 && store.redo()) {
@@ -994,17 +968,26 @@ export function SyncedWhiteboard({
           }
         }
       }
-      if (panDragRef.current && panDragRef.current.pointerId === e.pointerId) {
+      if (panDragRef.current && panDragRef.current.pointerId === pointerId) {
         panDragRef.current = null;
       }
+    },
+    [controller, store],
+  );
+
+  // Clean up touch/pen pointer tracking even if a non-captured finger lifts over
+  // the toolbar or outside the whiteboard container.
+  useEffect(() => {
+    const onWindowRelease = (e: PointerEvent) => {
+      releaseTrackedPointer(e.pointerId, e.pointerType, e.type === "pointerup");
     };
-    window.addEventListener("pointerup", releasePointer);
-    window.addEventListener("pointercancel", releasePointer);
+    window.addEventListener("pointerup", onWindowRelease);
+    window.addEventListener("pointercancel", onWindowRelease);
     return () => {
-      window.removeEventListener("pointerup", releasePointer);
-      window.removeEventListener("pointercancel", releasePointer);
+      window.removeEventListener("pointerup", onWindowRelease);
+      window.removeEventListener("pointercancel", onWindowRelease);
     };
-  }, [controller, store]);
+  }, [releaseTrackedPointer]);
 
   const handleStagePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
     // A hardware pen owns the page until lift across ALL interactive canvas tools
@@ -1142,19 +1125,12 @@ export function SyncedWhiteboard({
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (inkPenIdRef.current === e.pointerId) inkPenIdRef.current = null;
-    if (e.pointerType === "touch") {
-      touchPointersRef.current.delete(e.pointerId);
-      if (touchPointersRef.current.size < 2) {
-        pinchRef.current = null;
-      }
-    }
     if (panDragRef.current && panDragRef.current.pointerId === e.pointerId) {
-      panDragRef.current = null;
       if (typeof e.currentTarget.hasPointerCapture === "function" && e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
     }
+    releaseTrackedPointer(e.pointerId, e.pointerType, e.type === "pointerup");
   };
 
   // Center pasted/uploaded content in the visible part of the active page, excluding the tools.
@@ -1583,6 +1559,7 @@ export function SyncedWhiteboard({
                   />
                 ) : undefined
               }
+              editRequest={editRequest}
               onPrevPage={() => navigateToPageIndex(activePageIdx - 1)}
               onNextPage={() => navigateToPageIndex(activePageIdx + 1)}
               onAddPage={() => void controller.addPage(activePageIdx + 1)}

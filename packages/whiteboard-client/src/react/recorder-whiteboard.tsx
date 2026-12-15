@@ -79,12 +79,29 @@ export function RecorderWhiteboard({
 
   useEffect(() => {
     const gen = ++fetchGenRef.current;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const retryDelaysMs = [500, 1_000, 2_000, 4_000, 8_000];
     onStatusChangeRef.current?.("loading");
-    void fetchAuth(gen).catch(() => {
-      if (gen === fetchGenRef.current) onStatusChangeRef.current?.("fatal");
-    });
+
+    const attempt = (index: number) => {
+      void fetchAuth(gen).catch(() => {
+        if (gen !== fetchGenRef.current) return;
+        const delay = retryDelaysMs[index];
+        if (delay !== undefined) {
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (gen === fetchGenRef.current) attempt(index + 1);
+          }, delay);
+          return;
+        }
+        onStatusChangeRef.current?.("fatal");
+      });
+    };
+
+    attempt(0);
     return () => {
       fetchGenRef.current += 1;
+      if (retryTimer !== null) clearTimeout(retryTimer);
     };
   }, [fetchAuth]);
 

@@ -80,12 +80,12 @@ async function resolveMeetingCallerIdentity(
  * Resolve the signed-in user or admitted guest behind a live whiteboard
  * request and throttle them under `rateLimitPrefix`.
  *
- * `connectionId` is client-supplied and only verified against the admission
- * further down, so a guest is throttled by connection *and* by IP: the IP
- * bucket is the pre-auth backstop against minting connection ids at will.
+ * Pre-auth NAT-safe IP throttling is enforced by `MEETING_PREAUTH_RATE_LIMITER`
+ * at the middleware boundary, so per-actor limits here never pool a classroom
+ * or office behind one 100/min IP bucket.
  */
 export async function resolveActiveWhiteboardCallerIdentity(
-  { db, env, user, clientNetwork }: RequestFnContext,
+  { db, env, user }: RequestFnContext,
   meetingId: string,
   connectionId: string | undefined,
   rateLimitPrefix: string,
@@ -103,7 +103,6 @@ export async function resolveActiveWhiteboardCallerIdentity(
   }
 
   await enforceRateLimit(env, `${rateLimitPrefix}:guest:${connectionId ?? "unknown"}`);
-  await enforceRateLimit(env, `${rateLimitPrefix}:ip:${clientNetwork}`);
   const meeting = await assertMeetingExists(db, meetingId, { requireActive: true });
   const callerIdentity = await resolveMeetingCallerIdentity(db, meeting, connectionId, null);
   return { meeting, callerIdentity };

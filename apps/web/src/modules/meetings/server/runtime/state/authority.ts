@@ -57,6 +57,7 @@ export function decide(
     admission.moderator = false;
     setScreenShare(admission, "none", now);
     admission.boardEdit = false;
+    admission.boardEditRequested = false;
     admission.boardRequested = false;
     admission.transcriptionStopRequested = false;
     admission.hand = null;
@@ -115,9 +116,10 @@ export function applyAuthority(
   reason: string,
   readAt: number,
   now: number,
+  accountDeleted = false,
 ): void {
   if (!rememberAuthority(state, userId, spaceRole, readAt)) return;
-  const revoked = state.meta.spaceKind === "shared" && spaceRole === "visitor";
+  const revoked = accountDeleted || (state.meta.spaceKind === "shared" && spaceRole === "visitor");
   for (const admission of Object.values(state.admissions)) {
     if (
       admission.userId !== userId ||
@@ -204,7 +206,10 @@ export function revokeUser(state: MeetingState, userId: string, reason: string, 
 
 /**
  * Keep out whoever `admission` belongs to, for the rest of the meeting: a
- * user by account, a guest by the network they joined from.
+ * signed-in user by account. Guests are only revoked on their own admission
+ * so removing one person on a shared Wi-Fi / NAT never kicks or locks out
+ * innocent guests on the same network; hosts can lock the meeting or require
+ * approval when needed.
  */
 export function bar(state: MeetingState, admission: Admission, decidedByUserId: string | null, now: number): KeptOut {
   const { barred } = state;
@@ -212,9 +217,6 @@ export function bar(state: MeetingState, admission: Admission, decidedByUserId: 
   if (admission.userId) {
     remember(barred.userIds, admission.userId);
     keptOut = "account";
-  } else if (admission.networkKey) {
-    remember(barred.guestNetworks, admission.networkKey);
-    keptOut = "network";
   }
   for (const covered of keptOutBy(state, admission)) {
     if (covered.status === "approved" || covered.status === "pending") {
@@ -224,22 +226,15 @@ export function bar(state: MeetingState, admission: Admission, decidedByUserId: 
   return keptOut;
 }
 
-/** The admissions a bar on `admission`'s owner reaches. */
 /**
- * The admissions a bar on `admission`'s owner reaches: every one of the
- * user's, or every guest's that came from the same network. A guest a
- * moderator made a moderator was let in deliberately and is not reached
- * through a network they share.
+ * The admissions a bar on `admission`'s owner reaches: every admission belonging
+ * to a signed-in user, or only that specific admission for a guest.
  */
 export function keptOutBy(state: MeetingState, admission: Admission): Admission[] {
-  return Object.values(state.admissions).filter((candidate) => {
-    if (candidate.id === admission.id) return true;
-    if (admission.userId) return candidate.userId === admission.userId;
-    return admission.networkKey !== null &&
-      candidate.userId === null &&
-      candidate.networkKey === admission.networkKey &&
-      roleOf(state, candidate) === "attendee";
-  });
+  if (!admission.userId) return [admission];
+  return Object.values(state.admissions).filter(
+    (candidate) => candidate.id === admission.id || candidate.userId === admission.userId,
+  );
 }
 
 /** The strongest role any of `admissions` holds in the meeting now. */
@@ -261,28 +256,17 @@ function remember(list: string[], value: string): void {
 }
 
 /**
- * Refuse a join by someone a moderator removed, whichever admission it names.
- * A barred network turns away only attendee guests: whoever signs in is known
- * by their own account, and a guest made moderator was let in deliberately.
+ * Refuse a join by a signed-in user whom a moderator removed, whichever
+ * admission it names.
  */
 export function refuseBarred(
   state: MeetingState,
   subject: Subject,
-  admission: Admission | undefined,
-  guestNetworkKey: string | null,
+  _admission: Admission | undefined,
+  _guestNetworkKey: string | null,
 ): void {
   const { barred } = state;
   if (subject.kind === "user" && barred.userIds.includes(subject.userId)) {
     throw Errors.MEETING_ADMISSION_DENIED("A moderator removed you from this meeting.");
-  }
-  if (
-    subject.kind === "guest" &&
-    guestNetworkKey &&
-    barred.guestNetworks.includes(guestNetworkKey) &&
-    (!admission || roleOf(state, admission) === "attendee")
-  ) {
-    throw Errors.MEETING_ADMISSION_DENIED(
-      "This meeting isn't accepting guests from your network. Sign in to ask to join.",
-    );
   }
 }

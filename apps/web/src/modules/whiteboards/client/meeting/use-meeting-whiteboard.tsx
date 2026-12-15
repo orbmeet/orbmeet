@@ -11,6 +11,7 @@ import { getServerErrorCode } from "@/lib/error-inspection";
 import { reportBoundaryError } from "@/lib/telemetry/client-errors";
 import { markMeetingEntryMetric } from "@/modules/meetings/client/entry-metrics";
 import {
+  requestWhiteboardEditAccess,
   grantWhiteboardEditAccess,
   denyWhiteboardEditAccess,
   revokeWhiteboardEditAccess,
@@ -18,7 +19,6 @@ import {
 import type {
   AssistantHost,
   MeetingWhiteboardHandle,
-  PendingEditorAccessRequest,
 } from "@/modules/whiteboards/client/meeting/connected-whiteboard";
 import { useWhiteboardSession } from "@/modules/whiteboards/client/meeting/use-whiteboard-session";
 import { MAX_ORB_ENTRIES } from "@/modules/whiteboards/client/meeting/use-meeting-orb";
@@ -125,9 +125,41 @@ export function useMeetingWhiteboard({
   isAuthenticated,
 }: UseMeetingWhiteboardParams): UseMeetingWhiteboardReturn {
   const whiteboardRef = React.useRef<MeetingWhiteboardHandle | null>(null);
-  const [whiteboardRequests, setWhiteboardRequests] = React.useState<
-    PendingEditorAccessRequest[]
-  >([]);
+  // Authoritative edit requests live on MeetingRoom state (projected onto LiveKit
+  // participant attributes), so every moderator sees identical requests even after reconnects.
+  const whiteboardRequests = React.useMemo(
+    () =>
+      meeting.connectedParticipants
+        .filter((p) => p.role === "attendee" && !p.canEditBoard && p.boardEditRequested)
+        .map((p) => ({
+          principalKey: p.participantKey,
+          userId: p.identity,
+          userName: p.userName,
+        })),
+    [meeting.connectedParticipants],
+  );
+  const localEditRequestPending = React.useMemo(() => {
+    const self = meeting.connectedParticipants.find((p) => p.identity === meeting.currentIdentity);
+    return Boolean(self?.boardEditRequested && !self.canEditBoard);
+  }, [meeting.connectedParticipants, meeting.currentIdentity]);
+  const handleToggleEditRequest = React.useCallback(
+    (active: boolean) => {
+      void requestWhiteboardEditAccess({
+        data: {
+          meetingId: joinResult.meetingId,
+          connectionId: joinResult.connectionId,
+          requested: active,
+        },
+      }).catch((err) => {
+        logError("[Meeting] Failed to update whiteboard edit request:", err);
+      });
+    },
+    [joinResult.meetingId, joinResult.connectionId],
+  );
+  const editRequestProp = React.useMemo(
+    () => ({ pending: localEditRequestPending, onToggle: handleToggleEditRequest }),
+    [localEditRequestPending, handleToggleEditRequest],
+  );
   const [followState, setFollowState] = React.useState<WhiteboardFollowState | null>(null);
   const [showWhiteboardPicker, setShowWhiteboardPicker] = React.useState(false);
   const [orbAssistant, setOrbAssistant] = React.useState<MeetingAssistant | null>(null);
@@ -204,20 +236,14 @@ export function useMeetingWhiteboard({
     async (decision: "approve" | "deny", principalKey: string) => {
       const action = decision === "approve" ? grantWhiteboardEditAccess : denyWhiteboardEditAccess;
       try {
-        // The request came from the board this moderator is looking at.
-        if (!whiteboardDocumentId) throw new Error("No whiteboard is open");
         await action({
           data: {
             meetingId: joinResult.meetingId,
-            whiteboardId: whiteboardDocumentId,
+            ...(whiteboardDocumentId ? { whiteboardId: whiteboardDocumentId } : {}),
             targetPrincipalKey: principalKey,
             connectionId: joinResult.connectionId,
           },
         });
-        setWhiteboardRequests((prev) =>
-          prev.filter((request) => request.principalKey !== principalKey),
-        );
-        whiteboardRef.current?.clearPendingRequest(principalKey);
       } catch (err) {
         logError(
           decision === "approve"
@@ -271,11 +297,6 @@ export function useMeetingWhiteboard({
     !!whiteboardWsUrl &&
     !!resolvedWhiteboardId;
 
-  React.useEffect(() => {
-    if (!whiteboardCanMount) {
-      setWhiteboardRequests([]);
-    }
-  }, [whiteboardCanMount]);
   const whiteboardReady =
     whiteboardRequested && whiteboardState.view === "ready";
   const whiteboardLoading =
@@ -434,7 +455,7 @@ export function useMeetingWhiteboard({
                 onConnectionStatusChange={session.canvasConnectionChanged}
                 aiEnabled
                 assistantHost={orbHost}
-                onPendingEditorRequestsChange={setWhiteboardRequests}
+                editRequest={editRequestProp}
                 onFollowStateChange={setFollowState}
                 isAuthenticated={isAuthenticated}
               />

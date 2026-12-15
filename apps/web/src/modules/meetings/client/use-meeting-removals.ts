@@ -13,10 +13,8 @@ function removalDescription(name: string, keptOut: KeptOut): string {
   switch (keptOut) {
     case "account":
       return `${name} can't rejoin this meeting.`;
-    case "network":
-      return `${name} can't rejoin as a guest from the same network.`;
     case "none":
-      return `${name} could rejoin as a new guest.`;
+      return `${name} was removed. Lock the meeting or require approval to prevent new guest joins.`;
   }
 }
 

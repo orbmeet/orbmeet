@@ -132,6 +132,8 @@ describe("handleWbAssets", () => {
       connectionId: "recorder",
       grantPrincipal: { type: "guest_admission", id: "recorder" },
       service: "recorder",
+      meetingId: "mtg_123",
+      documentId: "mtg_123",
     });
 
     const response = await handleWbAssets(
@@ -256,6 +258,9 @@ describe("handleWbAssets", () => {
       sid: "meet-board_sync",
       connectionId: "conn_current",
       grantPrincipal: { type: "user", id: "usr_1" },
+      service: "meeting",
+      meetingId: "mtg_123",
+      documentId: "whiteboard_1",
     });
     const key = "whiteboards/whiteboard_1/assets/whiteboard_asset_1.png";
     const bucket = {
@@ -285,7 +290,8 @@ describe("handleWbAssets", () => {
       {
         whiteboardId: "whiteboard_1",
         syncRoomId: "board_sync",
-        service: undefined,
+        meetingId: "mtg_123",
+        service: "meeting",
         connectionId: "conn_current",
         participantIdentity: "usr_1",
       },
@@ -306,6 +312,8 @@ describe("handleWbAssets", () => {
       connectionId: "recorder",
       grantPrincipal: { type: "guest_admission", id: "recorder" },
       service: "recorder",
+      meetingId: "mtg_123",
+      documentId: "whiteboard_1",
     });
     const key = "whiteboards/whiteboard_1/assets/whiteboard_asset_1.png";
     const bucket = {
@@ -331,6 +339,7 @@ describe("handleWbAssets", () => {
       {
         whiteboardId: "whiteboard_1",
         syncRoomId: "board_sync",
+        meetingId: "mtg_123",
         service: "recorder",
         connectionId: "recorder",
         participantIdentity: "recorder",
@@ -369,6 +378,9 @@ describe("handleWbAssets", () => {
       sid: "meet-board_sync",
       connectionId: "conn_current",
       grantPrincipal: { type: "user", id: "usr_1" },
+      service: "meeting",
+      meetingId: "mtg_123",
+      documentId: "whiteboard_1",
     });
     const key = "whiteboards/whiteboard_1/assets/whiteboard_asset_1.png";
     const bucket = {
@@ -398,7 +410,8 @@ describe("handleWbAssets", () => {
       {
         whiteboardId: "whiteboard_1",
         syncRoomId: "board_sync",
-        service: undefined,
+        meetingId: "mtg_123",
+        service: "meeting",
         connectionId: "conn_current",
         participantIdentity: "usr_1",
       },
@@ -544,6 +557,9 @@ describe("handleWbAssets", () => {
       sid: ROOM_ID,
       connectionId: "conn_1",
       grantPrincipal: { type: "user", id: "usr_1" },
+      service: "meeting",
+      meetingId: "mtg_123",
+      documentId: "mtg_123",
     });
     const key = "whiteboards/mtg_123/assets/whiteboard_asset_1.mp4";
     return (bucket: { get: ReturnType<typeof vi.fn> }) =>

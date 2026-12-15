@@ -10,9 +10,8 @@ import { sendMeetingRoomRpc } from "@/platform/realtime/meeting-room-rpc.server"
 import { anotherSpaceManagerRemainsSql, isSpaceOwnerMembershipSql, retainsSpaceAdminGrantAuthoritySql, retainsSpaceManagerSql } from "./helpers";
 
 /**
- * Push a Space membership change to every open meeting in `spaceId` where
- * `userId` holds a live admission. Best-effort per meeting: coordinators also
- * re-read Space authority on heartbeat.
+ * Push a Space membership change to every open meeting in `spaceId` where the
+ * user currently holds an active or pending admission.
  */
 export async function notifySpaceOpenMeetings(
   db: Database,

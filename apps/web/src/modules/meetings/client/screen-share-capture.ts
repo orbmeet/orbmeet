@@ -3,8 +3,8 @@ import type { ScreenShareAsk } from "@/modules/meetings/contract/live-state";
 import { MediaOperationQueue } from "./media-operation-queue";
 import { isSystemPermissionDenial } from "./media/devices";
 
-/** How long captured tracks are held while no moderator answers. */
-export const SCREEN_SHARE_DECISION_TIMEOUT_MS = 15_000;
+/** How long captured tracks are held while no moderator answers (matches server `SCREEN_SHARE_ASK_TTL_MS`). */
+export const SCREEN_SHARE_DECISION_TIMEOUT_MS = 2 * 60_000;
 /** How long an approval may take to reach this browser as a publish permission. */
 export const SCREEN_SHARE_PERMISSION_TIMEOUT_MS = 10_000;
 /** How long a refusal stays on screen. */
@@ -51,7 +51,7 @@ export interface ScreenShareCaptureSnapshot {
 type Flow =
   | { kind: "idle" }
   | { kind: "picking" }
-  | { kind: "held"; tracks: LocalTrack[] }
+  | { kind: "held"; tracks: LocalTrack[]; requestDispatched: boolean }
   | { kind: "publishing"; tracks: LocalTrack[] };
 
 type Deadline = "decision" | "permission" | "denied-notice";
@@ -92,6 +92,8 @@ export class ScreenShareCapture {
   /** Invalidates a browser picker still open when the room goes away. */
   private generation = 0;
   private givingBack = false;
+  /** Latest in-flight withdraw RPC so a newer request() never overtakes an earlier cancel on the server. */
+  private pendingWithdraw: Promise<unknown> | null = null;
   private removeTrackListeners: Array<() => void> = [];
   private deadline: Deadline | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -175,12 +177,14 @@ export class ScreenShareCapture {
   giveBack(): void {
     if (this.canModerate || this.givingBack) return;
     this.givingBack = true;
-    this.port
+    const p = this.port
       .withdraw()
       .catch((error: unknown) => this.port.logError("[Meeting] Failed to revoke screen share permission:", error))
       .finally(() => {
         this.givingBack = false;
+        if (this.pendingWithdraw === p) this.pendingWithdraw = null;
       });
+    this.pendingWithdraw = p;
   }
 
   disconnected(): void {
@@ -305,6 +309,15 @@ export class ScreenShareCapture {
 
   private async sendRequest(tracks: LocalTrack[]): Promise<void> {
     try {
+      // Wait for any in-flight cancel/withdraw RPC to settle on the server first
+      // so a slow cancellation can never arrive after this newer request and wipe it out.
+      while (this.pendingWithdraw) {
+        await this.pendingWithdraw;
+        if (this.flow.kind !== "held" || this.flow.tracks !== tracks) return;
+      }
+      if (this.flow.kind !== "held" || this.flow.tracks !== tracks) return;
+      this.flow.requestDispatched = true;
+      this.changed();
       await this.port.request();
     } catch (error) {
       this.port.logError("[ScreenShare] Request failed:", error);
@@ -318,7 +331,7 @@ export class ScreenShareCapture {
   }
 
   private hold(tracks: LocalTrack[]): void {
-    this.flow = { kind: "held", tracks };
+    this.flow = { kind: "held", tracks, requestDispatched: false };
     // Only the picture ending cancels the held share (matching settleEndedScreenSharePart:
     // a loopback audio-device reset during the approval wait leaves the picture valid).
     const videoTracks = tracks.filter((track) => track.kind === Track.Kind.Video);
@@ -378,9 +391,15 @@ export class ScreenShareCapture {
     // `stopSharing()` may already have triggered `giveBack()` via
     // `LocalTrackUnpublished`; skip sending a duplicate withdraw RPC.
     if (this.givingBack) return;
-    this.port.withdraw().catch((error: unknown) => {
-      this.port.logError("[ScreenShare] Cancelling failed:", error);
-    });
+    const p = this.port
+      .withdraw()
+      .catch((error: unknown) => {
+        this.port.logError("[ScreenShare] Cancelling failed:", error);
+      })
+      .finally(() => {
+        if (this.pendingWithdraw === p) this.pendingWithdraw = null;
+      });
+    this.pendingWithdraw = p;
   }
 
   private acknowledgeDecline(): void {
@@ -416,10 +435,11 @@ export class ScreenShareCapture {
 
     const state = this.requestState;
     const waiting = this.flow.kind === "held" && !this.hasPermission;
+    const waitingDecision = waiting && this.flow.kind === "held" && this.flow.requestDispatched;
     this.setDeadline(
       state === "denied"
         ? "denied-notice"
-        : waiting && state === "pending"
+        : waitingDecision && state === "pending"
           ? "decision"
           : waiting && state === "approved"
             ? "permission"

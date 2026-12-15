@@ -7,7 +7,7 @@ import { callCoordinator, requestSubject } from "../runtime/client.server";
 
 export async function updateCaptionLanguageForRequest(
   data: { meetingId: string; connectionId: string; language: string },
-  { env, db, user, clientNetwork }: RequestFnContext,
+  { env, db, user }: RequestFnContext,
 ) {
   const language = normalizeSpeechLanguageTag(data.language);
   if (!language) throw Errors.VALIDATION("Unsupported caption language");
@@ -15,7 +15,7 @@ export async function updateCaptionLanguageForRequest(
   const userId = user?.id ?? null;
   await enforceRateLimit(
     env,
-    userId ? `caption-language:user:${userId}` : `caption-language:ip:${clientNetwork}`,
+    userId ? `caption-language:user:${userId}` : `caption-language:guest:${data.connectionId}`,
   );
 
   const meeting = await db.query.meetings.findFirst({

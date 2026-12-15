@@ -9,8 +9,12 @@
 const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const ZERO = DIGITS[0];
 const SMALLEST_INTEGER = "A00000000000000000000000000";
+const LARGEST_INTEGER = "z" + "z".repeat(26);
 const INTEGER_ZERO = "a0";
 const KEY_PATTERN = /^[A-Za-z][0-9A-Za-z]{1,255}$/;
+export const MAX_FRACTIONAL_INDEX_LENGTH = 256;
+/** Safe upper bound for client-supplied keys so subsequent `generateKeyBetween` calls always have headroom. */
+export const MAX_CLIENT_FRACTIONAL_INDEX_LENGTH = 192;
 
 export type FractionalIndex = string;
 
@@ -21,6 +25,18 @@ export function isFractionalIndex(value: unknown): value is FractionalIndex {
   if (intLen > value.length) return false;
   const fracPart = value.slice(intLen);
   if (fracPart.endsWith(ZERO)) return false;
+  return true;
+}
+
+/**
+ * Whether `value` is a valid fractional index with sufficient headroom that
+ * future insertions above/below it cannot exceed `MAX_FRACTIONAL_INDEX_LENGTH`.
+ */
+export function isSafeClientFractionalIndex(value: unknown): value is FractionalIndex {
+  if (!isFractionalIndex(value)) return false;
+  if (value.length > MAX_CLIENT_FRACTIONAL_INDEX_LENGTH) return false;
+  const intPart = getIntegerPart(value);
+  if (intPart === LARGEST_INTEGER || intPart === SMALLEST_INTEGER) return false;
   return true;
 }
 
@@ -153,36 +169,62 @@ export function generateKeyBetween(
   if (lower !== null && upper !== null && lower >= upper) {
     throw new RangeError(`Fractional index bounds out of order: ${lower} >= ${upper}`);
   }
+  let out: FractionalIndex;
   if (lower === null) {
     if (upper === null) return INTEGER_ZERO;
     const ib = getIntegerPart(upper);
     const fb = upper.slice(ib.length);
     if (ib === SMALLEST_INTEGER) {
-      return ib + midpoint("", fb);
+      out = ib + midpoint("", fb);
+    } else if (ib < upper) {
+      out = ib;
+    } else {
+      const dec = decrementInteger(ib);
+      if (dec === null || dec === SMALLEST_INTEGER) {
+        out = SMALLEST_INTEGER + midpoint("", null);
+      } else {
+        out = dec;
+      }
     }
-    if (ib < upper) return ib;
-    const dec = decrementInteger(ib);
-    if (dec === null || dec === SMALLEST_INTEGER) {
-      return SMALLEST_INTEGER + midpoint("", null);
-    }
-    return dec;
-  }
-  if (upper === null) {
+  } else if (upper === null) {
     const ia = getIntegerPart(lower);
     const fa = lower.slice(ia.length);
     const inc = incrementInteger(ia);
-    return inc === null ? ia + midpoint(fa, null) : inc;
+    out = inc === null ? ia + midpoint(fa, null) : inc;
+  } else {
+    const ia = getIntegerPart(lower);
+    const fa = lower.slice(ia.length);
+    const ib = getIntegerPart(upper);
+    const fb = upper.slice(ib.length);
+    if (ia === ib) {
+      out = ia + midpoint(fa, fb);
+    } else {
+      const inc = incrementInteger(ia);
+      if (inc === null) throw new RangeError("Cannot increment maximum integer");
+      out = inc < upper ? inc : ia + midpoint(fa, null);
+    }
   }
-  const ia = getIntegerPart(lower);
-  const fa = lower.slice(ia.length);
-  const ib = getIntegerPart(upper);
-  const fb = upper.slice(ib.length);
-  if (ia === ib) {
-    return ia + midpoint(fa, fb);
+  if (out.length > MAX_FRACTIONAL_INDEX_LENGTH) {
+    throw new RangeError("Generated fractional index exceeded maximum length");
   }
-  const inc = incrementInteger(ia);
-  if (inc === null) throw new RangeError("Cannot increment maximum integer");
-  return inc < upper ? inc : ia + midpoint(fa, null);
+  return out;
+}
+
+/**
+ * Generate a safe key after `lower` without ever throwing on legacy documents
+ * that already contain near-ceiling keys.
+ */
+export function generateKeyAfter(lower: string | null | undefined): FractionalIndex {
+  if (lower == null) return generateKeyBetween(null, null);
+  if (isFractionalIndex(lower)) {
+    try {
+      const next = generateKeyBetween(lower, null);
+      if (isSafeClientFractionalIndex(next)) return next;
+    } catch {
+      // Fall through to bounded safe key when `lower` is at the 256-char or max-integer ceiling.
+    }
+  }
+  return generateKeyBetween(`y${"0".repeat(25)}`, null);
 }
 
 /** Generate `count` strictly ascending keys between `a` and `b`. */

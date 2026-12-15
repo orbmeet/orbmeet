@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   compareFractionalIndex,
+  generateKeyAfter,
   generateKeyBetween,
   generateNKeysBetween,
   isFractionalIndex,
+  isSafeClientFractionalIndex,
+  MAX_CLIENT_FRACTIONAL_INDEX_LENGTH,
 } from "./fractional-index.ts";
 
 describe("fractional-index", () => {
@@ -78,5 +81,27 @@ describe("fractional-index", () => {
     const beforeSmallest = generateKeyBetween(null, smallest);
     expect(isFractionalIndex(beforeSmallest)).toBe(true);
     expect(compareFractionalIndex(beforeSmallest, smallest)).toBe(-1);
+  });
+
+  it("enforces client zIndex length ceiling and keeps generateKeyAfter bounded under 256 chars", () => {
+    const safeKey = `a0${"1".repeat(MAX_CLIENT_FRACTIONAL_INDEX_LENGTH - 2)}`;
+    const tooLongKey = `a0${"1".repeat(MAX_CLIENT_FRACTIONAL_INDEX_LENGTH - 1)}`;
+    expect(isSafeClientFractionalIndex(safeKey)).toBe(true);
+    expect(isSafeClientFractionalIndex(tooLongKey)).toBe(false);
+
+    // Generating a key after a safe near-limit key stays strictly ascending and within client ceiling
+    const nearClientCeiling = `y${"z".repeat(25)}${"V".repeat(160)}`;
+    expect(isSafeClientFractionalIndex(nearClientCeiling)).toBe(true);
+    const afterSafe = generateKeyAfter(nearClientCeiling);
+    expect(isSafeClientFractionalIndex(afterSafe)).toBe(true);
+    expect(compareFractionalIndex(nearClientCeiling, afterSafe)).toBe(-1);
+
+    // LARGEST_INTEGER and legacy 256-char ceiling keys are rejected as client input,
+    // and generateKeyAfter never throws on them
+    const legacyCeiling = `z${"z".repeat(26)}${"V".repeat(229)}`;
+    expect(isFractionalIndex(legacyCeiling)).toBe(true);
+    expect(isSafeClientFractionalIndex(legacyCeiling)).toBe(false);
+    const afterLegacy = generateKeyAfter(legacyCeiling);
+    expect(isSafeClientFractionalIndex(afterLegacy)).toBe(true);
   });
 });

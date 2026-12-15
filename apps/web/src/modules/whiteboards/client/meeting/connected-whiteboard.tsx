@@ -16,25 +16,12 @@ import { useWhiteboardDocumentAssets } from "@/modules/whiteboards/client/compon
 import { WhiteboardUploadProgress } from "@/modules/whiteboards/client/components/whiteboard-upload-progress";
 import { useMathaticPlugin } from "@/modules/whiteboards/plugins/mathatic";
 import { createMathInkPlugin } from "@/modules/whiteboards/plugins/mathink";
-import {
-  addWhiteboardPage,
-  recordWhiteboardPageEdit,
-  recordWhiteboardPagePresented,
-} from "@/modules/whiteboards/server/meeting-actions.functions";
-import { createPageEditBatcher } from "./page-edit-batcher";
+import { addWhiteboardPage } from "@/modules/whiteboards/server/meeting-actions.functions";
 import { useMeetingOrb } from "./use-meeting-orb";
 
 const styles = stylex.create({
   fill: { position: "relative", width: "100%", height: "100%" },
 });
-
-const EDITED_PAGE_SETTLE_MS = 500;
-
-export interface PendingEditorAccessRequest {
-  principalKey: string;
-  userId: string;
-  userName: string;
-}
 
 export interface AssistantHost {
   initialEntries?: MeetingAssistant["entries"];
@@ -42,7 +29,6 @@ export interface AssistantHost {
 }
 
 export interface MeetingWhiteboardHandle {
-  clearPendingRequest: (principalKey: string) => void;
   presentCurrentPage: () => boolean;
   setFollowing: (following: boolean) => void;
 }
@@ -61,7 +47,7 @@ interface MeetingWhiteboardProps {
   onContentStateChange?: (hasContent: boolean) => void;
   aiEnabled?: boolean;
   assistantHost?: AssistantHost;
-  onPendingEditorRequestsChange?: (requests: PendingEditorAccessRequest[]) => void;
+  editRequest?: { pending: boolean; onToggle: (active: boolean) => void };
   onFollowStateChange?: (state: WhiteboardFollowState | null) => void;
   isAuthenticated: boolean;
 }
@@ -80,7 +66,7 @@ export function MeetingWhiteboard({
   onContentStateChange,
   aiEnabled = true,
   assistantHost,
-  onPendingEditorRequestsChange,
+  editRequest,
   onFollowStateChange,
 }: MeetingWhiteboardProps) {
   const responsive = useResponsive();
@@ -114,23 +100,6 @@ export function MeetingWhiteboard({
     meeting: { meetingId, connectionId },
   });
 
-  const editBatcher = useMemo(
-    () =>
-      createPageEditBatcher(
-        (pageIds) => {
-          for (const pageId of pageIds) {
-            void recordWhiteboardPageEdit({
-              data: { meetingId, whiteboardId, connectionId, pageId },
-            }).catch(() => undefined);
-          }
-        },
-        EDITED_PAGE_SETTLE_MS,
-      ),
-    [meetingId, whiteboardId, connectionId],
-  );
-
-  useEffect(() => () => editBatcher.dispose(), [editBatcher]);
-
   const assistantValue = useMeetingOrb({
     boardRef,
     whiteboardId,
@@ -163,25 +132,16 @@ export function MeetingWhiteboard({
   useImperativeHandle(
     ref,
     () => ({
-      clearPendingRequest: (principalKey: string) => {
-        boardRef.current?.clearPendingEditRequest(principalKey);
-      },
       presentCurrentPage: () => {
         const handle = boardRef.current;
         if (!handle) return false;
-        const ok = handle.presentCurrentPage();
-        if (!ok) return false;
-        const pageId = handle.controller.ui.activePageId;
-        void recordWhiteboardPagePresented({
-          data: { meetingId, whiteboardId, connectionId, pageId },
-        }).catch(() => undefined);
-        return true;
+        return handle.presentCurrentPage();
       },
       setFollowing: (following: boolean) => {
         boardRef.current?.controller.patchUi({ following });
       },
     }),
-    [meetingId, whiteboardId, connectionId],
+    [],
   );
 
   const handleAddPage = useCallback(
@@ -216,7 +176,7 @@ export function MeetingWhiteboard({
         uploadImage={uploadImage}
         onAddPage={handleAddPage}
         onTriggerPdfImport={() => pdfInputRef.current?.click()}
-        onPendingEditRequestsChange={onPendingEditorRequestsChange}
+        editRequest={editRequest}
         onAskOrb={
           aiEnabled
             ? () => {
@@ -231,14 +191,6 @@ export function MeetingWhiteboard({
         onStatusChange={onStatusChange}
         onConnectionStatusChange={handleConnectionStatus}
         onContentStateChange={onContentStateChange}
-        onLocalPageEdited={(pageIds) => {
-          editBatcher.schedule(pageIds);
-        }}
-        onPagePresented={(pageId) => {
-          void recordWhiteboardPagePresented({
-            data: { meetingId, whiteboardId, connectionId, pageId },
-          }).catch(() => undefined);
-        }}
         onFollowStateChange={onFollowStateChange}
         onCanMutateChange={setCanMutate}
         surfaceOverlay={<WhiteboardUploadProgress uploads={uploads} />}

@@ -112,16 +112,17 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
   }
 
   // The presented board's sync room re-reads an admission whose authority
-  // changed, whatever changed it. Other presented boards catch up on their
-  // own periodic check, and their sockets are asked to follow the focus.
+  // changed, keyed per (admission, syncRoom) so switching focus never races
+  // a previous board's ack.
   const focus = state.surface.focus;
-  if (isOpen(state) && focus) {
+  if (isOpen(state) && state.surface.open && focus) {
     for (const admission of Object.values(state.admissions)) {
-      const hash = whiteboardAuthorityHash(state, admission);
+      const hash = whiteboardAuthorityHash(state, admission, focus.syncRoomId);
       if (hash === admission.whiteboardAuthority) continue;
       add({
-        key: `whiteboard.authority:${admission.id}`,
+        key: `whiteboard.authority:${admission.id}:${focus.syncRoomId}`,
         kind: "whiteboard.authority",
+        meetingId: meta.meetingId,
         admissionId: admission.id,
         syncRoomId: focus.syncRoomId,
         principalKey: whiteboardGrantPrincipalKey(
@@ -133,6 +134,18 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
         hash,
       });
     }
+  }
+
+  // Closing the surface, switching boards, or ending the meeting immediately
+  // revokes this meeting's sockets on the left board.
+  for (const [syncRoomId, revision] of Object.entries(state.surface.pendingRevocations)) {
+    add({
+      key: `whiteboard.revokeMeeting:${syncRoomId}`,
+      kind: "whiteboard.revokeMeeting",
+      meetingId: meta.meetingId,
+      syncRoomId,
+      revision,
+    });
   }
 
   // Pins outlive the meeting: the capture job waits for them.
@@ -281,6 +294,7 @@ export function readyToDrain(state: MeetingState, now = Number.POSITIVE_INFINITY
     egress.strays.length === 0 &&
     room.strays.length === 0 &&
     Object.keys(state.surface.pins).length === 0 &&
+    Object.keys(state.surface.pendingRevocations).length === 0 &&
     (room.deleted || !meta.nodeId) &&
     Object.values(state.attempts).every((a) => a.removed || a.joinedAt === null)
   );

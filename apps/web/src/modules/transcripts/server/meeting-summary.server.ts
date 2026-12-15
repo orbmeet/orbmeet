@@ -23,7 +23,7 @@ import type { MeetingTranscriptsInput } from "./meeting-summary.functions";
 
 interface PresentedWhiteboardRow {
   whiteboardId: string;
-  captureStatus: "live" | "capturing" | "captured" | "failed";
+  captureStatus: "live" | "capturing" | "captured" | "skipped" | "failed";
   capturedRevisionId: string | null;
   titleAtEnd: string | null;
   title: string;

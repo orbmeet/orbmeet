@@ -212,16 +212,37 @@ export function RichTextBlock({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef(draft);
   const dirtyRef = useRef(false);
+  const onCommitRef = useRef(onCommit);
+  const elementHRef = useRef(element.h);
+  useEffect(() => {
+    onCommitRef.current = onCommit;
+    elementHRef.current = element.h;
+  }, [onCommit, element.h]);
+
+  const commitIfDirty = () => {
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    const text = draftRef.current;
+    const nextDoc = markdownToRichText(text);
+    const measuredH = textareaRef.current?.scrollHeight;
+    onCommitRef.current(nextDoc, measuredH && measuredH > elementHRef.current ? measuredH : undefined);
+  };
 
   useEffect(() => {
     if (!isEditing) {
-      dirtyRef.current = false;
+      // Clicking blank canvas on `pointerdown` flips `isEditing` false before
+      // `<textarea>` fires `blur`; flush any dirty draft before resetting state.
+      commitIfDirty();
       draftRef.current = initialSource;
       setDraft(initialSource);
     } else {
       textareaRef.current?.focus();
     }
   }, [isEditing, initialSource]);
+
+  useEffect(() => () => {
+    commitIfDirty();
+  }, []);
 
   const previewDoc = useMemo(() => markdownToRichText(draft), [draft]);
   const hasRichPreview = draft.includes("$") || draft.includes("**") || draft.includes("`") || draft.startsWith("# ");
@@ -247,13 +268,7 @@ export function RichTextBlock({
   };
 
   const flushAndExit = () => {
-    if (dirtyRef.current) {
-      dirtyRef.current = false;
-      const text = draftRef.current;
-      const nextDoc = markdownToRichText(text);
-      const measuredH = textareaRef.current?.scrollHeight;
-      onCommit(nextDoc, measuredH && measuredH > element.h ? measuredH : undefined);
-    }
+    commitIfDirty();
     onExitEdit();
   };
 

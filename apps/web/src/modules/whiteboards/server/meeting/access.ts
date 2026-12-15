@@ -3,10 +3,12 @@ import {
   whiteboards,
   meetingAdmissions,
   meetingWhiteboards,
+  meetingWhiteboardSurfaces,
   meetingConnections,
   meetings,
   spaceMembers,
   spaces,
+  users,
 } from "@orbmeet/db/schema";
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { boundedStatements } from "@/platform/database/db-batching";
@@ -85,12 +87,12 @@ export type WhiteboardSocketAccessLookup =
 export async function lookupWhiteboardSocketAccesses(
   db: Database,
   syncRoomId: string,
-  requests: readonly { connectionId: string; documentId?: string }[],
+  requests: readonly { connectionId: string; documentId?: string; meetingId?: string }[],
   options: { allowClosing?: boolean } = {},
 ): Promise<WhiteboardSocketAccessLookup[]> {
   const connectionIds = [...new Set(requests.map((request) => request.connectionId))];
   const statements = boundedStatements(connectionIds, (chunk) =>
-    selectSocketAccessRows(db, syncRoomId, chunk, options.allowClosing ?? true),
+    selectSocketAccessRows(db, syncRoomId, chunk, options.allowClosing ?? false),
   );
   const rows = new Map<string, SocketAccessRow>();
   // Run chunks in parallel rather than `db.batch()`: D1's `client.batch()`
@@ -104,8 +106,8 @@ export async function lookupWhiteboardSocketAccesses(
       if (!rows.has(row.connectionId)) rows.set(row.connectionId, row);
     }
   }
-  return requests.map(({ connectionId, documentId }) =>
-    socketAccessFromRow(rows.get(connectionId), syncRoomId, documentId),
+  return requests.map(({ connectionId, documentId, meetingId }) =>
+    socketAccessFromRow(rows.get(connectionId), syncRoomId, documentId, meetingId),
   );
 }
 
@@ -148,6 +150,8 @@ function selectSocketAccessRows(
       connectionRole: meetingConnections.role,
       connectionStatus: meetingConnections.connectionStatus,
       membershipRole: spaceMembers.role,
+      userRowId: users.id,
+      userDeletionStartedAt: users.deletionStartedAt,
       currentSyncRoomId: currentWhiteboard.syncRoomId,
       tokenWhiteboardId: tokenWhiteboard.id,
       // Edit approval is on the admission, so it covers every board the
@@ -183,6 +187,7 @@ function selectSocketAccessRows(
       eq(spaceMembers.spaceId, meetings.spaceId),
       eq(spaceMembers.userId, meetingConnections.userId),
     ))
+    .leftJoin(users, eq(users.id, meetingConnections.userId))
     .where(inArray(meetingConnections.id, connectionIds))
     .orderBy(desc(tokenMeetingWhiteboard.focusedAt), desc(tokenMeetingWhiteboard.lastPresentedAt));
 }
@@ -191,8 +196,15 @@ function socketAccessFromRow(
   row: SocketAccessRow | undefined,
   syncRoomId: string,
   documentId: string | undefined,
+  meetingId: string | undefined,
 ): WhiteboardSocketAccessLookup {
   if (!row || row.admissionStatus !== "approved") {
+    return { status: "unauthorized" };
+  }
+  if (meetingId !== undefined && row.meetingId !== meetingId) {
+    return { status: "unauthorized" };
+  }
+  if (row.userId && (row.userRowId === null || row.userDeletionStartedAt !== null)) {
     return { status: "unauthorized" };
   }
   if (row.userId && row.spaceKind === "shared" && row.membershipRole === null) {
@@ -263,10 +275,11 @@ export async function resolveSoloWhiteboardEditor(
   return row ?? null;
 }
 
-/** One-query validation for the recorder service's presented room. */
+/** One-query validation for a meeting-bound recorder session on the currently focused room. */
 export async function canAccessWhiteboardRoomAsRecorder(
   db: Database,
   syncRoomId: string,
+  meetingId: string,
 ): Promise<boolean> {
   const [row] = await db
     .select({ id: meetings.id })
@@ -278,10 +291,16 @@ export async function canAccessWhiteboardRoomAsRecorder(
     ))
     .innerJoin(meetings, and(
       eq(meetings.id, meetingWhiteboards.meetingId),
+      eq(meetings.id, meetingId),
       eq(meetings.status, "open"),
+      isNull(meetings.closingAt),
       or(isNotNull(meetings.activeEgressId), isNotNull(meetings.activeStreamEgressId)),
     ))
-    .orderBy(desc(meetingWhiteboards.focusedAt), desc(meetingWhiteboards.lastPresentedAt))
+    .innerJoin(meetingWhiteboardSurfaces, and(
+      eq(meetingWhiteboardSurfaces.meetingId, meetings.id),
+      eq(meetingWhiteboardSurfaces.open, true),
+    ))
+    .where(isNotNull(meetingWhiteboards.focusedAt))
     .limit(1);
   return Boolean(row);
 }
@@ -322,6 +341,8 @@ export async function lookupWhiteboardParticipantAccess(
       admissionStatus: meetingAdmissions.admissionStatus,
       whiteboardEditGranted: meetingAdmissions.whiteboardEditGranted,
       membershipRole: spaceMembers.role,
+      userRowId: users.id,
+      userDeletionStartedAt: users.deletionStartedAt,
     })
     .from(meetings)
     .innerJoin(spaces, eq(spaces.id, meetings.spaceId))
@@ -346,7 +367,8 @@ export async function lookupWhiteboardParticipantAccess(
         eq(spaceMembers.userId, meetingConnections.userId),
       ),
     )
-    .where(and(eq(meetings.id, meetingId), eq(meetings.status, "open")))
+    .leftJoin(users, eq(users.id, meetingConnections.userId))
+    .where(and(eq(meetings.id, meetingId), eq(meetings.status, "open"), isNull(meetings.closingAt)))
     .limit(1);
 
   if (!row || !row.syncRoomExists) return { status: "unauthorized" };
@@ -361,7 +383,13 @@ export async function lookupWhiteboardParticipantAccess(
   ) {
     return { status: "retired" };
   }
-  if (row.userId && row.spaceKind === "shared" && (row.spaceArchivedAt !== null || row.membershipRole === null)) {
+  if (row.userId && (row.userRowId === null || row.userDeletionStartedAt !== null)) {
+    return { status: "unauthorized" };
+  }
+  if (row.spaceArchivedAt !== null) {
+    return { status: "unauthorized" };
+  }
+  if (row.userId && row.spaceKind === "shared" && row.membershipRole === null) {
     return { status: "unauthorized" };
   }
 

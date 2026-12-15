@@ -11,7 +11,6 @@ import { getGuestCookieSecret } from "@/modules/meetings/server/access/guest-coo
 import { verifyGuestAdmissionBySecret } from "@/modules/meetings/server/access/guest-admission";
 import { requireAuth } from "@/modules/identity/server/session";
 import { getEnv } from "@/platform/runtime/server-runtime.server";
-import { getClientNetwork } from "@/platform/http/client-ip.server";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { stagingKey } from "@/platform/storage/r2-keys";
 import { promoteImmutableUpload } from "@/modules/assets/server/immutable-upload";
@@ -76,7 +75,11 @@ export async function getWhiteboardUploadUrlImpl({
   if (data.meetingId) {
     await assertMeetingExists(db, data.meetingId, { requireActive: true });
     const meetingDocument = await findMeetingWhiteboardDocument(db, data.meetingId);
-    if (!meetingDocument || meetingDocument.whiteboardId !== data.whiteboardId) {
+    if (
+      !meetingDocument
+      || meetingDocument.status !== "active"
+      || meetingDocument.whiteboardId !== data.whiteboardId
+    ) {
       throw Errors.FORBIDDEN();
     }
     document = meetingDocument;
@@ -138,7 +141,6 @@ export async function getWhiteboardUploadUrlImpl({
     if (!access.canEditWhiteboard) throw Errors.FORBIDDEN("Whiteboard edit access is required");
     uploader = { uploadedByUserId: null, guestAdmissionId: access.admissionId };
 
-    await enforceRateLimit(env, `upload:ip:${getClientNetwork()}`);
     await enforceRateLimit(env, `upload:guest:${access.admissionId}`);
   }
 
@@ -260,7 +262,11 @@ export async function finalizeWhiteboardUploadImpl({
   let document: { whiteboardId: string; syncRoomId: string; spaceId: string };
   if (data.meetingId) {
     const meetingDocument = await findMeetingWhiteboardDocument(db, data.meetingId);
-    if (!meetingDocument || meetingDocument.whiteboardId !== data.whiteboardId) {
+    if (
+      !meetingDocument
+      || meetingDocument.status !== "active"
+      || meetingDocument.whiteboardId !== data.whiteboardId
+    ) {
       throw Errors.FORBIDDEN();
     }
     document = meetingDocument;

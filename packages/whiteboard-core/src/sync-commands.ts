@@ -10,7 +10,7 @@ import * as v from "valibot";
 import { isSafeKeySegment } from "./document-keys.ts";
 import { boardOpSchema, type BoardOp } from "./ops.ts";
 import { parseWhiteboardGrantPrincipalKey } from "./whiteboard-grant-principal.ts";
-import type { WhiteboardCapabilities } from "./whiteboard-jwt.ts";
+import type { WhiteboardCapabilities, WhiteboardService } from "./whiteboard-jwt.ts";
 import { isWhiteboardRoomId, type WhiteboardRoomId } from "./whiteboard-room-id.ts";
 
 /** Where one stored snapshot landed, and what it references. */
@@ -54,23 +54,31 @@ export interface ImportedPdfPageSpec {
   importId?: string;
 }
 
+/** One page shown or edited during a meeting usage, tracked authoritatively by `WhiteboardRoom`. */
+export interface TouchedMeetingPage {
+  pageId: string;
+  firstPresentedAt: number | null;
+  firstEditedAt: number | null;
+  handoutOrder: number;
+}
+
 export interface SyncCommands {
   open: {
-    request: DocumentTarget;
+    request: DocumentTarget & { meetingId?: string };
     result: { status: "initialized" | "already_initialized" };
   };
-  /** Update a connected principal's capabilities in-place over their live WebSocket (zero reconnect). */
+  /** Update a connected meeting attendee's capabilities in-place over their live WebSocket (zero reconnect). */
   updatePermissions: {
     request: RoomTarget & {
+      meetingId: string;
       principalKey: string;
-      service?: "meeting" | "solo";
       capabilities: WhiteboardCapabilities;
     };
     result: { status: "updated" | "not_resident"; updatedSessions: number };
   };
   capture: {
-    request: DocumentTarget & { toKey: string };
-    result: { copy: SnapshotMeta };
+    request: DocumentTarget & { toKey: string; meetingId?: string };
+    result: { copy: SnapshotMeta; touchedPages?: TouchedMeetingPage[] };
   };
   restore: {
     request: DocumentTarget & { sourceKey: string; restorePointKey: string };
@@ -89,17 +97,18 @@ export interface SyncCommands {
     result: { status: "purged" };
   };
   refreshAuthority: {
-    request: RoomTarget & { principalKey?: string };
+    request: RoomTarget & { meetingId?: string; principalKey?: string; suspendWrites?: boolean };
     result: { status: "scheduled" | "not_resident" };
   };
   pageAdd: {
-    request: RoomTarget & { userId: string; afterPageNumber?: number };
+    request: RoomTarget & { userId: string; afterPageNumber?: number; meetingId?: string };
     result: { status: "page_added" | "initialized"; page: PageTarget };
   };
   /** Insert rasterized PDF pages rendered by `whiteboard-pdf` into the live room. */
   insertPdfPages: {
     request: DocumentTarget & {
       afterPageNumber?: number;
+      meetingId?: string;
       pages: ImportedPdfPageSpec[];
     };
     result: { insertedPageIds: string[]; firstPageNumber: number };
@@ -110,6 +119,7 @@ export interface SyncCommands {
       whiteboardId: string;
       actorId: string;
       actorName: string;
+      meetingId?: string;
       ops: BoardOp[];
     };
     result: { seq: number; changedPageIds: string[] };
@@ -138,6 +148,7 @@ const whiteboardRoomId = v.custom<WhiteboardRoomId>(
   "Invalid whiteboard room id",
 );
 const whiteboardId = v.pipe(v.string(), v.check(isSafeKeySegment, "Invalid whiteboard id"));
+const meetingId = v.pipe(v.string(), v.check(isSafeKeySegment, "Invalid meeting id"));
 const commandId = v.pipe(v.string(), v.regex(/^[A-Za-z0-9_-]{8,128}$/, "Invalid command id"));
 const objectKey = v.pipe(v.string(), v.minLength(1), v.maxLength(MAX_KEY_LENGTH));
 const userId = v.pipe(v.string(), v.regex(/^[a-zA-Z0-9_:-]{1,192}$/, "Invalid user id"));
@@ -164,14 +175,14 @@ const roomTarget = { whiteboardRoomId };
 const documentTarget = { ...roomTarget, whiteboardId, commandId, startBefore: v.optional(nonNegativeInteger) };
 
 export const SYNC_COMMAND_REQUESTS = {
-  open: v.object(documentTarget),
+  open: v.object({ ...documentTarget, meetingId: v.optional(meetingId) }),
   updatePermissions: v.object({
     ...roomTarget,
+    meetingId,
     principalKey,
     capabilities: capabilitiesSchema,
-    service: v.optional(v.picklist(["meeting", "solo"])),
   }),
-  capture: v.object({ ...documentTarget, toKey: objectKey }),
+  capture: v.object({ ...documentTarget, toKey: objectKey, meetingId: v.optional(meetingId) }),
   restore: v.object({ ...documentTarget, sourceKey: objectKey, restorePointKey: objectKey }),
   seed: v.object({
     ...documentTarget,
@@ -184,11 +195,22 @@ export const SYNC_COMMAND_REQUESTS = {
     ),
   }),
   purge: v.object({ ...roomTarget, whiteboardId }),
-  refreshAuthority: v.object({ ...roomTarget, principalKey: v.optional(principalKey) }),
-  pageAdd: v.object({ ...roomTarget, userId, afterPageNumber: v.optional(finiteNumber) }),
+  refreshAuthority: v.object({
+    ...roomTarget,
+    meetingId: v.optional(meetingId),
+    principalKey: v.optional(principalKey),
+    suspendWrites: v.optional(v.boolean()),
+  }),
+  pageAdd: v.object({
+    ...roomTarget,
+    userId,
+    afterPageNumber: v.optional(finiteNumber),
+    meetingId: v.optional(meetingId),
+  }),
   insertPdfPages: v.object({
     ...documentTarget,
     afterPageNumber: v.optional(finiteNumber),
+    meetingId: v.optional(meetingId),
     pages: v.pipe(v.array(importedPdfPageSchema), v.minLength(1), v.maxLength(100)),
   }),
   applyOps: v.object({
@@ -196,6 +218,7 @@ export const SYNC_COMMAND_REQUESTS = {
     whiteboardId,
     actorId: userId,
     actorName: v.pipe(v.string(), v.maxLength(256)),
+    meetingId: v.optional(meetingId),
     ops: v.pipe(v.array(boardOpSchema), v.minLength(1), v.maxLength(100)),
   }),
   navigationControllerSet: v.object({ ...roomTarget, targetUserId: userId, approverId: userId }),
@@ -253,8 +276,9 @@ export interface AuthorityClaim {
   connectionId: string;
   grantPrincipalKey: string;
   capabilities: WhiteboardCapabilities;
-  service?: string;
-  documentId?: string;
+  service: WhiteboardService;
+  documentId: string;
+  meetingId?: string;
 }
 
 export type AuthorityVerdict = "active" | "refresh" | "denied";
@@ -271,7 +295,8 @@ export function authorityClaimKey(claim: AuthorityClaim): string {
     claim.connectionId,
     claim.grantPrincipalKey,
     capabilities,
-    claim.service ?? "",
-    claim.documentId ?? "",
+    claim.service,
+    claim.documentId,
+    claim.meetingId ?? "",
   ]);
 }

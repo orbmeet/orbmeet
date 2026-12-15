@@ -14,7 +14,7 @@ import {
 } from "@/modules/spaces/contract/schemas";
 import { generateId } from "@/lib/ids";
 import { Errors } from "@/lib/app-errors";
-import { enforceIpRateLimit, enforceRateLimit } from "@/platform/http/rate-limit.server";
+import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import {
   assertSpaceCapability,
   findSpaceMembership,
@@ -224,12 +224,12 @@ async function findSpaceInviteByToken(db: Database, token: string) {
 
 export async function previewInviteImpl({
   data,
-  context: { env, db },
+  context: { user, env, db },
 }: {
   data: v.InferOutput<typeof joinViaInviteSchema>;
   context: AuthFnContext;
 }) {
-  await enforceIpRateLimit(env, "preview-invite");
+  await enforceRateLimit(env, `preview-invite:${user.id}`, true);
   const invite = await findSpaceInviteByToken(db, data.token);
   if (!invite) throw Errors.NOT_FOUND("Invite");
   const space = await db.query.spaces.findFirst({
@@ -247,7 +247,7 @@ export async function joinViaInviteImpl({
   data: v.InferOutput<typeof joinViaInviteSchema>;
   context: AuthFnContext;
 }) {
-  await enforceIpRateLimit(env, "join-invite");
+  await enforceRateLimit(env, `join-invite:${user.id}`, true);
   const invite = await findSpaceInviteByToken(db, data.token);
   if (!invite) throw Errors.NOT_FOUND("Invite");
 

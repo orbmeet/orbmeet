@@ -12,7 +12,7 @@ import {
   type ShapeKind,
   type TextAlign,
 } from "@orbmeet/whiteboard-core/document";
-import { generateKeyBetween, generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index";
+import { generateKeyAfter, generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import type { AtomicBoardOp, BoardOp } from "@orbmeet/whiteboard-core/ops";
 import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import type { WhiteboardCapabilities } from "@orbmeet/whiteboard-core/whiteboard-jwt";
@@ -48,12 +48,6 @@ export interface BoardProgressTask {
   label: string;
   progress?: number;
   onCancel?: () => void;
-}
-
-export interface PendingEditRequest {
-  principalKey: string;
-  userId: string;
-  userName: string;
 }
 
 const MAX_REMOTE_STROKE_POINTS = 4_096;
@@ -124,8 +118,6 @@ export interface BoardUiState {
   roomState: WhiteboardRoomState | null;
   following: boolean;
   pageRailOpen: boolean;
-  editRequestPending: boolean;
-  pendingEditRequests: PendingEditRequest[];
   toasts: BoardToast[];
   progressTasks: BoardProgressTask[];
 }
@@ -245,7 +237,6 @@ export class BoardController {
   private pageCaptureHandler: ((pageId: PageId) => Promise<string | null>) | null = null;
   private navigateToPageHandler: ((pageId: PageId) => void) | null = null;
   private focusElementsHandler: ((pageId: PageId, ids: readonly ElementId[]) => void) | null = null;
-  private sendEphemeralHandler: ((event: EphemeralEvent) => void) | null = null;
   private onAddPageRpc?: (afterPageNumber?: number) => Promise<{ pageId: PageId } | null>;
   private onToastExternal?: (message: string, tone?: "info" | "success" | "error") => void;
 
@@ -286,8 +277,6 @@ export class BoardController {
       roomState: null,
       following: true,
       pageRailOpen: options.initialPageRailOpen ?? false,
-      editRequestPending: false,
-      pendingEditRequests: [],
       toasts: [],
       progressTasks: [],
     };
@@ -338,11 +327,9 @@ export class BoardController {
   setHostCallbacks(callbacks: {
     onAddPageRpc?: (afterPageNumber?: number) => Promise<{ pageId: PageId } | null>;
     onToast?: (message: string, tone?: "info" | "success" | "error") => void;
-    sendEphemeral?: (event: EphemeralEvent) => void;
   }): void {
     this.onAddPageRpc = callbacks.onAddPageRpc;
     this.onToastExternal = callbacks.onToast;
-    this.sendEphemeralHandler = callbacks.sendEphemeral ?? null;
   }
 
   get ui(): BoardUiState { return this.state; }
@@ -492,7 +479,6 @@ export class BoardController {
     this.patchUi({
       capabilities,
       tool: nextTool,
-      editRequestPending: capabilities.canEditWhiteboard ? false : this.state.editRequestPending,
       ...(!capabilities.canEditWhiteboard ? { selectedIds: new Set(), editingElementId: null } : {}),
     });
   }
@@ -502,27 +488,7 @@ export class BoardController {
   }
 
   setRoomState(roomState: WhiteboardRoomState): void {
-    // Automatically prune pending edit requests for users who now have edit access
-    const editablePrincipals = new Set(
-      (roomState.connectedUsers ?? []).filter((u) => u.canEdit).map((u) => u.principalKey),
-    );
-    const nextPending = this.state.pendingEditRequests.filter(
-      (req) => !editablePrincipals.has(req.principalKey),
-    );
-    this.patchUi({ roomState, pendingEditRequests: nextPending });
-  }
-
-  requestEditAccess(active: boolean): void {
-    if (this.canEdit) return;
-    this.patchUi({ editRequestPending: active });
-    this.sendEphemeralHandler?.({ kind: "edit.request", active });
-  }
-
-  clearPendingEditRequest(principalKey: string): void {
-    const next = this.state.pendingEditRequests.filter((r) => r.principalKey !== principalKey);
-    if (next.length !== this.state.pendingEditRequests.length) {
-      this.patchUi({ pendingEditRequests: next });
-    }
+    this.patchUi({ roomState });
   }
 
   // --- Ephemeral & Transient Gesture Preview State --------------------------
@@ -724,7 +690,6 @@ export class BoardController {
     userId: string,
     userName: string,
     event: EphemeralEvent,
-    principalKey?: string,
   ): void {
     const now = Date.now();
     switch (event.kind) {
@@ -824,23 +789,6 @@ export class BoardController {
         }
         this.emitEphemeral();
         break;
-      case "edit.request": {
-        const key = principalKey ?? `user:${userId}`;
-        if (event.active) {
-          const exists = this.state.pendingEditRequests.some((r) => r.principalKey === key);
-          if (!exists) {
-            this.patchUi({
-              pendingEditRequests: [
-                ...this.state.pendingEditRequests,
-                { principalKey: key, userId, userName: userName || "Participant" },
-              ],
-            });
-          }
-        } else {
-          this.clearPendingEditRequest(key);
-        }
-        break;
-      }
     }
   }
 
@@ -913,7 +861,7 @@ export class BoardController {
   topZIndex(pageId: PageId): string {
     const els = pageElements(this.store.document, pageId);
     const last = els[els.length - 1];
-    return generateKeyBetween(last?.zIndex ?? null, null);
+    return generateKeyAfter(last?.zIndex ?? null);
   }
 
   /** Generate `count` strictly ascending z-indices above everything on `pageId`. */
@@ -921,7 +869,7 @@ export class BoardController {
     const out: string[] = [];
     let cursor: string | null = pageElements(this.store.document, pageId).at(-1)?.zIndex ?? null;
     for (let i = 0; i < count; i += 1) {
-      cursor = generateKeyBetween(cursor, null);
+      cursor = generateKeyAfter(cursor);
       out.push(cursor);
     }
     return out;

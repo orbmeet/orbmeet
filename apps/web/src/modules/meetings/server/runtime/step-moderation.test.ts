@@ -289,31 +289,52 @@ describe("removing a participant", () => {
     expect(m.join(bob).kind).toBe("admitted");
   });
 
-  it("bars a removed guest's network for guests only", () => {
+  it("removes only that guest admission without banning other guests on the same network", () => {
     const m = new Meeting();
     m.joined(m.admitted(host).identity);
-    const g = m.admitted(guest, { guestSecretHash: "first-cookie", guestNetworkKey: "network-a" });
-    m.joined(g.identity);
-    m.apply({ kind: "removeParticipant", subject: host, admissionId: g.admissionId });
+    const first = m.admitted(guest, { guestSecretHash: "first-cookie", guestNetworkKey: "network-a" });
+    m.joined(first.identity);
+    const classmate = m.admitted(guest, { guestSecretHash: "second-cookie", guestNetworkKey: "network-a" });
+    m.joined(classmate.identity);
 
-    const again = {
-      kind: "join" as const, subject: guest, admissionId: null, clientAttemptId: "new-cookie-tab", displayName: "Guest",
-      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "adm-new", newAttemptId: "att-new",
-      newGuestSecretHash: "cleared-cookie",
-    };
-    expect(m.refuse({ ...again, placement: null, guestNetworkKey: "network-a" }).code).toBe("MEETING_ADMISSION_DENIED");
-    // Another network, or a signed-in user on the same one, is not barred.
-    expect(m.join(guest, { guestSecretHash: "other-guest", guestNetworkKey: "network-b" }).kind).toBe("admitted");
+    m.apply({ kind: "removeParticipant", subject: host, admissionId: first.admissionId });
+
+    // Removed guest cannot reuse their revoked admission.
+    expect(m.state.admissions[first.admissionId].status).toBe("revoked");
+    expect(m.refuse({
+      kind: "join",
+      subject: { kind: "guest", admissionId: first.admissionId, verified: true },
+      admissionId: first.admissionId,
+      clientAttemptId: "revoked-retry",
+      displayName: "Guest",
+      captionLanguage: "en",
+      replacesAttemptId: null,
+      newAdmissionId: "adm-revoked",
+      newAttemptId: "att-revoked",
+      newGuestSecretHash: null,
+      placement: null,
+      guestNetworkKey: "network-a",
+    }).code).toBe("MEETING_ADMISSION_DENIED");
+
+    // Innocent guests on the same Wi-Fi/NAT stay seated and new guests can still join until the host locks/requires approval.
+    expect(m.state.admissions[classmate.admissionId].status).toBe("approved");
+    expect(m.state.barred.guestNetworks).toEqual([]);
+    expect(m.join(guest, { guestSecretHash: "third-cookie", guestNetworkKey: "network-a" }).kind).toBe("admitted");
     expect(m.join(ada).kind).toBe("admitted");
   });
 
-  it("does not bar every guest when the removed guest's address was unknown", () => {
-    const m = new Meeting();
-    m.joined(m.admitted(host).identity);
-    const g = m.admitted(guest, { guestSecretHash: "first-cookie" });
-    m.apply({ kind: "removeParticipant", subject: host, admissionId: g.admissionId });
-    expect(m.state.barred?.guestNetworks).toEqual([]);
-    expect(m.join(guest, { guestSecretHash: "second-cookie" }).kind).toBe("admitted");
+  it("allows multiple guests from the same network in both lobby and open meetings", () => {
+    const lobby = new Meeting({ joinPolicy: "approval_required" });
+    lobby.joined(lobby.admitted(host).identity);
+    expect(lobby.join(guest, { guestSecretHash: "c1", guestNetworkKey: "school-wifi" }).kind).toBe("waiting");
+    expect(lobby.join(guest, { guestSecretHash: "c2", guestNetworkKey: "school-wifi" }).kind).toBe("waiting");
+
+    const open = new Meeting({ joinPolicy: "open" });
+    open.joined(open.admitted(host).identity);
+    for (let i = 0; i < 6; i++) {
+      const joined = open.admitted(guest, { guestSecretHash: `seat-${i}`, guestNetworkKey: "school-wifi" });
+      open.joined(joined.identity);
+    }
   });
 
   it("lets a moderator remove attendees but only a host remove a moderator, and nobody a host", () => {
@@ -343,7 +364,7 @@ describe("removing a participant", () => {
     expect(m.state.admissions[b.admissionId]).toMatchObject({ status: "revoked", moderator: false });
   });
 
-  it("revokes every admission a guest holds from a barred network, so none is a way back in", () => {
+  it("keeps other guest admissions on the same network approved when one guest is removed", () => {
     const m = new Meeting();
     m.joined(m.admitted(host).identity);
     const first = m.admitted(guest, { guestSecretHash: "cookie-a", guestNetworkKey: "network-a" });
@@ -352,43 +373,11 @@ describe("removing a participant", () => {
     m.apply({ kind: "leave", subject: { ...guest, admissionId: second.admissionId, verified: true }, attemptId: second.attemptId });
 
     m.apply({ kind: "removeParticipant", subject: host, admissionId: first.admissionId });
-    expect(m.state.admissions[second.admissionId].status).toBe("revoked");
-    const rejoin = m.refuse({
-      kind: "join", subject: { kind: "guest", admissionId: second.admissionId, verified: true },
-      admissionId: second.admissionId, clientAttemptId: "back", displayName: "Guest", captionLanguage: "en",
-      replacesAttemptId: null, newAdmissionId: "adm-back", newAttemptId: "att-back", newGuestSecretHash: null,
-      placement: null, guestNetworkKey: "network-a",
-    });
-    expect(rejoin.code).toBe("MEETING_ADMISSION_DENIED");
-  });
-
-  it("turns away an attendee guest's existing admission joining from a barred network", () => {
-    const m = new Meeting();
-    m.joined(m.admitted(host).identity);
-    const removed = m.admitted(guest, { guestSecretHash: "cookie-a", guestNetworkKey: "network-a" });
-    const elsewhere = m.admitted(guest, { guestSecretHash: "cookie-b", guestNetworkKey: "network-b" });
-    m.apply({ kind: "removeParticipant", subject: host, admissionId: removed.admissionId });
-    const subject: Subject = { kind: "guest", admissionId: elsewhere.admissionId, verified: true };
-    expect(m.refuse({
-      kind: "join", subject, admissionId: elsewhere.admissionId, clientAttemptId: "moved", displayName: "Guest",
-      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "adm-moved", newAttemptId: "att-moved",
-      newGuestSecretHash: null, placement: null, guestNetworkKey: "network-a",
-    }).code).toBe("MEETING_ADMISSION_DENIED");
-  });
-
-  it("leaves a guest moderator on a barred network in, and lets them reconnect", () => {
-    const m = new Meeting();
-    m.joined(m.admitted(host).identity);
-    const trusted = m.admitted(guest, { guestSecretHash: "cookie-m", guestNetworkKey: "network-a" });
-    m.joined(trusted.identity);
-    m.apply({ kind: "setModerator", subject: host, identity: trusted.identity, moderator: true });
-    const removed = m.admitted(guest, { guestSecretHash: "cookie-a", guestNetworkKey: "network-a" });
-    m.apply({ kind: "removeParticipant", subject: host, admissionId: removed.admissionId });
-
-    expect(m.state.admissions[trusted.admissionId].status).toBe("approved");
-    const subject: Subject = { kind: "guest", admissionId: trusted.admissionId, verified: true };
-    expect(m.admitted(subject, { admissionId: trusted.admissionId, guestNetworkKey: "network-a" }).role)
-      .toBe("moderator");
+    expect(m.state.admissions[second.admissionId].status).toBe("approved");
+    expect(m.admitted({ kind: "guest", admissionId: second.admissionId, verified: true }, {
+      admissionId: second.admissionId,
+      guestNetworkKey: "network-a",
+    }).admissionId).toBe(second.admissionId);
   });
 
   it("judges a removal by the role the person holds now, not by an admission already revoked", () => {
@@ -584,7 +573,7 @@ describe("Space authority read order", () => {
 });
 
 describe("what a removal keeps out", () => {
-  it("says whether it barred an account, a guest's network, or nothing", () => {
+  it("says whether it barred an account or only revoked a guest admission", () => {
     const m = new Meeting();
     m.joined(m.admitted(host).identity);
     const user = m.admitted(ada);
@@ -593,7 +582,7 @@ describe("what a removal keeps out", () => {
     const remove = (admissionId: string) =>
       m.apply({ kind: "removeParticipant", subject: host, admissionId }).reply;
     expect(remove(user.admissionId)).toEqual({ kind: "removed", keptOut: "account" });
-    expect(remove(known.admissionId)).toEqual({ kind: "removed", keptOut: "network" });
+    expect(remove(known.admissionId)).toEqual({ kind: "removed", keptOut: "none" });
     expect(remove(unknown.admissionId)).toEqual({ kind: "removed", keptOut: "none" });
   });
 });
@@ -614,7 +603,12 @@ describe("board edit grants", () => {
     for (const admission of Object.values(m.state.admissions)) {
       const effect = authorityFor(m, admission.id);
       if (effect?.kind === "whiteboard.authority") {
-        m.apply({ kind: "whiteboardAuthorityApplied", admissionId: admission.id, hash: effect.hash });
+        m.apply({
+          kind: "whiteboardAuthorityApplied",
+          admissionId: admission.id,
+          syncRoomId: effect.syncRoomId,
+          hash: effect.hash,
+        });
       }
     }
     return { m, h, a };

@@ -48,7 +48,11 @@ export interface MeetingWhiteboardEffects {
     env: Env,
     input: { meetingId: string; usageId: string; commandId: string; startBefore: number },
   ) => Promise<void>;
-  refreshAuthority: (env: Env, syncRoomId: string, principalKey?: string) => Promise<void>;
+  refreshAuthority: (
+    env: Env,
+    syncRoomId: string,
+    options?: { meetingId?: string; principalKey?: string; suspendWrites?: boolean },
+  ) => Promise<void>;
 }
 
 export interface EffectContext {
@@ -211,12 +215,27 @@ export async function executeEffect(
       return { kind: "whiteboardPinned", usageId: effect.pin.usageId, commandId: effect.pin.commandId };
 
     case "whiteboard.authority":
-      await whiteboardEffects.refreshAuthority(
-        env,
-        effect.syncRoomId,
-        effect.narrowed ? effect.principalKey : undefined,
-      );
-      return { kind: "whiteboardAuthorityApplied", admissionId: effect.admissionId, hash: effect.hash };
+      await whiteboardEffects.refreshAuthority(env, effect.syncRoomId, {
+        meetingId: effect.meetingId,
+        ...(effect.narrowed ? { principalKey: effect.principalKey, suspendWrites: true } : { suspendWrites: false }),
+      });
+      return {
+        kind: "whiteboardAuthorityApplied",
+        admissionId: effect.admissionId,
+        syncRoomId: effect.syncRoomId,
+        hash: effect.hash,
+      };
+
+    case "whiteboard.revokeMeeting":
+      await whiteboardEffects.refreshAuthority(env, effect.syncRoomId, {
+        meetingId: effect.meetingId,
+        suspendWrites: true,
+      });
+      return {
+        kind: "whiteboardMeetingRevoked",
+        syncRoomId: effect.syncRoomId,
+        revision: effect.revision,
+      };
 
     case "meeting.discard":
       await discardUnstartedMeeting(db, meetingId);

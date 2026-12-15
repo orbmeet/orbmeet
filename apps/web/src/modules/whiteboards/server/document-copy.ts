@@ -279,7 +279,7 @@ export async function presentWhiteboardInMeeting(
   db: Database,
   env: Env,
   input: { meetingId: string; whiteboardId: string; presentedByUserId: string },
-): Promise<MeetingWhiteboardDocument & { copiedFromWhiteboardId: string | null }> {
+): Promise<MeetingWhiteboardDocument & { copiedFromWhiteboardId: string | null; createdUsage: boolean }> {
   const meeting = await db.query.meetings.findFirst({
     where: { id: input.meetingId, status: "open" },
     columns: { id: true, spaceId: true },

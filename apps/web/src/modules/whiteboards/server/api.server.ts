@@ -7,10 +7,10 @@
 import type { Database } from "@orbmeet/db";
 import { whiteboardAssetReferences, whiteboardAssets, whiteboardRevisionAssetReferences, meetings, meetingWhiteboards, spaceMembers, spaces, whiteboardRevisions, whiteboards } from "@orbmeet/db/schema";
 import { and, desc, eq, exists, gte, isNull, lt, or, sql } from "drizzle-orm";
-import { Errors } from "@/lib/app-errors";
+import { AppError, Errors } from "@/lib/app-errors";
 import { assertPastMeetingManager } from "@/modules/meetings/server/access/access-assertions";
 import { assertSpaceCapability, getSpaceAccess, retainsSpaceViewerSql } from "@/modules/spaces/server/helpers";
-import { createMeetingWhiteboardDocument, createSpaceWhiteboard } from "./documents";
+import { cleanupFailedWhiteboardCopy, createMeetingWhiteboardDocument, createSpaceWhiteboard } from "./documents";
 import { duplicateWhiteboard as duplicateWhiteboardDocument, presentWhiteboardInMeeting } from "./document-revisions";
 import { restoreWhiteboardFromRevision } from "./restores";
 import { startWhiteboardPurge } from "./purge.server";
@@ -422,6 +422,21 @@ export async function setMeetingWhiteboardCopyPolicyImpl({
   return { allowParticipantCopy: data.allowParticipantCopy };
 }
 
+const DEFINITE_PRESENT_REFUSAL_CODES = new Set([
+  "MEETING_ENDED",
+  "MEETING_CLOSED",
+  "MEETING_ADMISSION_DENIED",
+  "FORBIDDEN",
+  "UNAUTHORIZED",
+  "NOT_FOUND",
+  "VALIDATION_ERROR",
+  "CONFLICT",
+]);
+
+function isDefinitePresentationRefusal(error: unknown): boolean {
+  return error instanceof AppError && DEFINITE_PRESENT_REFUSAL_CODES.has(error.code);
+}
+
 /** Present a durable Whiteboard, copying it across a Space boundary first. */
 export async function presentWhiteboardImpl({
   data,
@@ -436,13 +451,36 @@ export async function presentWhiteboardImpl({
     ...data,
     presentedByUserId: user.id,
   });
-  // The room pins what the previous board shared and switches everyone over.
-  const surface = await presentOnMeetingSurface(env, meeting.id, userSubject(user.id), document);
-  return {
-    surface,
-    whiteboardId: document.whiteboardId,
-    copiedFromWhiteboardId: document.copiedFromWhiteboardId,
-  };
+  // Only roll back on a definite coordinator refusal (e.g. meeting ended or
+  // caller demoted). Transient D1 projection or transport errors can throw
+  // *after* MeetingRoom has already persisted `surface.focus`, so deleting the
+  // board on arbitrary errors would leave the live meeting pointing at a purged
+  // whiteboard.
+  try {
+    const surface = await presentOnMeetingSurface(env, meeting.id, userSubject(user.id), document);
+    return {
+      surface,
+      whiteboardId: document.whiteboardId,
+      copiedFromWhiteboardId: document.copiedFromWhiteboardId,
+    };
+  } catch (error) {
+    if (isDefinitePresentationRefusal(error)) {
+      if (document.createdUsage) {
+        await db
+          .delete(meetingWhiteboards)
+          .where(and(
+            eq(meetingWhiteboards.id, document.meetingWhiteboardId),
+            isNull(meetingWhiteboards.lastSharedSnapshotR2Key),
+            isNull(meetingWhiteboards.focusedAt),
+          ))
+          .catch(() => undefined);
+      }
+      if (document.copiedFromWhiteboardId !== null) {
+        await cleanupFailedWhiteboardCopy(db, env, document.whiteboardId);
+      }
+    }
+    throw error;
+  }
 }
 
 export async function createNewWhiteboardImpl({
@@ -457,8 +495,23 @@ export async function createNewWhiteboardImpl({
     clientTimeZone: data.clientTimeZone,
   });
   if (!document) throw Errors.NOT_FOUND("Meeting");
-  const surface = await presentOnMeetingSurface(env, meeting.id, userSubject(user.id), document);
-  return { surface, whiteboardId: document.whiteboardId };
+  try {
+    const surface = await presentOnMeetingSurface(env, meeting.id, userSubject(user.id), document);
+    return { surface, whiteboardId: document.whiteboardId };
+  } catch (error) {
+    if (isDefinitePresentationRefusal(error)) {
+      await db
+        .delete(meetingWhiteboards)
+        .where(and(
+          eq(meetingWhiteboards.id, document.meetingWhiteboardId),
+          isNull(meetingWhiteboards.lastSharedSnapshotR2Key),
+          isNull(meetingWhiteboards.focusedAt),
+        ))
+        .catch(() => undefined);
+      await cleanupFailedWhiteboardCopy(db, env, document.whiteboardId);
+    }
+    throw error;
+  }
 }
 
 /**

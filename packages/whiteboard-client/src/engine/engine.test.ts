@@ -6,6 +6,7 @@ import {
 } from "@orbmeet/whiteboard-core/document";
 import { generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
+import type { BoardOp } from "@orbmeet/whiteboard-core/ops";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
 import { describe, expect, it } from "vitest";
 import {
@@ -346,14 +347,6 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     expect(ctrl.document.pages).toHaveLength(2);
     expect(ctrl.reorderPages([dupPageId!, "page_1"])).toBe(true);
     expect(ctrl.document.pages[0].id).toBe(dupPageId);
-
-    // Ephemeral edit request tracking + cleanup
-    ctrl.applyRemoteEphemeral("sess_1", "u_guest", "Alice", { kind: "edit.request", active: true }, "guest_admission:adm_9");
-    expect(ctrl.ui.pendingEditRequests).toEqual([
-      { principalKey: "guest_admission:adm_9", userId: "u_guest", userName: "Alice" },
-    ]);
-    ctrl.clearPendingEditRequest("guest_admission:adm_9");
-    expect(ctrl.ui.pendingEditRequests).toHaveLength(0);
   });
 
   it("preserves/resends pending ops across reconnects, protects locked elements, preserves z-order, rotates eraser hits, and clears peer ephemerals", () => {
@@ -1062,7 +1055,7 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     store2.applyRemoteOp(3, "alice", sent2[1].op as typeof aliceMine, sent2[1].id);
     expect(store2.document.elements.grid).toMatchObject({ cells: [["peer", ""]] });
 
-    // 3. Redo followed by Undo rebases inverse so Bob's intervening edit survives
+    // 3. Redo conflict-filters against Bob's intervening edit so Redo never clobbers a peer's newer cell value
     const store3 = tableStore();
     store3.applyRemoteOp(1, "seed", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "old" });
     expect(store3.dispatch(aliceMine)).toBe(true);
@@ -1071,11 +1064,23 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     const undo1 = store3.getPendingOps()[0];
     store3.applyRemoteOp(3, "alice", undo1.op, undo1.clientOpId);
     store3.applyRemoteOp(4, "bob", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "peer" });
-    expect(store3.redo()).toBe(true);
-    const redo1 = store3.getPendingOps()[0];
-    store3.applyRemoteOp(5, "alice", redo1.op, redo1.clientOpId);
-    expect(store3.undo()).toBe(true);
+    expect(store3.redo()).toBe(false);
     expect(store3.document.elements.grid).toMatchObject({ cells: [["peer", ""]] });
+
+    // 4. Redo on an untouched cell still succeeds, and a subsequent peer edit in another cell survives undo
+    const store4 = tableStore();
+    store4.applyRemoteOp(1, "seed", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "old" });
+    expect(store4.dispatch(aliceMine)).toBe(true);
+    store4.applyRemoteOp(2, "alice", aliceMine, store4.getPendingOps()[0].clientOpId);
+    expect(store4.undo()).toBe(true);
+    const undo4 = store4.getPendingOps()[0];
+    store4.applyRemoteOp(3, "alice", undo4.op, undo4.clientOpId);
+    store4.applyRemoteOp(4, "bob", { op: "table.cell", elementId: "grid", row: 0, column: 1, value: "peer-col1" });
+    expect(store4.redo()).toBe(true);
+    const redo4 = store4.getPendingOps()[0];
+    store4.applyRemoteOp(5, "alice", redo4.op, redo4.clientOpId);
+    expect(store4.undo()).toBe(true);
+    expect(store4.document.elements.grid).toMatchObject({ cells: [["old", "peer-col1"]] });
   });
 
   it("restores all chunks of a large multi-frame delete on undo even when chunk 1 settles via duplicate reconnect echo", () => {
@@ -1396,5 +1401,99 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     });
     ctrl.clearPeerEphemeral("sess_peer");
     expect(ctrl.getHiddenStaticIdsForPage("page_1").size).toBe(0);
+  });
+
+  it("acknowledges committed non-idempotent table.resize on full-snapshot hydrate via committedClientOpIds", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    doc.elements.tbl_1 = {
+      id: "tbl_1",
+      pageId: "page_1",
+      zIndex: "a0",
+      type: "table",
+      x: 0,
+      y: 0,
+      w: 300,
+      h: 80,
+      rotation: 0,
+      locked: false,
+      headerRow: false,
+      color: "#000000",
+      cells: [["a", "b"]],
+    };
+    const sent: Array<{ id: string; op: BoardOp }> = [];
+    const store = new BoardStore({
+      initialDocument: doc,
+      onLocalOp: (id, op) => sent.push({ id, op }),
+    });
+    const resizeOp: BoardOp = {
+      op: "table.resize",
+      elementId: "tbl_1",
+      axis: "row",
+      action: "append",
+      index: 1,
+      values: ["", ""],
+      extent: 120,
+    };
+    expect(store.dispatch(resizeOp)).toBe(true);
+    expect(sent).toHaveLength(1);
+    const committedId = sent[0].id;
+
+    // Server committed the op and later sends a full-snapshot welcome containing the updated doc + committedClientOpIds.
+    const serverDoc = structuredClone(store.document);
+    const pendingAfterHydrate = store.hydrate(50, serverDoc, {
+      preservePending: true,
+      committedClientOpIds: [committedId],
+    });
+    expect(pendingAfterHydrate).toHaveLength(0);
+    expect(store.getPendingOps()).toHaveLength(0);
+    const tbl = store.document.elements.tbl_1;
+    expect(tbl?.type === "table" && tbl.cells).toHaveLength(2);
+    // Undoing still works cleanly and reverts the 2-row table back to 1 row
+    expect(store.undo()).toBe(true);
+    const tblAfterUndo = store.document.elements.tbl_1;
+    expect(tblAfterUndo?.type === "table" && tblAfterUndo.cells).toHaveLength(1);
+  });
+
+  it("flushes deferred edits when a prior pending op is invalidated by a remote delete without wedging", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    doc.elements.s1 = {
+      id: "s1",
+      pageId: "page_1",
+      zIndex: "a0",
+      type: "shape",
+      kind: "rect",
+      x: 0,
+      y: 0,
+      w: 50,
+      h: 50,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const sent: Array<{ id: string; op: BoardOp }> = [];
+    const store = new BoardStore({
+      initialDocument: doc,
+      onLocalOp: (id, op) => sent.push({ id, op }),
+    });
+    // Alice moves s1, then immediately hits Undo (deferred behind pending move), then draws a new shape s2 (also deferred)
+    expect(store.dispatch({ op: "element.patch", elementId: "s1", patch: { x: 100 } })).toBe(true);
+    expect(store.undo()).toBe(true);
+    expect(
+      store.dispatch({
+        op: "element.upsert",
+        element: { ...doc.elements.s1, id: "s2", zIndex: "a1", x: 200 },
+      }),
+    ).toBe(true);
+    expect(sent).toHaveLength(1);
+
+    // Bob deletes s1 on the server -> Alice's pending move becomes invalidated; deferred queue must flush s2 cleanly!
+    expect(store.applyRemoteOp(1, "bob", { op: "element.delete", elementIds: ["s1"] })).toBe(true);
+    expect(store.document.elements.s1).toBeUndefined();
+    expect(store.document.elements.s2).toBeDefined();
+    expect(sent.some((item) => item.op.op === "element.upsert" && item.op.element.id === "s2")).toBe(true);
   });
 });

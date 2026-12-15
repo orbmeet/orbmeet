@@ -296,8 +296,11 @@ export function PublicMeetingSummaryPage() {
     refetchInterval: (query) => {
       // The page promises the outputs once the meeting ends, so it has to notice.
       if (query.state.data?.status === "active") return ACTIVE_POLL_MS;
-      // The meeting's summary job writes the Summary; watch for it.
-      if (query.state.data?.status === "pending") return SUMMARY_POLL_MS;
+      // The meeting's summary job writes the Summary, and whiteboard captures may
+      // still be settling even when no summary will be generated ("unavailable").
+      if (query.state.data?.status === "pending" || query.state.data?.whiteboardsCapturing) {
+        return SUMMARY_POLL_MS;
+      }
       const createdAt = query.state.data?.summary?.createdAt;
       return createdAt && Date.now() - new Date(createdAt).getTime() < 60_000 ? 5_000 : false;
     },

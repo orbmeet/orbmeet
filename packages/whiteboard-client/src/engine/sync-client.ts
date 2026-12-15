@@ -37,6 +37,7 @@ export interface SyncClientHandlers {
     documentEpoch?: number;
     reset?: boolean;
     document?: BoardDocument;
+    committedClientOpIds?: string[];
     ops?: SequencedOp[];
     capabilities: WhiteboardCapabilities;
     roomState: WhiteboardRoomState;
@@ -162,13 +163,14 @@ export class WhiteboardSyncClient {
    * Large multi-frame bursts are paced within the server's ingress budget so
    * chunks are never rate-limited.
    */
-  sendOp(clientOpId: string, op: BoardOp): void {
+  sendOp(clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.welcomed) return;
     const msg: ClientWireMessage = {
       type: "op",
       clientOpId,
       ...(this.lastDocumentEpoch !== null ? { documentEpoch: this.lastDocumentEpoch } : {}),
       op,
+      ...(collaborativeGuard ? { collaborativeGuard } : {}),
     };
     const payload = JSON.stringify(msg);
     const bytes = UTF8_ENCODER.encode(payload).byteLength;
@@ -329,7 +331,6 @@ export class WhiteboardSyncClient {
     ws.onopen = () => {
       if (gen !== this.connectGen || this.disposed) return;
       const shouldRequestDelta = !generationChanged && this.hasHydratedOnce && !this.forceFullHydration;
-      this.forceFullHydration = false;
       const lastSeq = shouldRequestDelta
         ? this.handlers.getLastSeq()
         : undefined;
@@ -357,6 +358,11 @@ export class WhiteboardSyncClient {
           && this.lastDocumentEpoch !== null
           && msg.documentEpoch !== this.lastDocumentEpoch;
         const isReset = Boolean(msg.reset || wasAlreadyWelcomed || epochChanged);
+        // Always flush stale queued frames on any welcome (including in-place restore reset).
+        this.sendQueue.length = 0;
+        if (msg.document !== undefined) {
+          this.forceFullHydration = false;
+        }
         this.welcomed = true;
         this.hasHydratedOnce = true;
         this.attempt = 0;
@@ -369,6 +375,7 @@ export class WhiteboardSyncClient {
           documentEpoch: msg.documentEpoch,
           reset: isReset,
           document: msg.document,
+          committedClientOpIds: msg.committedClientOpIds,
           ops: msg.ops,
           capabilities: msg.capabilities,
           roomState: msg.roomState,

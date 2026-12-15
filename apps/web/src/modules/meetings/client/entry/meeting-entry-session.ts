@@ -326,6 +326,18 @@ export class MeetingEntrySession {
    */
   pageRestoredFromBfcache(): void {
     if (!this.active) return;
+    if (this.phase === "leaving") {
+      // Returning via browser Back after leaving: reset cleanly to prejoin so
+      // the user is never stuck on a frozen "Leaving meeting..." screen.
+      this.retry();
+      return;
+    }
+    if (this.phase === "ended") {
+      this.endEpisode();
+      this.link = null;
+      this.changed();
+      return;
+    }
     if ((this.phase === "connecting" || this.phase === "connected") && this.link) {
       this.link = null;
       this.phase = "recovering";

@@ -4,8 +4,10 @@ import {
   meetingConnections,
   meetings,
   meetingWhiteboards,
+  meetingWhiteboardSurfaces,
   spaceMembers,
   spaces,
+  users,
   whiteboards,
 } from "@orbmeet/db/schema";
 import { and, eq, isNotNull, isNull, or } from "drizzle-orm";
@@ -27,6 +29,8 @@ export async function canActiveParticipantReadWhiteboardAsset(
       subjectType: meetingAdmissions.subjectType,
       spaceArchivedAt: spaces.archivedAt,
       membershipRole: spaceMembers.role,
+      userRowId: users.id,
+      userDeletionStartedAt: users.deletionStartedAt,
     })
     .from(meetingConnections)
     .innerJoin(
@@ -34,6 +38,7 @@ export async function canActiveParticipantReadWhiteboardAsset(
       and(
         eq(meetings.id, meetingConnections.meetingId),
         eq(meetings.status, "open"),
+        isNull(meetings.closingAt),
       ),
     )
     .innerJoin(spaces, eq(spaces.id, meetings.spaceId))
@@ -52,6 +57,7 @@ export async function canActiveParticipantReadWhiteboardAsset(
         eq(spaceMembers.userId, meetingConnections.userId),
       ),
     )
+    .leftJoin(users, eq(users.id, meetingConnections.userId))
     .where(
       and(
         eq(meetingConnections.id, input.connectionId),
@@ -63,26 +69,31 @@ export async function canActiveParticipantReadWhiteboardAsset(
     .limit(1);
 
   if (!participant) return false;
+  if (participant.spaceArchivedAt !== null) return false;
+  if (participant.userId && (participant.userRowId === null || participant.userDeletionStartedAt !== null)) {
+    return false;
+  }
   if (participant.spaceKind === "personal") return true;
   if (participant.subjectType === "guest") return true;
   if (!participant.userId) return false;
 
   // A shared Space adds revocation on top of the admission: removing a member
   // mid-meeting has to take their asset reads with it.
-  return participant.spaceArchivedAt === null && participant.membershipRole !== null;
+  return participant.membershipRole !== null;
 }
 
 /**
  * Single-query authorization for a whiteboard asset JWT (meeting participant or
- * recorder). Collapses meeting resolution, room-identity verification, active
- * connection/egress check, and shared-space membership into one D1 JOIN.
+ * recorder). Binds the token's `meetingId`, open surface, focused board, active
+ * connection/egress, and non-deleted/shared-space standing into one D1 JOIN.
  */
 export async function canWhiteboardTokenReadAsset(
   db: Database,
   input: {
     whiteboardId: string;
     syncRoomId: string;
-    service: "recorder" | undefined;
+    meetingId: string;
+    service: "meeting" | "recorder";
     connectionId: string;
     participantIdentity: string;
   },
@@ -93,7 +104,11 @@ export async function canWhiteboardTokenReadAsset(
       .from(whiteboards)
       .innerJoin(
         meetingWhiteboards,
-        eq(meetingWhiteboards.whiteboardId, whiteboards.id),
+        and(
+          eq(meetingWhiteboards.whiteboardId, whiteboards.id),
+          eq(meetingWhiteboards.meetingId, input.meetingId),
+          isNotNull(meetingWhiteboards.focusedAt),
+        ),
       )
       .innerJoin(
         meetings,
@@ -102,6 +117,13 @@ export async function canWhiteboardTokenReadAsset(
           eq(meetings.status, "open"),
           isNull(meetings.closingAt),
           or(isNotNull(meetings.activeEgressId), isNotNull(meetings.activeStreamEgressId)),
+        ),
+      )
+      .innerJoin(
+        meetingWhiteboardSurfaces,
+        and(
+          eq(meetingWhiteboardSurfaces.meetingId, meetings.id),
+          eq(meetingWhiteboardSurfaces.open, true),
         ),
       )
       .where(
@@ -122,12 +144,15 @@ export async function canWhiteboardTokenReadAsset(
       subjectType: meetingAdmissions.subjectType,
       spaceArchivedAt: spaces.archivedAt,
       membershipRole: spaceMembers.role,
+      userRowId: users.id,
+      userDeletionStartedAt: users.deletionStartedAt,
     })
     .from(meetingConnections)
     .innerJoin(
       meetings,
       and(
         eq(meetings.id, meetingConnections.meetingId),
+        eq(meetings.id, input.meetingId),
         eq(meetings.status, "open"),
         isNull(meetings.closingAt),
       ),
@@ -163,6 +188,7 @@ export async function canWhiteboardTokenReadAsset(
         eq(spaceMembers.userId, meetingConnections.userId),
       ),
     )
+    .leftJoin(users, eq(users.id, meetingConnections.userId))
     .where(
       and(
         eq(meetingConnections.id, input.connectionId),
@@ -173,8 +199,12 @@ export async function canWhiteboardTokenReadAsset(
     .limit(1);
 
   if (!row) return false;
+  if (row.spaceArchivedAt !== null) return false;
+  if (row.userId && (row.userRowId === null || row.userDeletionStartedAt !== null)) {
+    return false;
+  }
   if (row.spaceKind === "personal") return true;
   if (row.subjectType === "guest") return true;
   if (!row.userId) return false;
-  return row.spaceArchivedAt === null && row.membershipRole !== null;
+  return row.membershipRole !== null;
 }

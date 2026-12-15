@@ -189,6 +189,8 @@ interface ViewportControlsProps {
   compact?: boolean;
   /** Optional inline drawing tools rendered centered in the unified 48px studio bar on desktop/iPad. */
   centerSlot?: ReactNode;
+  /** Authoritative meeting-level edit-access request toggle for view-only attendees. */
+  editRequest?: { pending: boolean; onToggle: (active: boolean) => void };
   onPrevPage: () => void;
   onNextPage: () => void;
   onAddPage: () => void;
@@ -211,6 +213,7 @@ export function ViewportControls({
   showPageRailToggle,
   compact = false,
   centerSlot,
+  editRequest,
   onPrevPage,
   onNextPage,
   onAddPage,
@@ -253,18 +256,18 @@ export function ViewportControls({
         </button>
       )}
 
-      {presents && !canEdit && (
+      {presents && !canEdit && editRequest && (
         <button
           type="button"
-          aria-pressed={ui.editRequestPending}
+          aria-pressed={editRequest.pending}
           {...stylex.props(
             styles.pillBtn,
             compact && styles.pillBtnCompact,
-            ui.editRequestPending && styles.mutedBtn,
+            editRequest.pending && styles.mutedBtn,
           )}
-          onClick={() => controller.requestEditAccess(!ui.editRequestPending)}
+          onClick={() => editRequest.onToggle(!editRequest.pending)}
         >
-          <span>{ui.editRequestPending ? "Edit requested" : "Ask to edit"}</span>
+          <span>{editRequest.pending ? "Edit requested" : "Ask to edit"}</span>
         </button>
       )}
 

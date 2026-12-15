@@ -102,6 +102,8 @@ export class WhiteboardSession {
   private surface: MeetingSurfaceState;
   /** This participant hid the surface opened at this revision. */
   private hiddenAtOpenRevision: number | null = null;
+  /** True when the user hid the board while an open RPC was still in flight. */
+  private hiddenPendingOpen = false;
   /** This participant asked to open it; shown before the room confirms. */
   private opening = false;
   /** When the current `openShared()` call began, for timing out stalled opens. */
@@ -188,11 +190,29 @@ export class WhiteboardSession {
   /** The room's surface, as its metadata reports it. Older reports are ignored. */
   setSurface(surface: MeetingSurfaceState | null): void {
     if (!surface || surface.revision <= this.surface.revision) return;
+    const prevOpen = this.surface.open;
+    const boardChanged = surface.whiteboardId !== this.surface.whiteboardId;
     this.surface = surface;
+    if (boardChanged) {
+      this.mintFailures = 0;
+      this.mintRetryAt = 0;
+      this.waitingSince = null;
+    }
     if (surface.open) {
       this.opening = false;
       this.openingSince = null;
       this.openFailed = false;
+      if (!prevOpen && this.hiddenPendingOpen) {
+        this.hiddenAtOpenRevision = surface.openRevision;
+        this.hiddenPendingOpen = false;
+      }
+    } else {
+      // Surface closed remotely: cancel any in-flight open stall/fatal state immediately.
+      this.openSeq += 1;
+      this.opening = false;
+      this.openingSince = null;
+      this.openFailed = false;
+      this.hiddenPendingOpen = false;
     }
     this.changed();
   }
@@ -208,6 +228,7 @@ export class WhiteboardSession {
     this.openingSince = this.now();
     this.openFailed = false;
     this.hiddenAtOpenRevision = null;
+    this.hiddenPendingOpen = false;
     this.options.onOpening?.();
     this.changed();
     try {
@@ -218,6 +239,7 @@ export class WhiteboardSession {
       }
       this.setSurface(surface);
     } catch (error) {
+      this.hiddenPendingOpen = false;
       this.options.logError("[whiteboard] Failed to open the shared surface", error);
       throw error;
     } finally {
@@ -237,6 +259,7 @@ export class WhiteboardSession {
    */
   presented(surface: MeetingSurfaceState): void {
     this.hiddenAtOpenRevision = null;
+    this.hiddenPendingOpen = false;
     this.setSurface(surface);
     this.changed();
   }
@@ -266,6 +289,7 @@ export class WhiteboardSession {
   showLocally(): void {
     if (!this.surface.open || !this.canAttemptOpen) return;
     this.hiddenAtOpenRevision = null;
+    this.hiddenPendingOpen = false;
     this.options.onOpening?.();
     this.changed();
   }
@@ -365,11 +389,15 @@ export class WhiteboardSession {
   }
 
   private hideLocally(): void {
+    const wasOpening = this.opening;
     this.openSeq += 1;
     this.opening = false;
     this.openingSince = null;
     this.openFailed = false;
     this.hiddenAtOpenRevision = this.surface.openRevision;
+    if (wasOpening && !this.surface.open) {
+      this.hiddenPendingOpen = true;
+    }
     this.changed();
   }
 

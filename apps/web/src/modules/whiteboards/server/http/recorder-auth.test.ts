@@ -53,8 +53,8 @@ vi.mock("@/modules/whiteboards/server/documents", () => ({
 const AUTH_SECRET = "test-auth-secret-at-least-32-chars-long!!";
 const MEETING_ID = "mtg_123";
 
-function presentedBoard(whiteboardId: string) {
-  return { whiteboardId, syncRoomId: whiteboardId, status: "active" };
+function presentedBoard(whiteboardId: string, surfaceOpen = true) {
+  return { whiteboardId, syncRoomId: whiteboardId, status: "active", surfaceOpen };
 }
 
 function env(): Env {
@@ -138,6 +138,8 @@ describe("handleRecorderAuth", () => {
       connectionId: "recorder",
       grantPrincipal: { type: "guest_admission", id: "recorder" },
       service: "recorder",
+      meetingId: "mtg_123",
+      documentId: "whiteboard_123",
     });
 
     const response = await handleRecorderAuth(recorderAuthRequest({ recorderToken }), env());

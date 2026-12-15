@@ -11,12 +11,13 @@
  */
 import type { Database } from "@orbmeet/db";
 import {
+  meetingWhiteboardPages,
   meetingWhiteboards,
   whiteboardRevisions,
   whiteboards,
 } from "@orbmeet/db/schema";
 import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
-import type { SnapshotMeta } from "@orbmeet/whiteboard-core/sync-commands";
+import type { SnapshotMeta, TouchedMeetingPage } from "@orbmeet/whiteboard-core/sync-commands";
 import { toWhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import {
   internalMeetingWhiteboardCaptureKey,
@@ -118,6 +119,7 @@ export async function pinMeetingWhiteboardSharedState(
     whiteboardId: usage.whiteboardId,
     commandId: pin.commandId,
     toKey: captureKey,
+    meetingId: pin.meetingId,
     startBefore: pin.startBefore,
   });
   if (!result.ok && result.reason === "expired") {
@@ -127,25 +129,31 @@ export async function pinMeetingWhiteboardSharedState(
     });
     return;
   }
-  const { copy } = expectSyncCommand(result);
+  const { copy, touchedPages } = expectSyncCommand(result);
 
   const unsettled = and(
     eq(meetingWhiteboards.id, usage.id),
     sql`${meetingWhiteboards.capturedRevisionId} is null`,
   );
 
+  // Persist server-tracked handout pages reported by WhiteboardRoom alongside the pin.
+  const pageStatements = buildTouchedMeetingPageStatements(db, usage.id, touchedPages);
+
   // An unchanged board merely advances when it was last shared; guard on the
   // current stored hash in SQL so a concurrent pin that changed the slot isn't
   // silently ignored after an undo back to an older hash.
   if (usage.previousCaptureKey && usage.previousCaptureHash === copy.hash) {
-    const unchanged = await db
-      .update(meetingWhiteboards)
-      .set({ lastSharedAt: now })
-      .where(and(
-        unsettled,
-        eq(meetingWhiteboards.lastSharedSnapshotHash, copy.hash),
-      ));
-    if (getRunChanges(unchanged) > 0) {
+    const unchangedResults = await db.batch([
+      db
+        .update(meetingWhiteboards)
+        .set({ lastSharedAt: now })
+        .where(and(
+          unsettled,
+          eq(meetingWhiteboards.lastSharedSnapshotHash, copy.hash),
+        )),
+      ...pageStatements,
+    ]);
+    if (getRunChanges(unchangedResults[0]) > 0) {
       return;
     }
   }
@@ -203,7 +211,35 @@ export async function pinMeetingWhiteboardSharedState(
         sql`not ${r2KeyBeingDeletedSql(captureKey)}`,
       )),
     ...r2ObjectCleanupStatements(db, usage.previousCaptureKey ? [usage.previousCaptureKey] : [], now),
+    ...pageStatements,
   ]);
+}
+
+function buildTouchedMeetingPageStatements(
+  db: Database,
+  meetingWhiteboardId: string,
+  touchedPages: readonly TouchedMeetingPage[] | undefined,
+) {
+  if (!touchedPages || touchedPages.length === 0) return [];
+  return touchedPages.map((page) =>
+    db
+      .insert(meetingWhiteboardPages)
+      .values({
+        meetingWhiteboardId,
+        pageId: page.pageId,
+        firstPresentedAt: page.firstPresentedAt !== null ? new Date(page.firstPresentedAt * 1000) : null,
+        firstEditedAt: page.firstEditedAt !== null ? new Date(page.firstEditedAt * 1000) : null,
+        handoutOrder: page.handoutOrder,
+      })
+      .onConflictDoUpdate({
+        target: [meetingWhiteboardPages.meetingWhiteboardId, meetingWhiteboardPages.pageId],
+        set: {
+          firstPresentedAt: sql`coalesce(${meetingWhiteboardPages.firstPresentedAt}, excluded.first_presented_at)`,
+          firstEditedAt: sql`coalesce(${meetingWhiteboardPages.firstEditedAt}, excluded.first_edited_at)`,
+          handoutOrder: sql`coalesce(${meetingWhiteboardPages.handoutOrder}, excluded.handout_order)`,
+        },
+      }),
+  );
 }
 
 // A revision a Meeting captured is Meeting history, outside the rolling undo budget.

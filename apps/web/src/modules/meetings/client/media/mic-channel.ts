@@ -384,6 +384,7 @@ export class MicChannel {
       }
       op.take(raw);
     } catch (error) {
+      if (room) await unpublish(room, local).catch(() => undefined);
       local.stop();
       throw error;
     }

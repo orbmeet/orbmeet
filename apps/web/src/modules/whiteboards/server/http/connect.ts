@@ -6,7 +6,11 @@ import { WHITEBOARD_CLOSE_CODES, WHITEBOARD_CLOSE_REASONS } from "@orbmeet/white
 import { clientNetworkFromRequest } from "@/platform/http/client-ip";
 import { deploymentOf, isLocalDevelopment } from "@/platform/http/deployment";
 import { validateOrigin } from "@/platform/http/origin-validation";
-import { enforceRateLimit, rateLimitErrorResponse } from "@/platform/http/rate-limit.server";
+import {
+  enforceMeetingPreAuthRateLimit,
+  enforceRateLimit,
+  rateLimitErrorResponse,
+} from "@/platform/http/rate-limit.server";
 import { whiteboardJwtKeyring } from "@/modules/whiteboards/server/jwt-keyring.server";
 import { validateRoomAuthorityClaims } from "@/modules/whiteboards/server/runtime/authority.server";
 import {
@@ -14,6 +18,7 @@ import {
   INTERNAL_SUBPROTOCOL_HEADER,
 } from "@/modules/whiteboards/server/runtime/headers";
 import { authorityClaimForToken } from "@/modules/whiteboards/server/runtime/room.server";
+import { callCoordinator } from "@/modules/meetings/server/runtime/client.server";
 
 function extractSubprotocolToken(request: Request): { hasSubprotocol: boolean; token: string | null } {
   const raw = request.headers.get("Sec-WebSocket-Protocol");
@@ -59,7 +64,7 @@ export async function handleWhiteboardConnect(request: Request, env: Env): Promi
   }
 
   try {
-    await enforceRateLimit(env, `whiteboard:ws:${clientNetworkFromRequest(request, deployment)}`);
+    await enforceMeetingPreAuthRateLimit(env, `whiteboard:ws:${clientNetworkFromRequest(request, deployment)}`);
   } catch (error) {
     return rateLimitErrorResponse(error, "whiteboard-ws");
   }
@@ -76,13 +81,39 @@ export async function handleWhiteboardConnect(request: Request, env: Env): Promi
     return upgradeAndClose(WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED, hasSubprotocol);
   }
 
+  try {
+    await enforceRateLimit(env, `whiteboard:ws:actor:${claims.sub}`);
+  } catch (error) {
+    return rateLimitErrorResponse(error, "whiteboard-ws");
+  }
+
   const syncRoomId = syncRoomIdFromWhiteboardRoomId(claims.sid);
   if (!syncRoomId) {
     return upgradeAndClose(WHITEBOARD_CLOSE_REASONS.FORBIDDEN, hasSubprotocol);
   }
 
-  const db = createDb(env.DB);
-  const [verdict] = await validateRoomAuthorityClaims(db, syncRoomId, [authorityClaimForToken(claims)]);
+  let verdict: "active" | "refresh" | "denied" | null = null;
+  if (claims.service === "recorder" && env.MEETING_ROOM) {
+    try {
+      const status = await callCoordinator(env, { kind: "recorderStatus", meetingId: claims.meetingId });
+      if (status.kind === "recorderStatus" && status.activeEgress) {
+        if (
+          status.surfaceOpen
+          && status.focus
+          && status.focus.syncRoomId === syncRoomId
+          && status.focus.whiteboardId === claims.documentId
+        ) {
+          verdict = "active";
+        }
+      }
+    } catch {
+      // Fall through to D1 validation below.
+    }
+  }
+  if (verdict === null) {
+    const db = createDb(env.DB);
+    [verdict] = await validateRoomAuthorityClaims(db, syncRoomId, [authorityClaimForToken(claims)]);
+  }
   if (verdict === "refresh") {
     return upgradeAndClose(WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED, hasSubprotocol);
   }

@@ -394,4 +394,69 @@ describe("CameraChannel", () => {
     expect([first.readyState, second.readyState]).toEqual(["ended", "ended"]);
     cam.dispose();
   });
+
+  it("never publishes raw unblurred frames when detachRoom aborts setBackground('blur') before reconnect", async () => {
+    const raw1 = makeRawVideoTrack("v1");
+    const raw2 = makeRawVideoTrack("v2");
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValueOnce(makeStream(raw1)).mockResolvedValueOnce(makeStream(raw2)),
+      },
+    });
+    const gate = deferred<void>();
+    vi.spyOn(LocalVideoTrack.prototype, "setProcessor").mockImplementationOnce(async () => {
+      await gate.promise;
+    });
+
+    const cam = new CameraChannel();
+    const room1 = makeFakeRoom();
+    await cam.attachRoom(room1);
+    // Start enabling blur, then detach room mid-setup so the raw track stays unblurred
+    const enablingBlur = cam.setBackground("blur", null);
+    await vi.waitFor(() => expect(processorHarness.created).toHaveLength(1));
+    cam.detachRoom(room1);
+    gate.resolve();
+    await enablingBlur;
+
+    // Reconnecting to room2 must NOT publish raw1 without blur; it must replace with a blurred track
+    const room2 = makeFakeRoom();
+    await cam.attachRoom(room2);
+    expect(room2.localParticipant.publishTrack).toHaveBeenCalledTimes(1);
+    const publishedTrack = room2.localParticipant.publishTrack.mock.calls[0]?.[0] as LocalVideoTrack;
+    expect(publishedTrack.getProcessor()).toBeDefined();
+    cam.dispose();
+  });
+
+  it("preserves desiredEnabled and auto-restores after pre-join camera unplug and replug", async () => {
+    const raw1 = makeRawVideoTrack("v1");
+    const raw2 = makeRawVideoTrack("v2");
+    const notFound = Object.assign(new DOMException("Requested device not found", "NotFoundError"));
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi
+          .fn()
+          .mockResolvedValueOnce(makeStream(raw1))
+          .mockRejectedValueOnce(notFound)
+          .mockResolvedValueOnce(makeStream(raw2)),
+      },
+    });
+
+    const cam = new CameraChannel();
+    await cam.setEnabled(true);
+    expect(cam.getSnapshot().isOn).toBe(true);
+
+    // Hardware unplugged on pre-join -> track ends, immediate reacquire hits NotFoundError
+    raw1.readyState = "ended";
+    raw1.dispatchEvent(new Event("ended"));
+    await vi.waitFor(() => expect(cam.getSnapshot().lostToDevice).toBe(true));
+    expect(cam.getSnapshot().desiredEnabled).toBe(true);
+
+    // Hardware plugged back in -> reconcileInventory restores the camera automatically
+    cam.reconcileInventory([{ deviceId: "cam-2", kind: "videoinput", label: "USB Cam", groupId: "g2", toJSON: () => ({}) }], false);
+    await vi.waitFor(() => expect(cam.getSnapshot().isOn).toBe(true));
+    expect(cam.getSnapshot().lostToDevice).toBe(false);
+    cam.dispose();
+  });
 });

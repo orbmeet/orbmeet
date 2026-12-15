@@ -20,6 +20,7 @@ import type { SequencedOp } from "@orbmeet/whiteboard-core/wire";
 import {
   applyHistoryChange,
   BoardHistory,
+  createHistoryEntry,
   type HistoryChange,
   type HistoryEntry,
   type HistoryStacks,
@@ -58,9 +59,28 @@ function expandPageClearOp(before: BoardDocument, op: BoardOp): BoardOp | null {
 
 const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 160;
 
+/**
+ * Extract the minimal patch/cell expectations from an undo/redo reference op
+ * so `WhiteboardRoom` can verify collaborative preconditions atomically without
+ * sending full element payloads twice over the wire.
+ */
+function buildCollaborativeGuard(expectedOp: BoardOp): { expectedOp: BoardOp } | undefined {
+  const subs: readonly AtomicBoardOp[] = expectedOp.op === "batch" ? expectedOp.ops : [expectedOp];
+  const guarded = subs.filter(
+    (sub) => sub.op === "table.cell" || sub.op === "element.patch" || sub.op === "page.update",
+  );
+  if (guarded.length === 0) return undefined;
+  const compact: BoardOp = guarded.length === 1 ? guarded[0] : { op: "batch", ops: guarded };
+  if (estimateJsonBytes(compact) > Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 4)) {
+    return undefined;
+  }
+  return { expectedOp: compact };
+}
+
 export interface PendingOp {
   clientOpId: string;
   op: BoardOp;
+  collaborativeGuard?: { expectedOp: BoardOp };
 }
 
 type SubmitResult =
@@ -92,13 +112,13 @@ export class BoardStore {
   private deferred: DeferredAction[] = [];
   private history = new BoardHistory();
   private readonly listeners = new Set<StoreListener>();
-  private onLocalOp?: (clientOpId: string, op: BoardOp) => void;
+  private onLocalOp?: (clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }) => void;
   private onHistoryFailure?: (message: string) => void;
   private actorProvider: () => OpActor | null;
 
   constructor(options: {
     initialDocument?: BoardDocument;
-    onLocalOp?: (clientOpId: string, op: BoardOp) => void;
+    onLocalOp?: (clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }) => void;
     onHistoryFailure?: (message: string) => void;
     actorProvider?: () => OpActor | null;
   } = {}) {
@@ -109,7 +129,7 @@ export class BoardStore {
     this.actorProvider = options.actorProvider ?? (() => null);
   }
 
-  setLocalOpSink(sink?: (clientOpId: string, op: BoardOp) => void): void {
+  setLocalOpSink(sink?: (clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }) => void): void {
     this.onLocalOp = sink;
   }
 
@@ -200,7 +220,8 @@ export class BoardStore {
         const resolved = resolveCollaborativeUndoOp(doc, action.entry.forward, action.entry.inverse);
         op = resolved.kind === "apply" ? resolved.op : null;
       } else {
-        op = action.entry.forward;
+        const resolved = resolveCollaborativeUndoOp(doc, action.entry.inverse, action.entry.forward);
+        op = resolved.kind === "apply" ? resolved.op : null;
       }
       if (!op) continue;
       const res = applyBoardOp(doc, op, actor);
@@ -209,41 +230,51 @@ export class BoardStore {
     this.effectiveDoc = doc;
   }
 
-  private flushDeferred(): PageId[] {
+  private flushDeferred(options: { suppressSink?: boolean } = {}): PageId[] {
     const changed = new Set<PageId>();
     while (this.deferred.length > 0) {
+      // Recompute confirmed + pending FIRST so invalidated pending ops settle
+      // their history actions before checking whether the deferred head is blocked.
+      this.effectiveDoc = this.recomputePendingDoc();
       const head = this.deferred[0];
       if ((head.kind === "undo" || head.kind === "redo") && this.history.isEntryPending(head.entry)) {
         break;
       }
       this.deferred.shift();
-      // Submit directly against `confirmedDoc + pending` (excluding later deferred items)
-      this.effectiveDoc = this.recomputePendingDoc();
 
       if (head.kind === "edit") {
-        const res = this.submit(head.op, head.recordHistory ? "edit" : null, changed);
+        const res = this.submit(
+          head.op,
+          head.recordHistory ? { kind: "edit", entryId: head.previewEntry?.id } : null,
+          { collectChanged: changed, suppressSink: options.suppressSink },
+        );
         if (!res.ok) continue;
         continue;
       }
 
-      if (!this.history.hasEntry(head.kind, head.entry)) {
+      const liveEntry = this.history.findEntry(head.kind, head.entry.id);
+      if (!liveEntry) {
         continue;
       }
 
       if (head.kind === "undo") {
-        const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, head.entry.forward, head.entry.inverse);
+        const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, liveEntry.forward, liveEntry.inverse);
         if (resolved.kind === "obsolete") {
-          this.history.record({ kind: "forget", entry: head.entry }, []);
+          this.history.record({ kind: "forget", entry: liveEntry }, []);
           continue;
         }
         if (resolved.kind === "conflict") {
           this.onHistoryFailure?.(resolved.message);
           continue;
         }
-        const res = this.submit(resolved.op, { kind: "undo", entry: head.entry }, changed);
+        const res = this.submit(resolved.op, { kind: "undo", entry: liveEntry }, {
+          collectChanged: changed,
+          suppressSink: options.suppressSink,
+          collaborativeGuard: buildCollaborativeGuard(liveEntry.forward),
+        });
         if (!res.ok) {
           if (res.reason === "not_found") {
-            this.history.record({ kind: "forget", entry: head.entry }, []);
+            this.history.record({ kind: "forget", entry: liveEntry }, []);
           } else {
             this.onHistoryFailure?.(res.message);
           }
@@ -251,10 +282,23 @@ export class BoardStore {
         continue;
       }
 
-      const res = this.submit(head.entry.forward, { kind: "redo", entry: head.entry }, changed);
+      const resolvedRedo = resolveCollaborativeUndoOp(this.effectiveDoc, liveEntry.inverse, liveEntry.forward);
+      if (resolvedRedo.kind === "obsolete") {
+        this.history.record({ kind: "forget", entry: liveEntry }, []);
+        continue;
+      }
+      if (resolvedRedo.kind === "conflict") {
+        this.onHistoryFailure?.(resolvedRedo.message);
+        continue;
+      }
+      const res = this.submit(resolvedRedo.op, { kind: "redo", entry: liveEntry }, {
+        collectChanged: changed,
+        suppressSink: options.suppressSink,
+        collaborativeGuard: buildCollaborativeGuard(liveEntry.inverse),
+      });
       if (!res.ok) {
         if (res.reason === "not_found") {
-          this.history.record({ kind: "forget", entry: head.entry }, []);
+          this.history.record({ kind: "forget", entry: liveEntry }, []);
         } else {
           this.onHistoryFailure?.(res.message);
         }
@@ -266,19 +310,27 @@ export class BoardStore {
 
   /**
    * Replace confirmed state on full welcome hydration or restore.
-   * When `preservePending` is true (normal reconnect), rebases unacknowledged
-   * local ops on top of the hydrated document and returns them for resend.
+   * When `preservePending` is true (normal reconnect), settles any pending ops
+   * already acknowledged in `committedClientOpIds`, rebases remaining local ops
+   * on top of the hydrated document without firing `onLocalOp` re-entrantly,
+   * and returns the complete FIFO list for resend.
    */
   hydrate(
     seq: number,
     doc: BoardDocument,
-    options: { preservePending?: boolean } = {},
+    options: { preservePending?: boolean; committedClientOpIds?: readonly string[] } = {},
   ): readonly PendingOp[] {
     this._hydrated = true;
     this.confirmedSeq = seq;
     this.confirmedDoc = doc;
     if (options.preservePending) {
-      this.flushDeferred();
+      if (options.committedClientOpIds && options.committedClientOpIds.length > 0) {
+        const committed = new Set(options.committedClientOpIds);
+        for (const id of this.pending.map((item) => item.clientOpId)) {
+          if (committed.has(id)) this.settle(id, true);
+        }
+      }
+      this.flushDeferred({ suppressSink: true });
     } else {
       this.pending = [];
       this.deferred = [];
@@ -355,7 +407,7 @@ export class BoardStore {
     }
     this.confirmedDoc = workingDoc;
     this.confirmedSeq = workingSeq;
-    for (const p of this.flushDeferred()) changed.add(p);
+    for (const p of this.flushDeferred({ suppressSink: true })) changed.add(p);
     this.emit([...changed], false);
     return { ok: true, pending: this.pending };
   }
@@ -422,13 +474,13 @@ export class BoardStore {
       const checked = this.validateForLocalApply(this.effectiveDoc, op);
       if (!checked.ok) return false;
       const previewInverse = recordHistory ? invertBoardOpFull(this.effectiveDoc, checked.op) : null;
-      const previewEntry = previewInverse ? { forward: checked.op, inverse: previewInverse } : null;
+      const previewEntry = previewInverse ? createHistoryEntry(checked.op, previewInverse) : null;
       this.deferred.push({ kind: "edit", op: checked.op, recordHistory, previewEntry });
       this.effectiveDoc = checked.doc;
       this.emit([...checked.changed], true);
       return true;
     }
-    return this.submit(op, recordHistory ? "edit" : null).ok;
+    return this.submit(op, recordHistory ? { kind: "edit" } : null).ok;
   }
 
   private validateForLocalApply(
@@ -478,28 +530,42 @@ export class BoardStore {
 
   private submit(
     rawOp: BoardOp,
-    history: HistoryChange | "edit" | null,
-    collectChanged?: Set<PageId>,
+    history: HistoryChange | { kind: "edit"; entryId?: string } | null,
+    options: {
+      collectChanged?: Set<PageId>;
+      suppressSink?: boolean;
+      collaborativeGuard?: { expectedOp: BoardOp };
+    } = {},
   ): SubmitResult {
     const before = this.effectiveDoc;
     const checked = this.validateForLocalApply(before, rawOp);
     if (!checked.ok) return checked;
 
-    const outgoing = this.onLocalOp
-      ? checked.chunks.map((chunk) => ({ clientOpId: "op_" + crypto.randomUUID(), op: chunk }))
+    const attachGuard = checked.chunks.length === 1 ? options.collaborativeGuard : undefined;
+    const outgoing: PendingOp[] = this.onLocalOp
+      ? checked.chunks.map((chunk) => ({
+          clientOpId: "op_" + crypto.randomUUID(),
+          op: chunk,
+          ...(attachGuard ? { collaborativeGuard: attachGuard } : {}),
+        }))
       : [];
     const initialChunkInverses = new Map<string, AtomicBoardOp[]>();
     for (let i = 0; i < outgoing.length; i += 1) {
       initialChunkInverses.set(outgoing[i].clientOpId, checked.chunkInverses[i]);
     }
 
-    if (history === "edit") {
+    let resolvedHistory: HistoryChange | null = null;
+    if (history && "entry" in history) {
+      resolvedHistory = history;
+    } else if (history?.kind === "edit") {
       const inverse = invertBoardOpFull(before, checked.op);
-      history = inverse ? { kind: "edit", entry: { forward: checked.op, inverse } } : null;
+      resolvedHistory = inverse
+        ? { kind: "edit", entry: createHistoryEntry(checked.op, inverse, history.entryId) }
+        : null;
     }
-    if (history) {
+    if (resolvedHistory) {
       this.history.record(
-        history,
+        resolvedHistory,
         outgoing.map((item) => item.clientOpId),
         initialChunkInverses,
       );
@@ -507,12 +573,14 @@ export class BoardStore {
     if (!this.onLocalOp) this.confirmedDoc = checked.doc;
     this.pending.push(...outgoing);
     this.effectiveDoc = checked.doc;
-    if (collectChanged) {
-      for (const p of checked.changed) collectChanged.add(p);
+    if (options.collectChanged) {
+      for (const p of checked.changed) options.collectChanged.add(p);
     } else {
       this.emit([...checked.changed], true);
     }
-    for (const item of outgoing) this.onLocalOp?.(item.clientOpId, item.op);
+    if (!options.suppressSink) {
+      for (const item of outgoing) this.onLocalOp?.(item.clientOpId, item.op, item.collaborativeGuard);
+    }
     return { ok: true };
   }
 
@@ -521,24 +589,27 @@ export class BoardStore {
       const entry = this.virtualStacks()[kind].at(-1);
       if (!entry) return false;
 
-      let opToApply: BoardOp;
-      if (kind === "undo") {
-        const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, entry.forward, entry.inverse);
-        if (resolved.kind === "obsolete") {
-          if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
-            this.history.record({ kind: "forget", entry }, []);
-            continue;
-          }
-          return false;
+      const expectedOp = kind === "undo" ? entry.forward : entry.inverse;
+      const targetOp = kind === "undo" ? entry.inverse : entry.forward;
+      const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, expectedOp, targetOp);
+      if (resolved.kind === "obsolete") {
+        if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+          this.history.record({ kind: "forget", entry }, []);
+          continue;
         }
-        if (resolved.kind === "conflict") {
-          this.onHistoryFailure?.(resolved.message);
-          return false;
-        }
-        opToApply = resolved.op;
-      } else {
-        opToApply = entry.forward;
+        return false;
       }
+      if (resolved.kind === "conflict") {
+        // For Redo, drop the conflicted entry so the user isn't permanently
+        // wedged behind one collaborator-modified item and can still redo
+        // unrelated edits underneath it.
+        if (kind === "redo" && this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+          this.history.record({ kind: "forget", entry }, []);
+        }
+        this.onHistoryFailure?.(resolved.message);
+        return false;
+      }
+      const opToApply = resolved.op;
 
       if (this.onLocalOp && (this.deferred.length > 0 || this.history.isEntryPending(entry))) {
         const checked = this.validateForLocalApply(this.effectiveDoc, opToApply);
@@ -556,7 +627,9 @@ export class BoardStore {
         return true;
       }
 
-      const res = this.submit(opToApply, { kind, entry });
+      const res = this.submit(opToApply, { kind, entry }, {
+        collaborativeGuard: buildCollaborativeGuard(expectedOp),
+      });
       if (res.ok) return true;
       if (res.reason === "not_found") {
         // Target was deleted by a peer; drop only this obsolete entry.

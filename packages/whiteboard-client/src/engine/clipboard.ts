@@ -133,7 +133,10 @@ export async function writeSelection(
   const clipboard = navigator.clipboard;
   if (elements.every(el => el.type === "text")) {
     const text = elements.map(elementPlainText).join("\n");
-    if (!clipboard?.write || typeof ClipboardItem === "undefined") return clipboard.writeText(text);
+    if (!clipboard?.write || typeof ClipboardItem === "undefined") {
+      if (!clipboard?.writeText) throw new Error("Clipboard unavailable");
+      return clipboard.writeText(text);
+    }
     const span = document.createElement("span");
     span.dataset.orbmeetCopy = marker;
     span.style.whiteSpace = "pre-wrap";
@@ -161,7 +164,10 @@ export function readPasteEvent(data: DataTransfer): ClipboardContent {
 }
 
 export async function readSystemClipboard(): Promise<ClipboardContent> {
-  if (!navigator.clipboard?.read) return { text: await navigator.clipboard.readText() };
+  if (!navigator.clipboard?.read) {
+    if (!navigator.clipboard?.readText) throw new Error("Clipboard unavailable");
+    return { text: await navigator.clipboard.readText() };
+  }
   for (const item of await navigator.clipboard.read()) {
     const html = item.types.includes("text/html")
       ? await item.getType("text/html").then(blob => blob.text()).catch(() => "")

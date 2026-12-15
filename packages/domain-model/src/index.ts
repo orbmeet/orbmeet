@@ -136,6 +136,7 @@ export const MEETING_WHITEBOARD_CAPTURE_STATUSES = [
   "live",
   "capturing",
   "captured",
+  "skipped",
   "failed",
 ] as const;
 export const WHITEBOARD_ASSET_STATUSES = [

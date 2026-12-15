@@ -90,8 +90,12 @@ export type Command =
   | { kind: "setCaptionLanguage"; subject: Subject; attemptId: string; language: string }
   /** Let an attendee edit the meeting's boards, named as the board server names people. */
   | { kind: "grantBoardEdit"; subject: Subject; principal: WhiteboardGrantPrincipal }
+  /** Decline an attendee's request to edit the meeting's boards. */
+  | { kind: "denyBoardEdit"; subject: Subject; principal: WhiteboardGrantPrincipal }
   /** Take back an attendee's board edit access. */
   | { kind: "revokeBoardEdit"; subject: Subject; principal: WhiteboardGrantPrincipal }
+  /** An attendee asks to edit the meeting's boards, or withdraws their ask. */
+  | { kind: "requestBoardEdit"; subject: Subject; attemptId: string; requested: boolean }
   | { kind: "stopScreenShare"; subject: Subject; attemptId: string }
   /** An attendee asks for the board to open for everyone, or takes the ask back. */
   | { kind: "requestBoard"; subject: Subject; attemptId: string; requested: boolean }
@@ -137,7 +141,7 @@ export type Command =
    * A user's Space authority as the coordinator read it at `readAt`, on its
    * own clock. Not applied over a role an admission took from a later read.
    */
-  | { kind: "authority"; userId: string; spaceRole: SpaceRole; reason: string; readAt: number }
+  | { kind: "authority"; userId: string; spaceRole: SpaceRole; accountDeleted?: boolean; reason: string; readAt: number }
   | { kind: "revoke"; userId: string; reason: string };
 
 export interface ObservedEgress {
@@ -193,14 +197,15 @@ export type EffectResult =
   /** `room`: the instance of the LiveKit room the write was planned for. */
   | { kind: "metadataApplied"; placement: Placement; room: number; version: number }
   /** The Space authority of the users an `authority` check named, as read no earlier than `requestedAt`. */
-  | { kind: "authorityChecked"; requestedAt: number; roles: Array<{ userId: string; spaceRole: SpaceRole }> }
+  | { kind: "authorityChecked"; requestedAt: number; roles: Array<{ userId: string; spaceRole: SpaceRole; accountDeleted?: boolean }> }
   | { kind: "egressStartResult"; placement: Placement; opId: string; egressId: string | null; error: string | null }
   | { kind: "egressStopped"; placement: Placement; egressId: string; missing: boolean }
   | { kind: "roomDeleted"; placement: Placement }
   | { kind: "finalized" }
   | { kind: "postTasksDone" }
   | { kind: "whiteboardPinned"; usageId: string; commandId: string }
-  | { kind: "whiteboardAuthorityApplied"; admissionId: string; hash: string }
+  | { kind: "whiteboardAuthorityApplied"; admissionId: string; syncRoomId: string; hash: string }
+  | { kind: "whiteboardMeetingRevoked"; syncRoomId: string; revision: number }
   | { kind: "whiteboardCaptureStarted" }
   | { kind: "drained" }
   /** `placement`: the placement a failed effect on the media node was planned for. */
@@ -287,7 +292,7 @@ export type Reply =
   | { kind: "removed"; keptOut: KeptOut }
   | { kind: "ok" };
 
-export type KeptOut = "account" | "network" | "none";
+export type KeptOut = "account" | "none";
 
 // ─── Effects ─────────────────────────────────────────────────────────────────
 
@@ -349,12 +354,21 @@ export type Effect =
   | {
       key: `whiteboard.authority:${string}`;
       kind: "whiteboard.authority";
+      meetingId: string;
       admissionId: string;
       syncRoomId: string;
       principalKey: string;
       /** The admission lost whiteboard management: suspend its writes until re-read. */
       narrowed: boolean;
       hash: string;
+    }
+  /** Have a board's sync room re-read all sessions for this meeting after close, switch-away, or end. */
+  | {
+      key: `whiteboard.revokeMeeting:${string}`;
+      kind: "whiteboard.revokeMeeting";
+      meetingId: string;
+      syncRoomId: string;
+      revision: number;
     }
   /** Start the ended meeting's whiteboard capture job, once every pin settled. */
   | { key: "whiteboard.capture"; kind: "whiteboard.capture" }

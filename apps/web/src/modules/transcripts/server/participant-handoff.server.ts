@@ -7,7 +7,7 @@
 import type { Database } from "@orbmeet/db";
 import { meetingSummaries, meetingWhiteboards } from "@orbmeet/db/schema";
 import { Errors } from "@/lib/app-errors";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { asc, desc, eq } from "drizzle-orm";
 import { canAccessMeetingHistory, guestCanAccessMeetingHistory } from "@/modules/meetings/server/access/resource-access";
 import { findCapturedWhiteboardRevisions, findMeetingHandoutPages, loadAuthorizedCapturedDocument } from "@/modules/whiteboards/server/handouts.server";
 import { summaryMatchesTranscriptSnapshot } from "./transcript-chunks";
@@ -24,22 +24,21 @@ async function listParticipantHandoffWhiteboards(db: Database, meetingId: string
     .select({
       whiteboardId: meetingWhiteboards.whiteboardId,
       title: meetingWhiteboards.titleAtEnd,
+      captureStatus: meetingWhiteboards.captureStatus,
       revisionId: meetingWhiteboards.capturedRevisionId,
       capturedAt: meetingWhiteboards.capturedAt,
     })
     .from(meetingWhiteboards)
-    .where(
-      and(
-        eq(meetingWhiteboards.meetingId, meetingId),
-        eq(meetingWhiteboards.captureStatus, "captured"),
-      ),
-    )
+    .where(eq(meetingWhiteboards.meetingId, meetingId))
     .orderBy(asc(meetingWhiteboards.attachedAt));
-  return rows.flatMap((row) =>
-    row.revisionId
+  const whiteboardsCapturing = rows.some(
+    (row) => row.captureStatus === "live" || row.captureStatus === "capturing",
+  );
+  const whiteboards = rows.flatMap((row) =>
+    row.captureStatus === "captured" && row.revisionId
       ? [
           {
-            ...row,
+            whiteboardId: row.whiteboardId,
             title: row.title ?? "Whiteboard",
             revisionId: row.revisionId,
             capturedAt: row.capturedAt?.toISOString() ?? null,
@@ -47,6 +46,7 @@ async function listParticipantHandoffWhiteboards(db: Database, meetingId: string
         ]
       : [],
   );
+  return { whiteboards, whiteboardsCapturing };
 }
 
 function projectParticipantHandoffSummary(summary: {
@@ -98,8 +98,8 @@ export async function getParticipantHandoffSummaryImpl({
   data: ParticipantHandoffInput;
   context: RequestFnContext;
 }) {
-  await enforceRateLimit(env, `summary:get:${clientNetwork}`);
   await assertParticipantHandoffAccess(db, user, data.meetingId, data.admissionId);
+  await enforceRateLimit(env, `summary:get:${user?.id ?? data.admissionId ?? clientNetwork}`);
 
   const meeting = await db.query.meetings.findFirst({
     where: { id: data.meetingId },
@@ -116,11 +116,11 @@ export async function getParticipantHandoffSummaryImpl({
   if (!meeting) throw Errors.NOT_FOUND("Meeting");
 
   if (meeting.status !== "ended") {
-    const whiteboards = await listParticipantHandoffWhiteboards(db, meeting.id);
-    return { status: "active" as const, summary: null, whiteboards };
+    const { whiteboards, whiteboardsCapturing } = await listParticipantHandoffWhiteboards(db, meeting.id);
+    return { status: "active" as const, summary: null, whiteboards, whiteboardsCapturing };
   }
 
-  const [whiteboards, row] = await Promise.all([
+  const [{ whiteboards, whiteboardsCapturing }, row] = await Promise.all([
     listParticipantHandoffWhiteboards(db, meeting.id),
     db
       .select({
@@ -162,13 +162,14 @@ export async function getParticipantHandoffSummaryImpl({
       && (state.status !== "pending"
         || Date.now() - (meeting.endedAt?.getTime() ?? 0) >= NO_SPEECH_GRACE_MS);
     if (state.status === "pending" && !nobodySpoke) {
-      return { status: "pending" as const, summary: null, whiteboards };
+      return { status: "pending" as const, summary: null, whiteboards, whiteboardsCapturing };
     }
     return {
       status: "unavailable" as const,
       reason: unavailableReason(state, nobodySpoke),
       summary: null,
       whiteboards,
+      whiteboardsCapturing,
     };
   }
 
@@ -176,6 +177,7 @@ export async function getParticipantHandoffSummaryImpl({
     status: "ready" as const,
     summary: projectParticipantHandoffSummary(current),
     whiteboards,
+    whiteboardsCapturing,
   };
 }
 
@@ -186,8 +188,8 @@ export async function getParticipantHandoffWhiteboardImpl({
   data: ParticipantHandoffWhiteboardInput;
   context: RequestFnContext;
 }) {
-  await enforceRateLimit(env, `whiteboard:get:${clientNetwork}`);
   await assertParticipantHandoffAccess(db, user, data.meetingId, data.admissionId);
+  await enforceRateLimit(env, `whiteboard:get:${user?.id ?? data.admissionId ?? clientNetwork}`);
   const [captured] = await findCapturedWhiteboardRevisions(db, data.meetingId, data.whiteboardId);
   if (!captured) throw Errors.NOT_FOUND("Meeting Whiteboard version");
   const handoutPages = await findMeetingHandoutPages(db, [captured.meetingWhiteboardId]);

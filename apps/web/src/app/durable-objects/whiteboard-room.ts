@@ -33,7 +33,7 @@ export class WhiteboardRoom extends DurableObject<Env> {
   }
 
   private hostInstance(): Promise<WhiteboardRoomHost> {
-    this.host ??= (async () => {
+    this.host ??= this.ctx.blockConcurrencyWhile(async () => {
       const [{ WhiteboardRoomHost }, { validateBoardDocument }] = await Promise.all([
         import("@/modules/whiteboards/server/runtime/room.server"),
         import("@orbmeet/whiteboard-core/snapshot"),
@@ -69,7 +69,7 @@ export class WhiteboardRoom extends DurableObject<Env> {
           return validated.document;
         },
       });
-    })().catch((error: unknown) => {
+    }).catch((error: unknown) => {
       this.host = null;
       throw error;
     });

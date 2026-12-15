@@ -390,9 +390,11 @@ function WhiteboardsShownList({ whiteboards }: { whiteboards: EndedMeeting["whit
             <span {...stylex.props(styles.boardStatus)}>
               {board.snapshotId
                 ? "Captured as participants saw it"
-                : board.captureStatus === "failed"
-                  ? "This Whiteboard could not be saved"
-                  : "Capturing…"}
+                : board.captureStatus === "skipped"
+                  ? "Nothing was shared"
+                  : board.captureStatus === "failed"
+                    ? "This Whiteboard could not be saved"
+                    : "Capturing…"}
             </span>
           }
         />

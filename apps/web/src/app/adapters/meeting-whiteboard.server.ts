@@ -21,8 +21,8 @@ export const meetingWhiteboardEffects: MeetingWhiteboardEffects = {
     if (!isWhiteboardConfigured(env)) return;
     await pinMeetingWhiteboardSharedState(db, env, input);
   },
-  refreshAuthority: (env, syncRoomId, principalKey) =>
-    refreshBoardAuthority(env, syncRoomId, principalKey),
+  refreshAuthority: (env, syncRoomId, options) =>
+    refreshBoardAuthority(env, syncRoomId, options),
 };
 
 export const resolveMeetingJoinSurface: MeetingJoinSurfaceResolver = async ({

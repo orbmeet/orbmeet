@@ -225,7 +225,9 @@ function createHarness(options: {
   };
 }
 
-function makeClaims(overrides: Partial<WhiteboardJWTClaims> = {}): WhiteboardJWTClaims {
+function makeClaims(
+  overrides: Partial<Extract<WhiteboardJWTClaims, { service: "meeting" }>> = {},
+): WhiteboardJWTClaims {
   const now = Math.floor(Date.now() / 1000);
   return {
     sub: "user_1",
@@ -236,6 +238,7 @@ function makeClaims(overrides: Partial<WhiteboardJWTClaims> = {}): WhiteboardJWT
     connectionId: "conn_1",
     grantPrincipal: { type: "user", id: "user_1" },
     service: "meeting",
+    meetingId: "mtg_1",
     documentId: "wb_1",
     iss: "orbmeet",
     aud: "whiteboard",
@@ -386,8 +389,8 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     // Grant edit in-place without reconnecting
     const updated = await wokenHost.executeCommand("updatePermissions", {
       whiteboardRoomId: roomId,
+      meetingId: "mtg_1",
       principalKey: "user:user_2",
-      service: "meeting",
       capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
     });
     expect(updated).toEqual({ ok: true, status: "updated", updatedSessions: 1 });
@@ -876,5 +879,229 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     expect(retry.ok && retry.restorePoint !== null).toBe(true);
     expect((await host.getDocument(roomId)).pages).toHaveLength(1);
     expect(harness.r2.objects.has("whiteboards/wb_restore_safe/revisions/undo_rs.json")).toBe(true);
+  });
+
+  it("isolates cross-meeting permission updates/revocations, tracks touchedPages server-side, and enforces collaborativeGuard", async () => {
+    const roomId = toWhiteboardRoomId("wb_shared_space");
+    const harness = createHarness();
+    const host = harness.makeHost();
+
+    // Meeting A and Meeting B share the same Space board
+    const wsA = await harness.attachFakeClient(
+      host,
+      makeClaims({
+        sid: roomId,
+        documentId: "wb_shared_space",
+        meetingId: "mtg_A",
+        sub: "u_alice",
+        name: "Alice",
+        connectionId: "conn_a",
+        grantPrincipal: { type: "user", id: "u_alice" },
+        capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+      }),
+    );
+    const wsB = await harness.attachFakeClient(
+      host,
+      makeClaims({
+        sid: roomId,
+        documentId: "wb_shared_space",
+        meetingId: "mtg_B",
+        sub: "u_alice",
+        name: "Alice",
+        connectionId: "conn_b",
+        grantPrincipal: { type: "user", id: "u_alice" },
+        capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+      }),
+    );
+    await host.webSocketMessage(wsA as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+    await host.webSocketMessage(wsB as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+
+    // Meeting B revoking Alice's edit permission must NOT downgrade Meeting A's session
+    const permRes = await host.executeCommand("updatePermissions", {
+      whiteboardRoomId: roomId,
+      meetingId: "mtg_B",
+      principalKey: "user:u_alice",
+      capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+    });
+    expect(permRes).toEqual({ ok: true, status: "updated", updatedSessions: 1 });
+    expect(wsB.messages().some((m) => m.type === "permissions" && !m.capabilities.canEditWhiteboard)).toBe(true);
+    expect(wsA.messages().some((m) => m.type === "permissions")).toBe(false);
+
+    // Meeting A edits page_1; capture returns touchedPages for mtg_A
+    await host.webSocketMessage(
+      wsA as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_tbl",
+        op: {
+          op: "element.upsert",
+          element: {
+            id: "tbl_g",
+            type: "table",
+            pageId: "page_1",
+            zIndex: "a0",
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 80,
+            rotation: 0,
+            locked: false,
+            headerRow: false,
+            color: "#000000",
+            cells: [["v0"]],
+          },
+        },
+      }),
+    );
+    const cap = await host.executeCommand("capture", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_shared_space",
+      commandId: "cmd_cap_shared",
+      toKey: "whiteboards/wb_shared_space/revisions/shared_1.json",
+      meetingId: "mtg_A",
+    });
+    expect(cap.ok).toBe(true);
+    if (!cap.ok) throw new Error("expected capture ok");
+    expect(cap.touchedPages).toEqual([
+      expect.objectContaining({
+        pageId: "page_1",
+        firstPresentedAt: expect.any(Number),
+        firstEditedAt: expect.any(Number),
+      }),
+    ]);
+
+    // collaborativeGuard NACKs stale undo when cell value diverged from expectedOp
+    await host.webSocketMessage(
+      wsA as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_guard_nack",
+        op: { op: "table.cell", elementId: "tbl_g", row: 0, column: 0, value: "stale_undo" },
+        collaborativeGuard: {
+          expectedOp: { op: "table.cell", elementId: "tbl_g", row: 0, column: 0, value: "expected_something_else" },
+        },
+      }),
+    );
+    expect(wsA.messages()).toContainEqual(
+      expect.objectContaining({ type: "nack", clientOpId: "op_guard_nack", reason: "conflict" }),
+    );
+
+    // Read-only session (wsB after permission downgrade) cannot emit laser ephemeral events
+    const prevA = wsA.messages().length;
+    await host.webSocketMessage(
+      wsB as unknown as WebSocket,
+      JSON.stringify({
+        type: "ephemeral",
+        event: { kind: "laser", pageId: "page_1", points: [[1, 1], [5, 5]], active: true },
+      }),
+    );
+    expect(wsA.messages().slice(prevA)).toHaveLength(0);
+
+    // Full-snapshot reconnect includes committedClientOpIds for the connecting actor
+    const wsAReconnect = await harness.attachFakeClient(
+      host,
+      makeClaims({
+        sid: roomId,
+        documentId: "wb_shared_space",
+        meetingId: "mtg_A",
+        sub: "u_alice",
+        name: "Alice",
+        connectionId: "conn_a_2",
+        grantPrincipal: { type: "user", id: "u_alice" },
+      }),
+    );
+    await host.webSocketMessage(wsAReconnect as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+    const welcome = wsAReconnect.messages().find((m) => m.type === "welcome");
+    expect(welcome?.type === "welcome" && welcome.committedClientOpIds).toContain("op_tbl");
+  });
+
+  it("does not mark unshown imported PDF pages as edited, records implicit page-delete nav, preserves touchedPages on capture retry, and does not suspend meeting writes on non-narrowed refreshAuthority", async () => {
+    const roomId = toWhiteboardRoomId("wb_regressions");
+    const harness = createHarness();
+    const host = harness.makeHost();
+    const ws = await harness.attachFakeClient(
+      host,
+      makeClaims({
+        sid: roomId,
+        documentId: "wb_regressions",
+        meetingId: "mtg_reg",
+        sub: "u_host",
+        name: "Host",
+        connectionId: "conn_h",
+        grantPrincipal: { type: "user", id: "u_host" },
+        capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+      }),
+    );
+    await host.webSocketMessage(ws as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+
+    // 1. Importing a 2-page PDF must NOT mark imported pages as edited in room_meeting_pages
+    const imported = await host.executeCommand("insertPdfPages", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_regressions",
+      commandId: "cmd_pdf_reg",
+      meetingId: "mtg_reg",
+      pages: [
+        { assetKey: "whiteboards/wb_regressions/assets/p1.png", width: 800, height: 1000, pageNumber: 1 },
+        { assetKey: "whiteboards/wb_regressions/assets/p2.png", width: 800, height: 1000, pageNumber: 2 },
+      ],
+    });
+    expect(imported.ok).toBe(true);
+    if (!imported.ok) throw new Error("expected insertPdfPages ok");
+
+    // 2. Deleting the currently presented page_1 implicitly advances nav to the first imported page
+    await host.webSocketMessage(
+      ws as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_del_p1",
+        op: { op: "page.delete", pageId: "page_1" },
+      }),
+    );
+
+    const snapKey = "whiteboards/wb_regressions/revisions/cap_retry.json";
+    const cap1 = await host.executeCommand("capture", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_regressions",
+      commandId: "cmd_cap_reg",
+      toKey: snapKey,
+      meetingId: "mtg_reg",
+    });
+    expect(cap1.ok).toBe(true);
+    if (!cap1.ok) throw new Error("expected capture ok");
+    const touchedIds = (cap1.touchedPages ?? []).map((p) => p.pageId);
+    // Implicitly navigated first PDF page IS recorded; unshown second PDF page is NOT!
+    expect(touchedIds).toContain(imported.insertedPageIds[0]);
+    expect(touchedIds).not.toContain(imported.insertedPageIds[1]);
+
+    // 3. Simulate DO reset after R2 write before command receipt was saved: retry still recovers touchedPages
+    const retryCap = await host.executeCommand("capture", {
+      whiteboardRoomId: roomId,
+      whiteboardId: "wb_regressions",
+      commandId: "cmd_cap_reg_retry",
+      toKey: snapKey,
+      meetingId: "mtg_reg",
+    });
+    expect(retryCap.ok).toBe(true);
+    if (!retryCap.ok) throw new Error("expected retry capture ok");
+    expect((retryCap.touchedPages ?? []).map((p) => p.pageId)).toContain(imported.insertedPageIds[0]);
+    expect((retryCap.touchedPages ?? []).map((p) => p.pageId)).not.toContain(imported.insertedPageIds[1]);
+
+    // 4. Non-narrowed refreshAuthority (promotion) must NOT suspend writes even if D1 fails
+    const refreshRes = await host.executeCommand("refreshAuthority", {
+      whiteboardRoomId: roomId,
+      meetingId: "mtg_reg",
+      suspendWrites: false,
+    });
+    expect(refreshRes.ok).toBe(true);
+    await host.webSocketMessage(
+      ws as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_after_promo",
+        op: { op: "page.update", pageId: imported.insertedPageIds[0], patch: { name: "Still Editable" } },
+      }),
+    );
+    expect(ws.messages().some((m) => m.type === "nack" && m.clientOpId === "op_after_promo")).toBe(false);
+    expect((await host.getDocument(roomId)).pages[0]?.name).toBe("Still Editable");
   });
 });
