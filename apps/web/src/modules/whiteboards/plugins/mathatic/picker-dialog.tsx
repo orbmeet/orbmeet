@@ -2,27 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { pageElements } from "@orbmeet/whiteboard-core/document";
 import type { BoardController } from "@orbmeet/whiteboard-client/react";
-import { accent, border, danger, ink, neutral, surface, warning } from "@orbmeet/ui/tokens/colors.stylex";
-import { radii } from "@orbmeet/ui/tokens/radii.stylex";
-import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
-import { space } from "@orbmeet/ui/tokens/space.stylex";
-import { leading, text, weight } from "@orbmeet/ui/tokens/typography.stylex";
 import * as stylex from "@stylexjs/stylex";
-import {
-  BookOpen,
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  ExternalLink,
-  FilePlus2,
-  Image as ImageIcon,
-  Layers,
-  Loader2,
-  Plus,
-  Search,
-  Shuffle,
-  X,
-} from "lucide-react";
+import { BookOpen, Layers, Search, Shuffle, X } from "lucide-react";
 import { isAbortError, type MathaticClient } from "./client";
 import {
   MATHATIC_CATEGORIES,
@@ -31,8 +12,6 @@ import {
   MATHATIC_ROUND_LABELS,
   MATHATIC_TOPICS,
   formatMathaticNumber,
-  formatMathaticPaperLabel,
-  formatMathaticProblemHeader,
   formatMathaticTopicLabel,
   type MathaticCategory,
   type MathaticLocale,
@@ -44,8 +23,16 @@ import {
   type MathaticSitting,
   type MathaticTopic,
 } from "./contract";
-import { MathaticFiguresStrip, MathaticHtmlPreview } from "./html-preview";
 import { getPlacedMathaticProblemIds } from "./meta";
+import { MathaticListPane } from "./picker-list-pane";
+import { MathaticPreviewPane } from "./picker-preview-pane";
+import {
+  pickerStyles as styles,
+  readStoredCategory,
+  readStoredLocale,
+  writeStoredCategory,
+  writeStoredLocale,
+} from "./picker-styles";
 import {
   placeMathaticProblem,
   type MathaticPlacementMode,
@@ -61,501 +48,8 @@ export interface MathaticInitialPaper {
   lang?: MathaticLocale;
 }
 
-const CATEGORY_STORAGE_KEY = "orbmeet.mathatic.category";
-const LOCALE_STORAGE_KEY = "orbmeet.mathatic.locale";
 const QUICK_YEAR_COUNT = 6;
-const NARROW = "@media (max-width: 780px)" as const;
 
-function readStoredCategory(fallback: MathaticCategory): MathaticCategory {
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CATEGORY_STORAGE_KEY) : null;
-    if (raw && (MATHATIC_CATEGORIES as readonly string[]).includes(raw)) {
-      return raw as MathaticCategory;
-    }
-  } catch {
-    // Ignore storage access errors.
-  }
-  return fallback;
-}
-
-function writeStoredCategory(category: MathaticCategory): void {
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(CATEGORY_STORAGE_KEY, category);
-    }
-  } catch {
-    // Ignore storage access errors.
-  }
-}
-
-function readStoredLocale(fallback: MathaticLocale): MathaticLocale {
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(LOCALE_STORAGE_KEY) : null;
-    if (raw === "en" || raw === "bn") return raw;
-  } catch {
-    // Ignore storage access errors.
-  }
-  return fallback;
-}
-
-function writeStoredLocale(locale: MathaticLocale): void {
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
-    }
-  } catch {
-    // Ignore storage access errors.
-  }
-}
-
-const styles = stylex.create({
-  backdrop: {
-    position: "fixed",
-    inset: 0,
-    backgroundColor: "rgba(15, 23, 42, 0.48)",
-    zIndex: 60,
-  },
-  dialog: {
-    position: "fixed",
-    top: "50%",
-    left: "50%",
-    transform: "translate(-50%, -50%)",
-    width: "min(62rem, calc(100vw - 2rem))",
-    height: "min(44rem, calc(100dvh - 2rem))",
-    maxHeight: "calc(100dvh - 2rem)",
-    display: "flex",
-    flexDirection: "column",
-    borderRadius: radii.card,
-    backgroundColor: surface.raised,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.subtle,
-    boxShadow: shadows.elevated,
-    zIndex: 61,
-    overflow: "hidden",
-    color: ink.strong,
-  },
-  header: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: space.s3,
-    paddingBlock: space.s3,
-    paddingInline: space.s4,
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: border.subtle,
-    flexWrap: "wrap",
-  },
-  titleGroup: {
-    display: "flex",
-    alignItems: "center",
-    gap: space.s2,
-  },
-  titleIcon: {
-    color: accent.a600,
-    flexShrink: 0,
-  },
-  title: {
-    margin: 0,
-    fontSize: text.base,
-    lineHeight: leading.base,
-    fontWeight: weight.semibold,
-    color: ink.strong,
-  },
-  headerActions: {
-    display: "flex",
-    alignItems: "center",
-    gap: space.s2,
-    flexWrap: "wrap",
-  },
-  segmented: {
-    display: "inline-flex",
-    alignItems: "center",
-    padding: 2,
-    borderRadius: radii.control,
-    backgroundColor: surface.sunken,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.subtle,
-    gap: 2,
-  },
-  segBtn: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: space.s1,
-    height: 28,
-    paddingInline: space.s2_5,
-    borderRadius: radii.field,
-    borderWidth: 0,
-    backgroundColor: "transparent",
-    color: ink.muted,
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    fontWeight: weight.medium,
-    cursor: "pointer",
-  },
-  segBtnActive: {
-    backgroundColor: surface.raised,
-    color: ink.strong,
-    boxShadow: shadows.hairline,
-    fontWeight: weight.semibold,
-  },
-  iconBtn: {
-    display: "inline-flex",
-    alignItems: "center",
-    justifyContent: "center",
-    width: 32,
-    height: 32,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.subtle,
-    backgroundColor: surface.raised,
-    color: ink.body,
-    cursor: "pointer",
-  },
-  filterBar: {
-    display: "flex",
-    flexDirection: "column",
-    gap: space.s2,
-    paddingBlock: space.s2_5,
-    paddingInline: space.s4,
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: border.subtle,
-    backgroundColor: surface.sunken,
-  },
-  row: {
-    display: "flex",
-    alignItems: "center",
-    gap: space.s2,
-    flexWrap: "wrap",
-  },
-  pushRight: {
-    marginLeft: "auto",
-  },
-  chipGroup: {
-    display: "flex",
-    alignItems: "center",
-    gap: space.s1_5,
-    flexWrap: "wrap",
-  },
-  chip: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 4,
-    height: 28,
-    paddingInline: space.s2_5,
-    borderRadius: radii.pill,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.base,
-    backgroundColor: surface.raised,
-    color: ink.body,
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    fontWeight: weight.medium,
-    cursor: "pointer",
-  },
-  chipActive: {
-    backgroundColor: accent.a600,
-    borderColor: accent.a600,
-    color: ink.onAccent,
-  },
-  chipMuted: {
-    opacity: 0.55,
-  },
-  input: {
-    flexGrow: 1,
-    flexShrink: 1,
-    flexBasis: "220px",
-    minWidth: 180,
-    height: 34,
-    paddingInline: space.s3,
-    borderRadius: radii.field,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.base,
-    backgroundColor: surface.raised,
-    color: ink.strong,
-    fontSize: text.sm,
-    lineHeight: leading.sm,
-  },
-  select: {
-    height: 32,
-    paddingInline: space.s2,
-    borderRadius: radii.field,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.base,
-    backgroundColor: surface.raised,
-    color: ink.strong,
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-  },
-  toggleLabel: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: space.s1,
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    color: ink.body,
-    cursor: "pointer",
-    userSelect: "none",
-  },
-  body: {
-    flex: "1",
-    minHeight: 0,
-    display: "grid",
-    gridTemplateColumns: {
-      default: "minmax(0, 1.05fr) minmax(0, 0.95fr)",
-      [NARROW]: "minmax(0, 1fr)",
-    },
-  },
-  bodySingle: {
-    gridTemplateColumns: "minmax(0, 1fr)",
-  },
-  listPane: {
-    minHeight: 0,
-    display: "flex",
-    flexDirection: "column",
-    borderRightWidth: { default: 1, [NARROW]: 0 },
-    borderRightStyle: "solid",
-    borderRightColor: border.subtle,
-  },
-  listHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: space.s2,
-    paddingBlock: space.s2,
-    paddingInline: space.s4,
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: border.subtle,
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    color: ink.muted,
-  },
-  listScroll: {
-    flex: "1",
-    minHeight: 0,
-    overflowY: "auto",
-    paddingBlock: space.s2_5,
-    paddingInline: space.s3,
-    display: "flex",
-    flexDirection: "column",
-    gap: space.s2,
-  },
-  problemRow: {
-    display: "flex",
-    flexDirection: "column",
-    gap: space.s1_5,
-    paddingBlock: space.s2_5,
-    paddingInline: space.s3,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.subtle,
-    backgroundColor: surface.raised,
-    textAlign: "left",
-    cursor: "pointer",
-    width: "100%",
-  },
-  problemRowSelected: {
-    borderColor: accent.a500,
-    backgroundColor: accent.a50,
-  },
-  problemRowTop: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: space.s2,
-  },
-  problemNum: {
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    fontWeight: weight.semibold,
-    color: ink.strong,
-  },
-  badges: {
-    display: "flex",
-    alignItems: "center",
-    gap: space.s1,
-    flexWrap: "wrap",
-  },
-  badge: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 3,
-    paddingBlock: 2,
-    paddingInline: space.s1_5,
-    borderRadius: radii.pill,
-    backgroundColor: surface.sunken,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.subtle,
-    fontSize: "0.6875rem",
-    lineHeight: "0.9rem",
-    fontWeight: weight.medium,
-    color: ink.muted,
-  },
-  badgePlaced: {
-    backgroundColor: accent.a100,
-    borderColor: accent.a200,
-    color: accent.a700,
-  },
-  badgeWarn: {
-    color: warning.w700,
-  },
-  quickAddBtn: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 3,
-    height: 24,
-    paddingInline: space.s2,
-    borderRadius: radii.pill,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.base,
-    backgroundColor: surface.raised,
-    color: ink.strong,
-    fontSize: "0.6875rem",
-    fontWeight: weight.semibold,
-    cursor: "pointer",
-    flexShrink: 0,
-  },
-  previewPane: {
-    minHeight: 0,
-    display: "flex",
-    flexDirection: "column",
-    backgroundColor: surface.raised,
-    borderTopWidth: { default: 0, [NARROW]: 1 },
-    borderTopStyle: "solid",
-    borderTopColor: border.subtle,
-  },
-  previewScroll: {
-    flex: "1",
-    minHeight: 0,
-    overflowY: "auto",
-    paddingBlock: space.s4,
-    paddingInline: space.s4,
-    display: "flex",
-    flexDirection: "column",
-    gap: space.s3,
-  },
-  previewTitle: {
-    margin: 0,
-    fontSize: text.sm,
-    lineHeight: leading.sm,
-    fontWeight: weight.semibold,
-    color: ink.strong,
-  },
-  previewNote: {
-    paddingBlock: space.s2,
-    paddingInline: space.s3,
-    borderRadius: radii.field,
-    backgroundColor: surface.sunken,
-    fontSize: text.xs,
-    lineHeight: leading.sm,
-    color: ink.muted,
-    fontStyle: "italic",
-  },
-  previewFooter: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: space.s2,
-    paddingBlock: space.s3,
-    paddingInline: space.s4,
-    borderTopWidth: 1,
-    borderTopStyle: "solid",
-    borderTopColor: border.subtle,
-    backgroundColor: surface.sunken,
-    flexWrap: "wrap",
-  },
-  btn: {
-    display: "inline-flex",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: space.s1_5,
-    height: 34,
-    paddingInline: space.s3,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: border.base,
-    backgroundColor: surface.raised,
-    color: ink.strong,
-    fontSize: text.xs,
-    lineHeight: leading.xs,
-    fontWeight: weight.semibold,
-    cursor: "pointer",
-  },
-  primaryBtn: {
-    backgroundColor: accent.a600,
-    borderColor: accent.a600,
-    color: ink.onAccent,
-  },
-  btnDisabled: {
-    opacity: 0.5,
-    cursor: "not-allowed",
-  },
-  emptyState: {
-    paddingBlock: space.s8,
-    paddingInline: space.s4,
-    textAlign: "center",
-    fontSize: text.sm,
-    lineHeight: leading.base,
-    color: ink.muted,
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "center",
-    gap: space.s2,
-  },
-  errorBanner: {
-    paddingBlock: space.s2,
-    paddingInline: space.s3,
-    borderRadius: radii.field,
-    backgroundColor: danger.d50,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: danger.d200,
-    color: danger.d700,
-    fontSize: text.xs,
-    lineHeight: leading.sm,
-  },
-  pagination: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: space.s2,
-    paddingBlock: space.s2,
-    paddingInline: space.s3,
-    borderTopWidth: 1,
-    borderTopStyle: "solid",
-    borderTopColor: border.subtle,
-    fontSize: text.xs,
-    color: ink.muted,
-  },
-  extLink: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 4,
-    fontSize: text.xs,
-    color: ink.muted,
-    textDecoration: "none",
-  },
-  fallbackHint: {
-    fontSize: text.xs,
-    color: neutral.n600,
-    backgroundColor: surface.sunken,
-    paddingBlock: space.s1,
-    paddingInline: space.s2,
-    borderRadius: radii.field,
-  },
-});
 
 export interface MathaticPickerDialogProps {
   open: boolean;
@@ -1295,249 +789,45 @@ export function MathaticPickerDialog({
 
           {/* Main content body */}
           <div {...stylex.props(styles.body, mode === "random" && styles.bodySingle)}>
-            {/* Problem list (Papers & Search modes) */}
             {mode !== "random" && (
-              <div {...stylex.props(styles.listPane)}>
-                <div {...stylex.props(styles.listHeader)}>
-                  <span>
-                    {mode === "papers"
-                      ? activePaper
-                        ? `${formatMathaticPaperLabel(activePaper, locale)} (${paperProblems.length})`
-                        : selectedYear
-                          ? `BDMO ${formatMathaticNumber(selectedYear, locale)}`
-                          : "Select a paper"
-                      : `${searchTotal} matching problem${searchTotal === 1 ? "" : "s"}`}
-                  </span>
-                  {listLoading && <Loader2 size={13} />}
-                </div>
-
-                <div {...stylex.props(styles.listScroll)}>
-                  {listError && <div {...stylex.props(styles.errorBanner)}>{listError}</div>}
-
-                  {!listLoading && !listError && listItems.length === 0 && (
-                    <div {...stylex.props(styles.emptyState)}>
-                      {mode === "papers"
-                        ? "No problems found for this sitting and category."
-                        : "No problems matched these filters. Try broadening your search."}
-                    </div>
-                  )}
-
-                  {listItems.map((item) => {
-                    const isSelected = selectedSummary?.problemId === item.problemId
-                      && selectedSummary.paper.id === item.paper.id
-                      && selectedSummary.number === item.number;
-                    const isPlaced = placedIds.has(item.problemId);
-                    const rowTitle =
-                      mode === "papers"
-                        ? `Problem #${formatMathaticNumber(item.number, locale)}`
-                        : formatMathaticProblemHeader(item.paper, item.number, locale);
-
-                    return (
-                      <div
-                        key={`${item.paper.id}:${item.number}:${item.problemId}`}
-                        role="button"
-                        tabIndex={0}
-                        {...stylex.props(styles.problemRow, isSelected && styles.problemRowSelected)}
-                        onClick={() => setSelectedSummary(item)}
-                        onKeyDown={(e) => {
-                          if (e.target !== e.currentTarget) return;
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            setSelectedSummary(item);
-                          }
-                        }}
-                      >
-                        <div {...stylex.props(styles.problemRowTop)}>
-                          <span {...stylex.props(styles.problemNum)}>{rowTitle}</span>
-                          <div {...stylex.props(styles.badges)}>
-                            {isPlaced && (
-                              <span {...stylex.props(styles.badge, styles.badgePlaced)}>
-                                <Check size={10} /> On board
-                              </span>
-                            )}
-                            {item.hasAnswer && <span {...stylex.props(styles.badge)}>Ans</span>}
-                            {item.hasSolution && <span {...stylex.props(styles.badge)}>Sol</span>}
-                            <button
-                              type="button"
-                              title={defaultPlaceMode === "new" ? "Insert on a new page" : "Insert on this page"}
-                              {...stylex.props(styles.quickAddBtn)}
-                              disabled={placing}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void quickPlaceSummary(item, defaultPlaceMode);
-                              }}
-                            >
-                              <Plus size={11} />
-                              <span>Insert</span>
-                            </button>
-                          </div>
-                        </div>
-                        <MathaticHtmlPreview html={item.statementHtml} compact />
-                        {item.topics.length > 0 && (
-                          <div {...stylex.props(styles.badges)}>
-                            {item.topics.slice(0, 3).map((t) => (
-                              <span key={t} {...stylex.props(styles.badge)}>
-                                {formatMathaticTopicLabel(t, locale)}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {mode === "search" && searchTotalPages > 1 && (
-                  <div {...stylex.props(styles.pagination)}>
-                    <button
-                      type="button"
-                      {...stylex.props(styles.btn, searchPage <= 1 && styles.btnDisabled)}
-                      disabled={searchPage <= 1 || searchLoading}
-                      onClick={() => setSearchPage((p) => Math.max(1, p - 1))}
-                    >
-                      <ChevronLeft size={14} />
-                      <span>Prev</span>
-                    </button>
-                    <span>
-                      Page {searchPage} / {searchTotalPages}
-                    </span>
-                    <button
-                      type="button"
-                      {...stylex.props(styles.btn, searchPage >= searchTotalPages && styles.btnDisabled)}
-                      disabled={searchPage >= searchTotalPages || searchLoading}
-                      onClick={() => setSearchPage((p) => Math.min(searchTotalPages, p + 1))}
-                    >
-                      <span>Next</span>
-                      <ChevronRight size={14} />
-                    </button>
-                  </div>
-                )}
-              </div>
+              <MathaticListPane
+                mode={mode}
+                locale={locale}
+                activePaper={activePaper}
+                paperProblemsCount={paperProblems.length}
+                selectedYear={selectedYear}
+                searchTotal={searchTotal}
+                searchPage={searchPage}
+                searchTotalPages={searchTotalPages}
+                searchLoading={searchLoading}
+                listLoading={listLoading}
+                listError={listError}
+                listItems={listItems}
+                selectedSummary={selectedSummary}
+                placedIds={placedIds}
+                defaultPlaceMode={defaultPlaceMode}
+                placing={placing}
+                onSelect={setSelectedSummary}
+                onQuickPlace={(item, placeMode) => {
+                  void quickPlaceSummary(item, placeMode);
+                }}
+                onSearchPageChange={setSearchPage}
+              />
             )}
 
-            {/* Preview & placement pane */}
-            <div {...stylex.props(styles.previewPane)}>
-              <div {...stylex.props(styles.previewScroll)}>
-                {previewLoading && (
-                  <div {...stylex.props(styles.emptyState)}>
-                    <Loader2 size={18} />
-                    <span>Loading problem…</span>
-                  </div>
-                )}
-
-                {!previewLoading && previewError && (
-                  <div {...stylex.props(styles.errorBanner)}>{previewError}</div>
-                )}
-
-                {!previewLoading && !previewError && !detail && (
-                  <div {...stylex.props(styles.emptyState)}>
-                    Select a problem to preview its full statement and diagrams.
-                  </div>
-                )}
-
-                {!previewLoading && detail && (
-                  <>
-                    <div {...stylex.props(styles.problemRowTop)}>
-                      <h3 {...stylex.props(styles.previewTitle)}>
-                        {formatMathaticProblemHeader(detail.paper, detail.number, locale)}
-                      </h3>
-                      {detail.url && (
-                        <a
-                          href={detail.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          {...stylex.props(styles.extLink)}
-                        >
-                          <span>Mathatic</span>
-                          <ExternalLink size={12} />
-                        </a>
-                      )}
-                    </div>
-
-                    <div {...stylex.props(styles.badges)}>
-                      {placedIds.has(detail.problemId) && (
-                        <span {...stylex.props(styles.badge, styles.badgePlaced)}>
-                          <Check size={10} /> Already on board
-                        </span>
-                      )}
-                      {detail.topics.map((t) => (
-                        <span key={t} {...stylex.props(styles.badge)}>
-                          {formatMathaticTopicLabel(t, locale)}
-                        </span>
-                      ))}
-                      {detail.figures.length > 0 && (
-                        <span {...stylex.props(styles.badge)}>
-                          <ImageIcon size={10} /> {detail.figures.length} diagram
-                          {detail.figures.length === 1 ? "" : "s"}
-                        </span>
-                      )}
-                      {detail.figureMissing && (
-                        <span {...stylex.props(styles.badge, styles.badgeWarn)}>
-                          Diagram unavailable
-                        </span>
-                      )}
-                      {detail.hasAnswer && <span {...stylex.props(styles.badge)}>Answer</span>}
-                      {detail.hasSolution && <span {...stylex.props(styles.badge)}>Solution</span>}
-                    </div>
-
-                    {detail.fallback && (
-                      <div {...stylex.props(styles.fallbackHint)}>
-                        Not available in {locale === "bn" ? "বাংলা" : "English"} — showing{" "}
-                        {detail.lang === "bn" ? "বাংলা" : "English"}.
-                      </div>
-                    )}
-
-                    <MathaticHtmlPreview html={detail.statementHtml} />
-
-                    {detail.figures.length > 0 && (
-                      <MathaticFiguresStrip figures={detail.figures} client={client} />
-                    )}
-
-                    {detail.noteHtml && (
-                      <div {...stylex.props(styles.previewNote)}>
-                        <MathaticHtmlPreview html={detail.noteHtml} />
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-
-              {/* Placement footer */}
-              <div {...stylex.props(styles.previewFooter)}>
-                <div {...stylex.props(styles.row, styles.pushRight)}>
-                  <button
-                    type="button"
-                    {...stylex.props(
-                      styles.btn,
-                      !activePageHasContent && styles.primaryBtn,
-                      (!detail || placing) && styles.btnDisabled,
-                    )}
-                    disabled={!detail || placing}
-                    onClick={() => {
-                      if (detail) void placeDetail(detail, "current");
-                    }}
-                  >
-                    <Plus size={14} />
-                    <span>{activePageHasContent ? "Place on this page" : "Place on page"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    {...stylex.props(
-                      styles.btn,
-                      activePageHasContent && styles.primaryBtn,
-                      (!detail || placing) && styles.btnDisabled,
-                    )}
-                    disabled={!detail || placing}
-                    onClick={() => {
-                      if (detail) void placeDetail(detail, "new");
-                    }}
-                  >
-                    <FilePlus2 size={14} />
-                    <span>Place on new page</span>
-                  </button>
-                </div>
-              </div>
-            </div>
+            <MathaticPreviewPane
+              client={client}
+              locale={locale}
+              detail={detail}
+              loading={previewLoading}
+              error={previewError}
+              placedIds={placedIds}
+              activePageHasContent={activePageHasContent}
+              placing={placing}
+              onPlace={(targetDetail, placeMode) => {
+                void placeDetail(targetDetail, placeMode);
+              }}
+            />
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

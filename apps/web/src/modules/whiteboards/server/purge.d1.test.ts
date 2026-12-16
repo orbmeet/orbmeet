@@ -12,7 +12,7 @@ import { emulatedSyncServer, installFakeSyncServer } from "@/test/fake-sync-serv
 import { TEST_WHITEBOARD_D1_ENV } from "@/test/whiteboard-d1-env";
 import type { Job } from "@/platform/jobs/jobs";
 import { runJob } from "@/app/jobs/run-job.server";
-import { deleteArchivedWhiteboardImpl } from "./api.server";
+import { deleteArchivedWhiteboardImpl } from "./lifecycle.server";
 import { startWhiteboardPurge } from "./purge.server";
 import { cleanupFailedWhiteboardCopy } from "./documents";
 

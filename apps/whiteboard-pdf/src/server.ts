@@ -13,7 +13,8 @@ import {
 import { PDF_MAX_IMPORT_SIZE } from "@orbmeet/whiteboard-core/pdf-geometry";
 import * as v from "valibot";
 import { rasterizePdfPages } from "./mutool.ts";
-import { exportBoardDocumentsToPdf, renderPagePreviewSvg } from "./pdf-export.ts";
+import { exportBoardDocumentsToPdf } from "./pdf-export.ts";
+import { renderPagePreviewSvg } from "./svg-preview.ts";
 
 const SIGNATURE_HEADER_LOWER = SIGNATURE_HEADER.toLowerCase();
 

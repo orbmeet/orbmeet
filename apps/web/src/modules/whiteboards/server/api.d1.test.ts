@@ -7,7 +7,7 @@ import {
   whiteboardUsageColumns,
   selectPresentableWhiteboardsPage,
   selectSpaceWhiteboardsPage,
-} from "@/modules/whiteboards/server/api.server";
+} from "@/modules/whiteboards/server/list-queries.server";
 
 describe("Whiteboard API queries", () => {
   it("decodes the latest presentation timestamp before serializing it", async () => {

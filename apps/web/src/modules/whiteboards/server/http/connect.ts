@@ -17,7 +17,7 @@ import {
   INTERNAL_CLAIMS_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
 } from "@/modules/whiteboards/server/runtime/headers";
-import { authorityClaimForToken } from "@/modules/whiteboards/server/runtime/room.server";
+import { authorityClaimForToken } from "@/modules/whiteboards/server/runtime/room-helpers";
 import { callCoordinator } from "@/modules/meetings/server/runtime/client.server";
 
 function extractSubprotocolToken(request: Request): { hasSubprotocol: boolean; token: string | null } {

@@ -13,7 +13,7 @@ import { revokeAccountAuthenticationExceptCurrent } from "@/modules/identity/ser
 import { findPersonalSpaceId } from "@/modules/spaces/server/personal";
 import { callCoordinator } from "@/modules/meetings/server/runtime/client.server";
 import { revokeFromOpenMeetings } from "@/modules/meetings/server/runtime/revoke.server";
-import { cleanupAccountR2Objects, loadAccountStorageScope } from "@/modules/identity/server/account-deletion.server";
+import { cleanupAccountR2Objects, loadAccountStorageScope } from "./cleanup.server";
 import { R2CleanupBudgetExhaustedError } from "@/modules/assets/server/r2-cleanup.server";
 import { runSerially } from "@/app/serial/serial";
 import { startJob, type Job, type JobStep } from "@/platform/jobs/jobs";

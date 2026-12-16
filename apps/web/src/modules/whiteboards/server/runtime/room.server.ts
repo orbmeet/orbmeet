@@ -2,15 +2,10 @@ import { createDb } from "@orbmeet/db";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import {
   createEmptyBoardDocument,
-  createPageRecord,
   type BoardDocument,
-  type BoardElement,
   type ElementId,
   type PageId,
-  type PageRecord,
 } from "@orbmeet/whiteboard-core/document";
-import { SNAPSHOT_METADATA } from "@orbmeet/whiteboard-core/document-keys";
-import { generateKeyBetween } from "@orbmeet/whiteboard-core/fractional-index";
 import {
   applyBoardOp,
   estimateJsonBytes,
@@ -25,29 +20,17 @@ import {
 import type { ShapeAuthor } from "@orbmeet/whiteboard-core/shape-author";
 import { WHITEBOARD_WS_SUBPROTOCOL } from "@orbmeet/whiteboard-core/protocol";
 import {
-  computeBoardContentHash,
-  extractBoardAssetKeys,
-  validateBoardDocument,
-} from "@orbmeet/whiteboard-core/snapshot";
-import {
   authorityClaimKey,
   parseSyncCommandRequest,
   syncCommandFailure,
   type AuthorityClaim,
-  type SnapshotMeta,
   type SyncCommandFailure,
   type SyncCommandName,
   type SyncCommandRequest,
   type SyncCommandResult,
-  type TouchedMeetingPage,
 } from "@orbmeet/whiteboard-core/sync-commands";
-import { buildWhiteboardAssetApiPath } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { whiteboardGrantPrincipalKey } from "@orbmeet/whiteboard-core/whiteboard-grant-principal";
-import type {
-  WhiteboardCapabilities,
-  WhiteboardJWTClaims,
-  WhiteboardService,
-} from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import type { WhiteboardJWTClaims } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import {
   syncRoomIdFromWhiteboardRoomId,
   type WhiteboardRoomId,
@@ -56,16 +39,24 @@ import {
   parseClientWireMessage,
   WHITEBOARD_CLOSE_CODES,
   WHITEBOARD_CLOSE_REASONS,
-  type ConnectedParticipant,
   type EphemeralEvent,
   type ServerWireMessage,
   type WhiteboardRoomState,
 } from "@orbmeet/whiteboard-core/wire";
 import { logWarn } from "@/lib/logger";
 import { validateRoomAuthorityClaims } from "./authority.server";
+import { executeWhiteboardRoomCommand, type WhiteboardRoomCommandHost } from "./room-commands.server";
+import {
+  authorityClaimForSession,
+  buildWhiteboardRoomState,
+  computeNextBytesIncremental,
+  extractOversizedClientOpId,
+  SlidingRateLimiter,
+  trackDeletedAuthors,
+  type WhiteboardSessionAttachment,
+} from "./room-helpers";
 import {
   hydrateLegacyRoomFromR2,
-  MAX_LOCAL_OP_HISTORY,
   purgeLegacyRoomFromR2,
   WhiteboardRoomStore,
   type CommandReceipt,
@@ -78,23 +69,6 @@ const MAX_CONNECTIONS_PER_USER = 10;
 export const WHITEBOARD_AUTHORITY_INTERVAL_MS = 60_000;
 const AUTHORITY_STALE_ALLOW_MS = 90_000;
 const WS_OPEN = 1;
-
-/** Persisted on each WebSocket via `serializeAttachment` so it survives DO hibernation. */
-export interface WhiteboardSessionAttachment {
-  sessionId: string;
-  userId: string;
-  userName: string;
-  role: string;
-  connectionId: string;
-  principalKey: string;
-  service: WhiteboardService;
-  documentId: string;
-  meetingId?: string;
-  capabilities: WhiteboardCapabilities;
-  welcomed: boolean;
-  writesSuspended: boolean;
-  authorityEpoch: number;
-}
 
 /** Narrow DO runtime surface so `WhiteboardRoomHost` is testable outside workerd too. */
 export interface WhiteboardRoomRuntime {
@@ -109,167 +83,6 @@ export interface WhiteboardRoomRuntime {
   setRoomId(roomId: WhiteboardRoomId): Promise<void>;
   /** Fetch a live board's document from another room DO (for `seed` copies). */
   fetchRoomDocument(roomId: WhiteboardRoomId): Promise<BoardDocument>;
-}
-
-/** Hibernation-safe sliding-window limiter (no background timers). */
-class SlidingRateLimiter {
-  private readonly limits = new Map<string, { count: number; bytes: number; windowStart: number }>();
-  private callCount = 0;
-  private readonly maxBytesPerWindow: number | null;
-  private readonly maxKeys: number;
-
-  constructor(
-    private readonly maxMessages: number,
-    private readonly windowMs: number,
-    options: { maxBytesPerSecond?: number; maxKeys?: number } = {},
-  ) {
-    this.maxBytesPerWindow = options.maxBytesPerSecond === undefined
-      ? null
-      : Math.ceil(options.maxBytesPerSecond * (windowMs / 1000));
-    this.maxKeys = options.maxKeys ?? 2_000;
-  }
-
-  check(key: string, messageBytes = 0): boolean {
-    this.callCount += 1;
-    if (this.callCount % 100 === 0) this.cleanup();
-
-    const now = Date.now();
-    const limit = this.limits.get(key);
-    const byteBudget = this.maxBytesPerWindow;
-
-    if (!limit || now - limit.windowStart >= this.windowMs) {
-      if (byteBudget !== null && messageBytes > byteBudget) return false;
-      if (!limit && this.limits.size >= this.maxKeys) {
-        this.cleanup(1, now);
-        while (this.limits.size >= this.maxKeys) {
-          const oldest = this.limits.keys().next().value;
-          if (oldest === undefined) break;
-          this.limits.delete(oldest);
-        }
-      } else if (limit) {
-        this.limits.delete(key);
-      }
-      this.limits.set(key, { count: 1, bytes: messageBytes, windowStart: now });
-      return true;
-    }
-
-    if (limit.count >= this.maxMessages || (byteBudget !== null && limit.bytes + messageBytes > byteBudget)) {
-      this.limits.delete(key);
-      this.limits.set(key, limit);
-      return false;
-    }
-    this.limits.delete(key);
-    limit.count += 1;
-    limit.bytes += messageBytes;
-    this.limits.set(key, limit);
-    return true;
-  }
-
-  private cleanup(staleMultiplier = 3, now = Date.now()): void {
-    const threshold = this.windowMs * staleMultiplier;
-    for (const [key, limit] of this.limits) {
-      if (now - limit.windowStart > threshold) this.limits.delete(key);
-    }
-  }
-}
-
-function computeNextBytesIncremental(
-  prevDoc: BoardDocument,
-  nextDoc: BoardDocument,
-  prevBytes: number,
-  op: BoardOp,
-  elementBytes: Map<string, number>,
-): number {
-  const atomicOps: readonly AtomicBoardOp[] = op.op === "batch" ? op.ops : [op];
-  let delta = 0;
-  let needsFullRecalc = false;
-
-  for (const sub of atomicOps) {
-    switch (sub.op) {
-      case "element.upsert":
-      case "element.patch":
-      case "table.resize":
-      case "table.cell": {
-        const id = sub.op === "element.upsert" ? sub.element.id : sub.elementId;
-        const oldSize = elementBytes.get(id) ?? 0;
-        const newEl = Object.hasOwn(nextDoc.elements, id) ? nextDoc.elements[id] : undefined;
-        const newSize = newEl ? estimateJsonBytes(newEl) + id.length + 4 : 0;
-        if (newSize > 0) elementBytes.set(id, newSize);
-        else elementBytes.delete(id);
-        delta += newSize - oldSize;
-        break;
-      }
-      case "element.delete": {
-        for (const id of sub.elementIds) {
-          const oldSize = elementBytes.get(id);
-          if (oldSize !== undefined) {
-            elementBytes.delete(id);
-            delta -= oldSize;
-          }
-        }
-        break;
-      }
-      case "page.clear":
-      case "page.delete": {
-        for (const [id, el] of Object.entries(prevDoc.elements)) {
-          if (el.pageId === sub.pageId && !Object.hasOwn(nextDoc.elements, id)) {
-            const oldSize = elementBytes.get(id);
-            if (oldSize !== undefined) {
-              elementBytes.delete(id);
-              delta -= oldSize;
-            }
-          }
-        }
-        if (sub.op === "page.delete") needsFullRecalc = true;
-        break;
-      }
-      case "asset.upsert":
-      case "page.insert":
-      case "page.update":
-      case "nav.set": {
-        needsFullRecalc = true;
-        break;
-      }
-      case "page.reorder":
-        break;
-    }
-  }
-
-  if (needsFullRecalc) return estimateJsonBytes(nextDoc);
-  return Math.max(64, prevBytes + delta);
-}
-
-export function authorityClaimForToken(claims: WhiteboardJWTClaims): AuthorityClaim {
-  return {
-    sub: claims.sub,
-    role: claims.role,
-    connectionId: claims.connectionId,
-    grantPrincipalKey: whiteboardGrantPrincipalKey(claims.grantPrincipal),
-    capabilities: { ...claims.capabilities },
-    service: claims.service,
-    documentId: claims.documentId,
-    ...(claims.service !== "solo" ? { meetingId: claims.meetingId } : {}),
-  };
-}
-
-function authorityClaimForSession(session: WhiteboardSessionAttachment): AuthorityClaim {
-  return {
-    sub: session.userId,
-    role: session.role,
-    connectionId: session.connectionId,
-    grantPrincipalKey: session.principalKey,
-    capabilities: { ...session.capabilities },
-    service: session.service,
-    documentId: session.documentId,
-    ...(session.meetingId !== undefined ? { meetingId: session.meetingId } : {}),
-  };
-}
-
-function extractOversizedClientOpId(raw: string): string | null {
-  const head = raw.slice(0, 512);
-  if (!/"type"\s*:\s*"op"/.test(head)) return null;
-  const match = /"clientOpId"\s*:\s*"([^"\\]{1,128})"/.exec(head);
-  return match?.[1] ?? null;
 }
 
 /**
@@ -468,38 +281,7 @@ export class WhiteboardRoomHost {
   }
 
   private captureDeletedAuthors(prevDoc: BoardDocument, nextDoc: BoardDocument, op: BoardOp): void {
-    const added: Array<{ id: ElementId; author: ShapeAuthor }> = [];
-    const removed: ElementId[] = [];
-    const subs = op.op === "batch" ? op.ops : [op];
-    for (const sub of subs) {
-      if (sub.op === "element.delete") {
-        for (const id of sub.elementIds) {
-          const prev = Object.hasOwn(prevDoc.elements, id) ? prevDoc.elements[id] : undefined;
-          if (prev?.createdBy && !Object.hasOwn(nextDoc.elements, id)) {
-            this.deletedAuthors.delete(id);
-            this.deletedAuthors.set(id, prev.createdBy);
-            added.push({ id, author: prev.createdBy });
-          }
-        }
-      } else if (sub.op === "page.clear" || sub.op === "page.delete") {
-        for (const [id, prev] of Object.entries(prevDoc.elements)) {
-          if (prev.pageId === sub.pageId && prev.createdBy && !Object.hasOwn(nextDoc.elements, id)) {
-            this.deletedAuthors.delete(id);
-            this.deletedAuthors.set(id, prev.createdBy);
-            added.push({ id, author: prev.createdBy });
-          }
-        }
-      } else if (sub.op === "element.upsert" && Object.hasOwn(nextDoc.elements, sub.element.id)) {
-        if (this.deletedAuthors.delete(sub.element.id)) {
-          removed.push(sub.element.id);
-        }
-      }
-    }
-    while (this.deletedAuthors.size > MAX_LOCAL_OP_HISTORY) {
-      const oldest = this.deletedAuthors.keys().next().value;
-      if (oldest === undefined) break;
-      this.deletedAuthors.delete(oldest);
-    }
+    const { added, removed } = trackDeletedAuthors(this.deletedAuthors, prevDoc, nextDoc, op);
     this.store?.syncDeletedAuthors(added, removed);
   }
 
@@ -1053,27 +835,12 @@ export class WhiteboardRoomHost {
   }
 
   private buildRoomState(forSession: WhiteboardSessionAttachment): WhiteboardRoomState {
-    const base: WhiteboardRoomState = {
-      navigationControllerUserId: this._navControllerUserId,
-      roomSizeBytes: this._bytes,
-      roomSizeLimitBytes: WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES,
-      roomSizeExceeded: this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES,
-    };
-    if (forSession.capabilities.canManageWhiteboard) {
-      const byPrincipal = new Map<string, ConnectedParticipant>();
-      for (const s of this.sessions.values()) {
-        if (!s.welcomed) continue;
-        byPrincipal.set(s.principalKey, {
-          userId: s.userId,
-          userName: s.userName,
-          principalKey: s.principalKey,
-          canEdit: s.capabilities.canEditWhiteboard,
-          canManage: s.capabilities.canManageWhiteboard,
-        });
-      }
-      base.connectedUsers = [...byPrincipal.values()];
-    }
-    return base;
+    return buildWhiteboardRoomState(
+      forSession,
+      this.sessions.values(),
+      this._navControllerUserId,
+      this._bytes,
+    );
   }
 
   private broadcastRoomState(): void {
@@ -1204,6 +971,35 @@ export class WhiteboardRoomHost {
     return structuredClone(this._document);
   }
 
+  private createCommandHost(): WhiteboardRoomCommandHost {
+    return {
+      env: this.env,
+      sessions: this.sessions,
+      getDocument: () => this._document,
+      getSeq: () => this._seq,
+      getNavControllerUserId: () => this._navControllerUserId,
+      hasActiveSockets: () => this.sessions.size > 0 || this.runtime.getWebSockets().length > 0,
+      ensureLoaded: (expectedRoomId) => this.ensureLoaded(expectedRoomId),
+      ensureSessionsLoaded: (expectedRoomId) => this.ensureSessionsLoaded(expectedRoomId),
+      prepareCommand: (roomId, whiteboardId) => this.prepareCommand(roomId, whiteboardId),
+      requireStore: () => this.store!,
+      fetchRoomDocument: (roomId) => this.runtime.fetchRoomDocument(roomId),
+      setRestoring: (value) => { this.restoring = value; },
+      setNavController: (userId) => {
+        this._navControllerUserId = userId;
+        this.store!.setNavController(userId);
+      },
+      persistSession: (ws, session) => this.persistSession(ws, session),
+      sendMessage: (ws, message) => this.sendMessage(ws, message),
+      broadcastRoomState: () => this.broadcastRoomState(),
+      revalidateAuthority: () => this.revalidateAuthority(),
+      scheduleAuthorityAlarmIfNeeded: () => this.scheduleAuthorityAlarmIfNeeded(),
+      commit: (op, actor, origin) => this.commit(op, actor, origin),
+      replaceIfCurrent: (expectedSeq, nextDoc, command) => this.replaceIfCurrent(expectedSeq, nextDoc, command),
+      purgeRoom: (whiteboardRoomId) => this.purgeRoom(whiteboardRoomId),
+    };
+  }
+
   async executeCommand<C extends SyncCommandName>(
     name: C,
     rawReq: SyncCommandRequest<C>,
@@ -1212,35 +1008,10 @@ export class WhiteboardRoomHost {
     if ("ok" in parsed && parsed.ok === false) {
       return parsed;
     }
-    const req = parsed;
-    return this.runSerialized(async (): Promise<SyncCommandResult<SyncCommandName>> => {
-      switch (name) {
-        case "open":
-          return this.cmdOpen(req as SyncCommandRequest<"open">);
-        case "updatePermissions":
-          return this.cmdUpdatePermissions(req as SyncCommandRequest<"updatePermissions">);
-        case "capture":
-          return this.cmdCapture(req as SyncCommandRequest<"capture">);
-        case "restore":
-          return this.cmdRestore(req as SyncCommandRequest<"restore">);
-        case "seed":
-          return this.cmdSeed(req as SyncCommandRequest<"seed">);
-        case "purge":
-          return this.cmdPurge(req as SyncCommandRequest<"purge">);
-        case "refreshAuthority":
-          return this.cmdRefreshAuthority(req as SyncCommandRequest<"refreshAuthority">);
-        case "pageAdd":
-          return this.cmdPageAdd(req as SyncCommandRequest<"pageAdd">);
-        case "insertPdfPages":
-          return this.cmdInsertPdfPages(req as SyncCommandRequest<"insertPdfPages">);
-        case "applyOps":
-          return this.cmdApplyOps(req as SyncCommandRequest<"applyOps">);
-        case "navigationControllerSet":
-          return this.cmdNavControllerSet(req as SyncCommandRequest<"navigationControllerSet">);
-        case "navigationControllerRelease":
-          return this.cmdNavControllerRelease(req as SyncCommandRequest<"navigationControllerRelease">);
-      }
-    }) as Promise<SyncCommandResult<C>>;
+    const req = parsed as SyncCommandRequest<C>;
+    return this.runSerialized(
+      () => executeWhiteboardRoomCommand(this.createCommandHost(), name, req),
+    ) as Promise<SyncCommandResult<C>>;
   }
 
   private async prepareCommand(
@@ -1254,197 +1025,7 @@ export class WhiteboardRoomHost {
     return null;
   }
 
-  private async writeSnapshotObject(
-    key: string,
-    document: BoardDocument,
-    seq: number,
-  ): Promise<SnapshotMeta> {
-    const json = JSON.stringify(document);
-    const bytes = UTF8_ENCODER.encode(json);
-    const hash = await computeBoardContentHash(document);
-    const assetKeys = extractBoardAssetKeys(document);
-    await this.env.R2_BUCKET.put(key, bytes, {
-      httpMetadata: { contentType: "application/json" },
-      customMetadata: {
-        [SNAPSHOT_METADATA.hash]: hash,
-        [SNAPSHOT_METADATA.documentClock]: String(seq),
-      },
-    });
-    return { key, hash, documentClock: seq, size: bytes.byteLength, assetKeys };
-  }
-
-  private async cmdOpen(req: SyncCommandRequest<"open">): Promise<SyncCommandResult<"open">> {
-    const err = await this.prepareCommand(req.whiteboardRoomId, req.whiteboardId);
-    if (err) return err;
-    const cached = this.store!.getCommandResult<SyncCommandResult<"open">>(req.commandId);
-    if (cached) return cached;
-    if (req.startBefore !== undefined && Date.now() > req.startBefore) {
-      return syncCommandFailure("expired", "Command expired before start");
-    }
-    const status = this._seq === 0 && this._document.pages.length === 1 ? "initialized" : "already_initialized";
-    if (req.meetingId) {
-      const initialPageId = this._document.nav.pageId ?? this._document.pages[0]?.id;
-      if (initialPageId) {
-        this.store!.recordMeetingPage(req.meetingId, initialPageId, "presented");
-      }
-    }
-    const result: SyncCommandResult<"open"> = { ok: true, status };
-    this.store!.saveCommandResult(req.commandId, result);
-    return result;
-  }
-
-  private async cmdUpdatePermissions(
-    req: SyncCommandRequest<"updatePermissions">,
-  ): Promise<SyncCommandResult<"updatePermissions">> {
-    if (this.sessions.size === 0 && this.runtime.getWebSockets().length === 0) {
-      return { ok: true, status: "not_resident", updatedSessions: 0 };
-    }
-    await this.ensureSessionsLoaded(req.whiteboardRoomId);
-    let updated = 0;
-    for (const [ws, session] of this.sessions) {
-      if (session.service !== "meeting") continue;
-      if (session.meetingId !== req.meetingId) continue;
-      if (session.principalKey !== req.principalKey) continue;
-      session.capabilities = { ...req.capabilities };
-      session.writesSuspended = false;
-      session.authorityEpoch += 1;
-      this.persistSession(ws, session);
-      updated += 1;
-      if (session.welcomed) {
-        this.sendMessage(ws, { type: "permissions", capabilities: session.capabilities });
-      }
-    }
-    if (updated > 0) this.broadcastRoomState();
-    return { ok: true, status: "updated", updatedSessions: updated };
-  }
-
-  private async cmdCapture(req: SyncCommandRequest<"capture">): Promise<SyncCommandResult<"capture">> {
-    const err = await this.prepareCommand(req.whiteboardRoomId, req.whiteboardId);
-    if (err) return err;
-    const cached = this.store!.getCommandResult<SyncCommandResult<"capture">>(req.commandId);
-    if (cached) return cached;
-
-    const touchedPagesReceiptKey = `${req.commandId}:pages`;
-    const existingObj = await this.env.R2_BUCKET.get(req.toKey);
-    if (existingObj) {
-      const bodyBytes = new Uint8Array(await existingObj.arrayBuffer());
-      const validated = validateBoardDocument(new TextDecoder().decode(bodyBytes));
-      if (validated.ok) {
-        const hash = await computeBoardContentHash(validated.document);
-        const recoveredPages = req.meetingId
-          ? (this.store!.getCommandResult<TouchedMeetingPage[]>(touchedPagesReceiptKey)
-              ?? this.store!.readMeetingPages(req.meetingId))
-          : undefined;
-        const result: SyncCommandResult<"capture"> = {
-          ok: true,
-          copy: {
-            key: req.toKey,
-            hash,
-            documentClock: Number(existingObj.customMetadata?.[SNAPSHOT_METADATA.documentClock] ?? this._seq),
-            size: bodyBytes.byteLength,
-            assetKeys: extractBoardAssetKeys(validated.document),
-          },
-          ...(recoveredPages !== undefined ? { touchedPages: recoveredPages } : {}),
-        };
-        this.store!.saveCommandResult(req.commandId, result);
-        return result;
-      }
-    }
-
-    if (req.startBefore !== undefined && Date.now() > req.startBefore) {
-      return syncCommandFailure("expired", "Capture expired before start");
-    }
-
-    const touchedPages = req.meetingId ? this.store!.readMeetingPages(req.meetingId) : undefined;
-    if (touchedPages !== undefined) {
-      this.store!.saveCommandResult(touchedPagesReceiptKey, touchedPages);
-    }
-    const copy = await this.writeSnapshotObject(req.toKey, this._document, this._seq);
-    const result: SyncCommandResult<"capture"> = {
-      ok: true,
-      copy,
-      ...(touchedPages !== undefined ? { touchedPages } : {}),
-    };
-    this.store!.saveCommandResult(req.commandId, result);
-    return result;
-  }
-
-  private async cmdRestore(req: SyncCommandRequest<"restore">): Promise<SyncCommandResult<"restore">> {
-    const err = await this.prepareCommand(req.whiteboardRoomId, req.whiteboardId);
-    if (err) return err;
-    const cached = this.store!.getCommandResult<SyncCommandResult<"restore">>(req.commandId);
-    if (cached) return cached;
-    if (req.startBefore !== undefined && Date.now() > req.startBefore) {
-      return syncCommandFailure("expired", "Restore expired before start");
-    }
-
-    const sourceObj = await this.env.R2_BUCKET.get(req.sourceKey);
-    if (!sourceObj) return syncCommandFailure("not_found", "Restore snapshot not found");
-    const validated = validateBoardDocument(await sourceObj.text());
-    if (!validated.ok) return syncCommandFailure("invalid", validated.message);
-
-    const target = validated.document;
-    const targetHash = await computeBoardContentHash(target);
-    const checkSeq = this._seq;
-    const same = await computeBoardContentHash(this._document) === targetHash;
-    if (same && this._seq === checkSeq) {
-      const result = { ok: true, restorePoint: null } as const;
-      this.store!.saveCommandResult(req.commandId, result);
-      return result;
-    }
-
-    // Fence client ops while persisting the immutable pre-restore backup to R2
-    // FIRST, then atomically replace DO SQLite and record the command receipt
-    // in one transactionSync. If R2 fails or the DO evicts mid-flight, SQLite
-    // still holds the original document and nothing is lost.
-    this.restoring = true;
-    try {
-      const prevSeq = this._seq;
-      const prevDocument = this._document;
-      const restorePoint = await this.writeSnapshotObject(req.restorePointKey, prevDocument, prevSeq);
-      const result = { ok: true, restorePoint } as const;
-      if (!this.replaceIfCurrent(prevSeq, target, { commandId: req.commandId, result })) {
-        return syncCommandFailure("conflict", "Board changed during restore");
-      }
-      return result;
-    } finally {
-      this.restoring = false;
-    }
-  }
-
-  private async cmdSeed(req: SyncCommandRequest<"seed">): Promise<SyncCommandResult<"seed">> {
-    const err = await this.prepareCommand(req.whiteboardRoomId, req.whiteboardId);
-    if (err) return err;
-    const cached = this.store!.getCommandResult<SyncCommandResult<"seed">>(req.commandId);
-    if (cached) return cached;
-    if (req.startBefore !== undefined && Date.now() > req.startBefore) {
-      return syncCommandFailure("expired", "Seed expired before start");
-    }
-    if (this._seq > 0) {
-      return syncCommandFailure("conflict", "Target room already initialized");
-    }
-
-    let sourceDoc = createEmptyBoardDocument();
-    if ("key" in req.source) {
-      const obj = await this.env.R2_BUCKET.get(req.source.key);
-      if (!obj) return syncCommandFailure("not_found", "Seed snapshot not found");
-      const validated = validateBoardDocument(await obj.text());
-      if (!validated.ok) return syncCommandFailure("invalid", validated.message);
-      sourceDoc = validated.document;
-    } else if (req.source.whiteboardRoomId === req.whiteboardRoomId) {
-      sourceDoc = structuredClone(this._document);
-    } else {
-      sourceDoc = await this.runtime.fetchRoomDocument(req.source.whiteboardRoomId);
-    }
-
-    const result = { ok: true, assetKeys: extractBoardAssetKeys(sourceDoc) } as const;
-    if (!this.replaceIfCurrent(0, sourceDoc, { commandId: req.commandId, result })) {
-      return syncCommandFailure("conflict", "Target room changed during seed");
-    }
-    return result;
-  }
-
-  private async cmdPurge(req: SyncCommandRequest<"purge">): Promise<SyncCommandResult<"purge">> {
+  private async purgeRoom(whiteboardRoomId: WhiteboardRoomId): Promise<void> {
     this.purging = true;
     this.purgeEpoch += 1;
     try {
@@ -1472,229 +1053,10 @@ export class WhiteboardRoomHost {
       await this.runtime.deleteAlarm();
       await this.runtime.deleteAll();
       if (this.env.R2_BUCKET) {
-        await purgeLegacyRoomFromR2(this.env.R2_BUCKET, req.whiteboardRoomId);
+        await purgeLegacyRoomFromR2(this.env.R2_BUCKET, whiteboardRoomId);
       }
-      return { ok: true, status: "purged" };
     } finally {
       this.purging = false;
     }
-  }
-
-  private async cmdRefreshAuthority(
-    req: SyncCommandRequest<"refreshAuthority">,
-  ): Promise<SyncCommandResult<"refreshAuthority">> {
-    if (this.sessions.size === 0 && this.runtime.getWebSockets().length === 0) {
-      return { ok: true, status: "not_resident" };
-    }
-    await this.ensureSessionsLoaded(req.whiteboardRoomId);
-    const shouldSuspend = req.suspendWrites ?? Boolean(req.principalKey);
-    if (shouldSuspend && (req.meetingId || req.principalKey)) {
-      for (const [ws, session] of this.sessions) {
-        const matchesMeeting = req.meetingId === undefined
-          || ((session.service === "meeting" || session.service === "recorder") && session.meetingId === req.meetingId);
-        const matchesPrincipal = req.principalKey === undefined
-          || session.principalKey === req.principalKey;
-        if (matchesMeeting && matchesPrincipal) {
-          session.writesSuspended = true;
-          session.authorityEpoch += 1;
-          this.persistSession(ws, session);
-        }
-      }
-    }
-    await this.revalidateAuthority();
-    await this.scheduleAuthorityAlarmIfNeeded();
-    return { ok: true, status: "scheduled" };
-  }
-
-  private async cmdPageAdd(req: SyncCommandRequest<"pageAdd">): Promise<SyncCommandResult<"pageAdd">> {
-    const err = await this.prepareCommand(req.whiteboardRoomId);
-    if (err) return err;
-    const currentPages = this._document.pages;
-    if (currentPages.length >= WHITEBOARD_CONFIG.MAX_PAGES) {
-      return syncCommandFailure("too_large", `Maximum of ${WHITEBOARD_CONFIG.MAX_PAGES} pages reached`);
-    }
-    const insertIndex = req.afterPageNumber !== undefined
-      ? Math.max(0, Math.min(Math.floor(req.afterPageNumber), currentPages.length))
-      : currentPages.length;
-    const pageNumber = insertIndex + 1;
-    const pageId = `page_${crypto.randomUUID().slice(0, 12)}`;
-    const templateBg = currentPages[Math.max(0, insertIndex - 1)]?.background ?? "white";
-    const page: PageRecord = createPageRecord({
-      id: pageId,
-      name: `Page ${pageNumber}`,
-      background: templateBg,
-    });
-
-    const ops: AtomicBoardOp[] = [{ op: "page.insert", page, index: insertIndex }];
-    if (this._navControllerUserId === req.userId || this._document.nav.presenterId === req.userId) {
-      ops.push({ op: "nav.set", pageId });
-    }
-
-    const applied = this.commit(
-      ops.length === 1 ? ops[0] : { op: "batch", ops },
-      { userId: req.userId, userName: "", trustAuthorship: true },
-      { meetingId: req.meetingId },
-    );
-    if (!applied.ok) {
-      return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "conflict", applied.message);
-    }
-    return { ok: true, status: "page_added", page: { pageId, pageNumber } };
-  }
-
-  private async cmdInsertPdfPages(
-    req: SyncCommandRequest<"insertPdfPages">,
-  ): Promise<SyncCommandResult<"insertPdfPages">> {
-    const err = await this.prepareCommand(req.whiteboardRoomId, req.whiteboardId);
-    if (err) return err;
-    const cached = this.store!.getCommandResult<SyncCommandResult<"insertPdfPages">>(req.commandId);
-    if (cached) return cached;
-    if (req.startBefore !== undefined && Date.now() > req.startBefore) {
-      return syncCommandFailure("expired", "PDF page insert expired");
-    }
-    const currentPages = this._document.pages;
-    if (currentPages.length + req.pages.length > WHITEBOARD_CONFIG.MAX_PAGES) {
-      return syncCommandFailure("too_large", `Cannot exceed ${WHITEBOARD_CONFIG.MAX_PAGES} pages`);
-    }
-
-    let insertIndex = req.afterPageNumber !== undefined
-      ? Math.max(0, Math.min(Math.floor(req.afterPageNumber), currentPages.length))
-      : currentPages.length;
-    const firstPageNumber = insertIndex + 1;
-    const insertedPageIds: string[] = [];
-    const ops: AtomicBoardOp[] = [];
-
-    for (const spec of req.pages) {
-      const pageId = `page_${crypto.randomUUID().slice(0, 12)}`;
-      const assetId = `asset_${crypto.randomUUID().slice(0, 12)}`;
-      const elementId = `img_${crypto.randomUUID().slice(0, 12)}`;
-      insertedPageIds.push(pageId);
-
-      const aspect = spec.height / spec.width;
-      const pageW = WHITEBOARD_CONFIG.PAGE_WIDTH;
-      const pageH = Math.max(
-        WHITEBOARD_CONFIG.MIN_PAGE_DIMENSION,
-        Math.min(WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION, Math.round(pageW * aspect)),
-      );
-
-      const page = createPageRecord({
-        id: pageId,
-        name: `Page ${insertIndex + 1}`,
-        width: pageW,
-        height: pageH,
-        background: "white",
-        ...(spec.fileId
-          ? {
-              source: {
-                fileId: spec.fileId,
-                pageNumber: spec.pageNumber,
-                ...(spec.importId ? { importId: spec.importId } : {}),
-              },
-            }
-          : {}),
-      });
-
-      const img: BoardElement = {
-        id: elementId,
-        type: "image",
-        pageId,
-        zIndex: generateKeyBetween(null, null),
-        x: 0,
-        y: 0,
-        w: pageW,
-        h: pageH,
-        rotation: 0,
-        locked: true,
-        assetId,
-        opacity: 1,
-        isPageBackground: true,
-      };
-
-      ops.push(
-        { op: "page.insert", page, index: insertIndex },
-        {
-          op: "asset.upsert",
-          asset: {
-            id: assetId,
-            src: buildWhiteboardAssetApiPath(spec.assetKey),
-            mimeType: "image/png",
-            width: spec.width,
-            height: spec.height,
-          },
-        },
-        { op: "element.upsert", element: img },
-      );
-      insertIndex += 1;
-    }
-
-    const result = { ok: true, insertedPageIds, firstPageNumber } as const;
-    // Importing a PDF adds source pages; do not pass `meetingId` so unshown
-    // imported pages (e.g. upcoming slides or answer keys) aren't marked as
-    // edited and leaked into participant handouts before being presented.
-    const applied = this.commit(
-      { op: "batch", ops },
-      { userId: "system:pdf", userName: "PDF Import", trustAuthorship: true },
-      { command: { commandId: req.commandId, result } },
-    );
-    if (!applied.ok) {
-      return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "conflict", applied.message);
-    }
-    return result;
-  }
-
-  private async cmdApplyOps(req: SyncCommandRequest<"applyOps">): Promise<SyncCommandResult<"applyOps">> {
-    const err = await this.prepareCommand(req.whiteboardRoomId, req.whiteboardId);
-    if (err) return err;
-    if (req.ops.length === 0) {
-      return { ok: true, seq: this._seq, changedPageIds: [] };
-    }
-    const atomicOps: AtomicBoardOp[] = [];
-    for (const op of req.ops) {
-      if (op.op === "batch") atomicOps.push(...op.ops);
-      else atomicOps.push(op);
-      if (atomicOps.length > WHITEBOARD_CONFIG.MAX_BATCH_OPS) {
-        return syncCommandFailure(
-          "too_large",
-          `Cannot apply more than ${WHITEBOARD_CONFIG.MAX_BATCH_OPS} atomic operations in one command`,
-        );
-      }
-    }
-    const combined = atomicOps.length === 1 ? atomicOps[0] : ({ op: "batch", ops: atomicOps } as const);
-    const applied = this.commit(
-      combined,
-      { userId: req.actorId, userName: req.actorName, trustAuthorship: false },
-      { meetingId: req.meetingId },
-    );
-    if (!applied.ok) {
-      return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "invalid", applied.message);
-    }
-    return { ok: true, seq: applied.seq, changedPageIds: applied.changedPageIds };
-  }
-
-  private async cmdNavControllerSet(
-    req: SyncCommandRequest<"navigationControllerSet">,
-  ): Promise<SyncCommandResult<"navigationControllerSet">> {
-    await this.ensureLoaded(req.whiteboardRoomId);
-    if (this._navControllerUserId !== req.targetUserId) {
-      this._navControllerUserId = req.targetUserId;
-      this.store!.setNavController(req.targetUserId);
-      this.broadcastRoomState();
-    }
-    return {
-      ok: true,
-      status: "navigation_controller_set",
-      navigationControllerUserId: req.targetUserId,
-    };
-  }
-
-  private async cmdNavControllerRelease(
-    req: SyncCommandRequest<"navigationControllerRelease">,
-  ): Promise<SyncCommandResult<"navigationControllerRelease">> {
-    await this.ensureLoaded(req.whiteboardRoomId);
-    if (this._navControllerUserId !== null) {
-      this._navControllerUserId = null;
-      this.store!.setNavController(null);
-      this.broadcastRoomState();
-    }
-    return { ok: true, status: "navigation_controller_released" };
   }
 }

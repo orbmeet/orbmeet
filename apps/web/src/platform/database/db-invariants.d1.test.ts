@@ -22,7 +22,7 @@ import { insertMeetingForLinkWithinLimit } from "@/modules/meetings/server/lifec
 import { ingestDeepgramTranscripts } from "@/modules/transcripts/server/ingest";
 import { indexMeetingContacts, rememberInvitedContacts } from "@/modules/contacts/server/contact-index";
 import { removeOrganizationMember } from "@/modules/organizations/server/membership.server";
-import { requestSpaceDeletion } from "@/modules/spaces/server/deletion.server";
+import { requestSpaceDeletion } from "@/workflows/space-deletion/request-deletion.server";
 import { createSpaceImpl } from "@/modules/spaces/server/crud.server";
 import { addMemberByEmailImpl, updateMemberRoleImpl } from "@/modules/spaces/server/membership.server";
 import { getSpaceAccess } from "@/modules/spaces/server/helpers";

@@ -1,4 +1,3 @@
-import { readdirSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -7,26 +6,23 @@ import {
   getRuntimeStaticImports,
   getRuntimeStaticReexports,
 } from "../../../build/source-analysis/static-imports";
+import { collectSourceFiles } from "./boundary-utils";
 
 /**
  * Feature-module dependency DAG.
  *
- * Server code in `modules/<m>/server/**` may depend on other modules'
- * `contract/` slices freely, and on other modules' `server/` implementations
- * only along an acyclic dependency graph. Cycles between server modules blur
- * ownership and turn localized changes into cross-module cascades.
+ * Server code in `modules/<m>/server/**` and client code in `modules/<m>/client/**`
+ * may depend on other modules' `contract/` slices freely, and on other modules'
+ * implementations only along an acyclic dependency graph. Cycles between feature
+ * modules blur ownership and turn localized changes into cross-module cascades.
  */
 const srcRoot = fileURLToPath(new URL("../../", import.meta.url));
 const modulesRoot = join(srcRoot, "modules");
 
-function collectServerFiles(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) return collectServerFiles(fullPath);
-    if (!entry.isFile() || !/\.(tsx?|mts)$/.test(entry.name)) return [];
-    if (entry.name.includes(".test.")) return [];
+function collectSliceFiles(slice: "server" | "client"): string[] {
+  return collectSourceFiles(modulesRoot).filter((fullPath) => {
     const rel = relative(modulesRoot, fullPath).replace(/\\/g, "/");
-    return rel.includes("/server/") ? [fullPath] : [];
+    return rel.includes(`/${slice}/`);
   });
 }
 
@@ -73,31 +69,39 @@ function findCycles(adj: Map<string, Set<string>>): string[][] {
   return cycles;
 }
 
-describe("module server dependency boundary", () => {
-  it("keeps runtime server imports between feature modules acyclic", () => {
-    const adj = new Map<string, Set<string>>();
+function buildModuleGraph(slice: "server" | "client"): Map<string, Set<string>> {
+  const adj = new Map<string, Set<string>>();
 
-    for (const file of collectServerFiles(modulesRoot)) {
-      const fromMod = relative(modulesRoot, file).replace(/\\/g, "/").split("/")[0];
-      if (!fromMod) continue;
-      const specs = [
-        ...getRuntimeStaticImports(file),
-        ...getRuntimeStaticReexports(file),
-        ...getRuntimeDynamicImports(file),
-      ];
-      for (const spec of specs) {
-        const target = targetModule(file, spec);
-        if (!target || target.mod === fromMod || target.isContract) continue;
-        let deps = adj.get(fromMod);
-        if (!deps) {
-          deps = new Set();
-          adj.set(fromMod, deps);
-        }
-        deps.add(target.mod);
+  for (const file of collectSliceFiles(slice)) {
+    const fromMod = relative(modulesRoot, file).replace(/\\/g, "/").split("/")[0];
+    if (!fromMod) continue;
+    const specs = [
+      ...getRuntimeStaticImports(file),
+      ...getRuntimeStaticReexports(file),
+      ...getRuntimeDynamicImports(file),
+    ];
+    for (const spec of specs) {
+      const target = targetModule(file, spec);
+      if (!target || target.mod === fromMod || target.isContract) continue;
+      let deps = adj.get(fromMod);
+      if (!deps) {
+        deps = new Set();
+        adj.set(fromMod, deps);
       }
+      deps.add(target.mod);
     }
+  }
+  return adj;
+}
 
-    const cycles = findCycles(adj).map((cycle) => cycle.join(" -> "));
+describe("module dependency boundary", () => {
+  it("keeps runtime server imports between feature modules acyclic", () => {
+    const cycles = findCycles(buildModuleGraph("server")).map((cycle) => cycle.join(" -> "));
+    expect(cycles).toEqual([]);
+  });
+
+  it("keeps runtime client imports between feature modules acyclic", () => {
+    const cycles = findCycles(buildModuleGraph("client")).map((cycle) => cycle.join(" -> "));
     expect(cycles).toEqual([]);
   });
 });

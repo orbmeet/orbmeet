@@ -22,7 +22,7 @@ import {
   loadAccountStorageScope,
   runAccountCleanup,
   type AccountStorageScope,
-} from "./account-deletion.server";
+} from "./cleanup.server";
 import { immediateJobStep } from "@/test/jobs";
 
 /** Records which boards' rooms the cleanup deleted. */

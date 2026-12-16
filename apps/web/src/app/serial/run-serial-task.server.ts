@@ -7,7 +7,7 @@ import {
   archiveWhiteboard,
   deleteArchivedWhiteboard,
   restoreArchivedWhiteboard,
-} from "@/modules/whiteboards/server/api.server";
+} from "@/modules/whiteboards/server/lifecycle.server";
 import { copyWhiteboard } from "@/modules/whiteboards/server/document-revisions";
 import { createFirstMeetingWhiteboard } from "@/modules/whiteboards/server/documents";
 import { restoreWhiteboardContent } from "@/modules/whiteboards/server/restores";

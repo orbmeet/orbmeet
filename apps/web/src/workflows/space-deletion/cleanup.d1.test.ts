@@ -21,7 +21,7 @@ import {
   purgeSpace,
   resumeStrandedSpacePurges,
 } from "./cleanup.server";
-import { requestSpaceDeletion } from "@/modules/spaces/server/deletion.server";
+import { requestSpaceDeletion } from "./request-deletion.server";
 import { immediateJobStep } from "@/test/jobs";
 import { seedSubscription } from "@/test/billing";
 

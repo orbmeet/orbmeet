@@ -1,4 +1,3 @@
-import { readdirSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -8,6 +7,7 @@ import {
   getRuntimeStaticReexports,
   getStaticImports,
 } from "../../../build/source-analysis/static-imports";
+import { collectSourceFiles } from "./boundary-utils";
 
 /**
  * Layer dependency direction.
@@ -49,15 +49,6 @@ const MODULE_ALLOWED_APP_PREFIXES = [
   "app/bootstrap/middleware",
   "app/serial/serial",
 ];
-
-function collectSourceFiles(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) return collectSourceFiles(fullPath);
-    if (!entry.isFile() || !/\.(tsx?|mts)$/.test(entry.name)) return [];
-    return entry.name.includes(".test.") ? [] : [fullPath];
-  });
-}
 
 /** The `src/`-relative path a specifier lands on, or null for packages. */
 function targetRelative(path: string, specifier: string): string | null {

@@ -1,7 +1,8 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { collectSourceFiles, stripComments } from "./boundary-utils";
 
 /**
  * Meeting runtime single-writer boundary.
@@ -24,20 +25,12 @@ const OWNED_SQL_TABLES = ["meeting_admissions", "meeting_connections"];
 const ALLOWED: Record<string, string> = {
   "modules/meetings/server/runtime/projection.server.ts": "the meeting room's projection",
   "workflows/space-deletion/cleanup.server.ts": "purges admissions of drained meetings",
+  "workflows/account-deletion/cleanup.server.ts": "purges admissions of drained meetings",
 };
 
 const DRIZZLE_WRITE = new RegExp(`\\.(?:insert|update|delete)\\(\\s*(?:${OWNED_TABLES.join("|")})\\s*\\)`);
-const SQL_WRITE = new RegExp(`(?:insert\\s+into|update|delete\\s+from)\\s+[\`"]?(?:${OWNED_SQL_TABLES.join("|")})\\b`, "i");
+const SQL_WRITE = new RegExp(`(?:insert\\s+into|update|delete\\s+from)\\s+(?:[\`"]?(?:${OWNED_SQL_TABLES.join("|")})\\b|\\$\\{\\s*(?:${OWNED_TABLES.join("|")})\\s*\\})`, "i");
 const TABLE_NAME = new RegExp(`["'\`](?:${OWNED_SQL_TABLES.join("|")})["'\`]`);
-
-function sourceFiles(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) return sourceFiles(fullPath);
-    if (!/\.(tsx?|mts)$/.test(entry.name) || /\.test\.[mt]sx?$/.test(entry.name)) return [];
-    return [fullPath];
-  });
-}
 
 /**
  * The columns of `meetings` the room projects from its state: once the room
@@ -58,15 +51,10 @@ const MEETING_COLUMN_WRITERS: Record<string, string> = {
   "modules/meetings/server/lifecycle/finalize.ts": "the room's meeting.finalize effect, clearing egress as the meeting ends",
 };
 
-/** Comments may describe the rule; only code is held to it. */
-function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
-}
-
 describe("meeting runtime single-writer boundary", () => {
   it("keeps writes to a live meeting's projection inside its room", () => {
     const violations: string[] = [];
-    for (const path of sourceFiles(srcRoot)) {
+    for (const path of collectSourceFiles(srcRoot)) {
       const rel = relative(srcRoot, path);
       if (ALLOWED[rel] || rel.endsWith(".gen.ts")) continue;
       const code = stripComments(readFileSync(path, "utf8"));
@@ -77,7 +65,7 @@ describe("meeting runtime single-writer boundary", () => {
 
   it("keeps writes to the live columns of a meeting's row inside its room", () => {
     const violations: string[] = [];
-    for (const path of sourceFiles(srcRoot)) {
+    for (const path of collectSourceFiles(srcRoot)) {
       const rel = relative(srcRoot, path);
       if (MEETING_COLUMN_WRITERS[rel] || rel.endsWith(".gen.ts")) continue;
       const code = stripComments(readFileSync(path, "utf8"));

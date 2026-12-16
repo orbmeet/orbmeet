@@ -8,7 +8,7 @@ import {
   installFakeSyncServer,
 } from "@/test/fake-sync-server";
 import { TEST_WHITEBOARD_D1_ENV } from "@/test/whiteboard-d1-env";
-import { archiveWhiteboardImpl, restoreArchivedWhiteboardImpl } from "./api.server";
+import { archiveWhiteboardImpl, restoreArchivedWhiteboardImpl } from "./lifecycle.server";
 
 
 let db: TestDb;

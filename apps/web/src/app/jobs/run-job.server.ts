@@ -1,6 +1,6 @@
 import "@tanstack/react-start/server-only";
 import { createDb } from "@orbmeet/db";
-import { runAccountCleanup } from "@/modules/identity/server/account-deletion.server";
+import { runAccountCleanup } from "@/workflows/account-deletion/cleanup.server";
 import { indexMeetingContacts } from "@/modules/contacts/server/contact-index";
 import { summarizeEndedMeeting, summarizeMeeting } from "@/modules/transcripts/server/summary-jobs";
 import { captureMeetingWhiteboards } from "@/modules/whiteboards/server/meeting/capture";

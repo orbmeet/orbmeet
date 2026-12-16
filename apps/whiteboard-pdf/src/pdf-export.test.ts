@@ -10,9 +10,9 @@ import { describe, expect, it } from "vitest";
 import {
   exportBoardDocumentToPdf,
   exportBoardDocumentsToPdf,
-  renderPagePreviewSvg,
-  richTextToReadablePdfText,
 } from "./pdf-export.ts";
+import { richTextToReadablePdfText } from "./pdf-rich-text.ts";
+import { renderPagePreviewSvg } from "./svg-preview.ts";
 import { extractFirstFontFromTtc } from "./pdf-text.ts";
 
 describe("whiteboard-pdf export & preview", () => {

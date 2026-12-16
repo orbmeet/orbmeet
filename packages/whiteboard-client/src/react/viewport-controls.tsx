@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { WHITEBOARD_CONTROLS_BAND_PX } from "../camera/viewport-insets.ts";
 import type { BoardController } from "../engine/controller.ts";
+import { useBoardUi } from "./use-board-store.ts";
 
 const styles = stylex.create({
   /**
@@ -223,7 +224,7 @@ export function ViewportControls({
   onToggleRoam,
   onRejoinFollow,
 }: ViewportControlsProps) {
-  const ui = controller.ui;
+  const ui = useBoardUi(controller);
   const canEdit = ui.capabilities.canEditWhiteboard;
   const canMutate =
     canEdit

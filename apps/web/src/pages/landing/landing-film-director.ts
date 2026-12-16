@@ -83,12 +83,12 @@ interface FilmOptions {
 }
 
 export function startFilm(root: HTMLElement, { onFrame }: FilmOptions): FilmControls {
-  const one = (name: string) => root.querySelector<HTMLElement>(`[data-f="${name}"]`)!;
+  const one = <E extends Element = HTMLElement>(name: string) => root.querySelector<E>(`[data-f="${name}"]`)!;
   const group = (name: string) => Array.from(root.querySelectorAll<HTMLElement>(`[data-g~="${name}"]`));
   const stage = root;
   const camera = one("camera");
-  const human = one("human") as unknown as SVGGElement;
-  const orbArt = one("orbArt") as unknown as SVGGElement;
+  const human = one<SVGGElement>("human");
+  const orbArt = one<SVGGElement>("orbArt");
   const mayaCursor = one("cMaya");
   const orbCursor = one("cOrb");
   const typed = one("typed");
@@ -391,8 +391,8 @@ export function startFilm(root: HTMLElement, { onFrame }: FilmOptions): FilmCont
   /* The people load last and separately: the film plays without them. */
   let people: Awaited<ReturnType<typeof import("./landing-film-people").startFilmPeople>> = null;
   let frame = 0;
-  const canvases = [0, 1, 2].map((n) => one(`canvas${n}`) as unknown as HTMLCanvasElement);
-  const recording = one("rec") as unknown as HTMLCanvasElement;
+  const canvases = [0, 1, 2].map((n) => one<HTMLCanvasElement>(`canvas${n}`));
+  const recording = one<HTMLCanvasElement>("rec");
   import("./landing-film-people")
     .then(({ startFilmPeople }) => {
       if (destroyed) return;

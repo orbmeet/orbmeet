@@ -5,7 +5,7 @@ import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import { Errors } from "@/lib/app-errors";
 import { logError } from "@/lib/logger";
 import type { deleteSpaceSchema } from "@/modules/spaces/contract/schemas";
-import { requestSpaceDeletion } from "@/modules/spaces/server/deletion.server";
+import { requestSpaceDeletion } from "./request-deletion.server";
 import { assertSpaceCapability } from "@/modules/spaces/server/helpers";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { startJob } from "@/platform/jobs/jobs";

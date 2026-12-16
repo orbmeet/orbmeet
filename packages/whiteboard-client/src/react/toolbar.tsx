@@ -38,6 +38,7 @@ import {
   type BoardTool,
 } from "../engine/controller.ts";
 import type { WhiteboardChromeConfig } from "./chrome.ts";
+import { useBoardDocument, useBoardUi } from "./use-board-store.ts";
 
 const styles = stylex.create({
   /**
@@ -326,7 +327,8 @@ export function WhiteboardToolbar({
   }, [controller]);
 
   // Viewers pan by dragging the page and have no selectable board objects.
-  const ui = controller.ui;
+  const ui = useBoardUi(controller);
+  const doc = useBoardDocument(controller.store);
   if (!ui.capabilities.canEditWhiteboard) return null;
 
   const canEdit =
@@ -335,7 +337,7 @@ export function WhiteboardToolbar({
     && (ui.syncStatus === "online" || controller.store.hydrated);
   const isRegular = chrome.variant === "regular";
   const popoverSide = isRegular ? "bottom" : "top";
-  const activePage = controller.document.pages.find((p) => p.id === ui.activePageId);
+  const activePage = doc.pages.find((p) => p.id === ui.activePageId);
 
   const selectTool = (tool: BoardTool) => {
     setOpenMenu(null);
