@@ -8,6 +8,7 @@ import {
   archiveMeetingLinkImpl,
   updateMeetingLinkImpl,
 } from "@/modules/meetings/server/history/dashboard.server";
+import { createMeetingLinkImpl } from "@/modules/meetings/server/lifecycle/create.server";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import { seedSubscription } from "@/test/billing";
 
@@ -117,5 +118,72 @@ describe("an account without a personal Space", () => {
     await expect(
       db.query.meetingLinks.findFirst({ where: { id: "personal_room" } }),
     ).resolves.toMatchObject({ title: null, archivedAt: null });
+  });
+});
+
+describe("multiple custom personal meeting links", () => {
+  it("allows Pro users to create multiple custom links, rejects duplicate codes, and supports archiving individually", async () => {
+    const proContext = {
+      user: { id: "host", name: "Host", plan: "pro" },
+      env: { RATE_LIMITER: { limit: async () => ({ success: true }) } },
+      db: appDb(),
+    } as unknown as AuthFnContext;
+
+    const second = await createMeetingLinkImpl({
+      data: {
+        title: "BDMO Class",
+        allowGuests: true,
+        joinPolicy: "open",
+        linkType: "reusable",
+        customCode: "bdo-math-fun",
+      },
+      context: proContext,
+    });
+    expect(second.code).toBe("bdo-math-fun");
+    expect(second.existing).toBe(false);
+
+    // Same code with different settings must be rejected
+    await expect(
+      createMeetingLinkImpl({
+        data: {
+          title: "Other Class",
+          allowGuests: true,
+          joinPolicy: "open",
+          linkType: "reusable",
+          customCode: "bdo-math-fun",
+        },
+        context: proContext,
+      }),
+    ).rejects.toThrow("already taken");
+
+    // Archiving one link leaves the other active
+    await archiveMeetingLinkImpl({
+      data: { meetingLinkId: second.meetingLinkId },
+      context: proContext,
+    });
+    const active = await db.query.meetingLinks.findMany({
+      where: { spaceId: "host_space", reusePolicy: "reusable", archivedAt: { isNull: true } },
+    });
+    expect(active.map((l) => l.code)).toEqual(["abc-defg-hij"]);
+  });
+
+  it("keeps Free users capped at one personal reusable link without custom codes", async () => {
+    const freeContext = {
+      user: { id: "host", name: "Host", plan: "free" },
+      env: { RATE_LIMITER: { limit: async () => ({ success: true }) } },
+      db: appDb(),
+    } as unknown as AuthFnContext;
+
+    await expect(
+      createMeetingLinkImpl({
+        data: {
+          title: "Second link",
+          allowGuests: true,
+          joinPolicy: "open",
+          linkType: "reusable",
+        },
+        context: freeContext,
+      }),
+    ).rejects.toThrow("already have a permanent meeting link");
   });
 });

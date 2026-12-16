@@ -218,7 +218,7 @@ export async function joinMeetingImpl({
     // that is already open must stay joinable — including reconnects after a
     // page reload — even when the link's expiry lapses mid-meeting.
     if (!initialRow?.meeting && meetingLink.expiresAt && meetingLink.expiresAt < lookupTime) {
-      throw Errors.NOT_FOUND("Meeting meetingLink has expired");
+      throw Errors.NOT_FOUND("Meeting link has expired");
     }
     if (
       !initialRow?.meeting &&

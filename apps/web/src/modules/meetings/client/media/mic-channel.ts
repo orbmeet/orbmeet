@@ -14,7 +14,7 @@ import { emitMeetingEntryDiagnostic } from "@/modules/meetings/client/entry/diag
 import { CaptureQueue, published, stopTrack, unpublish, withTimeout, type CaptureOperation } from "./capture";
 import { isPageVisible, whenPageVisible } from "@/modules/meetings/client/page-visibility";
 import { AUDIO_PUBLISH_OPTIONS, buildAudioTrackConstraints } from "./constraints";
-import { isConcreteMediaDeviceId } from "./devices";
+import { getConcreteTrackDeviceId, isConcreteMediaDeviceId } from "./devices";
 
 export type MicrophoneInterruptionCause = "session" | "device";
 export type MicrophoneFailure = "enable" | "disable" | "switch" | "initial";
@@ -90,6 +90,9 @@ export class MicChannel {
   private rawTrack: MediaStreamTrack | null = null;
   private room: Room | null = null;
   private lostToDevice = false;
+  private lostDeviceId: string | undefined = undefined;
+  private lastKnownDevices: readonly MediaDeviceInfo[] = [];
+  private lastHasUnexposed = false;
   private disposed = false;
 
   // Interruption tracking
@@ -137,6 +140,7 @@ export class MicChannel {
     this.cancelHiddenRetry?.();
     this.cancelHiddenRetry = null;
     this.lostToDevice = false;
+    this.lostDeviceId = undefined;
     this.desiredEnabled = enabled;
     if (enabled) return this.enable("enable", options.fromUserGesture);
 
@@ -179,16 +183,21 @@ export class MicChannel {
     if (this.disposed) return Promise.resolve();
     const next = isConcreteMediaDeviceId(deviceId) ? deviceId : undefined;
     if (next === this.deviceId && !this.queue.pending) return Promise.resolve();
+    const previousDeviceId = this.deviceId;
     const needsInput =
       this.rawTrack?.readyState === "live"
       || (this.desiredEnabled && (Boolean(this.room) || this.queue.pending));
     const constraints = buildAudioTrackConstraints(next, Boolean(next));
+    // Persist the user's device choice immediately so muting mid-switch
+    // preserves it; roll back only on a real capture/publish failure.
+    this.deviceId = next;
+    this.emit();
     return this.run(async (op, started) => {
       try {
         if (started) await this.install(op, await started, constraints);
-        if (!op.signal.aborted) this.deviceId = next;
       } catch (error) {
         if (op.signal.aborted) return;
+        if (this.deviceId === next) this.deviceId = previousDeviceId;
         const restored = this.rawTrack?.readyState === "live" && (!this.desiredEnabled || this.isPublishedAndUnmuted());
         if (!restored) {
           this.desiredEnabled = false;
@@ -220,6 +229,8 @@ export class MicChannel {
     hasUnexposedAudio: boolean,
   ): void {
     if (this.disposed) return;
+    this.lastKnownDevices = audioInputs;
+    this.lastHasUnexposed = hasUnexposedAudio;
 
     // If the user explicitly selected a device that disappeared, fall back to System default.
     const concreteOnly = audioInputs.length > 0 || !hasUnexposedAudio;
@@ -231,12 +242,24 @@ export class MicChannel {
       void this.selectDevice(undefined, { silent: true });
     }
 
-    // If the mic went off only because its hardware disappeared and a mic is back, restore it.
-    if (this.lostToDevice && audioInputs.length > 0) {
-      this.lostToDevice = false;
-      emitMeetingEntryDiagnostic("local_mic_device_restored", { code: this.callbacks.code?.() });
-      this.callbacks.onDeviceRestored?.();
-      void this.setEnabled(true);
+    // If the mic went off only because its hardware disappeared and a usable mic
+    // is now available, restore it. While `lostDeviceId` is still present in a
+    // stale inventory snapshot (track.ended beat devicechange), wait until it
+    // disappears before restoring or fall back only when another device exists.
+    if (this.lostToDevice) {
+      if (this.lostDeviceId && !audioInputs.some((device) => device.deviceId === this.lostDeviceId)) {
+        this.lostDeviceId = undefined;
+      }
+      const usableInputs = this.lostDeviceId
+        ? audioInputs.filter((device) => device.deviceId !== this.lostDeviceId)
+        : audioInputs;
+      if (usableInputs.length > 0) {
+        this.lostToDevice = false;
+        this.lostDeviceId = undefined;
+        emitMeetingEntryDiagnostic("local_mic_device_restored", { code: this.callbacks.code?.() });
+        this.callbacks.onDeviceRestored?.();
+        void this.setEnabled(true);
+      }
     }
   }
 
@@ -254,15 +277,21 @@ export class MicChannel {
 
   private enable(kind: "initial" | "enable", gesture = false): Promise<void> {
     const hidden = !isPageVisible();
-    const startNow = gesture && this.rawTrack?.readyState !== "live";
+    const currentDeviceId = getConcreteTrackDeviceId(this.rawTrack);
+    const matchesSelectedDevice =
+      !this.deviceId || (currentDeviceId !== undefined && currentDeviceId === this.deviceId);
+    const startNow = gesture && (this.rawTrack?.readyState !== "live" || !matchesSelectedDevice);
     return this.run(async (op, started) => {
       if (!this.desiredEnabled) return;
       try {
-        if (this.rawTrack?.readyState === "live" && this.localTrack) {
+        const liveDeviceId = getConcreteTrackDeviceId(this.rawTrack);
+        const liveMatchesSelection =
+          !this.deviceId || (liveDeviceId !== undefined && liveDeviceId === this.deviceId);
+        if (this.rawTrack?.readyState === "live" && this.localTrack && liveMatchesSelection) {
           await this.setMuted(this.localTrack, false);
           if (this.room && this.localTrack) await op.publish(this.room, this.localTrack, micOptions);
         } else {
-          const audio = buildAudioTrackConstraints(this.deviceId);
+          const audio = buildAudioTrackConstraints(this.deviceId, Boolean(this.deviceId));
           const raw = await (started ?? op.capture({ audio }, this.captureTimeoutMs));
           await this.install(op, raw, audio);
         }
@@ -320,13 +349,22 @@ export class MicChannel {
     this.emit();
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+  activate(): void {
+    if (this.disposed || this.unbindGlobal) return;
+    this.bindGlobalListeners();
+  }
+
+  deactivate(): void {
     this.stopHardwareNow();
     this.detachRoom(this.room);
     this.unbindGlobal?.();
     this.unbindGlobal = null;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.deactivate();
   }
 
   private async setMuted(track: LocalAudioTrack, muted: boolean): Promise<void> {
@@ -445,7 +483,9 @@ export class MicChannel {
         return;
       }
       if (this.desiredEnabled) {
+        const endedDeviceId = getConcreteTrackDeviceId(track);
         this.lostToDevice = true;
+        this.lostDeviceId = endedDeviceId;
         this.desiredEnabled = false;
         this.clearInterruption("muted", null);
         if (this.localTrack && !this.localTrack.isMuted) {
@@ -455,6 +495,17 @@ export class MicChannel {
               if (this.expectedRoomMute === true) this.expectedRoomMute = null;
             });
           });
+        }
+        const hasConfirmedFallback =
+          this.lastKnownDevices.length > 0
+          && endedDeviceId !== undefined
+          && !this.lastKnownDevices.some((device) => device.deviceId === endedDeviceId);
+        if (hasConfirmedFallback) {
+          // A fallback mic is already confirmed present (devicechange arrived
+          // before track.ended and removed the dead device): reconcile now.
+          this.reconcileInventory(this.lastKnownDevices, this.lastHasUnexposed);
+          this.emit();
+          return;
         }
         emitMeetingEntryDiagnostic("local_mic_device_lost", { code: this.callbacks.code?.() });
         this.callbacks.onDeviceLost?.();

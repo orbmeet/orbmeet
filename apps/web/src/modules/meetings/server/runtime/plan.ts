@@ -111,11 +111,11 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
     });
   }
 
-  // The presented board's sync room re-reads an admission whose authority
-  // changed, keyed per (admission, syncRoom) so switching focus never races
-  // a previous board's ack.
+  // Keep pushing authority changes for the focused board even while the surface
+  // panel is closed so a removed or demoted participant cannot continue writing
+  // over an already-open board socket.
   const focus = state.surface.focus;
-  if (isOpen(state) && state.surface.open && focus) {
+  if (isOpen(state) && focus) {
     for (const admission of Object.values(state.admissions)) {
       const hash = whiteboardAuthorityHash(state, admission, focus.syncRoomId);
       if (hash === admission.whiteboardAuthority) continue;
@@ -136,8 +136,8 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
     }
   }
 
-  // Closing the surface, switching boards, or ending the meeting immediately
-  // revokes this meeting's sockets on the left board.
+  // Ending the meeting immediately revokes this meeting's sockets on any
+  // presented whiteboard rooms.
   for (const [syncRoomId, revision] of Object.entries(state.surface.pendingRevocations)) {
     add({
       key: `whiteboard.revokeMeeting:${syncRoomId}`,
@@ -168,13 +168,14 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
     const remove = (identity: string) =>
       add({ key: `remove:${identity}`, kind: "livekit.remove", placement, identity });
     // Held while the end notice is on its way: removed first, a participant
-    // takes it for a kick and asks to join again.
+    // takes it for a kick and asks to join again. Hold strays queued by
+    // in-flight participant checks behind the same notice gate.
     if (!noticePending) {
       for (const attempt of attempts) {
         if (attempt.endedAt !== null && attempt.joinedAt !== null && !attempt.removed) remove(attempt.identity);
       }
+      for (const identity of room.strays) remove(identity);
     }
-    for (const identity of room.strays) remove(identity);
 
     // Webhooks only hint. A tracked egress is looked up often while it
     // changes, and slowly while it runs, so one that ended unseen is noticed.

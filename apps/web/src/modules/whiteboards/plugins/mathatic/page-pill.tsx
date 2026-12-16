@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import type { BoardController } from "@orbmeet/whiteboard-client/react";
 import { accent, border, danger, ink, surface } from "@orbmeet/ui/tokens/colors.stylex";
+import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
@@ -67,7 +68,7 @@ const styles = stylex.create({
     borderColor: border.subtle,
     boxShadow: shadows.popover,
     color: ink.strong,
-    zIndex: 55,
+    zIndex: zIndex.popover,
   },
   header: {
     display: "flex",
@@ -335,7 +336,13 @@ export function MathaticPagePill({
         <span {...stylex.props(styles.pillText)}>{meta.label}</span>
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Positioner side="bottom" align="start" sideOffset={8}>
+        <Popover.Positioner
+          data-orbmeet-portal-overlay=""
+          data-orbmeet-layer="popover"
+          side="bottom"
+          align="start"
+          sideOffset={8}
+        >
           <Popover.Popup {...stylex.props(styles.popover)}>
             <div {...stylex.props(styles.header)}>
               <h4 {...stylex.props(styles.title)}>{meta.label}</h4>

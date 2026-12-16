@@ -138,7 +138,7 @@ const styles = stylex.create({
     color: { default: neutral.n500, [env.hoverable]: { default: neutral.n500, ":hover:not(:disabled)": ink.strong } },
     opacity: {
       default: 1,
-      [env.hoverable]: { default: 0, [stylex.when.ancestor(":hover")]: 1, ":focus-visible": 1 },
+      [env.hoverable]: { default: 0, [stylex.when.ancestor(":hover")]: 1, ":focus-visible": 1, ":disabled": 0.5 },
       ":disabled": 0.5,
     },
   },

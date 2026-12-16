@@ -2,6 +2,7 @@ import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import {
   createEmptyBoardDocument,
   type BoardDocument,
+  type ElementId,
   type PageId,
 } from "@orbmeet/whiteboard-core/document";
 import {
@@ -60,20 +61,32 @@ function expandPageClearOp(before: BoardDocument, op: BoardOp): BoardOp | null {
 const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 160;
 
 /**
- * Extract the minimal patch/cell expectations from an undo/redo reference op
- * so `WhiteboardRoom` can verify collaborative preconditions atomically without
- * sending full element payloads twice over the wire.
+ * Extract collaborative preconditions from an undo/redo reference op so
+ * `WhiteboardRoom` can verify them atomically before committing. Includes
+ * `element.upsert` (protecting peer edits to newly created elements from
+ * stale `element.delete` undo races) within a bounded frame budget.
  */
 function buildCollaborativeGuard(expectedOp: BoardOp): { expectedOp: BoardOp } | undefined {
   const subs: readonly AtomicBoardOp[] = expectedOp.op === "batch" ? expectedOp.ops : [expectedOp];
-  const guarded = subs.filter(
-    (sub) => sub.op === "table.cell" || sub.op === "element.patch" || sub.op === "page.update",
-  );
+  const budget = Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 2);
+  const guarded: AtomicBoardOp[] = [];
+  let usedBytes = 64;
+  for (const sub of subs) {
+    if (
+      sub.op !== "table.cell"
+      && sub.op !== "element.patch"
+      && sub.op !== "page.update"
+      && sub.op !== "element.upsert"
+    ) {
+      continue;
+    }
+    const subBytes = estimateJsonBytes(sub) + 2;
+    if (usedBytes + subBytes > budget) continue;
+    guarded.push(sub);
+    usedBytes += subBytes;
+  }
   if (guarded.length === 0) return undefined;
   const compact: BoardOp = guarded.length === 1 ? guarded[0] : { op: "batch", ops: guarded };
-  if (estimateJsonBytes(compact) > Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 4)) {
-    return undefined;
-  }
   return { expectedOp: compact };
 }
 
@@ -172,6 +185,27 @@ export class BoardStore {
   subscribe(listener: StoreListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Discard an empty, never-populated element (e.g., an untouched text box
+   * closed immediately on blur) without polluting undo/redo history.
+   */
+  discardUntouchedElement(id: ElementId): boolean {
+    if (!Object.hasOwn(this.effectiveDoc.elements, id)) return false;
+    const undoStack = this.history.snapshotVisible().undo;
+    let creationEntry: HistoryEntry | undefined;
+    for (let i = undoStack.length - 1; i >= 0; i -= 1) {
+      const candidate = undoStack[i];
+      if (candidate.forward.op === "element.upsert" && candidate.forward.element.id === id) {
+        creationEntry = candidate;
+        break;
+      }
+    }
+    if (creationEntry) {
+      this.history.record({ kind: "forget", entry: creationEntry }, []);
+    }
+    return this.dispatch({ op: "element.delete", elementIds: [id] }, { recordHistory: false });
   }
 
   private emit(changedPageIds: readonly PageId[], isLocal = false): void {
@@ -327,7 +361,7 @@ export class BoardStore {
       if (options.committedClientOpIds && options.committedClientOpIds.length > 0) {
         const committed = new Set(options.committedClientOpIds);
         for (const id of this.pending.map((item) => item.clientOpId)) {
-          if (committed.has(id)) this.settle(id, true);
+          if (committed.has(id)) this.settle(id, true, { fromFullSnapshot: true });
         }
       }
       this.flushDeferred({ suppressSink: true });
@@ -449,11 +483,15 @@ export class BoardStore {
     return true;
   }
 
-  private settle(id: string, accepted: boolean): boolean {
+  private settle(
+    id: string,
+    accepted: boolean,
+    options: { fromFullSnapshot?: boolean } = {},
+  ): boolean {
     const index = this.pending.findIndex((item) => item.clientOpId === id);
     if (index === -1) return false;
     this.pending.splice(index, 1);
-    this.history.settle(id, accepted);
+    this.history.settle(id, accepted, options);
     return true;
   }
 
@@ -550,8 +588,19 @@ export class BoardStore {
         }))
       : [];
     const initialChunkInverses = new Map<string, AtomicBoardOp[]>();
+    const initialChunkForwards = new Map<string, AtomicBoardOp[]>();
+    const isUndo = history && "entry" in history && history.kind === "undo";
     for (let i = 0; i < outgoing.length; i += 1) {
-      initialChunkInverses.set(outgoing[i].clientOpId, checked.chunkInverses[i]);
+      const chunkOp = outgoing[i].op;
+      const chunkList: AtomicBoardOp[] = chunkOp.op === "batch" ? chunkOp.ops : [chunkOp];
+      const inverseList = checked.chunkInverses[i];
+      if (isUndo) {
+        initialChunkInverses.set(outgoing[i].clientOpId, chunkList);
+        initialChunkForwards.set(outgoing[i].clientOpId, inverseList);
+      } else {
+        initialChunkForwards.set(outgoing[i].clientOpId, chunkList);
+        initialChunkInverses.set(outgoing[i].clientOpId, inverseList);
+      }
     }
 
     let resolvedHistory: HistoryChange | null = null;
@@ -564,10 +613,25 @@ export class BoardStore {
         : null;
     }
     if (resolvedHistory) {
+      // In local-only mode (no server sink), keep forward/inverse symmetrically
+      // narrowed immediately when an undo or redo applied a partial op.
+      if (!this.onLocalOp && (resolvedHistory.kind === "undo" || resolvedHistory.kind === "redo")) {
+        const counterOp = invertBoardOpFull(before, checked.op);
+        if (!counterOp) {
+          resolvedHistory = { kind: "forget", entry: resolvedHistory.entry };
+        } else if (resolvedHistory.kind === "undo") {
+          resolvedHistory.entry.inverse = checked.op;
+          resolvedHistory.entry.forward = counterOp;
+        } else {
+          resolvedHistory.entry.forward = checked.op;
+          resolvedHistory.entry.inverse = counterOp;
+        }
+      }
       this.history.record(
         resolvedHistory,
         outgoing.map((item) => item.clientOpId),
         initialChunkInverses,
+        initialChunkForwards,
       );
     }
     if (!this.onLocalOp) this.confirmedDoc = checked.doc;
@@ -635,6 +699,14 @@ export class BoardStore {
         // Target was deleted by a peer; drop only this obsolete entry.
         this.history.record({ kind: "forget", entry }, []);
         continue;
+      }
+      if (res.reason === "conflict") {
+        // Retire the conflicted entry after reporting the failure so subsequent
+        // Undo/Redo presses can reach earlier unrelated edits instead of
+        // retrying the same blocked entry forever.
+        if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+          this.history.record({ kind: "forget", entry }, []);
+        }
       }
       // Never silently skip to an earlier history entry on conflict or limit failure.
       this.onHistoryFailure?.(res.message);

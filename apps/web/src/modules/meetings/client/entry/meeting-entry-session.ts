@@ -226,6 +226,7 @@ export class MeetingEntrySession {
   private lobby: MeetingEntrySnapshot["lobby"] = null;
   private failure: MeetingEntrySnapshot["failure"] = null;
   private access: JoinResult | null = null;
+  private waitingMeetingId: string | null = null;
   private clock: MeetingClockSync | null = null;
   private link: LinkState | null = null;
   private snapshot: MeetingEntrySnapshot;
@@ -623,7 +624,9 @@ export class MeetingEntrySession {
         replacesConnectionId: episode.replacesConnectionId,
         resumeMeetingId: episode.kind === "recover" || episode.kind === "removal"
           ? this.access?.meetingId
-          : undefined,
+          : episode.kind === "lobby"
+            ? (this.waitingMeetingId ?? undefined)
+            : undefined,
       });
 
     const send = async (): Promise<JoinMeetingResult> => {
@@ -718,7 +721,7 @@ export class MeetingEntrySession {
         this.adopt(episode, outcome.access);
         return;
       case "wait":
-        this.enterLobby(episode, outcome.reason, outcome.admissionId);
+        this.enterLobby(episode, outcome.reason, outcome.admissionId, outcome.meetingId);
         return;
       case "retry":
         if (outcome.code === "RATE_LIMITED") {
@@ -753,8 +756,10 @@ export class MeetingEntrySession {
     episode: Episode,
     reason: MeetingWaitingReason,
     admissionId: string | null,
+    meetingId: string | null,
   ): void {
     if (reason === "approval" && admissionId) this.rememberAdmission(admissionId);
+    if (meetingId) this.waitingMeetingId = meetingId;
     // Each poll of the lobby comes back here; the wait is reported once.
     if (this.lobby?.reason !== reason) this.diagnostic("admission_pending", { reason });
     this.link = null;
@@ -781,6 +786,7 @@ export class MeetingEntrySession {
     this.deps.metric?.("joinCredentialsReadyAt");
     this.diagnostic("access_issued");
     this.access = access;
+    this.waitingMeetingId = null;
     this.clock = meetingClockFrom(access, this.now());
     this.lobby = null;
     this.failure = null;
@@ -816,6 +822,7 @@ export class MeetingEntrySession {
     if (releaseAccess && this.access && !this.link?.connected) this.release(this.access);
     this.link = null;
     this.lobby = null;
+    this.waitingMeetingId = null;
     this.failure = failure;
     this.phase = "failed";
     this.changed();

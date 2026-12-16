@@ -136,40 +136,28 @@ export function getPlacedMathaticProblemIds(doc: BoardDocument): Set<string> {
 }
 
 /**
- * Finds the active BDMO paper context for an empty page by scanning backwards
- * from `targetPageId` (or from the end of the board) to the most recent page
- * containing a Mathatic paper problem, and collects every problem number from
- * that paper already placed on the board.
+ * Finds the active BDMO paper context for a blank page by checking ONLY its
+ * immediately preceding page (`page n` for `page n + 1`).
+ *
+ * When a user imports Q3 on page `n`, page `n + 1` suggests Q4; if they import
+ * Q4 on page `n + 1`, page `n + 2` suggests Q5, and so on. If they do NOT
+ * import a question on page `n + 1`, page `n + 2` and later pages stay quiet
+ * and don't keep bothering them.
  */
 export function getActiveMathaticPaper(
   doc: BoardDocument,
   targetPageId: PageId,
 ): ActiveMathaticPaper | null {
-  const elementsByPage = new Map<PageId, BoardElement[]>();
+  const targetIdx = doc.pages.findIndex((p) => p.id === targetPageId);
+  if (targetIdx <= 0) return null;
+
+  const previousPageId = doc.pages[targetIdx - 1].id;
+  const previousElements: BoardElement[] = [];
   for (const el of Object.values(doc.elements)) {
-    const list = elementsByPage.get(el.pageId) ?? [];
-    list.push(el);
-    elementsByPage.set(el.pageId, list);
+    if (el.pageId === previousPageId) previousElements.push(el);
   }
 
-  const pageOrder = doc.pages.map((p) => p.id);
-  const targetIdx = pageOrder.indexOf(targetPageId);
-  const searchOrder: PageId[] =
-    targetIdx >= 0
-      ? [
-          ...pageOrder.slice(0, targetIdx).reverse(),
-          ...pageOrder.slice(targetIdx + 1),
-        ]
-      : [...pageOrder].reverse();
-
-  let anchor: MathaticElementMeta | null = null;
-  for (const pid of searchOrder) {
-    const meta = readMathaticPageMeta(elementsByPage.get(pid) ?? []);
-    if (meta?.paperId) {
-      anchor = meta;
-      break;
-    }
-  }
+  const anchor = readMathaticPageMeta(previousElements);
   if (!anchor?.paperId) return null;
 
   const placedNumbers = new Set<number>();

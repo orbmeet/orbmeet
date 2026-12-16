@@ -23,11 +23,11 @@ export function setSurface(state: MeetingState, open: boolean, fallback: Surface
   surface.open = true;
   surface.revision += 1;
   surface.openRevision = surface.revision;
-  // First open or switching to a different board: anyone connecting to the new
-  // room reads fresh authority from D1. When reopening the *same* board, keep
-  // existing watermarks so authority changes made while closed are still pushed.
+  // First time presenting this board: anyone connecting reads fresh authority
+  // from D1. Returning to a previously presented board must push any
+  // permission changes that occurred while another board was shown.
   if (previousFocus?.syncRoomId !== focus.syncRoomId) {
-    baselineWhiteboardAuthority(state, focus.syncRoomId);
+    syncWhiteboardAuthorityForBoard(state, focus.syncRoomId);
   }
   answerAsks(state, "boardRequested", now);
   bumpRoom(state);
@@ -45,7 +45,7 @@ export function present(state: MeetingState, focus: SurfaceFocus, now: number): 
   surface.open = true;
   surface.revision += 1;
   if (previousFocus?.syncRoomId !== focus.syncRoomId) {
-    baselineWhiteboardAuthority(state, focus.syncRoomId);
+    syncWhiteboardAuthorityForBoard(state, focus.syncRoomId);
   }
   // Switching boards while open is not a new opening: whoever hid the surface
   // for themselves stays hidden.
@@ -54,9 +54,20 @@ export function present(state: MeetingState, focus: SurfaceFocus, now: number): 
   bumpRoom(state);
 }
 
-function baselineWhiteboardAuthority(state: MeetingState, syncRoomId: string): void {
+function syncWhiteboardAuthorityForBoard(state: MeetingState, syncRoomId: string): void {
+  const seen = state.surface.presentedSyncRoomIds;
+  const alreadyPresented = seen.includes(syncRoomId);
+  if (!alreadyPresented) {
+    seen.push(syncRoomId);
+    for (const admission of Object.values(state.admissions)) {
+      admission.whiteboardAuthority = whiteboardAuthorityHash(state, admission, syncRoomId);
+    }
+    return;
+  }
+  // Returning to an earlier board: force the planner to push current authority
+  // so removals or permission changes made while on another board take effect.
   for (const admission of Object.values(state.admissions)) {
-    admission.whiteboardAuthority = whiteboardAuthorityHash(state, admission, syncRoomId);
+    admission.whiteboardAuthority = "";
   }
 }
 

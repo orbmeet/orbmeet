@@ -8,7 +8,33 @@ import {
   type MeetingState,
 } from "../model";
 import type { ObservedEgress, Outcome } from "../protocol";
-import { addStrayEgress, bumpEgress, bumpRoom } from "./access";
+import { addStrayEgress, bumpEgress } from "./access";
+
+/**
+ * Normalize an RTMP(S) destination to scheme + host + app prefix (dropping the
+ * trailing stream key segment) so a LiveKit-redacted stream URL
+ * (`rtmps://host/app/{redacted}`) still matches the requested target while
+ * refusing egresses pointed at a different platform/endpoint.
+ */
+function normalizeRtmpPrefix(url: string): string {
+  const withoutQuery = url.split(/[?#]/, 1)[0].replace(/\/+$/, "");
+  const schemeEnd = withoutQuery.indexOf("://");
+  if (schemeEnd === -1) return withoutQuery.toLowerCase();
+  const scheme = withoutQuery.slice(0, schemeEnd).toLowerCase();
+  const rest = withoutQuery.slice(schemeEnd + 3);
+  const slash = rest.indexOf("/");
+  if (slash === -1) return `${scheme}://${rest.toLowerCase()}`;
+  const host = rest.slice(0, slash).toLowerCase();
+  const pathSegments = rest.slice(slash + 1).split("/").filter(Boolean);
+  if (pathSegments.length <= 1) return `${scheme}://${host}`;
+  return `${scheme}://${host}/${pathSegments.slice(0, -1).join("/")}`;
+}
+
+function streamTargetsMatch(observed: string | null, requested: string | null): boolean {
+  if (!observed || !requested) return true;
+  if (observed === requested) return true;
+  return normalizeRtmpPrefix(observed) === normalizeRtmpPrefix(requested);
+}
 
 export function setEgress(
   state: MeetingState,
@@ -70,20 +96,26 @@ export function observeEgress(
   if (complete) state.room.unreachableSince = null;
 
   // A start whose result never arrived: adopt what it created, or give it up.
-  // Only a listing asked for after the start began can know what it created.
+  // Only a listing asked for after the start began can know what it created,
+  // and only an egress matching the requested mode/destination may be adopted.
   if (egress.op && !egress.egressId && listedAt !== null && listedAt >= egress.op.startedAt) {
+    const op = egress.op;
     // One already being stopped is not it.
     const orphan = observed.find(
-      (info) => (info.status === "starting" || info.status === "active") && !egress.strays.includes(info.egressId),
+      (info) =>
+        (info.status === "starting" || info.status === "active")
+        && !egress.strays.includes(info.egressId)
+        && info.mode === op.mode
+        && (op.mode !== "streaming" || streamTargetsMatch(info.target, op.target)),
     );
     // One that no longer matches what is wanted is left untracked, and so
     // stopped below.
-    const wanted = startStillWanted(egress, egress.op);
+    const wanted = startStillWanted(egress, op);
     if (orphan && wanted) {
       egress.egressId = orphan.egressId;
       egress.mode = egress.desired;
       egress.status = "starting";
-      egress.startedAt = egress.op.startedAt;
+      egress.startedAt = op.startedAt;
       egress.knownSince = listedAt;
     } else if (!wanted) {
       abandonEgressStart(state);
@@ -101,7 +133,7 @@ export function observeEgress(
   for (const info of observed) {
     if (info.egressId === egress.egressId) continue;
     // A stray that ended on its own needs no stop: LiveKit would refuse one.
-    if (info.status === "complete" || info.status === "failed") {
+    if (info.status === "complete" || info.status === "aborted" || info.status === "failed") {
       egress.strays = egress.strays.filter((egressId) => egressId !== info.egressId);
       continue;
     }
@@ -152,8 +184,11 @@ export function observeEgress(
       egress.status = "stopping";
       return;
     case "complete":
+    case "aborted":
+      settleEgress(state, current.error, false);
+      return;
     case "failed":
-      settleEgress(state, current.error);
+      settleEgress(state, current.error, true);
       return;
   }
 }
@@ -161,19 +196,26 @@ export function observeEgress(
 /**
  * The tracked egress is over; say whether that was asked for. One already
  * reported failed (`lastFailure`, cleared by every start) was announced when
- * the failure was decided: the room only stops showing it.
+ * the failure was decided, and teardown still advances the egress revision
+ * with `"sync"` so any stop button clicked during teardown settles cleanly
+ * without repeating the failure toast.
  */
-export function settleEgress(state: MeetingState, error: string | null): void {
+export function settleEgress(state: MeetingState, error: string | null, providerFailed = false): void {
   const egress = state.egress;
   const announced = egress.lastFailure !== null;
-  const expected = egress.desired === null;
+  const expected = egress.desired === null && !providerFailed;
   egress.egressId = null;
   egress.mode = null;
   egress.status = null;
   egress.startedAt = null;
   egress.knownSince = null;
   if (announced) {
-    bumpRoom(state);
+    // Keep `transition = "failed"` across teardown so any client whose metadata
+    // update coalesced the failure and teardown revisions still receives the
+    // failure notice, while clients that already saw the failure (and cleared
+    // `seen.active`) settle pending Stop clicks without repeating the toast.
+    egress.transition = "failed";
+    bumpEgress(state);
     return;
   }
   egress.transition = expected ? "stopped" : "failed";

@@ -135,7 +135,7 @@ const styles = stylex.create({
     color: { default: neutral.n500, [env.hoverable]: { default: neutral.n500, ":hover": neutral.n900 } },
     backgroundColor: {
       default: "transparent",
-      [env.hoverable]: { default: "transparent", ":hover": surface.raised },
+      [env.hoverable]: { default: "transparent", ":hover": surface.raised, ":is([data-popup-open])": surface.raised },
       ":is([data-popup-open])": surface.raised,
     },
   },

@@ -266,8 +266,15 @@ interface SurfaceState {
    * replaces an earlier one, since the pin captures the room as it is.
    */
   pins: Record<string, WhiteboardPin>;
-  /** Rooms whose sessions for this meeting must re-validate after close, switch-away, or end. */
+  /** Rooms whose sessions for this meeting must re-validate after the meeting ends. */
   pendingRevocations: Record<string, number>;
+  /**
+   * Sync room IDs that have already been presented during this meeting.
+   * Returning to an already-presented board must push any permission changes
+   * that occurred while another board was shown rather than assuming the room
+   * already holds current authority.
+   */
+  presentedSyncRoomIds: string[];
   /** The ended meeting's whiteboard capture job has been started. */
   captureStarted: boolean;
 }
@@ -323,9 +330,10 @@ export interface Attempt {
   removed: boolean;
 }
 
-/** What is remembered of a forgotten attempt: whose it was, how it ended, and (for guests) its secret hash. */
+/** What is remembered of a forgotten attempt: whose it was, when it was issued, how it ended, and (for guests) its secret hash. */
 interface PrunedAttempt {
   admissionId: string;
+  issuedAt: number;
   endReason: string | null;
   guestSecretHash?: string | null;
 }
@@ -391,7 +399,7 @@ export interface MeetingState {
    * Who a moderator removed, kept out for the rest of the meeting: users by
    * id, guests by the network they joined from.
    */
-  barred: { userIds: string[]; guestNetworks: string[] };
+  barred: { userIds: string[] };
   /**
    * The newest Space authority read this meeting has applied for each user,
    * with the time the read began. Kept per user, not per admission: a user's
@@ -496,10 +504,19 @@ export function initialState(snapshot: MeetingSnapshot, now: number): MeetingSta
       transition: "sync",
       lastFailure: null,
     },
-    surface: { open: false, focus: null, revision: 0, openRevision: 0, pins: {}, pendingRevocations: {}, captureStarted: false },
+    surface: {
+      open: false,
+      focus: null,
+      revision: 0,
+      openRevision: 0,
+      pins: {},
+      pendingRevocations: {},
+      presentedSyncRoomIds: [],
+      captureStarted: false,
+    },
     countdown: { endsAt: null, version: 0 },
     admissionsVersion: 0,
-    barred: { userIds: [], guestNetworks: [] },
+    barred: { userIds: [] },
     authorityReads: {},
     room: {
       version: now,
@@ -718,7 +735,7 @@ export function roomMetadataFor(state: MeetingState): RoomMetadata {
     ended: !isOpen(state),
     joinPolicy: state.meta.joinPolicy,
     transcription: state.meta.transcription,
-    egressMode: egress.status === "active" ? egress.mode : null,
+    egressMode: egress.status === "active" && egress.lastFailure === null ? egress.mode : null,
     egressRevision: egress.revision,
     egressTransition: egress.transition,
     countdown: state.countdown,

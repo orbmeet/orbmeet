@@ -211,6 +211,7 @@ export function DialogContent({
       <BaseDialog.Backdrop data-orbmeet-portal-overlay="" {...stylex.props(styles.backdrop, blur.sm)} />
       <BaseDialog.Viewport data-orbmeet-portal-overlay="" {...stylex.props(styles.viewport)}>
         <BaseDialog.Popup
+          data-orbmeet-layer="modal"
           {...props}
           {...stylex.props(motion.popup, styles.popup, styles.width(sizeMap[size]), sx)}
         >

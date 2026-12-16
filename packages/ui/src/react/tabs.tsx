@@ -60,7 +60,11 @@ const styles = stylex.create({
     fontSize: text.sm,
     lineHeight: leading.sm,
     fontWeight: weight.medium,
-    color: { default: neutral.n500, [env.hoverable]: { default: neutral.n500, ":hover": neutral.n700 }, [ACTIVE]: accent.a700 },
+    color: {
+      default: neutral.n500,
+      [env.hoverable]: { default: neutral.n500, ":hover": neutral.n700, [ACTIVE]: accent.a700 },
+      [ACTIVE]: accent.a700,
+    },
     cursor: "pointer",
     userSelect: "none",
     transitionProperty: "color, background-color, border-color, box-shadow",

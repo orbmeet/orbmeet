@@ -216,14 +216,18 @@ export class DeviceInventory {
     navigator.mediaDevices.addEventListener("devicechange", this.handleDeviceChange);
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+  stopListening(): void {
     this.generation += 1;
     if (this.listening && typeof navigator !== "undefined") {
       navigator.mediaDevices?.removeEventListener?.("devicechange", this.handleDeviceChange);
     }
     this.listening = false;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.stopListening();
     this.listeners.clear();
   }
 

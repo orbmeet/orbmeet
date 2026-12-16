@@ -260,7 +260,10 @@ export function AuthPage() {
                 type="email"
                 placeholder="you@example.com"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (error) setError("");
+                }}
                 leftIcon={<Mail size={18} {...stylex.props(styles.fieldIcon)} />}
                 error={error || undefined}
                 required

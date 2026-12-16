@@ -583,6 +583,17 @@ export class BoardController {
     return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
   }
 
+  discardUntouchedElement(id: ElementId): boolean {
+    if (!this.canMutate) return false;
+    const ok = this.store.discardUntouchedElement(id);
+    if (ok && this.state.selectedIds.has(id)) {
+      const next = new Set(this.state.selectedIds);
+      next.delete(id);
+      this.patchUi({ selectedIds: next });
+    }
+    return ok;
+  }
+
   deleteSelected(): boolean {
     const ids = this.getSelectedElements()
       .filter((el) => !el.locked)

@@ -278,6 +278,47 @@ function useFocusReturn(element: HTMLElement | null) {
   }, [element]);
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+/** Keeps Tab / Shift+Tab cycling inside a modal sheet while it is open. */
+function useFocusTrap(element: HTMLElement | null, open: boolean) {
+  useEffect(() => {
+    if (!element || !open) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const focusables = [...element.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+        (node) => !node.hasAttribute("inert") && node.getAttribute("aria-hidden") !== "true",
+      );
+      if (focusables.length === 0) {
+        event.preventDefault();
+        element.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || active === element || !element.contains(active)) {
+          event.preventDefault();
+          last.focus({ preventScroll: true });
+        }
+      } else if (active === last || !element.contains(active)) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    };
+    element.addEventListener("keydown", onKeyDown);
+    return () => element.removeEventListener("keydown", onKeyDown);
+  }, [element, open]);
+}
+
 export function BottomSheet({
   open,
   onClose,
@@ -294,6 +335,7 @@ export function BottomSheet({
   useKeyboardInset(element);
   useDismiss(element, open, onClose, passThrough);
   useFocusReturn(element);
+  useFocusTrap(element, open);
 
   if (!mounted || typeof document === "undefined") return null;
   return createPortal(
@@ -305,6 +347,8 @@ export function BottomSheet({
       aria-label={heading ? title : undefined}
       tabIndex={-1}
       data-open={open ? "" : undefined}
+      data-ending-style={open ? undefined : ""}
+      data-orbmeet-layer={open ? "modal" : undefined}
       {...stylex.props(
         styles.sheet,
         shown && styles.shown,

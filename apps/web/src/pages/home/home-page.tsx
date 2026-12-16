@@ -18,6 +18,7 @@ import { useAuthenticatedSession } from "@/app/query-client/use-authenticated-se
 import { homeRecentMeetingsQueryOptions, myThreadsQueryOptions } from "@/modules/meetings/client/meetings.queries";
 import type { Thread } from "@/modules/meetings/contract/threads";
 import { Spinner } from "@orbmeet/ui/react";
+import { getPlanLimits, type SubscriptionTier } from "@/modules/billing/contract/plan-limits";
 import { CreatePersonalMeetingLinkDialog } from "@/modules/meetings/client/dashboard/create-personal-meeting-link-dialog";
 import { RoomLinkSettings } from "@/modules/meetings/client/components/links/room-link-settings";
 import { MeetingBoardPreview } from "@/modules/meetings/client/components/meeting-board-preview";
@@ -125,7 +126,8 @@ const styles = stylex.create({
   error: { margin: 0, fontSize: text.sm, color: danger.d700 },
 
   linkRow: { display: "flex", flexWrap: "wrap", alignItems: "center", columnGap: space.s4, rowGap: space.s2, paddingBlock: space.s3, paddingInline: space.s5 },
-  linkLabel: { flexShrink: 0, width: { default: "100%", [bp.sm]: 168 }, fontSize: text.sm, fontWeight: weight.semibold, color: ink.strong },
+  linkRowDivided: { borderTopWidth: 1, borderTopStyle: "solid", borderTopColor: border.subtle },
+  linkLabel: { flexShrink: 0, width: { default: "100%", [bp.sm]: 168 }, fontSize: text.sm, fontWeight: weight.semibold, color: ink.strong, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   code: { flexGrow: 1, flexBasis: 200, minWidth: 0, fontFamily: fonts.mono, fontSize: text.sm, color: ink.strong },
   linkActions: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: space.s4 },
   textButton: {
@@ -280,65 +282,122 @@ function Launch() {
   );
 }
 
-// ─── Your meeting link ───────────────────────────────────────────────────────
+// ─── Your meeting links ──────────────────────────────────────────────────────
 
-/** Your permanent link: a fact about you that people ask for, so copying it is one press. */
-function MeetingLinkRow({ threads }: { threads: Thread[] }) {
-  const router = useRouter();
-  const [creatingLink, setCreatingLink] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+type PersonalLinkThread = Extract<Thread, { kind: "personal" }>;
+
+function PersonalLinkItem({
+  link,
+  label,
+  divided,
+  onOpenSettings,
+}: {
+  link: PersonalLinkThread;
+  label: string;
+  divided: boolean;
+  onOpenSettings: (link: PersonalLinkThread) => void;
+}) {
   const { copied, copy } = useCopyToClipboard();
-  const link = threads.find((thread) => thread.kind === "personal");
-
   return (
-    <li {...stylex.props(styles.linkRow)}>
-      <span {...stylex.props(styles.linkLabel)}>Your meeting link</span>
-      {link ? (
-        <>
-          <span {...stylex.props(styles.code)}>{link.code}</span>
-          <div {...stylex.props(styles.linkActions)}>
-            <button
-              type="button"
-              onClick={() => void copy(`${window.location.origin}/${link.code}`)}
-              {...stylex.props(styles.textButton, motion.tint, focus.ring)}
-            >
-              {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-              {copied ? "Copied" : "Copy link"}
-            </button>
-            <a
-              href={`/${link.code}`}
-              onClick={() => beginMeetingEntryFlow({ source: "home-join", code: link.code })}
-              {...stylex.props(styles.textButton, motion.tint, focus.ring)}
-            >
-              <Video size={14} aria-hidden="true" />
-              Start
-            </a>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              aria-label="Meeting link settings"
-              {...stylex.props(styles.textButton, motion.tint, focus.ring)}
-            >
-              <Settings2 size={14} aria-hidden="true" />
-              Settings
-            </button>
-          </div>
-          <RoomLinkSettings thread={link} open={settingsOpen} onOpenChange={setSettingsOpen} />
-        </>
-      ) : (
+    <li {...stylex.props(styles.linkRow, divided && styles.linkRowDivided)}>
+      <span {...stylex.props(styles.linkLabel)} title={label}>{label}</span>
+      <span {...stylex.props(styles.code)}>{link.code}</span>
+      <div {...stylex.props(styles.linkActions)}>
         <button
           type="button"
-          onClick={() => {
-            preloadMeetingRoute(router).catch(() => {});
-            setCreatingLink(true);
-          }}
+          onClick={() => void copy(`${window.location.origin}/${link.code}`)}
           {...stylex.props(styles.textButton, motion.tint, focus.ring)}
         >
-          Make a meeting link
+          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+          {copied ? "Copied" : "Copy link"}
         </button>
-      )}
-      <CreatePersonalMeetingLinkDialog open={creatingLink} onOpenChange={setCreatingLink} />
+        <a
+          href={`/${link.code}`}
+          onClick={() => beginMeetingEntryFlow({ source: "home-join", code: link.code })}
+          {...stylex.props(styles.textButton, motion.tint, focus.ring)}
+        >
+          <Video size={14} aria-hidden="true" />
+          Start
+        </a>
+        <button
+          type="button"
+          onClick={() => onOpenSettings(link)}
+          aria-label={`Settings for ${link.code}`}
+          {...stylex.props(styles.textButton, motion.tint, focus.ring)}
+        >
+          <Settings2 size={14} aria-hidden="true" />
+          Settings
+        </button>
+      </div>
     </li>
+  );
+}
+
+/** Your reusable links: copy, start, configure, delete, or add another custom link. */
+function MeetingLinkRow({ threads, plan }: { threads: Thread[]; plan: SubscriptionTier }) {
+  const router = useRouter();
+  const [creatingLink, setCreatingLink] = useState(false);
+  const [settingsLinkId, setSettingsLinkId] = useState<string | null>(null);
+  const links = threads.filter((thread): thread is PersonalLinkThread => thread.kind === "personal");
+  const maxLinks = getPlanLimits(plan).maxPersonalMeetingLinks;
+  const canAddMore = links.length < maxLinks;
+  const settingsLink = settingsLinkId ? links.find((item) => item.id === settingsLinkId) ?? null : null;
+
+  const openCreate = () => {
+    preloadMeetingRoute(router).catch(() => {});
+    setCreatingLink(true);
+  };
+
+  return (
+    <>
+      {links.length > 0 ? (
+        <>
+          {links.map((link, index) => (
+            <PersonalLinkItem
+              key={link.id}
+              link={link}
+              label={link.defaultTitle ?? (links.length === 1 ? "Your meeting link" : `Meeting link ${index + 1}`)}
+              divided={index > 0}
+              onOpenSettings={(item) => setSettingsLinkId(item.id)}
+            />
+          ))}
+          {canAddMore ? (
+            <li {...stylex.props(styles.linkRow, styles.linkRowDivided)}>
+              <span {...stylex.props(styles.linkLabel)}>Custom links</span>
+              <button
+                type="button"
+                onClick={openCreate}
+                {...stylex.props(styles.textButton, motion.tint, focus.ring)}
+              >
+                <Plus size={14} aria-hidden="true" />
+                Add meeting link
+              </button>
+            </li>
+          ) : null}
+        </>
+      ) : (
+        <li {...stylex.props(styles.linkRow)}>
+          <span {...stylex.props(styles.linkLabel)}>Your meeting link</span>
+          <button
+            type="button"
+            onClick={openCreate}
+            {...stylex.props(styles.textButton, motion.tint, focus.ring)}
+          >
+            Make a meeting link
+          </button>
+        </li>
+      )}
+      {settingsLink ? (
+        <RoomLinkSettings
+          thread={settingsLink}
+          open={settingsLink !== null}
+          onOpenChange={(open) => {
+            if (!open) setSettingsLinkId(null);
+          }}
+        />
+      ) : null}
+      <CreatePersonalMeetingLinkDialog open={creatingLink} onOpenChange={setCreatingLink} />
+    </>
   );
 }
 
@@ -346,7 +405,7 @@ function MeetingLinkRow({ threads }: { threads: Thread[] }) {
 
 /** The meeting you are most likely to come back for, with what it left. */
 function Latest({ meeting, viewerName }: { meeting: MeetingRowData; viewerName: string }) {
-  const title = meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName);
+  const title = meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName, meeting.participantCount);
   const others = meeting.participantNames.filter((name) => name !== viewerName);
   const details = [
     formatMeetingDate(meeting.startedAt),
@@ -442,7 +501,7 @@ export function HomePage() {
         />
       ) : null}
       <Upcoming threads={threads} now={now}>
-        <MeetingLinkRow threads={threads} />
+        <MeetingLinkRow threads={threads} plan={session.user.plan ?? "free"} />
       </Upcoming>
       <Recent viewerName={name} />
     </div>

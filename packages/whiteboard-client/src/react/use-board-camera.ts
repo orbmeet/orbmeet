@@ -22,12 +22,12 @@ export function useBoardCamera(initial: CameraState = { panX: 40, panY: 56, zoom
   const setCameraImmediate = useCallback(
     (next: CameraState | ((curr: CameraState) => CameraState)) => {
       cancelCameraAnimation();
-      setCamera((curr) => {
-        const resolved = typeof next === "function" ? next(curr) : next;
-        cameraRef.current = resolved;
-        cameraTargetRef.current = resolved;
-        return resolved;
-      });
+      // Update refs synchronously so multiple wheel/pinch events arriving before
+      // the next React render accumulate against the latest camera state.
+      const resolved = typeof next === "function" ? next(cameraRef.current) : next;
+      cameraRef.current = resolved;
+      cameraTargetRef.current = resolved;
+      setCamera(resolved);
     },
     [cancelCameraAnimation],
   );

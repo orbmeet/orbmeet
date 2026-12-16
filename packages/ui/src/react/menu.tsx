@@ -112,7 +112,11 @@ export function MenuContent({
         collisionAvoidance={{ side: "flip", align: "shift", fallbackAxisSide: "none" }}
         {...stylex.props(styles.positioner)}
       >
-        <BaseMenu.Popup {...props} {...stylex.props(motion.popup, motion.popupAnchored, styles.popup, blur.xl, sx)}>
+        <BaseMenu.Popup
+          data-orbmeet-layer="popup"
+          {...props}
+          {...stylex.props(motion.popup, motion.popupAnchored, styles.popup, blur.xl, sx)}
+        >
           {children}
         </BaseMenu.Popup>
       </BaseMenu.Positioner>

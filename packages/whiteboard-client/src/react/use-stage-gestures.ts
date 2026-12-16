@@ -161,6 +161,16 @@ export function useStageGestures({
       if (pointerType === "touch" && touchPointersRef.current.delete(pointerId)) {
         if (touchPointersRef.current.size < 2) {
           pinchRef.current = null;
+        } else if (touchPointersRef.current.size === 2) {
+          // Re-anchor pinch baseline from the remaining two fingers so lifting
+          // a third finger never jumps zoom against the old finger pair's distance.
+          const [a, b] = [...touchPointersRef.current.values()];
+          pinchRef.current = {
+            initialDist: Math.max(10, Math.hypot(b.x - a.x, b.y - a.y)),
+            initialMidX: (a.x + b.x) / 2,
+            initialMidY: (a.y + b.y) / 2,
+            initialCamera: { ...cameraRef.current },
+          };
         }
         if (touchPointersRef.current.size === 0 && tapGestureRef.current) {
           const tap = tapGestureRef.current;
@@ -178,7 +188,7 @@ export function useStageGestures({
         panDragRef.current = null;
       }
     },
-    [controller, store],
+    [cameraRef, controller, store],
   );
 
   // Clean up touch/pen pointer tracking even if a non-captured finger lifts over
@@ -196,6 +206,17 @@ export function useStageGestures({
   }, [releaseTrackedPointer]);
 
   const handleStagePointerDownCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    // Restore keyboard focus to the board root in capture phase (before canvas
+    // gesture handlers call `stopPropagation()`), so clicking a HUD toolbar
+    // button and then interacting with the page immediately re-enables board
+    // shortcuts (`⌘Z`, `Delete`, tool keys) and yields meeting-level shortcuts.
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (
+      !targetEl?.closest("[data-wb-hud], [data-wb-editor-ui], input, textarea, select, [contenteditable='true']")
+      && document.activeElement !== rootRef.current
+    ) {
+      rootRef.current?.focus({ preventScroll: true });
+    }
     // A hardware pen owns the page until lift across ALL interactive canvas tools
     // (ink, eraser, select drag/resize/rotate, shape, laser, snip). Keep palm
     // contacts out of pinch tracking even on long strokes or image drags.
@@ -243,16 +264,6 @@ export function useStageGestures({
   const handleStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (touchPointersRef.current.size >= 2) return;
     if (e.target instanceof Element && e.target.closest("[data-wb-hud]")) return;
-    // Focus the canvas root on non-input canvas interactions so meeting-level
-    // shortcut handlers (e.g. `H` hand raise / `Escape` side panel) see
-    // `event.target` inside `[data-orbmeet-whiteboard-canvas]` and yield to the board.
-    const targetEl = e.target instanceof Element ? e.target : null;
-    if (
-      !targetEl?.closest("input, textarea, select, [contenteditable='true']")
-      && document.activeElement !== rootRef.current
-    ) {
-      rootRef.current?.focus({ preventScroll: true });
-    }
     const stylusOnlyFingerPan =
       e.pointerType === "touch"
       && ui.penOnlyTouch

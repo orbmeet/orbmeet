@@ -176,16 +176,23 @@ type TokenKind =
 interface Token {
   kind: TokenKind;
   value: string;
+  spaceBefore: boolean;
 }
 
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
+  let spaceBefore = false;
   const n = source.length;
+  const push = (kind: TokenKind, value: string): void => {
+    tokens.push({ kind, value, spaceBefore });
+    spaceBefore = false;
+  };
 
   while (i < n) {
     const ch = source[i];
     if (ch <= " ") {
+      spaceBefore = true;
       i += 1;
       continue;
     }
@@ -203,7 +210,7 @@ function tokenize(source: string): Token[] {
           j += 1;
         }
       }
-      tokens.push({ kind: "text", value: text });
+      push("text", text);
       i = j < n ? j + 1 : n;
       continue;
     }
@@ -216,7 +223,7 @@ function tokenize(source: string): Token[] {
       } else if (j < n) {
         j += 1;
       }
-      tokens.push({ kind: "op", value: source.slice(i, j) });
+      push("op", source.slice(i, j));
       i = j;
       continue;
     }
@@ -229,7 +236,7 @@ function tokenize(source: string): Token[] {
         j += 1;
         while (j < n && source[j] >= "0" && source[j] <= "9") j += 1;
       }
-      tokens.push({ kind: "number", value: source.slice(i, j) });
+      push("number", source.slice(i, j));
       i = j;
       continue;
     }
@@ -248,9 +255,9 @@ function tokenize(source: string): Token[] {
           continue;
         }
         if (lit === "||") {
-          tokens.push({ kind: "dbar", value: "||" });
+          push("dbar", "||");
         } else {
-          tokens.push({ kind: "op", value: tex });
+          push("op", tex);
         }
         i += lit.length;
         matchedMulti = true;
@@ -265,42 +272,42 @@ function tokenize(source: string): Token[] {
       while (j < n && ((source[j] >= "A" && source[j] <= "Z") || (source[j] >= "a" && source[j] <= "z"))) {
         j += 1;
       }
-      tokens.push({ kind: "ident", value: source.slice(i, j) });
+      push("ident", source.slice(i, j));
       i = j;
       continue;
     }
 
     // Single-character punctuation
     switch (ch) {
-      case "(": tokens.push({ kind: "lparen", value: "(" }); break;
-      case ")": tokens.push({ kind: "rparen", value: ")" }); break;
-      case "[": tokens.push({ kind: "lbrack", value: "[" }); break;
-      case "]": tokens.push({ kind: "rbrack", value: "]" }); break;
-      case "{": tokens.push({ kind: "lbrace", value: "{" }); break;
-      case "}": tokens.push({ kind: "rbrace", value: "}" }); break;
-      case "|": tokens.push({ kind: "bar", value: "|" }); break;
-      case "/": tokens.push({ kind: "slash", value: "/" }); break;
-      case "^": tokens.push({ kind: "caret", value: "^" }); break;
-      case "_": tokens.push({ kind: "underscore", value: "_" }); break;
-      case ",": tokens.push({ kind: "comma", value: "," }); break;
-      case ";": tokens.push({ kind: "semicolon", value: ";" }); break;
-      case "*": tokens.push({ kind: "op", value: "\\cdot" }); break;
-      case "~": tokens.push({ kind: "op", value: "\\sim" }); break;
-      case "%": tokens.push({ kind: "op", value: "\\%" }); break;
-      case "&": tokens.push({ kind: "op", value: "\\&" }); break;
-      case "#": tokens.push({ kind: "op", value: "\\#" }); break;
-      case "$": tokens.push({ kind: "op", value: "\\$" }); break;
+      case "(": push("lparen", "("); break;
+      case ")": push("rparen", ")"); break;
+      case "[": push("lbrack", "["); break;
+      case "]": push("rbrack", "]"); break;
+      case "{": push("lbrace", "{"); break;
+      case "}": push("rbrace", "}"); break;
+      case "|": push("bar", "|"); break;
+      case "/": push("slash", "/"); break;
+      case "^": push("caret", "^"); break;
+      case "_": push("underscore", "_"); break;
+      case ",": push("comma", ","); break;
+      case ";": push("semicolon", ";"); break;
+      case "*": push("op", "\\cdot"); break;
+      case "~": push("op", "\\sim"); break;
+      case "%": push("op", "\\%"); break;
+      case "&": push("op", "\\&"); break;
+      case "#": push("op", "\\#"); break;
+      case "$": push("op", "\\$"); break;
       case "'": {
         let j = i + 1;
         while (j < n && source[j] === "'") j += 1;
-        tokens.push({ kind: "op", value: source.slice(i, j) });
+        push("op", source.slice(i, j));
         i = j;
         continue;
       }
       default: {
         const cp = source.codePointAt(i);
         const char = cp !== undefined ? String.fromCodePoint(cp) : ch;
-        tokens.push({ kind: "op", value: char });
+        push("op", char);
         i += char.length;
         continue;
       }
@@ -308,7 +315,7 @@ function tokenize(source: string): Token[] {
     i += 1;
   }
 
-  tokens.push({ kind: "eof", value: "" });
+  push("eof", "");
   return tokens;
 }
 
@@ -378,7 +385,12 @@ class AsciiMathParser {
       const tok = this.peek();
       if (stopAt !== null && tok.kind === stopAt) break;
       if (stopAt === "bar" && tok.kind === "dbar") {
-        this.tokens.splice(this.pos, 1, { kind: "bar", value: "|" }, { kind: "bar", value: "|" });
+        this.tokens.splice(
+          this.pos,
+          1,
+          { kind: "bar", value: "|", spaceBefore: tok.spaceBefore },
+          { kind: "bar", value: "|", spaceBefore: false },
+        );
         break;
       }
       if (stopAt === null && isGroupCloser(tok.kind)) {
@@ -400,24 +412,67 @@ class AsciiMathParser {
   }
 
   private parseFraction(stopAt: TokenKind | null): ExprResult {
-    let left = this.parseScript(stopAt);
+    let left = this.parseCallOrScript(stopAt);
     while (this.peek().kind === "slash") {
       this.next();
-      const right = this.parseScript(stopAt);
+      const right = this.parseCallOrScript(stopAt);
       const tex = `\\frac{${left.unwrapped}}{${right.unwrapped}}`;
       left = { tex, unwrapped: tex };
     }
     return left;
   }
 
+  /**
+   * Tightly adjacent function application binds tighter than `/`, so `sin(x)/x`,
+   * `f(x)/g(x)`, `f'(x)/g'(x)`, `log_2(n)/n`, and `sin^2(x)/2` keep their
+   * argument inside the numerator or denominator, while space-separated
+   * multiplication such as `d/dx (x^2)` or `1/n (x_1 + x_2)` stays outside.
+   */
+  private parseCallOrScript(stopAt: TokenKind | null): ExprResult {
+    const startsWithIdent = this.peek().kind === "ident";
+    let expr = this.parseScript(stopAt);
+    if (startsWithIdent && this.peek().kind === "lparen" && !this.peek().spaceBefore) {
+      const arg = this.parseScript(stopAt);
+      const tex = `${expr.tex}${arg.tex}`;
+      expr = { tex, unwrapped: tex };
+    }
+    return expr;
+  }
+
+  private parseScriptArg(stopAt: TokenKind | null): ExprResult {
+    const tok = this.peek();
+    if (tok.kind === "op" && (tok.value === "-" || tok.value === "+")) {
+      this.next();
+      const after = this.peek();
+      const canBindUnary =
+        !after.spaceBefore
+        && (after.kind === "number"
+          || after.kind === "ident"
+          || isGroupOpener(after.kind));
+      if (!canBindUnary) {
+        return { tex: tok.value, unwrapped: tok.value };
+      }
+      const operand = this.parsePrimary(stopAt);
+      // Preserve grouping delimiters on compound operands so `x^-(a+b)` stays
+      // `x^{-(a + b)}` rather than dropping parentheses into `x^{-a + b}`.
+      const signed = `${tok.value}${operand.tex}`;
+      return { tex: signed, unwrapped: signed };
+    }
+    return this.parsePrimary(stopAt);
+  }
+
   private parseScript(stopAt: TokenKind | null): ExprResult {
     const base = this.parsePrimary(stopAt);
+    let baseTex = base.tex;
+    while (this.peek().kind === "op" && !this.peek().spaceBefore && /^'+$/.test(this.peek().value)) {
+      baseTex += this.next().value;
+    }
     let sub: string | null = null;
     let sup: string | null = null;
 
     while (this.peek().kind === "underscore" || this.peek().kind === "caret") {
       const op = this.next();
-      const arg = this.parsePrimary(stopAt);
+      const arg = this.parseScriptArg(stopAt);
       if (op.kind === "underscore") {
         sub = sub === null ? arg.unwrapped : `{${sub}}_{${arg.unwrapped}}`;
       } else {
@@ -425,8 +480,10 @@ class AsciiMathParser {
       }
     }
 
-    if (sub === null && sup === null) return base;
-    let tex = base.tex;
+    if (sub === null && sup === null) {
+      return baseTex === base.tex ? base : { tex: baseTex, unwrapped: baseTex };
+    }
+    let tex = baseTex;
     if (sub !== null) tex += `_{${sub}}`;
     if (sup !== null) tex += `^{${sup}}`;
     return { tex, unwrapped: tex };
@@ -464,7 +521,12 @@ class AsciiMathParser {
     if (tok.kind === "dbar") {
       if (stopAt === "dbar") return { tex: "", unwrapped: "" };
       if (stopAt === "bar") {
-        this.tokens.splice(this.pos, 1, { kind: "bar", value: "|" }, { kind: "bar", value: "|" });
+        this.tokens.splice(
+          this.pos,
+          1,
+          { kind: "bar", value: "|", spaceBefore: tok.spaceBefore },
+          { kind: "bar", value: "|", spaceBefore: false },
+        );
         return { tex: "", unwrapped: "" };
       }
       this.next();

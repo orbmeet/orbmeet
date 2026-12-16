@@ -4,6 +4,7 @@ import {
   markdownToRichText,
   richTextToMarkdown,
   type RichTextBlockNode,
+  type RichTextMark,
   type RichTextNode,
 } from "@orbmeet/whiteboard-core/math";
 import * as stylex from "@stylexjs/stylex";
@@ -85,22 +86,36 @@ const styles = stylex.create({
   },
 });
 
+function wrapMarks(el: React.ReactNode, marks: readonly RichTextMark[] | undefined, key: string): React.ReactNode {
+  let wrapped = el;
+  for (const mark of marks ?? []) {
+    if (mark.type === "bold") wrapped = <strong key={`${key}-b`}>{wrapped}</strong>;
+    else if (mark.type === "italic") wrapped = <em key={`${key}-i`}>{wrapped}</em>;
+    else if (mark.type === "strike") wrapped = <s key={`${key}-s`}>{wrapped}</s>;
+    else if (mark.type === "code") wrapped = <code key={`${key}-c`}>{wrapped}</code>;
+  }
+  return wrapped;
+}
+
 function renderInlineNodes(nodes: readonly RichTextNode[] | undefined, keyPrefix: string) {
   if (!nodes || nodes.length === 0) return "\u00A0";
   return nodes.map((node, index) => {
     const key = `${keyPrefix}-${index}`;
     if (node.type === "text") {
-      let el: React.ReactNode = node.text;
-      for (const mark of node.marks ?? []) {
-        if (mark.type === "bold") el = <strong key={`${key}-b`}>{el}</strong>;
-        else if (mark.type === "italic") el = <em key={`${key}-i`}>{el}</em>;
-        else if (mark.type === "strike") el = <s key={`${key}-s`}>{el}</s>;
-        else if (mark.type === "code") el = <code key={`${key}-c`}>{el}</code>;
-      }
-      return <span key={key}>{el}</span>;
+      return <span key={key}>{wrapMarks(node.text, node.marks, key)}</span>;
     }
     if (node.type === "inlineMath") {
-      return (
+      const mathEl = (
+        <MathSpan
+          input={node.attrs.latex || node.attrs.input}
+          fallback={`$${node.attrs.input}$`}
+          display={false}
+          syntax="latex"
+        />
+      );
+      return node.marks && node.marks.length > 0 ? (
+        <span key={key}>{wrapMarks(mathEl, node.marks, key)}</span>
+      ) : (
         <MathSpan
           key={key}
           input={node.attrs.latex || node.attrs.input}
@@ -112,7 +127,18 @@ function renderInlineNodes(nodes: readonly RichTextNode[] | undefined, keyPrefix
     }
     if (node.type === "displayMath") {
       const attrs = node.attrs as { input: string; latex: string };
-      return (
+      const marks = "marks" in node ? node.marks : undefined;
+      const mathEl = (
+        <MathSpan
+          input={attrs.latex || attrs.input}
+          fallback={`$$${attrs.input}$$`}
+          display={true}
+          syntax="latex"
+        />
+      );
+      return marks && marks.length > 0 ? (
+        <span key={key}>{wrapMarks(mathEl, marks, key)}</span>
+      ) : (
         <MathSpan
           key={key}
           input={attrs.latex || attrs.input}
@@ -305,7 +331,7 @@ export function RichTextBlock({
       }}
     >
       {isEditing && canEdit ? (
-        <div>
+        <div data-wb-editor-ui="true">
           <div
             role="toolbar"
             aria-label="Text formatting"

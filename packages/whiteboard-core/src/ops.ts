@@ -777,6 +777,7 @@ export function resolveCollaborativeUndoOp(
   const expectedCells = new Map<string, string>();
   const expectedElementPatches = new Map<ElementId, Record<string, unknown>>();
   const expectedPagePatches = new Map<PageId, Record<string, unknown>>();
+  const expectedUpsertedElements = new Map<ElementId, BoardElement>();
 
   for (const sub of fwdOps) {
     if (sub.op === "table.cell") {
@@ -785,12 +786,19 @@ export function resolveCollaborativeUndoOp(
       const existing = expectedElementPatches.get(sub.elementId) ?? {};
       Object.assign(existing, sub.patch);
       expectedElementPatches.set(sub.elementId, existing);
+    } else if (sub.op === "element.upsert") {
+      expectedUpsertedElements.set(sub.element.id, sub.element);
     } else if (sub.op === "page.update") {
       const existing = expectedPagePatches.get(sub.pageId) ?? {};
       Object.assign(existing, sub.patch);
       expectedPagePatches.set(sub.pageId, existing);
     }
   }
+
+  const stripAuthor = (el: BoardElement): Record<string, unknown> => {
+    const { createdBy: _ignored, ...rest } = el;
+    return rest;
+  };
 
   const kept: AtomicBoardOp[] = [];
   let sawConflict = false;
@@ -863,25 +871,41 @@ export function resolveCollaborativeUndoOp(
       continue;
     }
 
+    if (sub.op === "element.delete") {
+      const keptIds: ElementId[] = [];
+      for (const elementId of sub.elementIds) {
+        const existing = getOwnElement(currentDoc.elements, elementId);
+        if (!existing) continue;
+        const expectedUpserted = expectedUpsertedElements.get(elementId);
+        if (expectedUpserted && !deepEqualJson(stripAuthor(existing), stripAuthor(expectedUpserted))) {
+          // Another collaborator modified this element after we created it; never
+          // delete their contribution on Undo.
+          sawConflict = true;
+          continue;
+        }
+        keptIds.push(elementId);
+      }
+      if (keptIds.length > 0) {
+        kept.push({ op: "element.delete", elementIds: keptIds });
+      }
+      continue;
+    }
+
     if (sub.op === "page.reorder") {
-      // Reconcile the recorded page order against the current page list so
-      // pages added or deleted by peers never deadlock Undo/Redo.
+      // Reconcile the recorded page order against the current page list while
+      // keeping newly inserted collaborator pages pinned in their current slots.
       const currentIds = currentDoc.pages.map((p) => p.id);
       const currentSet = new Set(currentIds);
-      const reconciled: PageId[] = [];
-      const placed = new Set<PageId>();
+      const targetOrder: PageId[] = [];
+      const seenTarget = new Set<PageId>();
       for (const pid of sub.pageIds) {
-        if (currentSet.has(pid) && !placed.has(pid)) {
-          reconciled.push(pid);
-          placed.add(pid);
+        if (currentSet.has(pid) && !seenTarget.has(pid)) {
+          targetOrder.push(pid);
+          seenTarget.add(pid);
         }
       }
-      for (const pid of currentIds) {
-        if (!placed.has(pid)) {
-          reconciled.push(pid);
-          placed.add(pid);
-        }
-      }
+      let nextTarget = 0;
+      const reconciled = currentIds.map((pid) => (seenTarget.has(pid) ? targetOrder[nextTarget++] : pid));
       const changedOrder = reconciled.some((pid, i) => pid !== currentIds[i]);
       if (changedOrder) {
         kept.push({ op: "page.reorder", pageIds: reconciled });

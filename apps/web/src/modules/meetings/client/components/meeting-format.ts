@@ -82,12 +82,18 @@ export function meetingDisplayTitle(
   title: string | null | undefined,
   participantNames: readonly string[],
   viewerName?: string,
+  totalParticipants?: number,
 ): string {
   const named = title?.trim();
   if (named) return named;
+  const viewerPresent = Boolean(viewerName && participantNames.includes(viewerName));
   const others = participantNames.filter((name) => name !== viewerName).map(firstName);
+  const otherCount = totalParticipants !== undefined
+    ? Math.max(others.length, totalParticipants - (viewerPresent ? 1 : 0))
+    : others.length;
   if (others.length === 0) return "Call on your own";
-  if (others.length === 1) return `Call with ${others[0]}`;
-  if (others.length === 2) return `Call with ${others[0]} and ${others[1]}`;
-  return `Call with ${others[0]} and ${others.length - 1} others`;
+  if (otherCount === 1) return `Call with ${others[0]}`;
+  if (otherCount === 2 && others.length >= 2) return `Call with ${others[0]} and ${others[1]}`;
+  const remaining = otherCount - 1;
+  return `Call with ${others[0]} and ${remaining} ${remaining === 1 ? "other" : "others"}`;
 }

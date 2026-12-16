@@ -50,6 +50,30 @@ export function useMeetingMediaSnapshot(media: MeetingMedia): MeetingMediaSnapsh
 }
 
 /**
+ * Route-scoped owner hook for `MeetingMedia`.
+ *
+ * Uses reversible `activate()` / `deactivate()` in its effect instead of a
+ * one-way `dispose()`, so React StrictMode's mount → cleanup → remount cycle
+ * releases hardware cleanly on unmount without permanently tombstoning the
+ * `useState`-held controller.
+ */
+export function useOwnedMeetingMedia(
+  options?: { code?: string },
+  providedMedia?: MeetingMedia,
+): MeetingMedia {
+  const [ownedMedia] = React.useState(() => (providedMedia ? null : new MeetingMedia(options)));
+  const media = providedMedia ?? (ownedMedia as MeetingMedia);
+
+  React.useEffect(() => {
+    if (!ownedMedia) return;
+    ownedMedia.activate();
+    return () => ownedMedia.deactivate();
+  }, [ownedMedia]);
+
+  return media;
+}
+
+/**
  * Thin pre-join view adapter over `MeetingMedia`.
  *
  * Keeps the `<video>` attachment and background-picker popover UI state local
@@ -57,8 +81,7 @@ export function useMeetingMediaSnapshot(media: MeetingMedia): MeetingMediaSnapsh
  * and background processing to the route-scoped `MeetingMedia` owner.
  */
 export function usePreJoinMedia(providedMedia?: MeetingMedia): PreJoinDevicesView {
-  const [fallbackMedia] = React.useState(() => (providedMedia ? null : new MeetingMedia()));
-  const media = providedMedia ?? (fallbackMedia as MeetingMedia);
+  const media = useOwnedMeetingMedia(undefined, providedMedia);
   const snapshot = useMeetingMediaSnapshot(media);
 
   const [videoElement, setVideoElement] = React.useState<HTMLVideoElement | null>(null);
@@ -72,11 +95,6 @@ export function usePreJoinMedia(providedMedia?: MeetingMedia): PreJoinDevicesVie
       window.cancelAnimationFrame(frame);
     };
   }, [media]);
-
-  React.useEffect(() => {
-    if (!fallbackMedia) return;
-    return () => fallbackMedia.dispose();
-  }, [fallbackMedia]);
 
   React.useEffect(() => {
     const track = snapshot.localVideoTrack;

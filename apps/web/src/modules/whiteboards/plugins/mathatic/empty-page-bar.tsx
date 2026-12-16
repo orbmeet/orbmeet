@@ -12,10 +12,12 @@ import { isAbortError, type MathaticClient } from "./client";
 import {
   MATHATIC_CATEGORY_LABELS,
   formatMathaticNumber,
+  type MathaticLocale,
   type MathaticProblemSummary,
 } from "./contract";
 import { getActiveMathaticPaper } from "./meta";
 import type { MathaticInitialPaper } from "./picker-dialog";
+import { writeStoredLocale } from "./picker-styles";
 import { placeMathaticProblem, type MathaticUploadImageFn } from "./place";
 
 const styles = stylex.create({
@@ -48,7 +50,37 @@ const styles = stylex.create({
     display: "flex",
     alignItems: "center",
     gap: space.s1_5,
+    flexWrap: "wrap",
     marginLeft: "auto",
+  },
+  langGroup: {
+    display: "inline-flex",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: radii.pill,
+    backgroundColor: surface.sunken,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: border.subtle,
+    gap: 2,
+  },
+  langBtn: {
+    height: 22,
+    paddingInline: space.s2,
+    borderRadius: radii.pill,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    color: ink.muted,
+    fontSize: "0.6875rem",
+    fontWeight: weight.medium,
+    whiteSpace: "nowrap",
+    cursor: "pointer",
+  },
+  langBtnActive: {
+    backgroundColor: surface.raised,
+    color: ink.strong,
+    fontWeight: weight.semibold,
+    boxShadow: shadows.hairline,
   },
   primaryBtn: {
     display: "inline-flex",
@@ -121,38 +153,52 @@ export function MathaticEmptyPageBar({
   );
   const [dismissedPages, setDismissedPages] = useState<Set<string>>(() => new Set());
   const [problems, setProblems] = useState<MathaticProblemSummary[]>([]);
+  const [problemsLoaded, setProblemsLoaded] = useState(false);
   const [inserting, setInserting] = useState(false);
+  const [langOverride, setLangOverride] = useState<MathaticLocale | null>(null);
 
   const paperId = activePaper?.paperId ?? null;
-  const lang = activePaper?.lang ?? "en";
+  const lang: MathaticLocale = langOverride ?? activePaper?.lang ?? "en";
+
+  useEffect(() => {
+    setLangOverride(null);
+  }, [page.id, paperId]);
 
   useEffect(() => {
     if (!paperId) {
       setProblems([]);
+      setProblemsLoaded(false);
       return;
     }
     const ac = new AbortController();
+    setProblemsLoaded(false);
     void client
       .getPaper(paperId, lang, ac.signal)
       .then((res) => {
-        if (!ac.signal.aborted) setProblems(res.problems);
+        if (!ac.signal.aborted) {
+          setProblems(res.problems);
+          setProblemsLoaded(true);
+        }
       })
       .catch((error: unknown) => {
-        if (!isAbortError(error) && !ac.signal.aborted) setProblems([]);
+        if (!isAbortError(error) && !ac.signal.aborted) {
+          setProblems([]);
+          setProblemsLoaded(true);
+        }
       });
     return () => ac.abort();
   }, [client, paperId, lang]);
 
   const nextProblem = useMemo(() => {
     if (!activePaper || problems.length === 0) return null;
-    const afterLast = activePaper.lastNumber !== null
-      ? problems.find((p) => p.number > activePaper.lastNumber! && !activePaper.placedNumbers.has(p.number))
-      : null;
-    if (afterLast) return afterLast;
+    const { lastNumber } = activePaper;
+    if (lastNumber !== null) {
+      return problems.find((p) => p.number > lastNumber && !activePaper.placedNumbers.has(p.number)) ?? null;
+    }
     return problems.find((p) => !activePaper.placedNumbers.has(p.number)) ?? null;
   }, [activePaper, problems]);
 
-  if (!activePaper || dismissedPages.has(page.id)) return null;
+  if (!activePaper || dismissedPages.has(page.id) || (problemsLoaded && !nextProblem)) return null;
 
   const titleBase = activePaper.paperTitle
     ? (activePaper.paperTitle[lang] || activePaper.paperTitle.en)
@@ -193,10 +239,34 @@ export function MathaticEmptyPageBar({
   };
 
   return (
-    <div {...stylex.props(styles.strip)}>
+    <div data-wb-hud="true" {...stylex.props(styles.strip)}>
       <BookOpen size={14} {...stylex.props(styles.icon)} />
       <span {...stylex.props(styles.label)}>{paperLabel}</span>
       <div {...stylex.props(styles.actions)}>
+        <div role="group" aria-label="Problem language" {...stylex.props(styles.langGroup)}>
+          <button
+            type="button"
+            aria-pressed={lang === "en"}
+            {...stylex.props(styles.langBtn, lang === "en" && styles.langBtnActive)}
+            onClick={() => {
+              setLangOverride("en");
+              writeStoredLocale("en");
+            }}
+          >
+            EN
+          </button>
+          <button
+            type="button"
+            aria-pressed={lang === "bn"}
+            {...stylex.props(styles.langBtn, lang === "bn" && styles.langBtnActive)}
+            onClick={() => {
+              setLangOverride("bn");
+              writeStoredLocale("bn");
+            }}
+          >
+            বাংলা
+          </button>
+        </div>
         {nextProblem && (
           <button
             type="button"
@@ -216,7 +286,7 @@ export function MathaticEmptyPageBar({
               paperId: activePaper.paperId,
               year: activePaper.year,
               category: activePaper.category,
-              lang: activePaper.lang,
+              lang,
             })
           }
         >

@@ -54,8 +54,12 @@ export function ProfileSection({
     mutationFn: (profile: { name: string; timeZone?: string }) =>
       updateProfile({ data: profile }),
     onMutate: async (profile) => {
+      setSuccess(false);
+      clearTimeout(successTimerRef.current);
       await queryClient.cancelQueries({ queryKey: queryKeys.session() });
       const previousSession = queryClient.getQueryData(queryKeys.session());
+      const previousTimeZone = savedTimeZone ?? deviceTimeZone();
+      const previousName = user.name || "";
       queryClient.setQueryData(queryKeys.session(), (old) => {
         if (!old || typeof old !== "object") return old;
         const session = old as Record<string, unknown>;
@@ -69,10 +73,15 @@ export function ProfileSection({
           },
         };
       });
-      return { previousSession };
+      return { previousSession, previousTimeZone, previousName };
     },
-    onError: (_err, _vars, ctx) => {
-      sentNameRef.current = user.name;
+    onError: (_err, vars, ctx) => {
+      setSuccess(false);
+      clearTimeout(successTimerRef.current);
+      sentNameRef.current = ctx?.previousName ?? user.name;
+      if (vars.timeZone !== undefined && ctx?.previousTimeZone !== undefined) {
+        setTimeZone(ctx.previousTimeZone);
+      }
       if (ctx?.previousSession !== undefined) {
         queryClient.setQueryData(queryKeys.session(), ctx.previousSession);
       }

@@ -77,6 +77,7 @@ export function PopoverContent({
         {...stylex.props(styles.positioner)}
       >
         <BasePopover.Popup
+          data-orbmeet-layer="popup"
           {...popupProps}
           {...interactionProps}
           aria-label={ariaLabel ?? title}

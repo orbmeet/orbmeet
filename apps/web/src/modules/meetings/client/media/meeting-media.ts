@@ -201,6 +201,7 @@ export class MeetingMedia {
   attachRoom(room: Room): void {
     if (this.disposed) return;
     if (this.room === room) return;
+    this.activate();
     this.cancelProbes();
     this.detachRoom(this.room);
     this.room = room;
@@ -262,19 +263,42 @@ export class MeetingMedia {
     this.audioSession.release();
   }
 
+  /**
+   * Reversible lifecycle counterparts for React effects (including StrictMode
+   * mount → cleanup → remount): `deactivate()` immediately releases hardware,
+   * probes, and global listeners without tombstoning the instance, and
+   * `activate()` re-arms listeners on remount.
+   */
+  activate(): void {
+    if (this.disposed) return;
+    if (!this.unsubInventory) {
+      this.unsubInventory = this.inventory.subscribe((inv) => this.onInventoryChanged(inv));
+    }
+    this.mic.activate();
+    this.camera.activate();
+  }
+
+  deactivate(): void {
+    this.cancelProbes();
+    this.initialProbeStarted = false;
+    this.unbindRoomError?.();
+    this.unbindRoomError = null;
+    this.room = null;
+    this.mic.deactivate();
+    this.camera.deactivate();
+    this.inventory.stopListening();
+    this.audioSession.release();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.cancelProbes();
-    this.unbindRoomError?.();
-    this.unbindRoomError = null;
+    this.deactivate();
     this.unsubInventory?.();
     this.unsubInventory = null;
-    this.room = null;
     this.mic.dispose();
     this.camera.dispose();
     this.inventory.dispose();
-    this.audioSession.release();
     this.listeners.clear();
   }
 
@@ -282,6 +306,7 @@ export class MeetingMedia {
 
   startPreJoin(): void {
     if (this.disposed || this.initialProbeStarted) return;
+    this.activate();
     this.initialProbeStarted = true;
     this.inventory.startListening();
     void this.probe("audio_video");

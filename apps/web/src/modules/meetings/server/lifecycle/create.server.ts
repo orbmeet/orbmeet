@@ -32,9 +32,10 @@ export async function insertPersonalMeetingLink(
     reusePolicy: "one_time" | "reusable";
     allowGuests: boolean;
     joinPolicy: "open" | "approval_required" | "closed";
+    maxReusableLinks?: number;
     now: Date;
   },
-): Promise<void> {
+): Promise<"inserted" | "limit_reached" | "deleting"> {
   const {
     meetingLinkId,
     code,
@@ -44,6 +45,7 @@ export async function insertPersonalMeetingLink(
     reusePolicy,
     allowGuests,
     joinPolicy,
+    maxReusableLinks,
     now,
   } = params;
 
@@ -52,6 +54,16 @@ export async function insertPersonalMeetingLink(
     reusePolicy === "reusable"
       ? null
       : Math.floor((now.getTime() + ONE_TIME_MEETING_LINK_EXPIRY_MS) / 1000);
+  const conditions = [
+    eq(spaces.id, spaceId),
+    eq(spaces.kind, spaceKind),
+    isNull(users.deletionStartedAt),
+  ];
+  if (reusePolicy === "reusable" && maxReusableLinks !== undefined) {
+    conditions.push(
+      sql`(SELECT count(*) FROM ${meetingLinks} WHERE ${meetingLinks.spaceId} = ${spaces.id} AND ${meetingLinks.spaceKind} = 'personal' AND ${meetingLinks.reusePolicy} = 'reusable' AND ${meetingLinks.archivedAt} IS NULL) < ${maxReusableLinks}`,
+    );
+  }
   const insertResult = await db.insert(meetingLinks).select(
     db
       .select({
@@ -75,13 +87,21 @@ export async function insertPersonalMeetingLink(
       })
       .from(spaces)
       .innerJoin(users, eq(users.id, spaces.ownerUserId))
-      .where(
-        and(eq(spaces.id, spaceId), eq(spaces.kind, spaceKind), isNull(users.deletionStartedAt)),
-      ),
+      .where(and(...conditions)),
   );
   if (getRunChanges(insertResult) === 0) {
-    throw Errors.CONFLICT("Account deletion is already in progress.");
+    const owner = await db
+      .select({ deletionStartedAt: users.deletionStartedAt })
+      .from(spaces)
+      .innerJoin(users, eq(users.id, spaces.ownerUserId))
+      .where(and(eq(spaces.id, spaceId), eq(spaces.kind, spaceKind)))
+      .limit(1);
+    if (!owner[0] || owner[0].deletionStartedAt !== null) {
+      return "deleting";
+    }
+    return "limit_reached";
   }
+  return "inserted";
 }
 
 export interface ExistingPersonalMeetingLink {
@@ -113,7 +133,7 @@ export function existingLinkMatchesRequest(
 ): boolean {
   return (
     (request.customCode === undefined || link.code === request.customCode) &&
-    link.title === (request.title ?? null) &&
+    link.title === (request.title?.trim() || null) &&
     link.allowGuests === request.allowGuests &&
     link.joinPolicy === request.joinPolicy
   );
@@ -161,11 +181,8 @@ export async function createMeetingLinkImpl({
   // an account whose provisioning was interrupted heals here.
   const personalSpaceId = await ensurePersonalSpace(db, user, now);
 
-  // A permanent personal meeting link is one stable entrance, not a stream of disposable
-  // reusable links. Only an exact retry is idempotent; a request for different
-  // settings must not report success while silently returning the old link.
-  if (data.linkType === "reusable") {
-    const existingLink = await db.query.meetingLinks.findFirst({
+  const listExistingReusableLinks = () =>
+    db.query.meetingLinks.findMany({
       where: {
         spaceId: personalSpaceId,
         spaceKind: "personal",
@@ -181,13 +198,34 @@ export async function createMeetingLinkImpl({
         joinPolicy: true,
       },
     });
-    if (existingLink) {
-      if (existingLinkMatchesRequest(existingLink, data)) {
-        return serializeExistingLink(existingLink);
-      }
+
+  const throwReusableLimitError = (): never => {
+    if (limits.maxPersonalMeetingLinks <= 1) {
       throw Errors.CONFLICT(
         "You already have a permanent meeting link. Remove it before creating another.",
       );
+    }
+    throw Errors.PLAN_LIMIT_REACHED(
+      `You can have up to ${limits.maxPersonalMeetingLinks} personal meeting links. Remove an unused link before creating another.`,
+    );
+  };
+
+  if (data.linkType === "reusable") {
+    const existingLinks = await listExistingReusableLinks();
+    if (data.customCode) {
+      const sameCode = existingLinks.find((link) => link.code === data.customCode);
+      if (sameCode) {
+        if (existingLinkMatchesRequest(sameCode, data)) {
+          return serializeExistingLink(sameCode);
+        }
+        throw Errors.CONFLICT("That meeting code is already taken. Please choose a different one.");
+      }
+    } else if (existingLinks.length >= limits.maxPersonalMeetingLinks) {
+      const exactRetry = existingLinks.find((link) => existingLinkMatchesRequest(link, data));
+      if (exactRetry) return serializeExistingLink(exactRetry);
+    }
+    if (existingLinks.length >= limits.maxPersonalMeetingLinks) {
+      throwReusableLimitError();
     }
   }
   const MAX_CODE_COLLISION_ATTEMPTS = 3;
@@ -200,7 +238,7 @@ export async function createMeetingLinkImpl({
     if (!data.customCode && attempt > 0) code = generateMeetingCode();
 
     try {
-      await insertPersonalMeetingLink(db, {
+      const inserted = await insertPersonalMeetingLink(db, {
         meetingLinkId,
         code,
         spaceId: personalSpaceId,
@@ -209,35 +247,27 @@ export async function createMeetingLinkImpl({
         reusePolicy: data.linkType,
         allowGuests: data.allowGuests,
         joinPolicy: data.joinPolicy,
+        maxReusableLinks: data.linkType === "reusable" ? limits.maxPersonalMeetingLinks : undefined,
         now,
       });
+      if (inserted === "deleting") {
+        throw Errors.CONFLICT("Account deletion is already in progress.");
+      }
+      if (inserted === "limit_reached") {
+        const concurrentLinks = await listExistingReusableLinks();
+        const exactRetry = concurrentLinks.find((link) => existingLinkMatchesRequest(link, data));
+        if (exactRetry) return serializeExistingLink(exactRetry);
+        throwReusableLimitError();
+      }
       break;
     } catch (err) {
       const isUniqueCollision = isUniqueConstraintError(err);
 
-      if (isUniqueCollision && data.linkType === "reusable") {
-        const concurrentLink = await db.query.meetingLinks.findFirst({
-          where: {
-            spaceId: personalSpaceId,
-            spaceKind: "personal",
-            reusePolicy: "reusable",
-            archivedAt: { isNull: true },
-          },
-          columns: {
-            id: true,
-            code: true,
-            title: true,
-            allowGuests: true,
-            joinPolicy: true,
-          },
-        });
-        if (concurrentLink) {
-          if (existingLinkMatchesRequest(concurrentLink, data)) {
-            return serializeExistingLink(concurrentLink);
-          }
-          throw Errors.CONFLICT(
-            "You already have a permanent meeting link. Remove it before creating another.",
-          );
+      if (isUniqueCollision && data.linkType === "reusable" && data.customCode) {
+        const concurrentLinks = await listExistingReusableLinks();
+        const sameCode = concurrentLinks.find((link) => link.code === data.customCode);
+        if (sameCode && existingLinkMatchesRequest(sameCode, data)) {
+          return serializeExistingLink(sameCode);
         }
       }
       if (isUniqueCollision && data.customCode) {

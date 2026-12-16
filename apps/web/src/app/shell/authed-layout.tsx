@@ -1,5 +1,6 @@
 import { BrandMark } from "@orbmeet/ui/react";
-import { isCommandK } from "@/lib/command-k";
+import { isCommandK, requestLibrarySearchFocus } from "@/lib/command-k";
+import { hasOpenOverlay } from "@orbmeet/ui/keyboard";
 import { getRouteApi } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { Search } from "lucide-react";
@@ -154,19 +155,25 @@ function AuthedLayoutContent() {
   }, [appearance]);
 
   // ⌘K (Ctrl+K elsewhere) is "find or join": the Library's search box, from
-  // any page. A canvas page keeps the keys for the board.
+  // any page. A canvas page keeps the keys for the board, and an open modal
+  // (such as Schedule) owns the keyboard so ⌘K never discards unsaved drafts.
   const navigate = useNavigate();
   const onCanvasPage = isCanvasPath(pathname);
   useEffect(() => {
     if (onCanvasPage) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!isCommandK(event)) return;
+      if (event.defaultPrevented || !isCommandK(event)) return;
+      if (hasOpenOverlay("modal")) return;
       event.preventDefault();
+      if (pathname === "/library") {
+        requestLibrarySearchFocus();
+        return;
+      }
       void navigate({ to: "/library", search: { find: true } });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigate, onCanvasPage]);
+  }, [navigate, onCanvasPage, pathname]);
 
   const onCanvas = onCanvasPage;
 

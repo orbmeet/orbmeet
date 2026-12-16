@@ -3,6 +3,7 @@ import { type QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClie
 import {
   Badge,
   Button,
+  ConfirmDialog,
   Dialog,
   DialogBody,
   DialogClose,
@@ -539,6 +540,10 @@ function OrganizationMembers({
     userId: string;
     name: string;
   } | null>(null);
+  const [removeTarget, setRemoveTarget] = React.useState<{
+    userId: string;
+    name: string;
+  } | null>(null);
 
   const addMemberMutation = useMutation({
     mutationFn: () => addOrganizationMember({ data: { organizationId, email, role: newMemberRole } }),
@@ -560,6 +565,7 @@ function OrganizationMembers({
     mutationFn: (memberUserId: string) =>
       removeOrganizationMember({ data: { organizationId, memberUserId } }),
     onSuccess: async () => {
+      setRemoveTarget(null);
       await invalidateOrganizationMembership(queryClient, organizationId);
     },
   });
@@ -648,7 +654,7 @@ function OrganizationMembers({
                   size="sm"
                   variant="ghost"
                   disabled={removeMemberMutation.isPending}
-                  onClick={() => removeMemberMutation.mutate(member.userId)}
+                  onClick={() => setRemoveTarget({ userId: member.userId, name: member.user.name })}
                   aria-label={`Remove ${member.user.name} from the Organization`}
                 >
                   <Trash2 size={14} /> Remove
@@ -717,6 +723,34 @@ function OrganizationMembers({
           </DialogBody>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={removeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !removeMemberMutation.isPending) {
+            removeMemberMutation.reset();
+            setRemoveTarget(null);
+          }
+        }}
+        title="Remove member?"
+        description={
+          removeTarget
+            ? `Remove ${removeTarget.name} from this Organization? They will lose Organization-level membership and billing administration.`
+            : ""
+        }
+        confirmLabel="Remove member"
+        loading={removeMemberMutation.isPending}
+        error={
+          removeMemberMutation.isError
+            ? (removeMemberMutation.error instanceof Error
+              ? removeMemberMutation.error.message
+              : "Failed to remove member.")
+            : null
+        }
+        onConfirm={() => {
+          if (removeTarget) removeMemberMutation.mutate(removeTarget.userId);
+        }}
+      />
     </div>
   );
 }

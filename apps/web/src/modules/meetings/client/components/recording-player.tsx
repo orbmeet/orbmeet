@@ -99,7 +99,9 @@ export function RecordingPlayer({ artifactId, seek }: RecordingPlayerProps & { s
     }
   }, [url]);
 
-  const showFailure = playbackQuery.isError || mediaStatus === "failed";
+  // A failed background URL refresh must not replace an already-loaded video:
+  // only show failure when media playback itself failed or no playable URL exists.
+  const showFailure = mediaStatus === "failed" || (playbackQuery.isError && !url);
   const showVideo = !showFailure && mediaStatus === "ready" && Boolean(url);
 
   const lastAppliedSeekKeyRef = useRef<number | null>(null);

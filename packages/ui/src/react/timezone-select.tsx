@@ -81,22 +81,31 @@ function nowOnce(): Date {
   return (pageLoadNow ??= new Date());
 }
 
-let zoneEntriesCache: ZoneEntry[] | null = null;
+const zoneEntriesByBucketCache = new Map<number, ZoneEntry[]>();
+const HALF_HOUR_MS = 30 * 60_000;
 
-function buildZoneEntries(): ZoneEntry[] {
-  if (zoneEntriesCache) return zoneEntriesCache;
-  const now = nowOnce();
+function instantBucketFor(date: Date): number {
+  const ms = Number.isNaN(date.getTime()) ? nowOnce().getTime() : date.getTime();
+  return Math.floor(ms / HALF_HOUR_MS);
+}
+
+function buildZoneEntries(at: Date): ZoneEntry[] {
+  const key = instantBucketFor(at);
+  const cached = zoneEntriesByBucketCache.get(key);
+  if (cached) return cached;
   const zones: string[] =
     typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
   // Intl enumerates geographic zones, but UTC is also a valid choice.
   const entries = new Map<string, ZoneEntry>();
   for (const zone of ["UTC", ...zones]) {
-    const entry = toEntry(zone, now);
+    const entry = toEntry(zone, at);
     if (!entries.has(entry.value)) entries.set(entry.value, entry);
   }
-  zoneEntriesCache = [...entries.values()]
+  const built = [...entries.values()]
     .sort((a, b) => a.offsetMinutes - b.offsetMinutes || a.value.localeCompare(b.value));
-  return zoneEntriesCache;
+  if (zoneEntriesByBucketCache.size > 16) zoneEntriesByBucketCache.clear();
+  zoneEntriesByBucketCache.set(key, built);
+  return built;
 }
 
 /**
@@ -126,32 +135,44 @@ interface TimeZoneSelectProps {
   label: string;
   value: string;
   onChange: (zone: string) => void;
+  /**
+   * Instant at which GMT offsets are evaluated (e.g. a scheduled meeting's
+   * start time so summer/winter DST offsets match the meeting date).
+   */
+  referenceDate?: Date;
 }
 
 /**
- * A searchable picker over every IANA time zone, shown with its current
- * GMT offset. The stored value is always a valid zone identifier.
+ * A searchable picker over every IANA time zone, shown with its GMT offset
+ * at `referenceDate` (defaulting to now). The stored value is always a valid
+ * zone identifier.
  *
  * Built on Base UI's Combobox in its "input inside the popup" arrangement: the
  * list is portalled and collision-aware, so it survives being rendered inside a
  * dialog, and the listbox holds nothing but options.
  */
-export function TimeZoneSelect({ label, value, onChange }: TimeZoneSelectProps) {
+export function TimeZoneSelect({ label, value, onChange, referenceDate }: TimeZoneSelectProps) {
   const [open, setOpen] = React.useState(false);
   const listRef = React.useRef<HTMLDivElement | null>(null);
+  const effectiveDate = referenceDate && !Number.isNaN(referenceDate.getTime()) ? referenceDate : nowOnce();
+  const effectiveBucket = instantBucketFor(effectiveDate);
+  const referenceInstant = React.useMemo(() => new Date(effectiveBucket * HALF_HOUR_MS), [effectiveBucket]);
 
   // Building every zone means one Intl.DateTimeFormat per zone, so it waits
   // until the list is actually going to be shown.
-  const selected = React.useMemo(() => toEntry(value, nowOnce()), [value]);
+  const selected = React.useMemo(
+    () => toEntry(value, referenceInstant),
+    [value, referenceInstant],
+  );
   const items = React.useMemo(() => {
     if (!open) return [];
-    const entries = buildZoneEntries();
+    const entries = buildZoneEntries(referenceInstant);
     // Saved aliases can be valid without appearing in this browser's list.
     if (!selected.offsetLabel || entries.some((entry) => entry.value === selected.value)) return entries;
     return [...entries, selected].sort((a, b) =>
       a.offsetMinutes - b.offsetMinutes || a.value.localeCompare(b.value)
     );
-  }, [open, selected]);
+  }, [open, selected, referenceInstant]);
 
   return (
     <Combobox.Root<ZoneEntry>

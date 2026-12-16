@@ -17,6 +17,7 @@ import {
   isAdmin,
   liveAdmissionOf,
   ownsAdmission,
+  touch,
   view,
 } from "./state/access";
 import {
@@ -136,6 +137,14 @@ export function applyJoin(
   }
 
   if (admission.status === "pending") {
+    // Sync guest display-name corrections made while waiting for approval so
+    // moderators and the eventual join see the updated name.
+    if (admission.displayName !== input.displayName) {
+      admission.displayName = input.displayName;
+      touch(admission, now);
+      state.admissionsVersion += 1;
+      bumpRoom(state);
+    }
     if (meta.joinPolicy === "open" || hosts(admission)) {
       decide(state, admission, "approved", null, null, now);
     } else {
@@ -150,8 +159,22 @@ export function applyJoin(
   const replaced = input.replacesAttemptId
     ? state.attempts[input.replacesAttemptId] ?? state.prunedAttempts[input.replacesAttemptId]
     : undefined;
-  if (replaced?.admissionId === admission.id && replaced.endReason === "superseded") {
-    throw Errors.MEETING_OPEN_ELSEWHERE();
+  if (replaced?.admissionId === admission.id) {
+    // Reject automatic recovery whenever this connection was superseded OR a
+    // newer joined connection is already active for the same admission
+    // (e.g., laptop timed out offline, phone joined, then laptop came back —
+    // even after the laptop's expired attempt was pruned after 10 minutes).
+    const newerActiveConnection = Object.values(state.attempts).some(
+      (other) =>
+        other.id !== input.replacesAttemptId
+        && other.admissionId === admission.id
+        && other.endedAt === null
+        && other.joinedAt !== null
+        && other.issuedAt >= replaced.issuedAt,
+    );
+    if (replaced.endReason === "superseded" || newerActiveConnection) {
+      throw Errors.MEETING_OPEN_ELSEWHERE();
+    }
   }
 
   // Placement goes with the join it came with: this join is let in, so the

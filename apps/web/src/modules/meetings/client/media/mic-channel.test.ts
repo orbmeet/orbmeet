@@ -395,4 +395,69 @@ describe("MicChannel", () => {
     expect(first.readyState).toBe("ended");
     expect(second.readyState).toBe("ended");
   });
+
+  it("reacquires the newly selected microphone on unmute if muted mid-switch", async () => {
+    const first = makeRawAudioTrack("first", { deviceId: "first" });
+    const second = makeRawAudioTrack("second", { deviceId: "second" });
+    const captureSecond = deferred<MediaStream>();
+    const getUserMedia = vi
+      .fn()
+      .mockResolvedValueOnce(makeStream(first))
+      .mockReturnValueOnce(captureSecond.promise)
+      .mockResolvedValueOnce(makeStream(second));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+
+    const room = makeFakeRoom();
+    const mic = new MicChannel();
+    await mic.attachRoom(room);
+    expect(mic.getSnapshot().mediaTrack?.getSettings().deviceId).toBe("first");
+
+    // Start switching to "second", then mute before capture resolves
+    const switching = mic.selectDevice("second");
+    await Promise.resolve();
+    const muting = mic.setEnabled(false);
+    captureSecond.resolve(makeStream(makeRawAudioTrack("aborted-second", { deviceId: "second" })));
+    await Promise.all([switching, muting]);
+
+    // Unmuting must NOT transmit from "first" while UI says "second" is selected
+    await mic.setEnabled(true);
+    expect(mic.getSnapshot().deviceId).toBe("second");
+    expect(mic.getSnapshot().mediaTrack?.getSettings().deviceId).toBe("second");
+    mic.dispose();
+  });
+
+  it("keeps lostToDevice when track.ended beats devicechange on a single-mic setup and restores on replug", async () => {
+    const usb = makeRawAudioTrack("usb-1", { deviceId: "usb-1" });
+    const replugged = makeRawAudioTrack("usb-1-replugged", { deviceId: "usb-1" });
+    const getUserMedia = vi
+      .fn()
+      .mockResolvedValueOnce(makeStream(usb))
+      .mockResolvedValueOnce(makeStream(replugged));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+
+    const room = makeFakeRoom();
+    const onLost = vi.fn();
+    const onRestored = vi.fn();
+    const mic = new MicChannel({ onDeviceLost: onLost, onDeviceRestored: onRestored });
+    const usbDevice = { deviceId: "usb-1", kind: "audioinput", label: "USB Mic", groupId: "g1" } as MediaDeviceInfo;
+    mic.reconcileInventory([usbDevice], false);
+    await mic.attachRoom(room);
+
+    // Unplug: track.ended arrives while lastKnownDevices still holds [usbDevice]
+    usb.readyState = "ended";
+    usb.dispatchEvent(new Event("ended"));
+    expect(mic.getSnapshot().lostToDevice).toBe(true);
+    expect(onLost).toHaveBeenCalledTimes(1);
+
+    // OS fires devicechange with empty list, then user replugs USB mic
+    mic.reconcileInventory([], false);
+    expect(mic.getSnapshot().lostToDevice).toBe(true);
+    mic.reconcileInventory([usbDevice], false);
+    await vi.waitFor(() => {
+      expect(mic.getSnapshot().desiredEnabled).toBe(true);
+      expect(mic.getSnapshot().mediaTrack).toBe(replugged);
+    });
+    expect(onRestored).toHaveBeenCalledTimes(1);
+    mic.dispose();
+  });
 });

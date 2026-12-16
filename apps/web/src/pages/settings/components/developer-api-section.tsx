@@ -127,8 +127,7 @@ import { getErrorMessage } from "@/lib/error-inspection";
 import { useCopyToClipboard } from "@/lib/hooks/use-copy-to-clipboard";
 import { queryKeys } from "@/lib/query-keys";
 import { personalAccessTokensQueryOptions } from "@/app/query-client/queries/settings";
-import { Button } from "@orbmeet/ui/react";
-import { Input } from "@orbmeet/ui/react";
+import { Button, ConfirmDialog, Input } from "@orbmeet/ui/react";
 import { StepUpDialog, type StepUpCredentialInput } from "./step-up-dialog";
 
 function formatDate(value: string | null): string {
@@ -146,6 +145,7 @@ export function DeveloperApiSection() {
   // creation carries the same email step-up as the other durable-credential
   // mutations in these settings.
   const [verifying, setVerifying] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<{ id: string; name: string } | null>(null);
 
   const createMutation = useMutation({
     mutationFn: (credential: StepUpCredentialInput) =>
@@ -168,6 +168,7 @@ export function DeveloperApiSection() {
   const revokeMutation = useMutation({
     mutationFn: (tokenId: string) => revokePersonalAccessToken({ data: { tokenId } }),
     onSuccess: async () => {
+      setRevokeTarget(null);
       await queryClient.invalidateQueries({ queryKey: queryKeys.personalAccessTokens() });
     },
     onError: (caught) => setError(getErrorMessage(caught, "Could not revoke API key.")),
@@ -271,7 +272,7 @@ export function DeveloperApiSection() {
                   variant="ghost"
                   size="sm"
                   loading={revokeMutation.isPending && revokeMutation.variables === token.id}
-                  onClick={() => revokeMutation.mutate(token.id)}
+                  onClick={() => setRevokeTarget({ id: token.id, name: token.name })}
                   aria-label={`Revoke ${token.name}`}
                 >
                   <Trash2 size={14} /> Revoke
@@ -285,6 +286,28 @@ export function DeveloperApiSection() {
       <div {...stylex.props(styles.footnote)}>
         Store the key in <code>~/.config/orbmeet/config.json</code> with file mode <code>0600</code>.
       </div>
+
+      <ConfirmDialog
+        open={revokeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !revokeMutation.isPending) {
+            revokeMutation.reset();
+            setRevokeTarget(null);
+          }
+        }}
+        title="Revoke API key?"
+        description={
+          revokeTarget
+            ? `“${revokeTarget.name}” will stop working immediately for any scripts or CLI sessions using it.`
+            : ""
+        }
+        confirmLabel="Revoke key"
+        loading={revokeMutation.isPending}
+        error={revokeMutation.isError ? getErrorMessage(revokeMutation.error, "Could not revoke API key.") : null}
+        onConfirm={() => {
+          if (revokeTarget) revokeMutation.mutate(revokeTarget.id);
+        }}
+      />
     </div>
   );
 }

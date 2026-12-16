@@ -40,7 +40,12 @@ export const control = stylex.create({
     borderStyle: "solid",
     borderColor: {
       default: neutral.n300,
-      [env.hoverable]: { default: neutral.n300, ":hover": neutral.n400 },
+      [env.hoverable]: {
+        default: neutral.n300,
+        ":hover": neutral.n400,
+        ":focus-visible": accent.a400,
+        [OPEN]: accent.a400,
+      },
       ":focus-visible": accent.a400,
       [OPEN]: accent.a400,
     },

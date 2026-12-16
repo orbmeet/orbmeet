@@ -2,6 +2,7 @@ import { getRouteApi, Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Presentation, Search, Video } from "lucide-react";
+import { LIBRARY_SEARCH_FOCUS_EVENT } from "@/lib/command-k";
 import { myMeetingsQueryOptions } from "@/modules/meetings/client/meetings.queries";
 import { mySpokenLinesQueryOptions } from "@/modules/transcripts/client/transcripts.queries";
 import { MIN_SPOKEN_SEARCH_LENGTH } from "@/modules/transcripts/contract/spoken-search";
@@ -445,6 +446,8 @@ function MeetingResults({ search, viewerName }: { search: LibrarySearch; viewerN
         <p {...stylex.props(styles.quiet)}>
           {onlyRecordings
             ? "No recordings yet. Meetings you record land here."
+            : search.q
+            ? "No matching meetings."
             : narrowed
             ? "Nothing matches. Try other words, or fewer filters."
             : "No past meetings yet. When a meeting ends, it lands here."}
@@ -559,8 +562,14 @@ function BoardResults({ search, onlyMatches }: { search: LibrarySearch; onlyMatc
  * Boards put away. Out of the way, but here: an archived board doesn't count
  * against a Space's limit, and can come back.
  */
-function ArchivedBoards() {
-  const query = useInfiniteQuery(myWhiteboardsQueryOptions("archived"));
+function ArchivedBoards({ search }: { search: LibrarySearch }) {
+  const query = useInfiniteQuery(
+    myWhiteboardsQueryOptions("archived", {
+      scope: search.scope,
+      spaceId: search.spaceId,
+      updatedAfter: sinceFor(search.within),
+    }),
+  );
   const boards = query.data?.pages.flatMap((page) => page.whiteboards) ?? [];
   if (boards.length === 0) return null;
   return (
@@ -616,10 +625,21 @@ export function LibraryPage() {
     return () => window.clearTimeout(timer);
   }, [draft, noteSent, search.q, setFilters]);
 
-  // ⌘K, or the rail's search, lands here asking for the box.
+  // ⌘K, or the rail's search, lands here asking for the box. Listen for the
+  // explicit focus command too so pressing ⌘K again while already on `/library`
+  // re-focuses search even though `search.find` did not change.
   useEffect(() => {
     if (search.find) inputRef.current?.focus();
   }, [search.find]);
+
+  useEffect(() => {
+    const onFocusRequest = () => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    };
+    window.addEventListener(LIBRARY_SEARCH_FOCUS_EVENT, onFocusRequest);
+    return () => window.removeEventListener(LIBRARY_SEARCH_FOCUS_EVENT, onFocusRequest);
+  }, []);
 
   const { data: spacesData } = useQuery(mySpacesQueryOptions());
   const spaces = spacesData?.spaces ?? [];
@@ -703,6 +723,7 @@ export function LibraryPage() {
               options={[
                 { label: "Any space", value: "all" },
                 { label: "Personal", value: "personal" },
+                { label: "All spaces", value: "spaces" },
                 ...spaces.map((listed) => ({ label: listed.name, value: listed.id })),
               ]}
             />
@@ -725,12 +746,14 @@ export function LibraryPage() {
       </header>
 
       {!search.q && !search.type ? <HappeningNow /> : null}
-      {search.type !== "boards" ? <SpokenMatches search={search} viewerName={viewerName} /> : null}
+      {search.type !== "boards" && search.type !== "recordings" ? (
+        <SpokenMatches search={search} viewerName={viewerName} />
+      ) : null}
       {search.type !== "boards" ? <MeetingResults search={search} viewerName={viewerName} /> : null}
       {search.type === "boards" || (!search.type && search.q) ? (
         <BoardResults search={search} onlyMatches={search.type !== "boards"} />
       ) : null}
-      {search.type === "boards" && !search.q ? <ArchivedBoards /> : null}
+      {search.type === "boards" && !search.q ? <ArchivedBoards search={search} /> : null}
     </div>
   );
 }

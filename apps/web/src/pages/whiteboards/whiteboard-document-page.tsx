@@ -1,6 +1,6 @@
 import { getRouteApi } from "@tanstack/react-router";
 import * as React from "react";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useCanGoBack, useNavigate, useRouter } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, ArrowLeft, Check, Copy, History, MoreHorizontal, Pencil, PenTool, X } from "lucide-react";
 import { resolveWhiteboardChrome, SyncedWhiteboard, type SyncedWhiteboardHandle } from "@orbmeet/whiteboard-client/react";
@@ -148,6 +148,7 @@ export function WhiteboardDocumentPage() {
   const document = routeApi.useLoaderData();
   const navigate = useNavigate();
   const router = useRouter();
+  const canGoBack = useCanGoBack();
   const queryClient = useQueryClient();
   const [title, setTitle] = React.useState(document.title);
   const [editingTitle, setEditingTitle] = React.useState(false);
@@ -356,7 +357,13 @@ export function WhiteboardDocumentPage() {
         <button
           type="button"
           {...stylex.props(pressable.base, motion.tint, focus.ring, styles.iconButton)}
-          onClick={() => window.history.back()}
+          onClick={() => {
+            if (canGoBack) {
+              router.history.back();
+            } else {
+              void navigate({ to: "/library" });
+            }
+          }}
           aria-label="Back"
         >
           <ArrowLeft size={18} />

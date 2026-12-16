@@ -41,7 +41,7 @@ describe("egress", () => {
 
     m.apply({ kind: "egressStartResult", placement: m.here(), opId, egressId: "EG_1", error: null });
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_1", status: "active", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_1", status: "active", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     expect(m.state.egress.status).toBe("active");
     expect(m.state.egress.transition).toBe("started");
@@ -49,7 +49,7 @@ describe("egress", () => {
     m.apply({ kind: "setEgress", subject: host, mode: "recording", on: false, target: null });
     expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.stopEgress", egressId: "EG_1" }));
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_1", status: "complete", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_1", status: "complete", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     expect(m.state.egress.transition).toBe("stopped");
   });
@@ -60,7 +60,7 @@ describe("egress", () => {
     m.now += EGRESS_START_RESULT_TIMEOUT_MS;
     expect(kinds(m.plan())).toContain("livekit.listEgress");
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_9", status: "starting", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_9", status: "starting", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     expect(m.state.egress.egressId).toBe("EG_9");
     expect(m.state.egress.op).toBeNull();
@@ -69,7 +69,7 @@ describe("egress", () => {
   it("stops an egress it no longer tracks instead of stopping everything on an error", () => {
     const { m } = recording();
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_stray", status: "active", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_stray", status: "active", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     const stops = () => m.plan().filter((effect) => effect.kind === "livekit.stopEgress");
     expect(stops()).toEqual([expect.objectContaining({ egressId: "EG_stray" })]);
@@ -85,10 +85,10 @@ describe("egress", () => {
   it("forgets a stray that ends on its own", () => {
     const { m } = recording();
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_stray", status: "active", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_stray", status: "active", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     m.apply({ kind: "egressObserved", complete: false, egresses: [
-      { egressId: "EG_stray", status: "complete", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_stray", status: "complete", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     expect(m.state.egress.strays).toEqual([]);
     expect(m.plan().filter((effect) => effect.kind === "livekit.stopEgress")).toEqual([]);
@@ -100,7 +100,7 @@ describe("egress", () => {
     const opId = started.once[0].kind === "livekit.startEgress" ? started.once[0].opId : "";
     // LiveKit's egress_started webhook lands before the start call's reply.
     const observed = m.apply({ kind: "egressObserved", complete: false, egresses: [
-      { egressId: "EG_1", status: "starting", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_1", status: "starting", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     expect(observed.once).toEqual([]);
     m.apply({ kind: "egressStartResult", placement: m.here(), opId, egressId: "EG_1", error: null });
@@ -139,7 +139,7 @@ describe("egress", () => {
     m.apply({ kind: "setEgress", subject: host, mode: "streaming", on: true, target: "rtmps://b/key" });
     m.now += EGRESS_START_RESULT_TIMEOUT_MS;
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_to_a", status: "active", streamActive: true, streamFailure: null, error: null },
+      { egressId: "EG_to_a", status: "active", mode: "streaming", target: "rtmps://a/key", streamActive: true, streamFailure: null, error: null },
     ] });
     expect(m.state.egress.egressId).toBeNull();
     expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "livekit.stopEgress", egressId: "EG_to_a" }));
@@ -162,7 +162,7 @@ describe("egress", () => {
     const opId = started.once[0].kind === "livekit.startEgress" ? started.once[0].opId : "";
     m.apply({ kind: "egressStartResult", placement: m.here(), opId, egressId: "EG_1", error: null });
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_1", status: "active", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_1", status: "active", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     expect(kinds(m.plan())).not.toContain("livekit.listEgress");
 
@@ -170,7 +170,7 @@ describe("egress", () => {
     m.now += PRESENCE_CHECK_MS;
     expect(kinds(m.plan())).toContain("livekit.listEgress");
     m.apply({ kind: "egressObserved", complete: true, requestedAt: m.now, egresses: [
-      { egressId: "EG_1", status: "complete", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_1", status: "complete", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     expect(m.state.egress.egressId).toBeNull();
     expect(m.state.egress.transition).toBe("failed");
@@ -290,7 +290,7 @@ describe("egress, late and failed", () => {
     return { m, opId: op.opId };
   }
   const active = (egressId: string) =>
-    ({ egressId, status: "active" as const, streamActive: false, streamFailure: null, error: null });
+    ({ egressId, status: "active" as const, mode: "recording" as const, target: null, streamActive: false, streamFailure: null, error: null });
 
   /** Stop EG_1, have it settle, and start again: what a listing asked for before the restart lands into. */
   function restarted() {
@@ -301,7 +301,7 @@ describe("egress, late and failed", () => {
     const listedAt = m.now;
     m.advance(1_000);
     m.apply({ kind: "egressObserved", placement: m.here(), complete: false, egresses: [
-      { egressId: "EG_1", status: "complete", streamActive: false, streamFailure: null, error: null },
+      { egressId: "EG_1", status: "complete", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null },
     ] });
     m.advance(1_000);
     const again = m.apply({ kind: "setEgress", subject: host, mode: "recording", on: true, target: null });
@@ -369,6 +369,7 @@ describe("egress, late and failed", () => {
       egresses: [{ ...active("EG_1"), streamFailure: "The destination hung up." }],
     });
     expect(m.state.egress).toMatchObject({ transition: "failed", lastFailure: "The destination hung up." });
+    expect(roomMetadataFor(m.state).egressMode).toBeNull();
     const failedRevision = m.state.egress.revision;
     const versionAtFailure = m.state.room.version;
 
@@ -382,7 +383,7 @@ describe("egress, late and failed", () => {
     expect(m.state.egress).toMatchObject({
       egressId: null,
       transition: "failed",
-      revision: failedRevision,
+      revision: failedRevision + 1,
       lastFailure: "The destination hung up.",
     });
     expect(m.state.room.version).toBeGreaterThan(versionAtFailure);
@@ -438,7 +439,7 @@ describe("egress, late and failed", () => {
       placement: m.here(),
       complete: true,
       requestedAt: m.now,
-      egresses: [{ egressId: "EG_1", status: "starting", streamActive: false, streamFailure: null, error: null }],
+      egresses: [{ egressId: "EG_1", status: "starting", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null }],
     });
     expect(m.state.egress).toMatchObject({ desired: null, transition: "failed" });
     expect(m.state.egress.lastFailure).toMatch(/did not become active/);
@@ -452,7 +453,7 @@ describe("egress, late and failed", () => {
       placement: m.here(),
       complete: true,
       requestedAt: m.now,
-      egresses: [{ egressId: "EG_1", status: "starting", streamActive: false, streamFailure: "stream err", error: null }],
+      egresses: [{ egressId: "EG_1", status: "starting", mode: "recording", target: null, streamActive: false, streamFailure: "stream err", error: null }],
     });
     m.now += 2_000;
     m.apply({

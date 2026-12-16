@@ -4,7 +4,15 @@ import * as stylex from "@stylexjs/stylex";
 import type * as React from "react";
 
 const styles = stylex.create({
-  title: { marginTop: 0, marginBottom: space.s6 },
+  header: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.s3,
+    marginBottom: space.s6,
+    flexWrap: "wrap",
+  },
+  title: { margin: 0 },
 });
 
 /**
@@ -14,14 +22,19 @@ const styles = stylex.create({
  */
 export function SettingsSection({
   title,
+  action,
   children,
 }: {
   title: string;
+  action?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
     <section id={title.toLowerCase().replace(/\s+/g, "-")}>
-      <h2 {...stylex.props(typeStyles.sectionTitle, styles.title)}>{title}</h2>
+      <div {...stylex.props(styles.header)}>
+        <h2 {...stylex.props(typeStyles.sectionTitle, styles.title)}>{title}</h2>
+        {action}
+      </div>
       <div>{children}</div>
     </section>
   );

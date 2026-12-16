@@ -1,31 +1,9 @@
 import {
+  formatReadableLatex,
   parseDelimitedMathSpans,
   type RichTextDoc,
   type RichTextNode,
 } from "@orbmeet/whiteboard-core/math";
-
-/**
- * Convert a LaTeX expression (already extracted from a math node or delimited math span)
- * into readable WinAnsi/ASCII text without touching literal `$` characters in plain prose.
- */
-function formatReadableLatex(latex: string): string {
-  return latex
-    .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1)/($2)")
-    .replace(/\\sqrt\{([^}]+)\}/g, "sqrt($1)")
-    .replace(/\\times(?![A-Za-z])/g, "×")
-    .replace(/\\div(?![A-Za-z])/g, "÷")
-    .replace(/\\pm(?![A-Za-z])/g, "±")
-    .replace(/\\cdot(?![A-Za-z])/g, "·")
-    .replace(/\\(?:le|leq)(?![A-Za-z])/g, "<=")
-    .replace(/\\(?:ge|geq)(?![A-Za-z])/g, ">=")
-    .replace(/\\(?:ne|neq)(?![A-Za-z])/g, "!=")
-    .replace(/\\leftrightarrow(?![A-Za-z])/g, "<->")
-    .replace(/\\(?:to|rightarrow)(?![A-Za-z])/g, "->")
-    .replace(/\\leftarrow(?![A-Za-z])/g, "<-")
-    .replace(/\\pi(?![A-Za-z])/g, "pi")
-    .replace(/\\infty(?![A-Za-z])/g, "inf")
-    .replace(/\\(?:left|right)(?![A-Za-z])/g, "");
-}
 
 /**
  * Walk a `RichTextDoc` AST directly for PDF export: literal text nodes retain `$`

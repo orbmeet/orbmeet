@@ -58,3 +58,40 @@ export function isShortcut(event: ShortcutEvent, letter: string, applePlatform: 
 export function shortcutLabel(letter: string, applePlatform: boolean): string {
   return applePlatform ? `⌘${letter.toUpperCase()}` : `Ctrl ${letter.toUpperCase()}`;
 }
+
+/** True when `target` is a text input or editable control that owns keystrokes. */
+export function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
+  return Boolean(target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]'));
+}
+
+const MODAL_OVERLAY_SELECTOR = [
+  '[data-orbmeet-layer="modal"]:not([data-ending-style])',
+  '[role="dialog"][aria-modal="true"]:not([data-ending-style])',
+  '[role="alertdialog"]:not([data-ending-style])',
+].join(", ");
+
+const POPUP_OVERLAY_SELECTOR = [
+  '[data-orbmeet-layer="popup"]:not([data-ending-style])',
+  '[role="menu"]:not([data-ending-style])',
+  '[role="listbox"]:not([data-ending-style])',
+].join(", ");
+
+/**
+ * Whether an active overlay currently owns keyboard interaction above the page.
+ *
+ * - `"modal"`: a dialog, alertdialog, or modal bottom sheet is open (blocks
+ *   destructive navigation shortcuts like `⌘K` and background canvas keys).
+ * - `"any"`: any modal or popup menu/listbox is open (blocks single-letter
+ *   room shortcuts like `C` and `H`).
+ */
+export function hasOpenOverlay(
+  kind: "modal" | "any" = "any",
+  doc: Document | undefined = typeof document === "undefined" ? undefined : document,
+): boolean {
+  if (!doc) return false;
+  if (doc.querySelector(MODAL_OVERLAY_SELECTOR)) return true;
+  if (kind === "any" && doc.querySelector(POPUP_OVERLAY_SELECTOR)) return true;
+  return false;
+}

@@ -152,6 +152,9 @@ export class CameraChannel {
   private desiredEnabled = true;
   private deviceId: string | undefined;
   private lostToDevice = false;
+  private lostDeviceId: string | undefined = undefined;
+  private lastKnownDevices: readonly MediaDeviceInfo[] = [];
+  private lastHasUnexposed = false;
   private disposed = false;
   private preference: BackgroundEffectSelection = { mode: "none", imagePath: loadBackgroundPreference().imagePath };
   private bgSupported = true;
@@ -186,6 +189,7 @@ export class CameraChannel {
     this.cancelHiddenRetry?.();
     this.cancelHiddenRetry = null;
     this.lostToDevice = false;
+    this.lostDeviceId = undefined;
     this.desiredEnabled = enabled;
     return enabled ? this.open("toggle") : this.close();
   }
@@ -253,13 +257,22 @@ export class CameraChannel {
     void this.close();
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+  activate(): void {
+    if (this.disposed || this.unbindPlatform) return;
+    this.bindPlatformListeners();
+  }
+
+  deactivate(): void {
     this.stopHardwareNow();
     this.detachRoom(this.room);
     this.unbindPlatform?.();
     this.unbindPlatform = null;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.deactivate();
   }
 
   private open(kind: "initial" | "toggle" | "restore", reason?: "rotation" | "foreground" | "reconnect"): Promise<void> {
@@ -314,13 +327,18 @@ export class CameraChannel {
   selectDevice(deviceId: string | undefined, options: { silent?: boolean } = {}): Promise<void> {
     if (this.disposed) return Promise.resolve();
     const next = isConcreteMediaDeviceId(deviceId) ? deviceId : undefined;
+    if (next === this.deviceId && !this.queue.pending) return Promise.resolve();
+    const previousDeviceId = this.deviceId;
+    // Commit the user's device choice immediately so turning the camera off
+    // mid-switch preserves it; roll back only on a real hardware/capture error.
+    this.deviceId = next;
+    this.emit();
     return this.run(async op => {
-      if (next === this.deviceId) return;
       try {
         if (this.active && this.desiredEnabled) await this.replace(op, next, Boolean(next));
-        if (!op.signal.aborted) this.deviceId = next;
       } catch (error) {
         if (op.signal.aborted) return;
+        if (this.deviceId === next) this.deviceId = previousDeviceId;
         const restored = !!this.active && hasLiveCamera(this.active)
           && (!this.room || published(this.room, this.active.local));
         if (!restored) {
@@ -410,10 +428,22 @@ export class CameraChannel {
     notifyCameraTrackChanged(camera.local);
     const ended = () => {
       if (this.active !== camera || !this.desiredEnabled) return;
+      const endedDeviceId = getConcreteTrackDeviceId(camera.raw);
       this.lostToDevice = true;
-      void this.close();
+      this.lostDeviceId = endedDeviceId;
+      // Release the dead camera without cancelling an already-queued fallback
+      // switch from an earlier `devicechange` event.
+      void this.releaseActive();
+      const hasConfirmedFallback =
+        this.lastKnownDevices.length > 0
+        && endedDeviceId !== undefined
+        && !this.lastKnownDevices.some((device) => device.deviceId === endedDeviceId);
       if (!this.room) {
         void this.open("restore");
+      } else if (hasConfirmedFallback) {
+        // Fallback camera is already confirmed present (devicechange beat
+        // track.ended and removed the dead camera): reconcile immediately.
+        this.reconcileInventory(this.lastKnownDevices, this.lastHasUnexposed);
       } else {
         emitMeetingEntryDiagnostic("local_camera_device_lost");
         this.callbacks.onDeviceLost?.();
@@ -491,12 +521,23 @@ export class CameraChannel {
 
   reconcileInventory(videoInputs: readonly MediaDeviceInfo[], hasUnexposedVideo: boolean): void {
     if (this.disposed) return;
+    this.lastKnownDevices = videoInputs;
+    this.lastHasUnexposed = hasUnexposedVideo;
     if (this.deviceId && (videoInputs.length || !hasUnexposedVideo) && !videoInputs.some(d => d.deviceId === this.deviceId)) {
       void this.selectDevice(undefined, { silent: true });
     }
-    if (this.lostToDevice && videoInputs.length) {
-      this.lostToDevice = false;
-      this.recoverActiveCamera("reconnect");
+    if (this.lostToDevice) {
+      if (this.lostDeviceId && !videoInputs.some(d => d.deviceId === this.lostDeviceId)) {
+        this.lostDeviceId = undefined;
+      }
+      const usableInputs = this.lostDeviceId
+        ? videoInputs.filter(d => d.deviceId !== this.lostDeviceId)
+        : videoInputs;
+      if (usableInputs.length > 0) {
+        this.lostToDevice = false;
+        this.lostDeviceId = undefined;
+        this.recoverActiveCamera("reconnect");
+      }
     }
   }
 

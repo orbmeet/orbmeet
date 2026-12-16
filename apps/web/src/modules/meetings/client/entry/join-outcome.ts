@@ -16,7 +16,7 @@ export type MeetingWaitingReason = "meeting-start" | "approval";
  */
 export type JoinOutcome =
   | { kind: "admitted"; access: JoinResult }
-  | { kind: "wait"; reason: MeetingWaitingReason; admissionId: string | null }
+  | { kind: "wait"; reason: MeetingWaitingReason; admissionId: string | null; meetingId: string | null }
   | { kind: "retry"; code: string | null; message: string }
   | { kind: "final"; code: string | null; message: string };
 
@@ -64,7 +64,12 @@ export function classifyJoinResponse(response: JoinMeetingResult): JoinOutcome {
       if (response.reason === "approval" && !response.admissionId) {
         return { kind: "final", code: null, message: response.message };
       }
-      return { kind: "wait", reason: response.reason, admissionId: response.admissionId ?? null };
+      return {
+        kind: "wait",
+        reason: response.reason,
+        admissionId: response.admissionId ?? null,
+        meetingId: response.meetingId ?? null,
+      };
     case "blocked":
       return {
         kind: response.retryable ? "retry" : "final",

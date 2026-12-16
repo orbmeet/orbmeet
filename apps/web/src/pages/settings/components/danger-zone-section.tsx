@@ -93,6 +93,8 @@ export function DangerZoneSection() {
     setOtp("");
     setOtpSent(false);
     setFlowToken("");
+    requestOtpMutation.reset();
+    deleteMutation.reset();
   }
 
   return (
@@ -110,7 +112,11 @@ export function DangerZoneSection() {
           <Button
             variant="secondary"
             sx={[styles.armed, styles.armedSpaced]}
-            onClick={() => setShowConfirm(true)}
+            onClick={() => {
+              requestOtpMutation.reset();
+              deleteMutation.reset();
+              setShowConfirm(true);
+            }}
           >
             Delete account
           </Button>

@@ -1,10 +1,13 @@
 import { useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Settings2 } from "lucide-react";
+import { Check, Copy, Plus, Settings2 } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
 
 import { queryKeys } from "@/lib/query-keys";
+import { getPlanLimits, type SubscriptionTier } from "@/modules/billing/contract/plan-limits";
 import { setMeetingJoinNotifications } from "@/modules/identity/server/account.functions";
+import { sessionQueryOptions } from "@/modules/identity/client/session.queries";
+import type { Thread } from "@/modules/meetings/contract/threads";
 import { myThreadsQueryOptions } from "@/modules/meetings/client/meetings.queries";
 import { useCopyToClipboard } from "@/lib/hooks/use-copy-to-clipboard";
 import { RoomLinkSettings } from "@/modules/meetings/client/components/links/room-link-settings";
@@ -25,19 +28,68 @@ const styles = stylex.create({
   actions: { display: "flex", flexWrap: "wrap", gap: space.s2, flexShrink: 0 },
 });
 
+type PersonalRoomThread = Extract<Thread, { kind: "personal" }>;
+
+function PersonalLinkSettingsRow({
+  room,
+  index,
+  total,
+  onOpenSettings,
+}: {
+  room: PersonalRoomThread;
+  index: number;
+  total: number;
+  onOpenSettings: (room: PersonalRoomThread) => void;
+}) {
+  const { copied, copy } = useCopyToClipboard();
+  return (
+    <div {...stylex.props(settings.listRow, index === 0 && settings.listRowFirst, styles.row)}>
+      <div {...stylex.props(styles.body)}>
+        <p {...stylex.props(settings.itemName)}>
+          {room.defaultTitle ?? (total === 1 ? "Your meeting link" : `Meeting link ${index + 1}`)}
+        </p>
+        <p {...stylex.props(settings.itemMeta, settings.itemMetaSpaced)}>
+          <span {...stylex.props(styles.code)}>{room.code}</span>
+          {" · "}
+          {room.joinPolicy === "approval_required"
+            ? "Anyone with it can knock, and you let them in."
+            : room.joinPolicy === "closed"
+              ? "It isn’t letting anyone in right now."
+              : "Anyone with it can walk straight in."}
+        </p>
+      </div>
+      <div {...stylex.props(styles.actions)}>
+        <Button variant="secondary" size="sm" onClick={() => void copy(`${window.location.origin}/${room.code}`)}>
+          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+          {copied ? "Copied" : "Copy link"}
+        </Button>
+        <Button variant="secondary" size="sm" onClick={() => onOpenSettings(room)}>
+          <Settings2 size={14} aria-hidden="true" /> Link settings
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /**
- * Your room: the one link people can always use to reach you, and whether to
+ * Your reusable meeting links (add, configure, or delete), and whether to
  * email you when someone joins a meeting you host before you arrive.
  */
 export function MeetingsSection({ notifyOnMeetingJoin }: { notifyOnMeetingJoin: boolean }) {
   const queryClient = useQueryClient();
   const { data } = useQuery(myThreadsQueryOptions());
-  const room = data?.threads.find((thread) => thread.kind === "personal");
-  const { copied, copy } = useCopyToClipboard();
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const { data: sessionData } = useQuery(sessionQueryOptions());
+  const plan: SubscriptionTier = sessionData?.user?.plan ?? "free";
+  const maxLinks = getPlanLimits(plan).maxPersonalMeetingLinks;
+  const rooms = (data?.threads ?? []).filter(
+    (thread): thread is PersonalRoomThread => thread.kind === "personal",
+  );
+  const [settingsRoomId, setSettingsRoomId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const notifyLabelId = useId();
   const notifyNoteId = useId();
+
+  const activeSettingsRoom = settingsRoomId ? rooms.find((room) => room.id === settingsRoomId) ?? null : null;
 
   const notifyMutation = useMutation({
     mutationFn: (enabled: boolean) => setMeetingJoinNotifications({ data: { enabled } }),
@@ -64,43 +116,42 @@ export function MeetingsSection({ notifyOnMeetingJoin }: { notifyOnMeetingJoin: 
   });
 
   return (
-    <SettingsSection title="Meetings">
+    <SettingsSection
+      title="Meetings"
+      action={
+        data && rooms.length < maxLinks ? (
+          <Button variant="secondary" size="sm" onClick={() => setCreating(true)}>
+            <Plus size={14} aria-hidden="true" /> {rooms.length === 0 ? "Make a meeting link" : "New link"}
+          </Button>
+        ) : undefined
+      }
+    >
       <div {...stylex.props(settings.list)}>
-        <div {...stylex.props(settings.listRow, settings.listRowFirst, styles.row)}>
-          <div {...stylex.props(styles.body)}>
-            <p {...stylex.props(settings.itemName)}>Your meeting link</p>
-            <p {...stylex.props(settings.itemMeta, settings.itemMetaSpaced)}>
-              {room ? (
-                <>
-                  <span {...stylex.props(styles.code)}>{room.code}</span>
-                  {" · "}
-                  {room.joinPolicy === "approval_required"
-                    ? "Anyone with it can knock, and you let them in."
-                    : room.joinPolicy === "closed"
-                      ? "It isn’t letting anyone in right now."
-                      : "Anyone with it can walk straight in."}
-                </>
-              ) : (
-                "One link people can always use to reach you."
-              )}
-            </p>
-          </div>
-          {room ? (
-            <div {...stylex.props(styles.actions)}>
-              <Button variant="secondary" size="sm" onClick={() => void copy(`${window.location.origin}/${room.code}`)}>
-                {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                {copied ? "Copied" : "Copy link"}
-              </Button>
-              <Button variant="secondary" size="sm" onClick={() => setSettingsOpen(true)}>
-                <Settings2 size={14} aria-hidden="true" /> Link settings
-              </Button>
+        {rooms.length > 0 ? (
+          rooms.map((room, index) => (
+            <PersonalLinkSettingsRow
+              key={room.id}
+              room={room}
+              index={index}
+              total={rooms.length}
+              onOpenSettings={(item) => setSettingsRoomId(item.id)}
+            />
+          ))
+        ) : (
+          <div {...stylex.props(settings.listRow, settings.listRowFirst, styles.row)}>
+            <div {...stylex.props(styles.body)}>
+              <p {...stylex.props(settings.itemName)}>Your meeting links</p>
+              <p {...stylex.props(settings.itemMeta, settings.itemMetaSpaced)}>
+                Reusable links people can always use to reach you.
+              </p>
             </div>
-          ) : data ? (
-            <Button variant="secondary" size="sm" onClick={() => setCreating(true)}>
-              Make a meeting link
-            </Button>
-          ) : null}
-        </div>
+            {data ? (
+              <Button variant="secondary" size="sm" onClick={() => setCreating(true)}>
+                Make a meeting link
+              </Button>
+            ) : null}
+          </div>
+        )}
         <div {...stylex.props(settings.listRow)}>
           <div {...stylex.props(styles.body)}>
             <p id={notifyLabelId} {...stylex.props(settings.itemName)}>Email me when someone joins</p>
@@ -122,7 +173,15 @@ export function MeetingsSection({ notifyOnMeetingJoin }: { notifyOnMeetingJoin: 
           That change didn’t save to your account. Try again.
         </p>
       ) : null}
-      {room ? <RoomLinkSettings thread={room} open={settingsOpen} onOpenChange={setSettingsOpen} /> : null}
+      {activeSettingsRoom ? (
+        <RoomLinkSettings
+          thread={activeSettingsRoom}
+          open={activeSettingsRoom !== null}
+          onOpenChange={(open) => {
+            if (!open) setSettingsRoomId(null);
+          }}
+        />
+      ) : null}
       <CreatePersonalMeetingLinkDialog open={creating} onOpenChange={setCreating} />
     </SettingsSection>
   );

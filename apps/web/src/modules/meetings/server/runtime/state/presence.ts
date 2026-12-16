@@ -99,8 +99,17 @@ function markJoined(
     attempt.sid = sid;
     attempt.sessionJoinedAt = sessionJoinedAt;
     attempt.sidKnownSince = report.requestedAt ?? now;
+    attempt.absentSince = null;
+  } else if (attempt.absentSince !== null) {
+    // A delayed `participant_joined` webhook (requestedAt === null) for the
+    // already-known session is historical join news and must not override newer
+    // absence evidence from a listing. Only a newer listing clears `absentSince`.
+    if (report.requestedAt !== null && report.requestedAt >= attempt.absentSince) {
+      attempt.absentSince = null;
+    }
+  } else {
+    attempt.absentSince = null;
   }
-  attempt.absentSince = null;
   if (attempt.joinedAt !== null) return;
   // Clamp remote LiveKit clock to coordinator `now` so a fast media node clock
   // cannot place `joinedAt` in the future and stall `reconcilePresence`.

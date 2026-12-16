@@ -209,7 +209,7 @@ export const dockStyles = stylex.create({
     color: { default: neutral.n500, [env.hoverable]: { default: neutral.n500, ":hover": neutral.n900 } },
     backgroundColor: {
       default: "transparent",
-      [env.hoverable]: { default: "transparent", ":hover": neutral.n100 },
+      [env.hoverable]: { default: "transparent", ":hover": neutral.n100, ":is([data-popup-open])": neutral.n100 },
       ":is([data-popup-open])": neutral.n100,
     },
   },
@@ -218,7 +218,7 @@ export const dockStyles = stylex.create({
     color: { default: danger.d500, [env.hoverable]: { default: danger.d500, ":hover": danger.d700 } },
     backgroundColor: {
       default: danger.d50,
-      [env.hoverable]: { default: danger.d50, ":hover": danger.d100 },
+      [env.hoverable]: { default: danger.d50, ":hover": danger.d100, ":is([data-popup-open])": danger.d100 },
       ":is([data-popup-open])": danger.d100,
     },
   },

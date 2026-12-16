@@ -21,6 +21,7 @@ export interface MeetingRowData {
   endedAt: string | null;
   spaceName: string | null;
   participantNames: readonly string[];
+  participantCount?: number;
   hasSummary: boolean;
   hasWhiteboard: boolean;
   hasWhiteboardPdf: boolean;
@@ -89,7 +90,7 @@ export function MeetingRow({
    */
   showDate?: boolean;
 }) {
-  const title = meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName);
+  const title = meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName, meeting.participantCount);
   const length = formatMeetingLength(meeting.startedAt, meeting.endedAt);
 
   return (

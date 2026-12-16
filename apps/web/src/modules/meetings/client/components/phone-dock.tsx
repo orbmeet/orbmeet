@@ -533,7 +533,7 @@ export function PhoneDock({
             tone="neutral"
             badge={handRaise.queue.pendingCount}
             compact={Boolean(rail)}
-            onClick={() => togglePanel("timeline")}
+            onClick={handRaise.onToggle}
           />
         ) : handRaise ? (
           <DockButton

@@ -10,9 +10,13 @@ describe("reusableLinkCreationInput", () => {
     });
   });
 
-  it("sends a chosen code when the plan permits customization", () => {
+  it("sends a chosen code and optional title when the plan permits customization", () => {
     expect(reusableLinkCreationInput("pro", "abc-defg-hij")).toMatchObject({
       customCode: "abc-defg-hij",
+    });
+    expect(reusableLinkCreationInput("pro", "abc-defg-hij", "  BDMO Class  ")).toMatchObject({
+      customCode: "abc-defg-hij",
+      title: "BDMO Class",
     });
   });
 });

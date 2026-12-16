@@ -277,6 +277,8 @@ export function usePageGestures({
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     controller.notifyCanvasInteraction();
+    // Only primary mouse button (0) draws/creates/selects; ignore middle (1) and right (2) clicks.
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     if (e.button === 1 || ui.tool === "hand" || spacePanActive || readOnly) return;
     if (canvasPointerGuard) e.preventDefault();
     if (isMultiTouchActive?.()) {
@@ -993,10 +995,8 @@ export function usePageGestures({
     }
 
     if (g.kind === "stroke") {
-      controller.setLocalLiveStroke(null);
-      onEphemeral?.({ kind: "stroke.end", strokeId: g.strokeId, pageId: page.id });
-      // Commit the exact points rendered live so lifting the pen never triggers
-      // visible post-processing or shape shifting.
+      // Commit the real stroke before ending the live preview so remote peers
+      // never see a 1-frame flicker between preview teardown and committed op.
       const norm = normalizeStrokePoints(g.points);
       controller.insertElements([
         {
@@ -1017,6 +1017,8 @@ export function usePageGestures({
           points: norm.points,
         },
       ]);
+      controller.setLocalLiveStroke(null);
+      onEphemeral?.({ kind: "stroke.end", strokeId: g.strokeId, pageId: page.id });
       return;
     }
 
@@ -1065,9 +1067,6 @@ export function usePageGestures({
     if (g.kind === "drag") {
       const previewMap = g.lastPreviews;
       const previews = [...previewMap.values()];
-      controller.clearLocalPreviews();
-      controller.setTransforming(false);
-      emitThrottledTransformPreview([], false);
       if (g.moved) {
         const ops: AtomicBoardOp[] = [];
         const movedIds = new Set<string>();
@@ -1110,15 +1109,15 @@ export function usePageGestures({
       } else if (!e.shiftKey && g.wasAlreadySelected && controller.ui.selectedIds.size > 1) {
         controller.select([g.hitId]);
       }
+      controller.clearLocalPreviews();
+      controller.setTransforming(false);
+      emitThrottledTransformPreview([], false);
       return;
     }
 
     if (g.kind === "resize") {
       const preview = g.lastPreview;
       const previewMap = preview ? new Map([[preview.id, preview]]) : new Map<ElementId, BoardElement>();
-      controller.clearLocalPreviews();
-      controller.setTransforming(false);
-      emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
         const affected = new Set([g.element.id]);
         const ops: AtomicBoardOp[] = [
@@ -1134,15 +1133,15 @@ export function usePageGestures({
         ];
         controller.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
       }
+      controller.clearLocalPreviews();
+      controller.setTransforming(false);
+      emitThrottledTransformPreview([], false);
       return;
     }
 
     if (g.kind === "rotate") {
       const preview = g.lastPreview;
       const previewMap = preview ? new Map([[preview.id, preview]]) : new Map<ElementId, BoardElement>();
-      controller.clearLocalPreviews();
-      controller.setTransforming(false);
-      emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
         const affected = new Set([g.element.id]);
         const ops: AtomicBoardOp[] = [
@@ -1158,15 +1157,14 @@ export function usePageGestures({
         ];
         controller.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
       }
+      controller.clearLocalPreviews();
+      controller.setTransforming(false);
+      emitThrottledTransformPreview([], false);
       return;
     }
 
     if (g.kind === "lineHandle") {
       const preview = g.lastPreview;
-      controller.clearLocalPreviews();
-      controller.setBindingHighlight(null);
-      controller.setTransforming(false);
-      emitThrottledTransformPreview([], false);
       if (g.moved && preview) {
         controller.dispatchOp({
           op: "element.patch",
@@ -1183,6 +1181,10 @@ export function usePageGestures({
           },
         });
       }
+      controller.clearLocalPreviews();
+      controller.setBindingHighlight(null);
+      controller.setTransforming(false);
+      emitThrottledTransformPreview([], false);
       return;
     }
 

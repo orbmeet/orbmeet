@@ -11,7 +11,7 @@ import { MeetingViewBoundary } from "@/modules/meetings/client/components/meetin
 import { useLiveCallPage } from "@/modules/meetings/client/use-live-call-page";
 import { PlaybackBlockedBanner } from "@/modules/meetings/client/components/playback-blocked-banner";
 import { PreJoinScreen } from "@/modules/meetings/client/components/pre-join-screen";
-import { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
+import { useOwnedMeetingMedia } from "@/modules/meetings/client/media/use-meeting-media";
 import { MeetingStatusScreen } from "@/modules/meetings/client/components/meeting-status-screen";
 import { selectJoinErrorPresentation } from "@/modules/meetings/client/join-error-presentation";
 import { markMeetingEntryMetric } from "@/modules/meetings/client/entry-metrics";
@@ -335,7 +335,7 @@ function LiveMeetingRoute() {
   const { phase, access, link, clock } = entry;
   // `MeetingRoute` keys `<LiveMeetingRoute key={code} />` and `/$code` sets
   // `remountDeps`, so each meeting code mounts fresh media state cleanly.
-  const [media] = React.useState(() => new MeetingMedia({ code }));
+  const media = useOwnedMeetingMedia({ code });
   const handlePrepareJoin = React.useCallback(() => {
     media.prepareForJoin();
   }, [media]);
@@ -362,9 +362,8 @@ function LiveMeetingRoute() {
     const cancelPreload = scheduleMeetingUiPreload();
     return () => {
       cancelPreload();
-      media.dispose();
     };
-  }, [code, media]);
+  }, [code]);
 
   // The join screen's facts — is the meeting open, can you start it — come
   // from the route's loader, which ran when you first arrived. Coming back to

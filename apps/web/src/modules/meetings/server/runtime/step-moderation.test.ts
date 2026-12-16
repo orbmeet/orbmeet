@@ -318,7 +318,7 @@ describe("removing a participant", () => {
 
     // Innocent guests on the same Wi-Fi/NAT stay seated and new guests can still join until the host locks/requires approval.
     expect(m.state.admissions[classmate.admissionId].status).toBe("approved");
-    expect(m.state.barred.guestNetworks).toEqual([]);
+    expect(m.state.barred.userIds).toEqual([]);
     expect(m.join(guest, { guestSecretHash: "third-cookie", guestNetworkKey: "network-a" }).kind).toBe("admitted");
     expect(m.join(ada).kind).toBe("admitted");
   });

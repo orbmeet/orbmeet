@@ -585,7 +585,11 @@ const faqStyles = stylex.create({
     flexShrink: 0,
     color: {
       default: neutral.n400,
-      [env.hoverable]: { default: neutral.n400, [stylex.when.ancestor(":hover")]: accent.a600 },
+      [env.hoverable]: {
+        default: neutral.n400,
+        [stylex.when.ancestor(":hover")]: accent.a600,
+        [stylex.when.ancestor(":is([open])", disclosure)]: accent.a600,
+      },
       [stylex.when.ancestor(":is([open])", disclosure)]: accent.a600,
     },
     transform: {

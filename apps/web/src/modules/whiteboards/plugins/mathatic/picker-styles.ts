@@ -1,4 +1,6 @@
 import { accent, border, danger, ink, neutral, surface, warning } from "@orbmeet/ui/tokens/colors.stylex";
+import { zIndex } from "@orbmeet/ui/tokens/layers.stylex";
+import { env, safeArea } from "@orbmeet/ui/tokens/media.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
 import { shadows } from "@orbmeet/ui/tokens/shadows.stylex";
 import { space } from "@orbmeet/ui/tokens/space.stylex";
@@ -56,17 +58,28 @@ export const pickerStyles = stylex.create({
   backdrop: {
     position: "fixed",
     inset: 0,
+    minHeight: "100dvh",
     backgroundColor: "rgba(15, 23, 42, 0.48)",
-    zIndex: 60,
+    zIndex: zIndex.modal,
+  },
+  viewport: {
+    position: "fixed",
+    inset: 0,
+    zIndex: zIndex.modal,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingTop: `max(${space.s3}, ${safeArea.top})`,
+    paddingBottom: `max(${space.s3}, ${safeArea.bottom})`,
+    paddingLeft: `max(${space.s3}, ${safeArea.left})`,
+    paddingRight: `max(${space.s3}, ${safeArea.right})`,
+    boxSizing: "border-box",
   },
   dialog: {
-    position: "fixed",
-    top: "50%",
-    left: "50%",
-    transform: "translate(-50%, -50%)",
-    width: "min(62rem, calc(100vw - 2rem))",
-    height: "min(44rem, calc(100dvh - 2rem))",
-    maxHeight: "calc(100dvh - 2rem)",
+    position: "relative",
+    width: "min(62rem, 100%)",
+    height: "min(44rem, 100%)",
+    maxHeight: "100%",
     display: "flex",
     flexDirection: "column",
     borderRadius: radii.card,
@@ -75,15 +88,15 @@ export const pickerStyles = stylex.create({
     borderStyle: "solid",
     borderColor: border.subtle,
     boxShadow: shadows.elevated,
-    zIndex: 61,
     overflow: "hidden",
     color: ink.strong,
   },
   header: {
+    flexShrink: 0,
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: space.s3,
+    gap: space.s2_5,
     paddingBlock: space.s3,
     paddingInline: space.s4,
     borderBottomWidth: 1,
@@ -95,6 +108,7 @@ export const pickerStyles = stylex.create({
     display: "flex",
     alignItems: "center",
     gap: space.s2,
+    flexShrink: 0,
   },
   titleIcon: {
     color: accent.a600,
@@ -106,16 +120,19 @@ export const pickerStyles = stylex.create({
     lineHeight: leading.base,
     fontWeight: weight.semibold,
     color: ink.strong,
+    whiteSpace: "nowrap",
   },
   headerActions: {
     display: "flex",
     alignItems: "center",
     gap: space.s2,
     flexWrap: "wrap",
+    marginLeft: "auto",
   },
   segmented: {
     display: "inline-flex",
     alignItems: "center",
+    flexShrink: 0,
     padding: 2,
     borderRadius: radii.control,
     backgroundColor: surface.sunken,
@@ -128,7 +145,7 @@ export const pickerStyles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     gap: space.s1,
-    height: 28,
+    height: 30,
     paddingInline: space.s2_5,
     borderRadius: radii.field,
     borderWidth: 0,
@@ -137,6 +154,7 @@ export const pickerStyles = stylex.create({
     fontSize: text.xs,
     lineHeight: leading.xs,
     fontWeight: weight.medium,
+    whiteSpace: "nowrap",
     cursor: "pointer",
   },
   segBtnActive: {
@@ -149,6 +167,7 @@ export const pickerStyles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
+    flexShrink: 0,
     width: 32,
     height: 32,
     borderRadius: radii.control,
@@ -160,6 +179,7 @@ export const pickerStyles = stylex.create({
     cursor: "pointer",
   },
   filterBar: {
+    flexShrink: 0,
     display: "flex",
     flexDirection: "column",
     gap: space.s2,
@@ -185,9 +205,19 @@ export const pickerStyles = stylex.create({
     gap: space.s1_5,
     flexWrap: "wrap",
   },
+  sittingStrip: {
+    display: "flex",
+    alignItems: "center",
+    gap: space.s1_5,
+    flexWrap: "nowrap",
+    overflowX: "auto",
+    maxWidth: "100%",
+    paddingBottom: 2,
+  },
   chip: {
     display: "inline-flex",
     alignItems: "center",
+    flexShrink: 0,
     gap: 4,
     height: 28,
     paddingInline: space.s2_5,
@@ -200,6 +230,7 @@ export const pickerStyles = stylex.create({
     fontSize: text.xs,
     lineHeight: leading.xs,
     fontWeight: weight.medium,
+    whiteSpace: "nowrap",
     cursor: "pointer",
   },
   chipActive: {
@@ -223,7 +254,9 @@ export const pickerStyles = stylex.create({
     borderColor: border.base,
     backgroundColor: surface.raised,
     color: ink.strong,
-    fontSize: text.sm,
+    // 16px on touch prevents iPadOS/iOS Safari from auto-zooming on focus and
+    // pushing the right side of the header (EN/বাংলা + Close) off screen.
+    fontSize: { default: text.sm, [env.touch]: text.base },
     lineHeight: leading.sm,
   },
   select: {
@@ -235,7 +268,7 @@ export const pickerStyles = stylex.create({
     borderColor: border.base,
     backgroundColor: surface.raised,
     color: ink.strong,
-    fontSize: text.xs,
+    fontSize: { default: text.xs, [env.touch]: text.base },
     lineHeight: leading.xs,
   },
   toggleLabel: {
@@ -251,17 +284,24 @@ export const pickerStyles = stylex.create({
   body: {
     flex: "1",
     minHeight: 0,
+    overflow: "hidden",
     display: "grid",
     gridTemplateColumns: {
       default: "minmax(0, 1.05fr) minmax(0, 0.95fr)",
       [NARROW]: "minmax(0, 1fr)",
     },
+    gridTemplateRows: {
+      default: "minmax(0, 1fr)",
+      [NARROW]: "minmax(0, 1fr) minmax(0, 1fr)",
+    },
   },
   bodySingle: {
     gridTemplateColumns: "minmax(0, 1fr)",
+    gridTemplateRows: "minmax(0, 1fr)",
   },
   listPane: {
     minHeight: 0,
+    overflow: "hidden",
     display: "flex",
     flexDirection: "column",
     borderRightWidth: { default: 1, [NARROW]: 0 },
@@ -269,6 +309,7 @@ export const pickerStyles = stylex.create({
     borderRightColor: border.subtle,
   },
   listHeader: {
+    flexShrink: 0,
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
@@ -372,6 +413,7 @@ export const pickerStyles = stylex.create({
   },
   previewPane: {
     minHeight: 0,
+    overflow: "hidden",
     display: "flex",
     flexDirection: "column",
     backgroundColor: surface.raised,
@@ -407,6 +449,7 @@ export const pickerStyles = stylex.create({
     fontStyle: "italic",
   },
   previewFooter: {
+    flexShrink: 0,
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
@@ -471,6 +514,7 @@ export const pickerStyles = stylex.create({
     lineHeight: leading.sm,
   },
   pagination: {
+    flexShrink: 0,
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",

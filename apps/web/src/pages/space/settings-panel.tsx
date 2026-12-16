@@ -179,16 +179,33 @@ export function SettingsPanel({
       </div>
       <form onSubmit={handleUpdate} {...stylex.props(stack.x4)}>
         <h3 {...stylex.props(styles.formTitle)}>Space details</h3>
-        <Input label="Name" value={editName} onChange={(e) => setEditName(e.target.value)} />
+        <Input
+          label="Name"
+          value={editName}
+          onChange={(e) => {
+            setEditName(e.target.value);
+            if (!updateMutation.isIdle) updateMutation.reset();
+          }}
+        />
         <Input
           label="Description"
           value={editDesc}
-          onChange={(e) => setEditDesc(e.target.value)}
+          onChange={(e) => {
+            setEditDesc(e.target.value);
+            if (!updateMutation.isIdle) updateMutation.reset();
+          }}
           placeholder="Add a description..."
         />
         {/* A picker, like the profile's: typing "UTC" or "Asia/Dhaka" by
             hand let a misspelt zone reach every invite this Space sends. */}
-        <TimeZoneSelect label="Time zone" value={editTimeZone} onChange={setEditTimeZone} />
+        <TimeZoneSelect
+          label="Time zone"
+          value={editTimeZone}
+          onChange={(zone) => {
+            setEditTimeZone(zone);
+            if (!updateMutation.isIdle) updateMutation.reset();
+          }}
+        />
         <p {...stylex.props(styles.formHint)}>
           Used for this Space’s scheduled Meetings. Members still see times in their own zone.
         </p>

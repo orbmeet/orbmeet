@@ -33,6 +33,7 @@ import { UpcomingMeetings } from "@/modules/scheduling/client/upcoming-meetings"
 import { ScheduleMeetingDialog } from "@/modules/scheduling/client/schedule-meeting-dialog";
 import {
   Button,
+  QueryView,
   Dialog,
   DialogBody,
   DialogClose,
@@ -236,9 +237,15 @@ function SpaceBoards({ spaceId, spaceSlug }: { spaceId: string; spaceSlug: strin
           All boards
         </Link>
       </div>
-      {boards.length === 0 ? (
-        <p {...stylex.props(panelStyles.quiet)}>{query.isPending ? "Loading…" : "No boards yet."}</p>
-      ) : (
+      <QueryView
+        hasData={boards.length > 0}
+        isPending={query.isPending}
+        isError={query.isError}
+        errorMessage="Boards couldn’t be loaded."
+        onRetry={() => void query.refetch()}
+        loading={<p {...stylex.props(panelStyles.quiet)}>Loading…</p>}
+        empty={<p {...stylex.props(panelStyles.quiet)}>No boards yet.</p>}
+      >
         <ol {...stylex.props(styles.boardList)}>
           {boards.map((board) => (
             <li key={board.id}>
@@ -253,7 +260,7 @@ function SpaceBoards({ spaceId, spaceSlug }: { spaceId: string; spaceSlug: strin
             </li>
           ))}
         </ol>
-      )}
+      </QueryView>
     </section>
   );
 }

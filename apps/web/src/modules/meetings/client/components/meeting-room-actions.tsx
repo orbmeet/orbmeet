@@ -164,7 +164,7 @@ const styles = stylex.create({
     color: ink.onDark,
     backgroundColor: {
       default: danger.d600,
-      [env.hoverable]: { default: danger.d600, ":hover": danger.d700 },
+      [env.hoverable]: { default: danger.d600, ":hover": danger.d700, ":is([data-popup-open])": danger.d700 },
       ":is([data-popup-open])": danger.d700,
     },
     boxShadow: {

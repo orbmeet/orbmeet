@@ -210,6 +210,9 @@ export function Sidebar({ user, onLogout, besideCanvas = false }: SidebarProps) 
   const listed = spaces.slice(0, RAIL_SPACE_LIMIT);
   const matchRoute = useMatchRoute();
   const settingsActive = Boolean(matchRoute({ to: "/settings", fuzzy: true }));
+  const personalLibraryActive = Boolean(
+    matchRoute({ to: "/library", search: { scope: "personal" }, includeSearch: true }),
+  );
   const shortcut = useSearchShortcutLabel();
 
   return (
@@ -231,7 +234,7 @@ export function Sidebar({ user, onLogout, besideCanvas = false }: SidebarProps) 
             <li key={to}>
               <Link to={to} {...stylex.props(styles.anchor, focus.ring)}>
                 {({ isActive }) => (
-                  <RailItem active={isActive}>
+                  <RailItem active={isActive && !(to === "/library" && personalLibraryActive)}>
                     <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
                     {label}
                   </RailItem>

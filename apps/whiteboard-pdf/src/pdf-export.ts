@@ -572,16 +572,19 @@ async function drawElementOnPdfPage(
         const label = richTextToReadablePdfText(el.label);
         if (label) {
           const fontSize = el.fontSize ?? 15;
-          const textColor = el.kind === "sticky" ? rgb(0.12, 0.16, 0.22) : borderColor;
+          const isSticky = el.kind === "sticky";
+          const textColor = isSticky ? rgb(0.12, 0.16, 0.22) : borderColor;
           await textRenderer.drawWrappedBox({
             pdfPage,
             text: label,
             x: el.x + 10,
-            y: el.y + 4,
+            y: el.y + (isSticky ? 8 : 6),
             width: Math.max(24, el.w - 20),
             maxHeight: Math.max(fontSize * 1.4, el.h - 12),
             fontSize,
             lineHeightPx: fontSize * 1.35,
+            align: isSticky ? "left" : "center",
+            verticalAlign: isSticky ? "top" : "middle",
             color: textColor,
             scale,
             cx,

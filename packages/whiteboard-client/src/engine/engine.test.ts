@@ -1501,10 +1501,9 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     expect(store.getPendingOps()).toHaveLength(0);
     const tbl = store.document.elements.tbl_1;
     expect(tbl?.type === "table" && tbl.cells).toHaveLength(2);
-    // Undoing still works cleanly and reverts the 2-row table back to 1 row
-    expect(store.undo()).toBe(true);
-    const tblAfterUndo = store.document.elements.tbl_1;
-    expect(tblAfterUndo?.type === "table" && tblAfterUndo.cells).toHaveLength(1);
+    // Settling a value-dependent table.resize via full snapshot without `confirmedBefore`
+    // intentionally drops its undo entry so a stale pre-disconnect extent cannot overwrite peers.
+    expect(store.canUndo).toBe(false);
   });
 
   it("flushes deferred edits when a prior pending op is invalidated by a remote delete without wedging", () => {

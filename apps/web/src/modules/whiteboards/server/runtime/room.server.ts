@@ -978,6 +978,17 @@ export class WhiteboardRoomHost {
       getDocument: () => this._document,
       getSeq: () => this._seq,
       getNavControllerUserId: () => this._navControllerUserId,
+      canControlNav: (userId: string) => {
+        if (this._navControllerUserId !== null) {
+          return this._navControllerUserId === userId;
+        }
+        for (const session of this.sessions.values()) {
+          if (session.userId === userId && session.capabilities.canManageWhiteboard) {
+            return true;
+          }
+        }
+        return false;
+      },
       hasActiveSockets: () => this.sessions.size > 0 || this.runtime.getWebSockets().length > 0,
       ensureLoaded: (expectedRoomId) => this.ensureLoaded(expectedRoomId),
       ensureSessionsLoaded: (expectedRoomId) => this.ensureSessionsLoaded(expectedRoomId),

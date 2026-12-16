@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useIsSpeaking, useParticipants } from "@/modules/meetings/client/livekit-react";
 import { CONNECTION_EVENTS } from "@/modules/meetings/client/use-livekit-connections";
 import { MeetingVideoTrack, shouldMirrorTrackRef } from "../meeting-video-track";
@@ -231,11 +231,22 @@ export function SpeakerStage({
   );
 
   const { stageId, pinnedId: localPinnedId, togglePin } = useActiveSpeakerStage(allParticipants);
-  const effectivePinnedId = forcedPinnedId ?? localPinnedId;
-  const handleTogglePin = (identity: string) => {
-    if (forcedPinnedId && identity === forcedPinnedId) {
+  const forcedPinPresent = Boolean(forcedPinnedId && participants.some((p) => p.identity === forcedPinnedId));
+  const validForcedPin = forcedPinPresent ? forcedPinnedId : null;
+  const effectivePinnedId = validForcedPin ?? localPinnedId;
+
+  // Clear a stale layout-level pin when that participant leaves (or rejoins
+  // under a new LiveKit identity) so active-speaker tracking resumes cleanly.
+  useEffect(() => {
+    if (forcedPinnedId && !forcedPinPresent) {
       onClearForcedPin?.();
-      return;
+    }
+  }, [forcedPinnedId, forcedPinPresent, onClearForcedPin]);
+
+  const handleTogglePin = (identity: string) => {
+    if (forcedPinnedId) {
+      onClearForcedPin?.();
+      if (identity === forcedPinnedId) return;
     }
     togglePin(identity);
   };

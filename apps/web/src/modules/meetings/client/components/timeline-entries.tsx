@@ -92,6 +92,7 @@ const styles = stylex.create({
     maxWidth: "85%",
     margin: 0,
     overflowWrap: "anywhere",
+    whiteSpace: "pre-wrap",
     borderRadius: 16,
     borderEndStartRadius: 5,
     backgroundColor: neutral.n100,

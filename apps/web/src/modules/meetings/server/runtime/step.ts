@@ -243,6 +243,7 @@ function pruneSettled(state: MeetingState, now: number): void {
       delete state.attempts[id];
       state.prunedAttempts[id] = {
         admissionId: attempt.admissionId,
+        issuedAt: attempt.issuedAt,
         endReason: attempt.endReason,
         ...(admission?.userId === null && admission.guestSecretHash
           ? { guestSecretHash: admission.guestSecretHash }

@@ -105,9 +105,9 @@ export function RoomLinkSettings({
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent size="sm">
           <DialogHeader>
-            <DialogTitle>Your meeting link</DialogTitle>
+            <DialogTitle>Meeting link · {thread.code}</DialogTitle>
             <DialogDescription>
-              Each new meeting on your link starts with these. A meeting already open keeps what it started with.
+              Each new meeting on this link starts with these settings. A meeting already open keeps what it started with.
             </DialogDescription>
           </DialogHeader>
           <DialogBody sx={styles.settingsBody}>

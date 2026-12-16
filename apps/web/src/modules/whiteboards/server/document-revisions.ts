@@ -139,10 +139,17 @@ export async function pinMeetingWhiteboardSharedState(
   // Persist server-tracked handout pages reported by WhiteboardRoom alongside the pin.
   const pageStatements = buildTouchedMeetingPageStatements(db, usage.id, touchedPages);
 
-  // An unchanged board merely advances when it was last shared; guard on the
-  // current stored hash in SQL so a concurrent pin that changed the slot isn't
-  // silently ignored after an undo back to an older hash.
-  if (usage.previousCaptureKey && usage.previousCaptureHash === copy.hash) {
+  // Boundary pins carry a monotonic Meeting surface revision (`wbpin-<rev>-...`).
+  // Preferring that revision over `documentClock` allows a post-failover capture
+  // (whose replacement node may have a lower clock) to advance the pointer, while
+  // still rejecting late out-of-order pins from an earlier boundary.
+  const incomingRevision = parsePinRevision(pin.commandId);
+
+  // An unchanged board without a monotonic boundary revision merely advances
+  // `lastSharedAt`. When a boundary revision IS present, always run the main
+  // monotonic update below so `lastSharedSnapshotR2Key` advances its `wbpin-<rev>`
+  // watermark and an older delayed boundary pin cannot overwrite a newer one.
+  if (incomingRevision === null && usage.previousCaptureKey && usage.previousCaptureHash === copy.hash) {
     const unchangedResults = await db.batch([
       db
         .update(meetingWhiteboards)
@@ -161,12 +168,6 @@ export async function pinMeetingWhiteboardSharedState(
   // The slot moves to the new capture, unless the queue has already started
   // deleting it; the one it held is owed to the queue, which keeps it should
   // this update not land and leave it there.
-  //
-  // Boundary pins carry a monotonic Meeting surface revision (`wbpin-<rev>-...`).
-  // Preferring that revision over `documentClock` allows a post-failover capture
-  // (whose replacement node may have a lower clock) to advance the pointer, while
-  // still rejecting late out-of-order pins from an earlier boundary.
-  const incomingRevision = parsePinRevision(pin.commandId);
   const existingRevisionSql = sql`CASE
     WHEN instr(${meetingWhiteboards.lastSharedSnapshotR2Key}, '/wbpin-') > 0
     THEN CAST(substr(${meetingWhiteboards.lastSharedSnapshotR2Key}, instr(${meetingWhiteboards.lastSharedSnapshotR2Key}, '/wbpin-') + 7) AS INTEGER)

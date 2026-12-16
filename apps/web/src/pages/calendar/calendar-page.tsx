@@ -11,7 +11,7 @@ import { beginMeetingEntryFlow } from "@/modules/meetings/client/entry-metrics";
 import { meetingEntryPath } from "@/modules/meetings/client/urls";
 import { CancelScheduledMeetingDialog, ScheduleMeetingDialog, type UpcomingMeetingSchedule } from "@/modules/scheduling/client/schedule-meeting-dialog";
 import { useNow } from "@/lib/hooks/use-now";
-import { Button } from "@orbmeet/ui/react";
+import { Button, QueryErrorNotice, QueryView } from "@orbmeet/ui/react";
 import { enter } from "@orbmeet/ui/styles/animations";
 import { focus, layout, motion } from "@orbmeet/ui/styles/atoms";
 import { accent, border, danger, ink, live, neutral, surface } from "@orbmeet/ui/tokens/colors.stylex";
@@ -157,7 +157,7 @@ function useLoadUntil(
 }
 
 /** Everything in the shown days: what happened, what is happening, and what is planned. */
-function useEvents(days: Date[], viewerName: string, now: number): CalendarEvent[] {
+function useEvents(days: Date[], viewerName: string, now: number) {
   const from = days[0].getTime();
   const to = addDays(days[days.length - 1], 1).getTime();
   // Bounded on both sides: newest first with only a start would fill its
@@ -173,16 +173,16 @@ function useEvents(days: Date[], viewerName: string, now: number): CalendarEvent
   const lastPlanned = planned.data?.pages.at(-1)?.schedules.at(-1);
   useLoadUntil(planned, lastPlanned ? Date.parse(lastPlanned.startsAt) >= to : false);
 
-  return useMemo(() => {
-    const events: CalendarEvent[] = [];
+  const events = useMemo(() => {
+    const list: CalendarEvent[] = [];
     for (const meeting of past.data?.pages.flatMap((page) => page.meetings) ?? []) {
       if (!meeting.startedAt) continue;
       const start = new Date(meeting.startedAt);
       if (start.getTime() >= to) continue;
       const others = meeting.participantNames.filter((name) => name !== viewerName);
-      events.push({
+      list.push({
         id: `m:${meeting.id}`,
-        title: meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName),
+        title: meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName, meeting.participantCount),
         start,
         end: new Date(meeting.endedAt ?? meeting.startedAt),
         detail: [others.join(", "), meeting.spaceName].filter(Boolean).join(" · ") || null,
@@ -198,7 +198,7 @@ function useEvents(days: Date[], viewerName: string, now: number): CalendarEvent
     }
     for (const meeting of open.data?.pages.flatMap((page) => page.meetings) ?? []) {
       if (!meeting.startedAt) continue;
-      events.push({
+      list.push({
         id: `m:${meeting.id}`,
         title: meeting.title || meeting.spaceName || "Meeting",
         start: new Date(meeting.startedAt),
@@ -212,7 +212,7 @@ function useEvents(days: Date[], viewerName: string, now: number): CalendarEvent
       if (schedule.state !== "upcoming" && schedule.state !== "late_start") continue;
       const start = new Date(schedule.startsAt);
       if (start.getTime() >= to || Date.parse(schedule.endsAt) <= from) continue;
-      events.push({
+      list.push({
         id: `s:${schedule.id}`,
         title: schedule.title?.trim() || "Scheduled meeting",
         start,
@@ -222,8 +222,18 @@ function useEvents(days: Date[], viewerName: string, now: number): CalendarEvent
         schedule,
       });
     }
-    return events.sort((a, b) => a.start.getTime() - b.start.getTime());
+    return list.sort((a, b) => a.start.getTime() - b.start.getTime());
   }, [past.data, open.data, planned.data, from, to, now, viewerName]);
+
+  const isPending = past.isPending || open.isPending || planned.isPending;
+  const isError = past.isError || open.isError || planned.isError;
+  const refetch = () => {
+    void past.refetch();
+    void open.refetch();
+    void planned.refetch();
+  };
+
+  return { events, isPending, isError, refetch };
 }
 
 function relativeLabel(day: Date, today: Date): string {
@@ -233,19 +243,40 @@ function relativeLabel(day: Date, today: Date): string {
   return "";
 }
 
+function formatEventTimeForDay(event: CalendarEvent, viewedDay: Date): string {
+  if (event.kind === "live") return "Happening now";
+  if (sameDay(event.start, event.end)) {
+    return `${shortTime(event.start)}–${shortTime(event.end)}`;
+  }
+  // Overnight / multi-day meeting: disambiguate which side crosses midnight.
+  const startedEarlier = !sameDay(event.start, viewedDay);
+  const endsLater = !sameDay(event.end, viewedDay);
+  if (startedEarlier && endsLater) {
+    return "All day (continued)";
+  }
+  if (startedEarlier) {
+    const startDayLabel = event.start.toLocaleDateString([], { month: "short", day: "numeric" });
+    return `Started ${startDayLabel}, ${shortTime(event.start)}–${shortTime(event.end)}`;
+  }
+  const endDayLabel = event.end.toLocaleDateString([], { month: "short", day: "numeric" });
+  return `${shortTime(event.start)}–${shortTime(event.end)} (${endDayLabel})`;
+}
+
 function EventRow({
   event,
+  viewedDay,
   onEdit,
   onCancel,
 }: {
   event: CalendarEvent;
+  viewedDay: Date;
   onEdit: (schedule: UpcomingMeetingSchedule) => void;
   onCancel: (schedule: UpcomingMeetingSchedule) => void;
 }) {
   return (
     <li {...stylex.props(styles.row)}>
       <span {...stylex.props(styles.time, event.kind === "live" && styles.timeLive)}>
-        {event.kind === "live" ? "Happening now" : `${shortTime(event.start)}–${shortTime(event.end)}`}
+        {formatEventTimeForDay(event, viewedDay)}
       </span>
       <div {...stylex.props(styles.body)}>
         <h2 {...stylex.props(styles.eventTitle, layout.truncate)}>
@@ -308,7 +339,7 @@ export function CalendarPage() {
   // Midnight, not now: a day shown from now on would leave out what already happened today.
   const anchor = fromDateParam(search.date, new Date(today.getFullYear(), today.getMonth(), today.getDate()));
   const days = Array.from({ length: 7 }, (_, i) => addDays(startOfWeek(anchor), i));
-  const events = useEvents(days, session.user.name ?? "", now);
+  const { events, isPending, isError, refetch } = useEvents(days, session.user.name ?? "", now);
   const onDay = (day: Date) => events.filter((event) => occursOnDay(event.start, event.end, day));
   const shown = onDay(anchor);
 
@@ -364,15 +395,31 @@ export function CalendarPage() {
         })}
       </nav>
 
-      {shown.length > 0 ? (
+      {shown.length > 0 && isError && (
+        <QueryErrorNotice message="Some meetings couldn’t be loaded." onRetry={refetch} />
+      )}
+
+      <QueryView
+        hasData={shown.length > 0}
+        isPending={isPending}
+        isError={isError}
+        errorMessage="Meetings couldn’t be loaded."
+        onRetry={refetch}
+        loading={<p {...stylex.props(styles.empty)}>Loading meetings…</p>}
+        empty={<p {...stylex.props(styles.empty)}>No meetings on this date.</p>}
+      >
         <ul aria-label="Meetings on this date" {...stylex.props(styles.list)}>
           {shown.map((event) => (
-            <EventRow key={event.id} event={event} onEdit={(schedule) => setScheduling({ schedule })} onCancel={setCanceling} />
+            <EventRow
+              key={event.id}
+              event={event}
+              viewedDay={anchor}
+              onEdit={(schedule) => setScheduling({ schedule })}
+              onCancel={setCanceling}
+            />
           ))}
         </ul>
-      ) : (
-        <p {...stylex.props(styles.empty)}>No meetings on this date.</p>
-      )}
+      </QueryView>
 
       <ScheduleMeetingDialog
         open={scheduling !== null}

@@ -31,8 +31,9 @@ describe("classifyJoinResponse", () => {
         reason: "approval",
         message: "Waiting",
         admissionId: "adm_1",
+        meetingId: "mtg_1",
       }),
-    ).toEqual({ kind: "wait", reason: "approval", admissionId: "adm_1" });
+    ).toEqual({ kind: "wait", reason: "approval", admissionId: "adm_1", meetingId: "mtg_1" });
   });
 
   it("cannot wait for approval without an admission to poll on", () => {
@@ -44,7 +45,7 @@ describe("classifyJoinResponse", () => {
   it("waits for a meeting that has not started", () => {
     expect(
       classifyJoinResponse({ state: "waiting", reason: "meeting-start", message: "Not yet" }),
-    ).toEqual({ kind: "wait", reason: "meeting-start", admissionId: null });
+    ).toEqual({ kind: "wait", reason: "meeting-start", admissionId: null, meetingId: null });
   });
 
   it("follows the server's retryable flag, never the status", () => {

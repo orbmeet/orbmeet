@@ -65,7 +65,7 @@ describe("observationFor", () => {
     expect(ended?.observation).toEqual({
       kind: "egressObserved",
       complete: false,
-      egresses: [{ egressId: "EG_1", status: "complete", streamActive: false, streamFailure: null, error: null }],
+      egresses: [{ egressId: "EG_1", status: "complete", mode: "recording", target: null, streamActive: false, streamFailure: null, error: null }],
     });
   });
 });

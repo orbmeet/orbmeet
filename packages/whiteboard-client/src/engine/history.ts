@@ -44,11 +44,28 @@ export function applyHistoryChange(stacks: HistoryStacks, { kind, entry }: Histo
   stacks[kind === "undo" ? "redo" : "undo"].push(matched);
 }
 
+/**
+ * True when an entry's undo inverse restores prior state that another
+ * collaborator could have overwritten while we were disconnected (so settling
+ * via a full snapshot without `confirmedBefore` cannot safely reconstruct the
+ * inverse). Only pure element-creation inverses (`element.delete`) carry no
+ * pre-disconnect value assumptions; replacing an existing element via
+ * `element.upsert` and appending table rows/columns (whose inverse restores
+ * the previous table extent) are value-dependent.
+ */
+function hasValueDependentInverse(entry: HistoryEntry): boolean {
+  const inverseOps: readonly AtomicBoardOp[] =
+    entry.inverse.op === "batch" ? entry.inverse.ops : [entry.inverse];
+  return inverseOps.some((sub) => sub.op !== "element.delete");
+}
+
 interface PendingHistoryAction {
   change: HistoryChange;
   waiting: Set<string>;
   chunkIds: string[];
+  chunkForwards: Map<string, AtomicBoardOp[]>;
   chunkInverses: Map<string, AtomicBoardOp[]>;
+  unsafeSnapshotSettled: boolean;
 }
 
 /**
@@ -93,7 +110,14 @@ export class BoardHistory {
     change: HistoryChange,
     ids: string[],
     initialChunkInverses?: ReadonlyMap<string, AtomicBoardOp[]>,
+    initialChunkForwards?: ReadonlyMap<string, AtomicBoardOp[]>,
   ): void {
+    const chunkForwards = new Map<string, AtomicBoardOp[]>();
+    if (initialChunkForwards) {
+      for (const [id, ops] of initialChunkForwards) {
+        chunkForwards.set(id, ops);
+      }
+    }
     const chunkInverses = new Map<string, AtomicBoardOp[]>();
     if (initialChunkInverses) {
       for (const [id, ops] of initialChunkInverses) {
@@ -104,34 +128,52 @@ export class BoardHistory {
       change,
       waiting: new Set(ids),
       chunkIds: ids.slice(),
+      chunkForwards,
       chunkInverses,
+      unsafeSnapshotSettled: false,
     });
     this.refresh();
   }
 
   /**
-   * Recompute an edit or redo's undo inverse against the server-confirmed
-   * document immediately before `confirmedOp` commits, so concurrent peer edits
-   * to the same field/cell are preserved when the local user later presses Undo.
+   * Recompute an edit, undo, or redo's `(forward, inverse)` pair symmetrically
+   * against the server-confirmed document immediately before `confirmedOp`
+   * commits. Keeping both sides synchronized ensures multi-cycle undo/redo
+   * preserves concurrent peer edits on every subsequent cycle.
    */
   rebaseInverse(id: string, confirmedBefore: BoardDocument, confirmedOp: BoardOp): void {
     const action = this.pending.find((item) => item.waiting.has(id));
-    if (!action || (action.change.kind !== "edit" && action.change.kind !== "redo")) return;
+    if (!action || action.change.kind === "forget") return;
+    const confirmedList: AtomicBoardOp[] = confirmedOp.op === "batch" ? confirmedOp.ops : [confirmedOp];
     const chunkInverse = invertBoardOpFull(confirmedBefore, confirmedOp);
-    action.chunkInverses.set(
-      id,
-      chunkInverse ? (chunkInverse.op === "batch" ? chunkInverse.ops : [chunkInverse]) : [],
-    );
+    const inverseList: AtomicBoardOp[] = chunkInverse
+      ? (chunkInverse.op === "batch" ? chunkInverse.ops : [chunkInverse])
+      : [];
+    if (action.change.kind === "undo") {
+      // `confirmedOp` is the (possibly narrowed) undo op that actually committed;
+      // its inverse against `confirmedBefore` is the narrowed redo (`forward`).
+      action.chunkInverses.set(id, confirmedList);
+      action.chunkForwards.set(id, inverseList);
+    } else {
+      action.chunkForwards.set(id, confirmedList);
+      action.chunkInverses.set(id, inverseList);
+    }
   }
 
-  settle(id: string, accepted: boolean): void {
+  settle(id: string, accepted: boolean, options: { fromFullSnapshot?: boolean } = {}): void {
     const index = this.pending.findIndex((action) => action.waiting.has(id));
     if (index === -1) return;
     const action = this.pending[index];
     if (accepted) {
+      if (
+        options.fromFullSnapshot
+        && (action.change.kind !== "edit" || hasValueDependentInverse(action.change.entry))
+      ) {
+        action.unsafeSnapshotSettled = true;
+      }
       action.waiting.delete(id);
-      if (action.waiting.size === 0 && (action.change.kind === "edit" || action.change.kind === "redo")) {
-        this.finalizeRebasedInverse(action);
+      if (action.waiting.size === 0 && action.change.kind !== "forget") {
+        this.finalizeRebasedPair(action);
       }
     } else if (action.chunkIds.length > 1) {
       // A partially applied multi-frame edit cannot safely be inverted as a whole.
@@ -143,17 +185,56 @@ export class BoardHistory {
     this.refresh();
   }
 
-  private finalizeRebasedInverse(action: PendingHistoryAction): void {
-    if (action.chunkInverses.size === 0) return;
-    const combined: AtomicBoardOp[] = [];
-    for (let i = action.chunkIds.length - 1; i >= 0; i -= 1) {
-      const part = action.chunkInverses.get(action.chunkIds[i]);
-      if (part) combined.push(...part);
-    }
-    if (combined.length > 0) {
-      action.change.entry.inverse = combined.length === 1 ? combined[0] : { op: "batch", ops: combined };
-    } else {
+  private finalizeRebasedPair(action: PendingHistoryAction): void {
+    if (action.unsafeSnapshotSettled) {
+      // Settled via full snapshot without observing `confirmedBefore`: we cannot
+      // safely reconstruct what a peer may have written immediately beforehand.
       action.change = { kind: "forget", entry: action.change.entry };
+      return;
+    }
+    if (action.chunkInverses.size === 0 && action.chunkForwards.size === 0) return;
+
+    const combine = (
+      map: ReadonlyMap<string, AtomicBoardOp[]>,
+      reverse: boolean,
+    ): AtomicBoardOp[] => {
+      const combined: AtomicBoardOp[] = [];
+      if (reverse) {
+        for (let i = action.chunkIds.length - 1; i >= 0; i -= 1) {
+          const part = map.get(action.chunkIds[i]);
+          if (part) combined.push(...part);
+        }
+      } else {
+        for (let i = 0; i < action.chunkIds.length; i += 1) {
+          const part = map.get(action.chunkIds[i]);
+          if (part) combined.push(...part);
+        }
+      }
+      return combined;
+    };
+
+    const isUndo = action.change.kind === "undo";
+    const combinedInverse = action.chunkInverses.size > 0
+      ? combine(action.chunkInverses, !isUndo)
+      : null;
+    const combinedForward = action.chunkForwards.size > 0
+      ? combine(action.chunkForwards, isUndo)
+      : null;
+
+    if (
+      (combinedInverse !== null && combinedInverse.length === 0)
+      || (combinedForward !== null && combinedForward.length === 0)
+    ) {
+      action.change = { kind: "forget", entry: action.change.entry };
+      return;
+    }
+    if (combinedInverse && combinedInverse.length > 0) {
+      action.change.entry.inverse =
+        combinedInverse.length === 1 ? combinedInverse[0] : { op: "batch", ops: combinedInverse };
+    }
+    if (combinedForward && combinedForward.length > 0) {
+      action.change.entry.forward =
+        combinedForward.length === 1 ? combinedForward[0] : { op: "batch", ops: combinedForward };
     }
   }
 

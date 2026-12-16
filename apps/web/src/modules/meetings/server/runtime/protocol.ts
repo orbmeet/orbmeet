@@ -146,7 +146,11 @@ export type Command =
 
 export interface ObservedEgress {
   egressId: string;
-  status: "starting" | "active" | "ending" | "complete" | "failed";
+  status: "starting" | "active" | "ending" | "complete" | "aborted" | "failed";
+  /** Output kind reported by LiveKit (`recording` vs `streaming`), so orphan adoption never confuses them. */
+  mode: EgressMode;
+  /** Stream destination URL/target when streaming (may be redacted by LiveKit), or null for recordings. */
+  target: string | null;
   /** For streaming: whether an RTMP output is live, or why it failed. */
   streamActive: boolean;
   streamFailure: string | null;

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { useSuspenseInfiniteQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseInfiniteQuery } from "@tanstack/react-query";
+import { sessionQueryOptions } from "@/modules/identity/client/session.queries";
 import { ArrowRight, CalendarDays, CalendarPlus, Check, Copy, Pencil, X } from "lucide-react";
 import * as stylex from "@stylexjs/stylex";
 
@@ -92,8 +93,8 @@ const styles = stylex.create({
   loadMore: { marginTop: space.s3, display: "flex", justifyContent: "center" },
 });
 
-function formatMeetingTime(meeting: UpcomingMeetingSchedule): string {
-  return formatInstant(new Date(meeting.startsAt), meeting.timeZone, {
+function formatMeetingTime(meeting: UpcomingMeetingSchedule, viewerTimeZone?: string | null): string {
+  return formatInstant(new Date(meeting.startsAt), viewerTimeZone, {
     weekday: "short",
     month: "short",
     day: "numeric",
@@ -105,17 +106,20 @@ function formatMeetingTime(meeting: UpcomingMeetingSchedule): string {
 
 function UpcomingMeetingRow({
   meeting,
+  viewerTimeZone,
   onReschedule,
   onCancel,
 }: {
   meeting: UpcomingMeetingSchedule;
+  viewerTimeZone?: string | null;
   onReschedule: () => void;
   onCancel: () => void;
 }) {
   const { copied, copy } = useCopyToClipboard();
-  const title = meeting.title?.trim() || formatMeetingTime(meeting);
+  const formattedTime = formatMeetingTime(meeting, viewerTimeZone);
+  const title = meeting.title?.trim() || formattedTime;
   const details = [
-    ...(meeting.title?.trim() ? [formatMeetingTime(meeting)] : []),
+    ...(meeting.title?.trim() ? [formattedTime] : []),
     meeting.spaceName ?? `Organized by ${meeting.organizerName}`,
     ...(meeting.attendeeCount > 0 ? [`${meeting.attendeeCount} invited`] : []),
   ];
@@ -123,8 +127,8 @@ function UpcomingMeetingRow({
   return (
     <div {...stylex.props(styles.row)}>
       <span {...stylex.props(styles.tile)} aria-hidden="true">
-        <span {...stylex.props(styles.dateMonth)}>{formatInstant(new Date(meeting.startsAt), meeting.timeZone, { month: "short" })}</span>
-        <span {...stylex.props(styles.dateDay)}>{formatInstant(new Date(meeting.startsAt), meeting.timeZone, { day: "numeric" })}</span>
+        <span {...stylex.props(styles.dateMonth)}>{formatInstant(new Date(meeting.startsAt), viewerTimeZone, { month: "short" })}</span>
+        <span {...stylex.props(styles.dateDay)}>{formatInstant(new Date(meeting.startsAt), viewerTimeZone, { day: "numeric" })}</span>
       </span>
       <div {...stylex.props(styles.body)}>
         <p {...stylex.props(styles.title, layout.truncate)}>{title}</p>
@@ -198,6 +202,8 @@ export function UpcomingMeetings({
   compactEmpty?: boolean;
 }) {
   const query = useSuspenseInfiniteQuery(myUpcomingMeetingSchedulesQueryOptions(spaceId));
+  const sessionQuery = useQuery(sessionQueryOptions());
+  const viewerTimeZone = sessionQuery.data?.user.timeZone ?? null;
   const [editing, setEditing] = useState<UpcomingMeetingSchedule | null>(null);
   const [canceling, setCanceling] = useState<UpcomingMeetingSchedule | null>(null);
   const meetings = query.data.pages.flatMap((page) => page.schedules)
@@ -253,6 +259,7 @@ export function UpcomingMeetings({
           <UpcomingMeetingRow
             key={meeting.id}
             meeting={meeting}
+            viewerTimeZone={viewerTimeZone}
             onReschedule={() => setEditing(meeting)}
             onCancel={() => setCanceling(meeting)}
           />

@@ -28,8 +28,8 @@ import {
 } from "@/modules/meetings/client";
 import type { BackgroundMode } from "@/modules/meetings/client/media/background";
 import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/media/mic-channel";
-import { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
-import { useMeetingMediaSnapshot } from "@/modules/meetings/client/media/use-meeting-media";
+import type { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
+import { useMeetingMediaSnapshot, useOwnedMeetingMedia } from "@/modules/meetings/client/media/use-meeting-media";
 import { logError } from "@/lib/logger";
 import { useResponsive } from "@/lib/hooks/use-responsive";
 import { useToast } from "@orbmeet/ui/react";
@@ -236,12 +236,7 @@ export function useLiveMeeting(
     isAuthenticated,
   } = props;
 
-  const [fallbackMedia] = React.useState(() => (providedMedia ? null : new MeetingMedia({ code })));
-  const media = providedMedia ?? (fallbackMedia as MeetingMedia);
-  React.useEffect(() => {
-    if (!fallbackMedia) return;
-    return () => fallbackMedia.dispose();
-  }, [fallbackMedia]);
+  const media = useOwnedMeetingMedia({ code }, providedMedia);
 
   // What this connection starts from (captions language).
   const [initialIntent] = React.useState(() => requireIntent(entry));

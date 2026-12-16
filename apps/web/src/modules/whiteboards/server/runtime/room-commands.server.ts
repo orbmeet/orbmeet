@@ -38,6 +38,7 @@ export interface WhiteboardRoomCommandHost {
   getDocument(): BoardDocument;
   getSeq(): number;
   getNavControllerUserId(): string | null;
+  canControlNav(userId: string): boolean;
   hasActiveSockets(): boolean;
   ensureLoaded(expectedRoomId?: WhiteboardRoomId): Promise<WhiteboardRoomStore>;
   ensureSessionsLoaded(expectedRoomId?: WhiteboardRoomId): Promise<WhiteboardRoomStore>;
@@ -359,7 +360,7 @@ async function cmdPageAdd(
   });
 
   const ops: AtomicBoardOp[] = [{ op: "page.insert", page, index: insertIndex }];
-  if (host.getNavControllerUserId() === req.userId || host.getDocument().nav.presenterId === req.userId) {
+  if (host.canControlNav(req.userId)) {
     ops.push({ op: "nav.set", pageId });
   }
 

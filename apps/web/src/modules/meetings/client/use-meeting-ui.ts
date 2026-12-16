@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { Room } from "livekit-client";
-import { isKey, isLetter } from "@orbmeet/ui/keyboard";
+import { hasOpenOverlay, isEditableElement, isKey, isLetter } from "@orbmeet/ui/keyboard";
 import { canSelectAudioOutput } from "./speaker-test";
 
 // Chat notification sound. Its quietness is in the file itself: iOS ignores
@@ -179,13 +179,12 @@ export function useMeetingUI(opts: MeetingUIOptions): MeetingUIState {
   // Keyboard shortcuts
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (isEditableElement(event.target)) return;
+      // Menus, popovers, sheets and confirmation dialogs own the keyboard
+      // while open so single-letter room keys never fire behind them.
+      if (hasOpenOverlay("any")) return;
       const target = event.target as HTMLElement | null;
-      const isTyping =
-        target?.tagName === "INPUT" ||
-        target?.tagName === "TEXTAREA" ||
-        target?.tagName === "SELECT" ||
-        target?.isContentEditable;
-      if (isTyping) return;
       // The board has its own keys: Escape deselects, H is the hand tool. A
       // press meant for it must not also close the panel or raise a hand.
       if (target?.closest("[data-orbmeet-whiteboard-canvas]")) return;

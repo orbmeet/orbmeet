@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import type { BoardDocument, PageRecord } from "@orbmeet/whiteboard-core/document";
+import { pageElements, type BoardDocument, type PageRecord } from "@orbmeet/whiteboard-core/document";
+import { richTextToPlainText } from "@orbmeet/whiteboard-core/math";
 import * as stylex from "@stylexjs/stylex";
 import { ArrowDown, ArrowUp, Copy, Eraser, PanelLeft, Plus, Trash2, X } from "lucide-react";
 import {
@@ -87,7 +88,8 @@ const styles = stylex.create({
   },
   thumbCanvas: {
     width: 88,
-    height: 66,
+    height: "auto",
+    maxHeight: 120,
     borderRadius: 5,
     borderWidth: 1,
     borderStyle: "solid",
@@ -228,16 +230,55 @@ function PageThumbnail({
     const canvas = ref.current;
     if (!canvas) return;
     const w = 176;
-    const h = Math.max(88, Math.round(w * (page.height / page.width)));
+    const h = Math.max(44, Math.min(240, Math.round(w * (page.height / Math.max(1, page.width)))));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    const scale = w / page.width;
+    const scale = w / Math.max(1, page.width);
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     renderStaticPageCanvas(ctx, { doc, page, resolveImage });
+    // Render DOM-layered text and table elements onto thumbnails so pages with
+    // only text or tables do not appear blank in the rail.
+    for (const el of pageElements(doc, page.id)) {
+      if (el.type === "text") {
+        const text = richTextToPlainText(el.content).trim();
+        if (!text) continue;
+        ctx.save();
+        ctx.fillStyle = el.color || "#111827";
+        ctx.font = `${Math.max(14, el.fontSize)}px sans-serif`;
+        ctx.textBaseline = "top";
+        const lines = text.split("\n").slice(0, 6);
+        lines.forEach((line, idx) => {
+          ctx.fillText(line.slice(0, 40), el.x, el.y + idx * (el.fontSize * 1.3), el.w);
+        });
+        ctx.restore();
+      } else if (el.type === "table") {
+        const rows = Math.max(1, el.cells.length);
+        const cols = Math.max(1, el.cells[0]?.length ?? 1);
+        const rowH = el.h / rows;
+        const colW = el.w / cols;
+        ctx.save();
+        ctx.strokeStyle = el.color || "#111827";
+        ctx.lineWidth = Math.max(2, 1 / scale);
+        ctx.strokeRect(el.x, el.y, el.w, el.h);
+        for (let r = 1; r < rows; r += 1) {
+          ctx.beginPath();
+          ctx.moveTo(el.x, el.y + r * rowH);
+          ctx.lineTo(el.x + el.w, el.y + r * rowH);
+          ctx.stroke();
+        }
+        for (let c = 1; c < cols; c += 1) {
+          ctx.beginPath();
+          ctx.moveTo(el.x + c * colW, el.y);
+          ctx.lineTo(el.x + c * colW, el.y + el.h);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
   }, [doc, page, resolveImage]);
 
   return <canvas ref={ref} {...stylex.props(styles.thumbCanvas)} />;

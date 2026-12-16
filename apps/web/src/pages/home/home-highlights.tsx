@@ -148,7 +148,7 @@ export function JustEnded({
     <section aria-label="Meeting that just ended" {...stylex.props(styles.justEnded, enter.fadeUp)}>
       <div {...stylex.props(styles.lines)}>
         <h2 {...stylex.props(styles.title, layout.truncate)}>
-          {meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName)} just ended
+          {meetingDisplayTitle(meeting.title, meeting.participantNames, viewerName, meeting.participantCount)} just ended
         </h2>
       </div>
       <Link to="/meetings/$meetingId" params={{ meetingId }} {...stylex.props(styles.primary, motion.tint, focus.ring)}>

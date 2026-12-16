@@ -340,9 +340,22 @@ const STREAM_FAILED = 2;
 
 export function observeEgressInfo(info: EgressInfo): ObservedEgress {
   const failedStream = info.streamResults.find((stream) => stream.status === STREAM_FAILED);
+  const hasStreamRequest = info.request?.case === "roomComposite" && (
+    info.request.value.streamOutputs.length > 0
+    || info.request.value.output?.case === "stream"
+  );
+  const isStreaming = info.streamResults.length > 0 || hasStreamRequest;
+  const streamTarget = info.streamResults[0]?.url
+    ?? (info.request?.case === "roomComposite"
+      ? info.request.value.streamOutputs[0]?.urls[0]
+        ?? (info.request.value.output?.case === "stream" ? info.request.value.output.value.urls[0] : undefined)
+      : undefined)
+    ?? null;
   return {
     egressId: info.egressId,
     status: egressStatus(info.status),
+    mode: isStreaming ? "streaming" : "recording",
+    target: isStreaming ? streamTarget : null,
     streamActive: info.streamResults.some((stream) => stream.status === STREAM_ACTIVE),
     streamFailure: failedStream
       ? failedStream.error ? redactRtmpUrl(failedStream.error) : "The streaming destination rejected the stream."
@@ -361,6 +374,8 @@ function egressStatus(status: EgressStatus): ObservedEgress["status"] {
       return "ending";
     case EgressStatus.EGRESS_COMPLETE:
       return "complete";
+    case EgressStatus.EGRESS_ABORTED:
+      return "aborted";
     default:
       return "failed";
   }

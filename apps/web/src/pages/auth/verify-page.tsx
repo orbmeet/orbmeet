@@ -1,6 +1,6 @@
 import { getRouteApi } from "@tanstack/react-router";
 import { useRouter } from "@tanstack/react-router";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { OTPField } from "@base-ui/react/otp-field";
 import { Field } from "@base-ui/react/field";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -149,6 +149,7 @@ export function VerifyPage() {
   const [otpValue, setOtpValue] = useState("");
   const [error, setError] = useState("");
   const [resendMsg, setResendMsg] = useState("");
+  const firstOtpInputRef = useRef<HTMLInputElement | null>(null);
 
   const verifyMutation = useMutation({
     mutationFn: async (otpCode: string) => {
@@ -175,6 +176,7 @@ export function VerifyPage() {
     onError: (err) => {
       setError(getErrorMessage(err, "Invalid or expired code."));
       setOtpValue("");
+      requestAnimationFrame(() => firstOtpInputRef.current?.focus());
     },
   });
 
@@ -254,6 +256,7 @@ export function VerifyPage() {
             {Array.from({ length: EMAIL_CODE_LENGTH }, (_, i) => (
               <OTPField.Input
                 key={i}
+                ref={i === 0 ? firstOtpInputRef : undefined}
                 autoFocus={i === 0}
                 aria-label={
                   i === 0

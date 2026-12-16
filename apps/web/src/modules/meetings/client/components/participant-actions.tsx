@@ -84,7 +84,7 @@ function RemoveParticipantDialog({
           <DialogTitle>Remove {participant?.userName || "this participant"}?</DialogTitle>
           <DialogDescription>
             {participant?.isGuest
-              ? "They'll be taken out of the meeting, and guests on their network can't rejoin it. People who sign in still can."
+              ? "They'll be taken out of the meeting. Removed guests can rejoin unless you lock the meeting or require approval."
               : "They'll be taken out of the meeting and can't rejoin it."}
           </DialogDescription>
           <div {...stylex.props(dialogLayout.actions)}>

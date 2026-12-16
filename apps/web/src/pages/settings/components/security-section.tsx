@@ -123,6 +123,7 @@ export function SecuritySection() {
                 variant="ghost"
                 size="sm"
                 sx={styles.remove}
+                aria-label={`Remove ${pk.name || "passkey"}`}
                 onClick={() => setPendingAction({ type: "delete", passkeyId: pk.id })}
                 disabled={deletePasskeyMutation.isPending}
               >

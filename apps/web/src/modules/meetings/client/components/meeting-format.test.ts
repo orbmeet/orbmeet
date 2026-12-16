@@ -85,6 +85,7 @@ describe("meetingDisplayTitle", () => {
       "Call with Orion and Hindol",
     );
     expect(meetingDisplayTitle(null, ["A", "B", "C", "D"], "A")).toBe("Call with B and 2 others");
+    expect(meetingDisplayTitle(null, ["A", "B", "C", "D", "E"], "A", 10)).toBe("Call with B and 8 others");
     expect(meetingDisplayTitle(null, ["Atiq Rahman"], "Atiq Rahman")).toBe("Call on your own");
   });
 });

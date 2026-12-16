@@ -45,6 +45,7 @@ import {
   isoToWallClock,
   MIN_START_LEAD_MS,
   resolveSubmittedStartIso,
+  wallClockToIso,
 } from "@/modules/scheduling/client/schedule-time-zone";
 import { ScheduledConfirmation, type CreatedSchedule } from "@/modules/scheduling/client/scheduled-confirmation";
 import type { UpcomingMeetingSchedule } from "@/modules/scheduling/client/schedules.queries";
@@ -116,15 +117,54 @@ export function ScheduleMeetingDialog({
   /** A new meeting's proposed start, as an instant — the slot picked on the Calendar. */
   initialStartsAt?: string;
 }) {
+  // Latch open-time props so clearing `schedule` while closing never morphs
+  // the dialog's width/title during its 260ms exit transition, and bump the
+  // session counter on each fresh open so stale errors never survive reopen.
+  const [latched, setLatched] = useState({
+    wasOpen: open,
+    session: 0,
+    schedule,
+    initialSpace,
+    initialStartsAt,
+  });
+
+  if (open && !latched.wasOpen) {
+    setLatched({
+      wasOpen: true,
+      session: latched.session + 1,
+      schedule,
+      initialSpace,
+      initialStartsAt,
+    });
+  } else if (
+    open
+    && (latched.schedule !== schedule
+      || latched.initialSpace !== initialSpace
+      || latched.initialStartsAt !== initialStartsAt)
+  ) {
+    setLatched({
+      ...latched,
+      schedule,
+      initialSpace,
+      initialStartsAt,
+    });
+  } else if (!open && latched.wasOpen) {
+    setLatched({ ...latched, wasOpen: false });
+  }
+
+  const activeSchedule = open ? schedule : latched.schedule;
+  const activeSpace = open ? initialSpace : latched.initialSpace;
+  const activeStartsAt = open ? initialStartsAt : latched.initialStartsAt;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* A new meeting asks when and who, side by side; a new time is one short column. */}
-      <DialogContent size={schedule ? "md" : "xl"}>
+      <DialogContent size={activeSchedule ? "md" : "xl"}>
         <ScheduleMeetingDialogForm
-          key={schedule?.id ?? initialSpace?.id ?? initialStartsAt ?? "new"}
-          schedule={schedule}
-          initialSpace={initialSpace}
-          initialStartsAt={initialStartsAt}
+          key={`${latched.session}:${activeSchedule?.id ?? activeSpace?.id ?? activeStartsAt ?? "new"}`}
+          schedule={activeSchedule}
+          initialSpace={activeSpace}
+          initialStartsAt={activeStartsAt}
           onOpenChange={onOpenChange}
         />
       </DialogContent>
@@ -414,13 +454,23 @@ function ScheduleMeetingDialogForm({
                   label="Time zone"
                   value={timeZone}
                   onChange={setTimeZoneOverride}
+                  referenceDate={(() => {
+                    if (!startsAt) return undefined;
+                    try {
+                      return new Date(wallClockToIso(startsAt, timeZone));
+                    } catch {
+                      return new Date(`${startsAt.slice(0, 10)}T12:00:00Z`);
+                    }
+                  })()}
                 />
                 <p {...stylex.props(styles.count, styles.countOk)}>
-                  {isSpaceMeeting
-                    ? "Defaults to this Space’s time zone. This meeting can override it."
-                    : homeTimeZone
-                      ? "Defaults to your home time zone. This meeting can override it."
-                      : "Using this device’s time zone. Set a home time zone in Settings to keep it the same on every device."}
+                  {timeZoneOverride !== null
+                    ? "Overridden for this meeting only."
+                    : isSpaceMeeting
+                      ? "Defaults to this Space’s time zone. This meeting can override it."
+                      : homeTimeZone
+                        ? "Defaults to your home time zone. This meeting can override it."
+                        : "Using this device’s time zone. Set a home time zone in Settings to keep it the same on every device."}
                 </p>
               </div>
 

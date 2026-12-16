@@ -17,6 +17,7 @@ export interface PlanLimits {
   pdfExportEnabled: boolean;
   aiFeaturesEnabled: boolean;
   customPersonalMeetingCode: boolean;   // choose the code for a personal reusable link
+  maxPersonalMeetingLinks: number;      // active personal reusable links allowed
 }
 
 export const PLAN_LIMITS: Record<SubscriptionTier, PlanLimits> = {
@@ -33,6 +34,7 @@ export const PLAN_LIMITS: Record<SubscriptionTier, PlanLimits> = {
     pdfExportEnabled: true,
     aiFeaturesEnabled: true,
     customPersonalMeetingCode: false,
+    maxPersonalMeetingLinks: 1,
   },
   pro: {
     maxParticipants: 500,
@@ -47,6 +49,7 @@ export const PLAN_LIMITS: Record<SubscriptionTier, PlanLimits> = {
     pdfExportEnabled: true,
     aiFeaturesEnabled: true,
     customPersonalMeetingCode: true,
+    maxPersonalMeetingLinks: 25,
   },
   organization: {
     maxParticipants: null,
@@ -61,6 +64,7 @@ export const PLAN_LIMITS: Record<SubscriptionTier, PlanLimits> = {
     pdfExportEnabled: true,
     aiFeaturesEnabled: true,
     customPersonalMeetingCode: true,
+    maxPersonalMeetingLinks: 100,
   },
 };
 

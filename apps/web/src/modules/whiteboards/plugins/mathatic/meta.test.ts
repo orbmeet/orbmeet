@@ -53,18 +53,33 @@ describe("Mathatic board metadata", () => {
     expect(readMathaticPageMeta([ans, prob])?.part).toBe("problem");
   });
 
-  it("finds active paper context and placed problem numbers for a new blank page", () => {
+  it("suggests the next problem on page n+1 only when page n has a Mathatic problem, and stays quiet on n+2+ if n+1 has none", () => {
     const doc = createEmptyBoardDocument("page_1");
     doc.pages.push(createPageRecord({ id: "page_2", name: "Page 2" }));
     doc.pages.push(createPageRecord({ id: "page_3", name: "Page 3" }));
-    doc.elements.el_1 = makeTextEl("el_1", "page_1", { ...baseMeta, problemId: "p1", number: 1 });
-    doc.elements.el_2 = makeTextEl("el_2", "page_2", { ...baseMeta, problemId: "p2", number: 3 });
+    doc.pages.push(createPageRecord({ id: "page_4", name: "Page 4" }));
 
-    expect(getPlacedMathaticProblemIds(doc)).toEqual(new Set(["p1", "p2"]));
+    // Import Q3 on page 1
+    doc.elements.el_1 = makeTextEl("el_1", "page_1", { ...baseMeta, problemId: "p3", number: 3 });
 
-    const active = getActiveMathaticPaper(doc, "page_3");
-    expect(active?.paperId).toBe("2024/national/junior");
-    expect(active?.lastNumber).toBe(3);
-    expect(active?.placedNumbers).toEqual(new Set([1, 3]));
+    expect(getPlacedMathaticProblemIds(doc)).toEqual(new Set(["p3"]));
+
+    // Page 2 (n+1): page 1 has Q3 -> suggests Q4
+    const onPage2 = getActiveMathaticPaper(doc, "page_2");
+    expect(onPage2?.paperId).toBe("2024/national/junior");
+    expect(onPage2?.lastNumber).toBe(3);
+    expect(onPage2?.placedNumbers).toEqual(new Set([3]));
+
+    // Page 3 (n+2) when NO question was imported on page 2 -> must NOT bother user
+    expect(getActiveMathaticPaper(doc, "page_3")).toBeNull();
+    expect(getActiveMathaticPaper(doc, "page_4")).toBeNull();
+
+    // Once user imports Q4 on page 2, page 3 (n+2) suggests Q5, while page 4 stays quiet
+    doc.elements.el_2 = makeTextEl("el_2", "page_2", { ...baseMeta, problemId: "p4", number: 4 });
+    const onPage3 = getActiveMathaticPaper(doc, "page_3");
+    expect(onPage3?.paperId).toBe("2024/national/junior");
+    expect(onPage3?.lastNumber).toBe(4);
+    expect(onPage3?.placedNumbers).toEqual(new Set([3, 4]));
+    expect(getActiveMathaticPaper(doc, "page_4")).toBeNull();
   });
 });

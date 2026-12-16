@@ -45,7 +45,11 @@ const variants = stylex.create({
   primary: {
     backgroundColor: {
       default: accent.a600,
-      [env.hoverable]: { default: accent.a600, ":hover:not(:disabled)": accent.a700 },
+      [env.hoverable]: {
+        default: accent.a600,
+        ":hover:not(:disabled)": accent.a700,
+        ":active:not(:disabled)": accent.a800,
+      },
       ":active:not(:disabled)": accent.a800,
     },
     color: ink.onAccent,
@@ -83,7 +87,11 @@ const variants = stylex.create({
   danger: {
     backgroundColor: {
       default: danger.d600,
-      [env.hoverable]: { default: danger.d600, ":hover:not(:disabled)": danger.d700 },
+      [env.hoverable]: {
+        default: danger.d600,
+        ":hover:not(:disabled)": danger.d700,
+        ":active:not(:disabled)": danger.d800,
+      },
       ":active:not(:disabled)": danger.d800,
     },
     color: ink.onDark,

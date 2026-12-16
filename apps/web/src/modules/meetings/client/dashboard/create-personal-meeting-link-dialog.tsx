@@ -13,7 +13,7 @@ import { formatCode } from "@/modules/meetings/client/format-code";
 import { queryKeys } from "@/lib/query-keys";
 import { sessionQueryOptions } from "@/modules/identity/client/session.queries";
 import { reusableLinkCreationInput } from "./reusable-link-input";
-import { Button } from "@orbmeet/ui/react";
+import { Button, Input } from "@orbmeet/ui/react";
 import {
   Dialog,
   DialogBody,
@@ -151,11 +151,18 @@ interface CreatePersonalMeetingLinkDialogProps {
 export function CreatePersonalMeetingLinkDialog({ open, onOpenChange }: CreatePersonalMeetingLinkDialogProps) {
   const { data: sessionData } = useQuery(sessionQueryOptions());
   const plan: SubscriptionTier = sessionData?.user?.plan ?? "free";
+  const [openSession, setOpenSession] = useState(0);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setOpenSession((session) => session + 1);
+  }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="sm">
         <CreatePersonalMeetingLinkForm
+          key={openSession}
           plan={plan}
           onOpenChange={onOpenChange}
         />
@@ -176,6 +183,7 @@ function CreatePersonalMeetingLinkForm({ plan, onOpenChange }: {
 }) {
   const queryClient = useQueryClient();
   // Paid plans may choose a code; otherwise the server assigns one.
+  const [title, setTitle] = useState("");
   const [code, setCode] = useState(() => generateMeetingCode());
   const [codeError, setCodeError] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -195,7 +203,7 @@ function CreatePersonalMeetingLinkForm({ plan, onOpenChange }: {
 
   const createMutation = useMutation({
     mutationFn: () =>
-      createMeetingLink({ data: reusableLinkCreationInput(plan, code) }),
+      createMeetingLink({ data: reusableLinkCreationInput(plan, code, title) }),
     onMutate: () => {
       setError(null);
     },
@@ -220,19 +228,27 @@ function CreatePersonalMeetingLinkForm({ plan, onOpenChange }: {
   return (
     <>
       <DialogHeader>
-        <DialogTitle>Create your permanent meeting link</DialogTitle>
+        <DialogTitle>Create a meeting link</DialogTitle>
         <DialogDescription>
-          One address you share once. It starts your next personal Meeting or joins the active one.
+          A reusable address you can share anytime. It starts a new meeting or joins the one already open on it.
         </DialogDescription>
       </DialogHeader>
 
       <DialogBody sx={styles.body}>
+        <Input
+          label="Label"
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          maxLength={200}
+          placeholder="Optional — e.g. Office hours, BDMO class"
+        />
+
         {canCustomizeCode ? <div>
           <label
             htmlFor="personal-meeting-link-code"
             {...stylex.props(control.label)}
           >
-            Your link
+            Meeting link address
           </label>
           <div
             {...stylex.props(

@@ -211,6 +211,7 @@ export function TableBlock({
       </table>
       {canEdit && (isSelected || isEditing) && (
         <div
+          data-wb-editor-ui="true"
           {...stylex.props(styles.bar, styles.interactive)}
           onPointerDown={(e) => e.stopPropagation()}
         >

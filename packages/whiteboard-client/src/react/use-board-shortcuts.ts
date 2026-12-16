@@ -19,7 +19,16 @@ export function useBoardShortcuts(
     if (readOnlySurface) return;
     const isBoardActive = () => {
       const root = rootRef.current;
-      return Boolean(root && !root.closest('[inert], [hidden], [aria-hidden="true"]'));
+      if (!root || root.closest('[inert], [hidden], [aria-hidden="true"]')) return false;
+      // Yield to any open modal dialog/sheet above the board.
+      if (
+        document.querySelector(
+          '[data-orbmeet-layer="modal"]:not([data-ending-style]), [role="dialog"][aria-modal="true"]:not([data-ending-style]), [role="alertdialog"]:not([data-ending-style])',
+        )
+      ) {
+        return false;
+      }
+      return true;
     };
     const isInteractiveTarget = (target: EventTarget | null) => {
       if (!(target instanceof Element)) return false;

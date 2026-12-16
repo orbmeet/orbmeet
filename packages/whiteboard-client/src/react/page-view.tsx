@@ -7,7 +7,7 @@ import {
   type TableElement,
   type TextElement,
 } from "@orbmeet/whiteboard-core/document";
-import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
+import { plainTextToRichText, richTextToPlainText } from "@orbmeet/whiteboard-core/math";
 import type { EphemeralEvent } from "@orbmeet/whiteboard-core/wire";
 import * as stylex from "@stylexjs/stylex";
 import type { BoardController } from "../engine/controller.ts";
@@ -260,13 +260,23 @@ export function PageView({
             isEditing={ui.editingElementId === el.id}
             canEdit={canEdit}
             onCommit={(content, nextH) => {
+              if (!richTextToPlainText(content).trim()) {
+                controller.deleteElements([el.id]);
+                return;
+              }
               controller.dispatchOp({
                 op: "element.patch",
                 elementId: el.id,
                 patch: nextH ? { content, h: nextH } : { content },
               });
             }}
-            onExitEdit={() => controller.patchUi({ editingElementId: null })}
+            onExitEdit={() => {
+              const latest = controller.store.document.elements[el.id];
+              if (latest?.type === "text" && !richTextToPlainText(latest.content).trim()) {
+                controller.discardUntouchedElement(el.id);
+              }
+              controller.patchUi({ editingElementId: null });
+            }}
             subscribeReset={(listener) => controller.subscribeReset(listener)}
           />
         ))}

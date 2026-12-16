@@ -24,6 +24,7 @@ describe('getPlanLimits', () => {
     expect(limits.maxStorageBytes).toBe(1 * 1024 * 1024 * 1024)
     expect(limits.recordingEnabled).toBe(false)
     expect(limits.customPersonalMeetingCode).toBe(false)
+    expect(limits.maxPersonalMeetingLinks).toBe(1)
     expect(limits.pdfExportEnabled).toBe(true)
   })
 
@@ -38,6 +39,7 @@ describe('getPlanLimits', () => {
     expect(limits.maxStorageBytes).toBe(50 * 1024 * 1024 * 1024)
     expect(limits.recordingEnabled).toBe(true)
     expect(limits.customPersonalMeetingCode).toBe(true)
+    expect(limits.maxPersonalMeetingLinks).toBe(25)
   })
 
   it('returns correct organization plan limits', () => {
@@ -51,6 +53,7 @@ describe('getPlanLimits', () => {
     expect(limits.maxStorageBytes).toBeNull()
     expect(limits.recordingEnabled).toBe(true)
     expect(limits.customPersonalMeetingCode).toBe(true)
+    expect(limits.maxPersonalMeetingLinks).toBe(100)
   })
 
   it('free plan has recording disabled', () => {

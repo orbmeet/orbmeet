@@ -493,6 +493,7 @@ export class PdfTextRenderer {
     fontSize: number;
     lineHeightPx: number;
     align?: "left" | "center" | "right";
+    verticalAlign?: "top" | "middle";
     bold?: boolean;
     color: RGB;
     scale: number;
@@ -512,6 +513,7 @@ export class PdfTextRenderer {
       fontSize,
       lineHeightPx,
       align = "left",
+      verticalAlign = "top",
       bold = false,
       color,
       scale,
@@ -531,6 +533,11 @@ export class PdfTextRenderer {
       ? Math.max(1, Math.floor(maxHeight / Math.max(1, lineHeightPx)))
       : lines.length;
     const drawCount = Math.min(lines.length, maxLines);
+    const totalTextHeight = drawCount * lineHeightPx;
+    const startY =
+      verticalAlign === "middle" && maxHeight !== undefined
+        ? y + Math.max(0, (maxHeight - totalTextHeight) / 2)
+        : y;
 
     for (let i = 0; i < drawCount; i += 1) {
       const line = lines[i];
@@ -544,7 +551,7 @@ export class PdfTextRenderer {
       }
 
       let cursorX = x + offsetX;
-      const baselineY = y + (i + 1) * lineHeightPx;
+      const baselineY = startY + (i + 1) * lineHeightPx;
       for (const run of line.runs) {
         const origin = rotatePoint(cursorX, baselineY, cx, cy, rotation);
         pdfPage.drawText(run.text, {

@@ -15,3 +15,11 @@ export function commandKLabel(): string {
 export function isCommandK(event: KeyboardEvent): boolean {
   return isShortcut(event, "k", isApplePlatform(getPlatformEnvironment()));
 }
+
+/** Dispatched on `window` whenever ⌘K asks the Library search box to take focus. */
+export const LIBRARY_SEARCH_FOCUS_EVENT = "orbmeet:focus-library-search";
+
+export function requestLibrarySearchFocus(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(LIBRARY_SEARCH_FOCUS_EVENT));
+}

@@ -39,6 +39,7 @@ export interface RichTextMathNode {
     latex: string;
     syntax: MathSyntax;
   };
+  marks?: RichTextMark[];
 }
 
 export interface RichTextHardBreakNode {
@@ -96,12 +97,29 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>)
 const DOC_KEYS = new Set(["type", "content"]);
 const TEXT_KEYS = new Set(["type", "text", "marks"]);
 const MARK_KEYS = new Set(["type"]);
-const MATH_NODE_KEYS = new Set(["type", "attrs"]);
+const MATH_NODE_KEYS = new Set(["type", "attrs", "marks"]);
+const DISPLAY_BLOCK_MATH_NODE_KEYS = new Set(["type", "attrs"]);
 const MATH_ATTR_KEYS = new Set(["input", "latex", "syntax"]);
 const HARD_BREAK_KEYS = new Set(["type"]);
 const HEADING_KEYS = new Set(["type", "attrs", "content"]);
 const HEADING_ATTR_KEYS = new Set(["level"]);
 const BLOCK_KEYS = new Set(["type", "content"]);
+
+function isValidMarks(marks: unknown): boolean {
+  if (marks === undefined) return true;
+  if (!Array.isArray(marks) || marks.length > 8) return false;
+  for (const mark of marks) {
+    if (
+      !isPlainRecord(mark)
+      || !hasOnlyKeys(mark, MARK_KEYS)
+      || typeof mark.type !== "string"
+      || !VALID_MARKS.has(mark.type)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function isValidMathAttrs(attrs: unknown): boolean {
   if (!isPlainRecord(attrs) || !hasOnlyKeys(attrs, MATH_ATTR_KEYS)) return false;
@@ -138,31 +156,24 @@ export function isValidRichTextDoc(value: unknown): value is RichTextDoc {
       if (typeof node.text !== "string") return false;
       chars += node.text.length;
       if (chars > MAX_RICH_TEXT_CHARS) return false;
-      if (node.marks !== undefined) {
-        if (!Array.isArray(node.marks) || node.marks.length > 8) return false;
-        for (const mark of node.marks) {
-          if (
-            !isPlainRecord(mark)
-            || !hasOnlyKeys(mark, MARK_KEYS)
-            || typeof mark.type !== "string"
-            || !VALID_MARKS.has(mark.type)
-          ) {
-            return false;
-          }
-        }
-      }
+      if (!isValidMarks(node.marks)) return false;
       continue;
     }
 
     if (node.type === "inlineMath") {
-      if (isBlock || !hasOnlyKeys(node, MATH_NODE_KEYS) || !isValidMathAttrs(node.attrs)) return false;
+      if (isBlock || !hasOnlyKeys(node, MATH_NODE_KEYS) || !isValidMathAttrs(node.attrs) || !isValidMarks(node.marks)) {
+        return false;
+      }
       chars += (node.attrs as { input: string }).input.length;
       if (chars > MAX_RICH_TEXT_CHARS) return false;
       continue;
     }
 
     if (node.type === "displayMath") {
-      if (!hasOnlyKeys(node, MATH_NODE_KEYS) || !isValidMathAttrs(node.attrs)) return false;
+      const allowedKeys = isBlock ? DISPLAY_BLOCK_MATH_NODE_KEYS : MATH_NODE_KEYS;
+      if (!hasOnlyKeys(node, allowedKeys) || !isValidMathAttrs(node.attrs) || (!isBlock && !isValidMarks(node.marks))) {
+        return false;
+      }
       chars += (node.attrs as { input: string }).input.length;
       if (chars > MAX_RICH_TEXT_CHARS) return false;
       continue;
@@ -449,21 +460,71 @@ function parseInlineMarkdownMarks(
   return nodes;
 }
 
+const MATH_PLACEHOLDER_PREFIX = "\uE000";
+const MATH_PLACEHOLDER_SUFFIX = "\uE001";
+const MATH_PLACEHOLDER_RE = /\uE000(\d+)\uE001/g;
+
 function parseInlineMarkdownWithMath(line: string): RichTextInlineNode[] {
   const spans = parseDelimitedMathSpans(line);
-  const content: RichTextInlineNode[] = [];
+  const mathNodes: RichTextInlineNode[] = [];
+  // Replace each math span with an opaque placeholder token so Markdown marks
+  // (`**...**`, `*...*`, `~~...~~`) can wrap math cleanly without parsing inside it.
+  let tokenized = "";
   for (const span of spans) {
     if (span.type === "text") {
-      content.push(...parseInlineMarkdownMarks(span.content));
+      tokenized += span.content;
     } else {
+      const idx = mathNodes.length;
       const compiled = compileMathInput(span.content);
-      content.push({
+      mathNodes.push({
         type: span.display ? "displayMath" : "inlineMath",
         attrs: compiled,
       });
+      tokenized += `${MATH_PLACEHOLDER_PREFIX}${idx}${MATH_PLACEHOLDER_SUFFIX}`;
     }
   }
-  return content;
+
+  if (mathNodes.length === 0) {
+    return parseInlineMarkdownMarks(tokenized);
+  }
+
+  const marked = parseInlineMarkdownMarks(tokenized);
+  const out: RichTextInlineNode[] = [];
+  for (const node of marked) {
+    if (node.type !== "text" || !node.text.includes(MATH_PLACEHOLDER_PREFIX)) {
+      out.push(node);
+      continue;
+    }
+    let last = 0;
+    MATH_PLACEHOLDER_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = MATH_PLACEHOLDER_RE.exec(node.text)) !== null) {
+      if (match.index > last) {
+        out.push({
+          type: "text",
+          text: node.text.slice(last, match.index),
+          ...(node.marks && node.marks.length > 0 ? { marks: [...node.marks] } : {}),
+        });
+      }
+      const mathNode = mathNodes[Number(match[1])];
+      if (mathNode) {
+        out.push(
+          node.marks && node.marks.length > 0 && (mathNode.type === "inlineMath" || mathNode.type === "displayMath")
+            ? { ...mathNode, marks: [...node.marks] }
+            : mathNode,
+        );
+      }
+      last = match.index + match[0].length;
+    }
+    if (last < node.text.length) {
+      out.push({
+        type: "text",
+        text: node.text.slice(last),
+        ...(node.marks && node.marks.length > 0 ? { marks: [...node.marks] } : {}),
+      });
+    }
+  }
+  return out;
 }
 
 /**
@@ -482,6 +543,32 @@ export function markdownToRichText(source: string): RichTextDoc {
       const compiled = compileMathInput(trimmed.slice(2, -2));
       blocks.push({ type: "displayMath", attrs: { ...compiled } });
       continue;
+    }
+
+    // Multiline `$$` display math block: opening line starts with `$$` without
+    // an already-matched closing `$$` on the same line, and a later line closes
+    // with a standalone/trailing `$$`.
+    if (trimmed.startsWith("$$") && !trimmed.slice(2).includes("$$")) {
+      const bodyLines: string[] = [];
+      const firstRest = trimmed.slice(2).trim();
+      if (firstRest) bodyLines.push(firstRest);
+      let closingIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const candidate = lines[j].trim();
+        if (candidate === "$$" || (candidate.endsWith("$$") && !candidate.slice(0, -2).includes("$$"))) {
+          const beforeClose = candidate.slice(0, -2).trim();
+          if (beforeClose) bodyLines.push(beforeClose);
+          closingIdx = j;
+          break;
+        }
+        bodyLines.push(lines[j]);
+      }
+      if (closingIdx !== -1 && bodyLines.join("\n").trim().length > 0) {
+        const compiled = compileMathInput(bodyLines.join("\n").trim());
+        blocks.push({ type: "displayMath", attrs: { ...compiled } });
+        i = closingIdx;
+        continue;
+      }
     }
 
     const headingMatch = /^(#{1,3})\s+(.+)$/.exec(line);
@@ -543,29 +630,83 @@ export function markdownToRichText(source: string): RichTextDoc {
 export function richTextToMarkdown(doc: RichTextDoc): string {
   const lines: string[] = [];
 
+  const markDelimiter = (type: RichTextMarkType): string => {
+    if (type === "bold") return "**";
+    if (type === "italic") return "*";
+    if (type === "strike") return "~~";
+    return "`";
+  };
+
   const renderInline = (nodes: readonly RichTextNode[] | undefined): string => {
-    if (!nodes) return "";
-    let out = "";
-    for (const node of nodes) {
-      if (node.type === "text") {
-        let seg = node.text;
-        for (const mark of node.marks ?? []) {
-          if (mark.type === "bold") seg = `**${seg}**`;
-          else if (mark.type === "italic") seg = `*${seg}*`;
-          else if (mark.type === "strike") seg = `~~${seg}~~`;
-          else if (mark.type === "code") seg = `\`${seg}\``;
+    if (!nodes || nodes.length === 0) return "";
+    interface Leaf {
+      text: string;
+      marks: RichTextMarkType[];
+    }
+    const leaves: Leaf[] = [];
+    const collect = (list: readonly RichTextNode[]): void => {
+      for (const node of list) {
+        if (node.type === "text") {
+          const marks = (node.marks ?? []).map((m) => m.type);
+          const isCode = marks.includes("code");
+          // Preserve literal `$` characters across edit round-trips so `\$5, \$6`
+          // doesn't re-parse as inline math the next time the text box is edited.
+          const text = isCode ? node.text : node.text.replace(/\$/g, "\\$");
+          leaves.push({ text, marks });
+        } else if (node.type === "inlineMath") {
+          const marks = (node.marks ?? []).map((m) => m.type);
+          leaves.push({ text: `$${node.attrs.input || node.attrs.latex}$`, marks });
+        } else if (node.type === "displayMath") {
+          const attrs = node.attrs as { input?: string; latex?: string } | undefined;
+          const marks = "marks" in node && Array.isArray(node.marks) ? node.marks.map((m) => m.type) : [];
+          leaves.push({ text: `$$${attrs?.input || attrs?.latex || ""}$$`, marks });
+        } else if (node.type === "hardBreak") {
+          leaves.push({ text: "\n", marks: [] });
+        } else if ("content" in node && node.content) {
+          collect(node.content);
         }
-        out += seg;
-      } else if (node.type === "inlineMath") {
-        out += `$${node.attrs.input || node.attrs.latex}$`;
-      } else if (node.type === "displayMath") {
-        const attrs = node.attrs as { input?: string; latex?: string } | undefined;
-        out += `$$${attrs?.input || attrs?.latex || ""}$$`;
-      } else if (node.type === "hardBreak") {
-        out += "\n";
-      } else if ("content" in node) {
-        out += renderInline(node.content);
       }
+    };
+    collect(nodes);
+
+    // Emit strictly balanced, coalesced Markdown mark spans across adjacent
+    // text and math nodes so `**area $x$ units**` and `**$x$**` round-trip
+    // cleanly without dropping marks or multiplying delimiters.
+    let out = "";
+    const openStack: RichTextMarkType[] = [];
+    for (let i = 0; i < leaves.length; i += 1) {
+      const target = new Set(leaves[i].marks);
+      // Find lowest index in openStack that is no longer active; close down to it (LIFO).
+      let closeFrom = openStack.length;
+      for (let j = 0; j < openStack.length; j += 1) {
+        if (!target.has(openStack[j])) {
+          closeFrom = j;
+          break;
+        }
+      }
+      while (openStack.length > closeFrom) {
+        const closing = openStack.pop();
+        if (closing) out += markDelimiter(closing);
+      }
+      // Open any newly active marks, longest upcoming run first so outer marks stay outside.
+      const toOpen = [...target].filter((m) => !openStack.includes(m));
+      toOpen.sort((a, b) => {
+        let runA = 0;
+        while (i + runA < leaves.length && leaves[i + runA].marks.includes(a)) runA += 1;
+        let runB = 0;
+        while (i + runB < leaves.length && leaves[i + runB].marks.includes(b)) runB += 1;
+        if (runB !== runA) return runB - runA;
+        return RICH_TEXT_MARKS.indexOf(a) - RICH_TEXT_MARKS.indexOf(b);
+      });
+      for (const mark of toOpen) {
+        openStack.push(mark);
+        out += markDelimiter(mark);
+      }
+      out += leaves[i].text;
+    }
+    while (openStack.length > 0) {
+      const closing = openStack.pop();
+      if (closing) out += markDelimiter(closing);
     }
     return out;
   };

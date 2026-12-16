@@ -512,7 +512,8 @@ export function MathaticPickerDialog({
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Backdrop {...stylex.props(styles.backdrop)} />
-        <Dialog.Popup {...stylex.props(styles.dialog)}>
+        <Dialog.Viewport {...stylex.props(styles.viewport)}>
+        <Dialog.Popup data-orbmeet-layer="modal" {...stylex.props(styles.dialog)}>
           {/* Header */}
           <div {...stylex.props(styles.header)}>
             <div {...stylex.props(styles.titleGroup)}>
@@ -651,7 +652,7 @@ export function MathaticPickerDialog({
 
               {/* Sitting selector for the chosen year */}
               {sittings.length > 0 && (
-                <div {...stylex.props(styles.chipGroup)} role="group" aria-label="Round and sitting">
+                <div {...stylex.props(styles.sittingStrip)} role="group" aria-label="Round and sitting">
                   {sittings.map((sitting) => {
                     const isActive = activeSitting?.key === sitting.key;
                     const hasCategory = sitting.papers.some((p) => p.category === selectedCategory);
@@ -830,6 +831,7 @@ export function MathaticPickerDialog({
             />
           </div>
         </Dialog.Popup>
+        </Dialog.Viewport>
       </Dialog.Portal>
     </Dialog.Root>
   );

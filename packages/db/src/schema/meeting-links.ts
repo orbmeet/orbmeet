@@ -66,16 +66,12 @@ export const meetingLinks = sqliteTable(
       table.archivedAt,
       table.lastUsedAt,
     ),
-    // A Space and a person each have at most one active permanent meeting link. One-time
-    // entry links remain separate credentials and are not constrained here.
+    // Each shared Space has at most one active permanent meeting link. Personal
+    // spaces may hold multiple reusable links (plan-capped at creation time),
+    // and one-time entry links remain separate credentials.
     uniqueIndex("meeting_links_shared_space_unique_idx")
       .on(table.spaceId)
       .where(sql`${table.spaceKind} = 'shared'
-        AND ${table.reusePolicy} = 'reusable'
-        AND ${table.archivedAt} IS NULL`),
-    uniqueIndex("meeting_links_personal_room_unique_idx")
-      .on(table.spaceId)
-      .where(sql`${table.spaceKind} = 'personal'
         AND ${table.reusePolicy} = 'reusable'
         AND ${table.archivedAt} IS NULL`),
     // Pin target: meetings and schedules pin their space to their link's space.
