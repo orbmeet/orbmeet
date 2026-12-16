@@ -20,7 +20,12 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 /** Settle with `promise`, or reject with the signal's reason once it aborts. */
 export function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(abortReason(signal));
+  if (signal.aborted) {
+    // Observe any late rejection from the dropped promise so Node never crashes
+    // with an `unhandledRejection` when abort races promise creation.
+    void promise.catch(() => undefined);
+    return Promise.reject(abortReason(signal));
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(abortReason(signal));
     signal.addEventListener("abort", onAbort, { once: true });

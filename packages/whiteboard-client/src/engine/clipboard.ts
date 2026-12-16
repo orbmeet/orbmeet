@@ -202,24 +202,28 @@ export function readPasteEvent(data: DataTransfer): ClipboardContent {
   const images: Blob[] = [];
   let pdfFile: File | undefined;
 
-  const seenFiles = new Set<File>();
+  // Real browsers allocate distinct `File` wrapper instances for `data.items[i].getAsFile()`
+  // and `data.files[i]`, so referential `Set<File>` deduplication would add every pasted
+  // image twice. Read `data.items` first and fall back to `data.files` only when `items`
+  // yielded no files.
+  let sawItemFile = false;
   for (const item of Array.from(data.items ?? [])) {
     const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
-    if (!file || seenFiles.has(file)) continue;
-    seenFiles.add(file);
+    if (!file) continue;
+    sawItemFile = true;
     if (isPdfFile(file)) {
       pdfFile ??= file;
     } else if (item.type.toLowerCase().startsWith("image/") || isImageFile(file)) {
       images.push(file);
     }
   }
-  for (const file of Array.from(data.files ?? [])) {
-    if (seenFiles.has(file)) continue;
-    seenFiles.add(file);
-    if (isPdfFile(file)) {
-      pdfFile ??= file;
-    } else if (isImageFile(file)) {
-      images.push(file);
+  if (!sawItemFile) {
+    for (const file of Array.from(data.files ?? [])) {
+      if (isPdfFile(file)) {
+        pdfFile ??= file;
+      } else if (isImageFile(file)) {
+        images.push(file);
+      }
     }
   }
 

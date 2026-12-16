@@ -232,7 +232,7 @@ export function SettingsPage() {
         <AppearanceSection appearance={user.appearance} />
       </Panel>
       <Panel id="meetings">
-        <MeetingsSection />
+        <MeetingsSection notifyOnMeetingJoin={user.notifyOnMeetingJoin} />
       </Panel>
       <Panel id="privacy">
         <OrbSection />

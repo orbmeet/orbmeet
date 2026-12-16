@@ -135,6 +135,8 @@ export function useWhiteboardDocumentAssets({
           src: result.assetUrl,
           width: prepared.width,
           height: prepared.height,
+          mimeType: result.mimeType || prepared.mimeType,
+          blob: prepared.blob,
         };
       } finally {
         setUploads((current) => current.filter((u) => u.id !== uploadId));

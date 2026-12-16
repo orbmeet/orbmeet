@@ -25,6 +25,7 @@ export function sanitizeUser(user: User, billing: UserBillingRow | UserBilling):
     image: user.image,
     timeZone: user.timeZone,
     appearance: user.appearance,
+    notifyOnMeetingJoin: user.notifyOnMeetingJoin,
     plan: resolved.plan,
     role: user.role,
     subscriptionStatus: resolved.subscriptionStatus,
@@ -409,6 +410,7 @@ export async function getRememberedUserFromRequest(): Promise<AuthenticatedUser 
       userImage: users.image,
       userTimeZone: users.timeZone,
       userAppearance: users.appearance,
+      userNotifyOnMeetingJoin: users.notifyOnMeetingJoin,
       userRole: users.role,
       billing: userBillingSelection(users.id),
     })
@@ -444,6 +446,7 @@ export async function getRememberedUserFromRequest(): Promise<AuthenticatedUser 
     image: row[0].userImage,
     timeZone: row[0].userTimeZone,
     appearance: row[0].userAppearance,
+    notifyOnMeetingJoin: row[0].userNotifyOnMeetingJoin,
     plan: billing.plan,
     role: row[0].userRole,
     subscriptionStatus: billing.subscriptionStatus,

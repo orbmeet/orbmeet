@@ -4,7 +4,7 @@ import {
   buildWhiteboardDocumentAssetKey,
 } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import { generateId } from "@/lib/ids";
-import { putR2ObjectWithRetry } from "@/modules/assets/server/immutable-upload";
+import { putImmutableR2ObjectWithRetry } from "@/modules/assets/server/immutable-upload";
 import { enqueueR2ObjectCleanup, keepR2ObjectStatement } from "@/modules/assets/server/r2-cleanup.server";
 import {
   releaseUploadReservation,
@@ -205,14 +205,13 @@ export async function handleWhiteboardImageUpload(request: Request, env: Env): P
   try {
     await enqueueR2ObjectCleanup(db, [r2Key], new Date(), { referenceWithinMs: 10 * 60_000 });
 
-    const written = await putR2ObjectWithRetry(
+    const written = await putImmutableR2ObjectWithRetry(
       env.R2_BUCKET,
       r2Key,
       async () => bytes,
       {
-        onlyIf: new Headers({ "If-None-Match": "*" }),
-        httpMetadata: { contentType: mimeType },
-        customMetadata: { uploadOwner: assetId },
+        contentType: mimeType,
+        owner: assetId,
       },
     );
     if (!written) {

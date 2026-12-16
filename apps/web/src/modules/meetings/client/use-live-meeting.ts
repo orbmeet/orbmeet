@@ -578,11 +578,13 @@ export function useLiveMeeting(
       audioOutputDevices: mediaSnapshot.audioOutputDevices,
       currentAudioOutputDeviceId: mediaSnapshot.selectedAudioOutputDevice,
       handleSelectAudioOutputDevice: media.selectAudioOutputDevice,
+      micTrack: mediaSnapshot.micMediaTrack,
     }),
     [
       media,
       mediaSnapshot.audioDevices,
       mediaSnapshot.audioOutputDevices,
+      mediaSnapshot.micMediaTrack,
       mediaSnapshot.selectedAudioDevice,
       mediaSnapshot.selectedAudioOutputDevice,
     ],

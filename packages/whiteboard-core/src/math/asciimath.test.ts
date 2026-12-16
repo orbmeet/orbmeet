@@ -178,4 +178,17 @@ describe("rich-text & delimited math spans", () => {
     expect(md).toContain("> Quote 1");
     expect(md).toContain("$$x^2$$");
   });
+
+  it("handles negative inequalities (x<-1) and adjacent absolute values (|a||b|)", () => {
+    const neg = asciiMathToLatex("x<-1");
+    expect(neg).not.toContain("\\leftarrow");
+    expect(neg).toContain("<");
+    expect(neg).toContain("- 1");
+
+    const abs = asciiMathToLatex("|a||b|");
+    expect(abs).toBe("\\left|a\\right| \\left|b\\right|");
+
+    const norm = asciiMathToLatex("||v||");
+    expect(norm).toBe("\\left\\|v\\right\\|");
+  });
 });

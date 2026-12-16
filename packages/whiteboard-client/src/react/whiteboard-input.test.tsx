@@ -145,10 +145,12 @@ it("leaves native gestures available for text editing and toolbar controls", () 
 
 function pasteEvent(text: string, image?: File, html = "") {
   const event = new Event("paste", { bubbles: true, cancelable: true });
+  const cloneFile = (file: File) =>
+    new File([file], file.name, { type: file.type, lastModified: file.lastModified });
   Object.defineProperty(event, "clipboardData", {
     value: {
-      items: image ? [{ type: image.type, getAsFile: () => image }] : [],
-      files: image ? [image] : [],
+      items: image ? [{ type: image.type, getAsFile: () => cloneFile(image) }] : [],
+      files: image ? [cloneFile(image)] : [],
       getData: (type: string) => type === "text/html" ? html : text,
     },
   });

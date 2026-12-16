@@ -42,9 +42,21 @@ export function useBoardImageCache(whiteboardId?: string, resolveAssetUrl?: (src
       if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
       const objectUrl = URL.createObjectURL(blob);
       const image = new Image();
+      const entry: CachedImage = { image, objectUrl };
       image.decoding = "async";
       image.onload = () => setRevision((n) => n + 1);
-      cache.current.set(url, { image, objectUrl });
+      image.onerror = () => {
+        // Evict a blob that failed to decode locally so the next render falls
+        // back to fetching the transcoded asset URL from object storage.
+        if (cache.current.get(url) === entry) {
+          cache.current.delete(url);
+        }
+        if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(objectUrl);
+        }
+        setRevision((n) => n + 1);
+      };
+      cache.current.set(url, entry);
       image.src = objectUrl;
     },
     [toUrl],

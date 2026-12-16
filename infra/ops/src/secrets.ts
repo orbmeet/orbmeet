@@ -98,13 +98,35 @@ function keyringSecrets(label: string, value: string | Record<string, string>): 
   return [...keyring.values()];
 }
 
+function validateSettableSecret(
+  name: string,
+  value: unknown,
+  nodes: Record<string, NodeSecrets | undefined>,
+): void {
+  checkValue(name, value);
+  if (name === AXIOM_KEY && !/^[\x21-\x7e]+$/.test(value as string)) {
+    throw new OpsError(`${AXIOM_KEY} must be a token without spaces`);
+  }
+  if (name === RETIRING_TRANSCRIPTION_KEYS) {
+    keyringSecrets(RETIRING_TRANSCRIPTION_KEYS, value as string);
+    const nodeKeyIds = Object.values(nodes)
+      .map((node) => node?.TRANSCRIPTION_INTERNAL_KEY_ID)
+      .filter((id): id is string => typeof id === "string");
+    const retiringKeyIds = Object.keys(JSON.parse(value as string) as object);
+    const allIds = [...nodeKeyIds, ...retiringKeyIds];
+    if (new Set(allIds).size !== allIds.length) {
+      throw new OpsError("Every transcription key id must be unique");
+    }
+  }
+}
+
 /** Throws on the first problem; messages name the offending key, never its value. */
 export function validateSecrets(c: Secrets): Secrets {
   if (typeof c !== "object" || c === null || typeof c.nodes !== "object" || c.nodes === null) {
     throw new OpsError('Secrets must be an object with a "nodes" object');
   }
-  for (const key of IMPORTED_KEYS) checkValue(key, c[key]);
-  if (!/^[\x21-\x7e]+$/.test(c[AXIOM_KEY])) throw new OpsError(`${AXIOM_KEY} must be a token without spaces`);
+  for (const key of IMPORTED_KEYS) validateSettableSecret(key, c[key], c.nodes);
+  if (c[AI_KEY] !== undefined) validateSettableSecret(AI_KEY, c[AI_KEY], c.nodes);
   const apiKeys: string[] = [];
   const whiteboardKeyIds: string[] = [];
   for (const [name, node] of Object.entries(c.nodes)) {
@@ -258,8 +280,7 @@ export async function loadSecrets(
 /** Import one secret created outside this tool, such as a rotated R2 token. */
 export async function setSecret(inv: Inventory, store: SecretStore, name: string, value: string): Promise<void> {
   if (!SETTABLE_KEYS.includes(name)) throw new OpsError(`set-secret takes one of ${SETTABLE_KEYS.join(", ")}`);
-  checkValue(name, value);
-  if (name === RETIRING_TRANSCRIPTION_KEYS) keyringSecrets(name, value);
   const { secrets } = fillSecrets(inv, { ...await store.read() ?? { nodes: {} }, [name]: value });
+  validateSettableSecret(name, value, secrets.nodes);
   await store.write(secrets);
 }

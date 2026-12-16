@@ -26,6 +26,7 @@ export function createRequest(): ApiRequest {
     // A caller's own headers take precedence over the defaults above.
     for (const [name, value] of new Headers(init.headers)) headers.set(name, value);
     let response: Response;
+    let bodyText: string;
     try {
       response = await fetch(`${config.url}${path}`, {
         ...init,
@@ -33,6 +34,7 @@ export function createRequest(): ApiRequest {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         headers,
       });
+      bodyText = await response.text();
     } catch (cause) {
       if (cause instanceof Error && cause.name === "TimeoutError") {
         throw new Error(`Orb Meet API did not respond within ${REQUEST_TIMEOUT_MS / 1000} seconds`);
@@ -47,7 +49,7 @@ export function createRequest(): ApiRequest {
     }
     let result: unknown;
     try {
-      result = JSON.parse(await response.text());
+      result = JSON.parse(bodyText);
     } catch {
       result = undefined;
     }

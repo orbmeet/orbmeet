@@ -333,6 +333,9 @@ function RecorderMeetingContent({
       const publication = participant.getTrackPublicationBySid(trackSid);
       if (publication && !publication.isSubscribed) {
         try {
+          // Toggle subscribed false -> true so the LiveKit SFU re-runs binding
+          // instead of treating a duplicate subscribe: true as a no-op.
+          publication.setSubscribed(false);
           publication.setSubscribed(true);
         } catch (retryError) {
           console.warn("[Recorder] Re-subscribe attempt failed:", retryError);

@@ -284,6 +284,7 @@ export function SelfControls({
                 {!pickingLanguage && (
                   <MeetingAudioDevicePanel
                     isMicOn={isMicOn}
+                    micTrack={audio.micTrack}
                     audioDevices={audio.audioDevices}
                     currentAudioDeviceId={audio.currentAudioDeviceId}
                     onSelectAudioDevice={audio.handleSelectAudioDevice}

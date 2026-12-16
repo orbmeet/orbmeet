@@ -86,6 +86,10 @@ export function ReadOnlyWhiteboard({
   const [rawPageIndex, setPageIndex] = useState(initialPageIndex);
   const maxPageIndex = Math.max(0, document.pages.length - 1);
   const pageIndex = Math.max(0, Math.min(rawPageIndex, maxPageIndex));
+  const pageIndexRef = useRef(pageIndex);
+  useEffect(() => {
+    pageIndexRef.current = pageIndex;
+  }, [pageIndex]);
   const [camera, setCamera] = useState<CameraState>({ panX: 16, panY: 16, zoom: 0.75 });
   const cameraRef = useRef<CameraState>(camera);
   useEffect(() => {
@@ -119,12 +123,15 @@ export function ReadOnlyWhiteboard({
       e.preventDefault();
       const vp = viewportRef.current;
       if (e.ctrlKey || e.metaKey) {
+        const rect = el.getBoundingClientRect();
+        const originX = rect.width > 0 ? e.clientX - rect.left : vp.width / 2;
+        const originY = rect.height > 0 ? e.clientY - rect.top : vp.height / 2;
         setCamera((curr) =>
           zoomCameraAtPoint(
             curr,
             curr.zoom * Math.exp(-e.deltaY * 0.004),
-            vp.width / 2,
-            vp.height / 2,
+            originX,
+            originY,
             vp,
             READONLY_INSETS,
             document.pages,
@@ -140,8 +147,9 @@ export function ReadOnlyWhiteboard({
         cameraRef.current = next;
         setCamera(next);
         const visibleIdx = activePageIndexForCamera(next, vp, READONLY_INSETS, stackRef.current);
-        if (visibleIdx >= 0) {
+        if (visibleIdx >= 0 && visibleIdx !== pageIndexRef.current) {
           skipCameraResetRef.current = true;
+          pageIndexRef.current = visibleIdx;
           setPageIndex(visibleIdx);
         }
       }

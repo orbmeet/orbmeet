@@ -8,7 +8,7 @@ import {
   spaces,
   users,
 } from "@orbmeet/db/schema";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { generateId } from "@/lib/ids";
 import { logError } from "@/lib/logger";
@@ -18,6 +18,7 @@ import { getSpaceAccess, retainsSpaceManagerSql } from "@/modules/spaces/server/
 import { ensurePersonalSpace } from "@/modules/spaces/server/personal";
 import { boundedStatements } from "@/platform/database/db-batching";
 import { getRunChanges, isUniqueConstraintError } from "@/platform/database/db-utils";
+import { activeSpaceWhere, activeUserWhere, unarchivedMeetingLinkWhere } from "@/platform/database/db-invariants";
 import {
   SPACE_SCHEDULE_OVERLAP_MESSAGE,
   attendeeIdSql,
@@ -210,6 +211,7 @@ export async function createMeetingScheduleRecord(
       inner join ${spaces} current_space on current_space.id = member.space_id
       where member.space_id = ${input.spaceId}
         and member.user_id <> ${organizer.id}
+        and member_user.deletion_started_at is null
         and current_space.archived_at is null
         and ${scheduleExists}
     `);
@@ -287,14 +289,16 @@ export async function createMeetingScheduleRecord(
         })
         .from(meetingLinks)
         .innerJoin(spaces, eq(spaces.id, meetingLinks.spaceId))
+        .innerJoin(users, eq(users.id, spaces.ownerUserId))
         .where(
           and(
             eq(meetingLinks.id, personalMeetingLink.id),
             eq(meetingLinks.reusePolicy, "reusable"),
             eq(meetingLinks.spaceKind, "personal"),
-            isNull(meetingLinks.archivedAt),
+            unarchivedMeetingLinkWhere(meetingLinks),
             eq(spaces.ownerUserId, organizer.id),
-            isNull(spaces.archivedAt),
+            activeSpaceWhere(spaces),
+            activeUserWhere(users),
             noOverlappingLinkSchedule(personalMeetingLink.id, timing.startsAt, timing.endsAt),
           ),
         ),

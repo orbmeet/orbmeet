@@ -238,6 +238,45 @@ function trimSegments(segments: MathaticInlineSegment[]): MathaticInlineSegment[
   return copy;
 }
 
+function collectListBlocks(
+  listEl: Element,
+  listType: "ul" | "ol",
+  depth: number,
+  blocks: MathaticBlock[],
+): void {
+  let index = Number(listEl.getAttribute("start")) || 1;
+  const indent = depth > 0 ? "  ".repeat(depth) : "";
+  for (const item of Array.from(listEl.children)) {
+    if (item.tagName.toLowerCase() !== "li") continue;
+    const segments: MathaticInlineSegment[] = [];
+    const nestedLists: Array<{ el: Element; tag: "ul" | "ol" }> = [];
+    for (const child of Array.from(item.childNodes)) {
+      if (child.nodeType === 1) {
+        const childEl = child as Element;
+        const childTag = childEl.tagName.toLowerCase();
+        if (childTag === "ul" || childTag === "ol") {
+          nestedLists.push({ el: childEl, tag: childTag });
+          continue;
+        }
+      }
+      collectInlineSegments(child, [], segments);
+    }
+    const trimmed = trimSegments(segments);
+    if (trimmed.length > 0) {
+      blocks.push({
+        kind: "list-item",
+        listType,
+        prefix: `${indent}${listType === "ol" ? `${index}. ` : "• "}`,
+        segments: trimmed,
+      });
+    }
+    for (const nested of nestedLists) {
+      collectListBlocks(nested.el, nested.tag, depth + 1, blocks);
+    }
+    index += 1;
+  }
+}
+
 function collectBlocks(container: Element, blocks: MathaticBlock[]): void {
   let looseInline: MathaticInlineSegment[] = [];
 
@@ -300,22 +339,7 @@ function collectBlocks(container: Element, blocks: MathaticBlock[]): void {
 
     if (tag === "ul" || tag === "ol") {
       flushLoose();
-      let index = Number(el.getAttribute("start")) || 1;
-      for (const item of Array.from(el.children)) {
-        if (item.tagName.toLowerCase() !== "li") continue;
-        const segments: MathaticInlineSegment[] = [];
-        collectInlineSegments(item, [], segments);
-        const trimmed = trimSegments(segments);
-        if (trimmed.length > 0) {
-          blocks.push({
-            kind: "list-item",
-            listType: tag,
-            prefix: tag === "ol" ? `${index}. ` : "• ",
-            segments: trimmed,
-          });
-        }
-        index += 1;
-      }
+      collectListBlocks(el, tag, 0, blocks);
       continue;
     }
 

@@ -90,15 +90,15 @@ function generate() {
   const newTables = [...targetTables.keys()].filter((name) => !oldTables.has(name));
   const droppedTables = [...oldTables.keys()].filter((name) => !targetTables.has(name));
 
-  // Tables that drizzle-kit altered with a plain `ALTER TABLE ... DROP COLUMN`
-  // (no table rebuild needed) stay out of the subtree rebuild.
+  // Tables that drizzle-kit altered with a plain `ALTER TABLE ... ADD` or
+  // `DROP COLUMN` (no table rebuild needed) stay out of the subtree rebuild.
   const rawStatements = statementsOf(generated);
-  const plainDropColumns = [];
+  const plainAlterStatements = [];
   const plainAlteredTables = new Set();
   for (const statement of rawStatements) {
-    const match = new RegExp(String.raw`^ALTER\s+TABLE\s+${IDENT}\s+DROP\s+COLUMN\s+${IDENT}`, "i").exec(statement);
+    const match = new RegExp(String.raw`^ALTER\s+TABLE\s+${IDENT}\s+(?:ADD(?:\s+COLUMN)?|DROP\s+COLUMN)\s+${IDENT}`, "i").exec(statement);
     if (match) {
-      plainDropColumns.push({ table: match[1], statement });
+      plainAlterStatements.push({ table: match[1], statement });
       plainAlteredTables.add(match[1]);
     }
   }
@@ -107,7 +107,7 @@ function generate() {
     if (match) plainAlteredTables.delete(match[1]);
   }
 
-  // Tables whose shape changed (beyond plain column drops), and every table that depends on one.
+  // Tables whose shape changed (beyond plain column adds/drops), and every table that depends on one.
   const body = (sql) => sql.replace(/^CREATE TABLE \S+/, "").replace(/["`]/g, "").replace(/\s+/g, " ").trim();
   const reshaped = [...targetTables.keys()]
     .filter((name) =>
@@ -232,9 +232,9 @@ function generate() {
     for (const index of targetIndexes) if (index.tableName === name) statements.push(index.sql);
   }
   for (const index of externalDroppedIndexes) statements.push(`DROP INDEX \`${index.name}\``);
-  for (const { table, statement } of plainDropColumns) {
+  for (const { table, statement } of plainAlterStatements) {
     // A table the subtree pulled in as a dependent is rebuilt from the target
-    // schema, already without the column: dropping it again would fail.
+    // schema, already with the altered column: re-applying the ALTER would fail.
     if (plainAlteredTables.has(table) && !subtree.has(table)) statements.push(statement.replace(/;+$/, ""));
   }
   for (const index of externalAddedIndexes) statements.push(index.sql);

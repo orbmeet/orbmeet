@@ -9,6 +9,7 @@ import type {
   revokeSessionSchema,
   StepUpBody,
   setAppearanceSchema,
+  setMeetingJoinNotificationsSchema,
   updateProfileSchema,
 } from "@/modules/identity/contract/auth/schemas";
 import { Errors } from "@/lib/app-errors";
@@ -75,6 +76,22 @@ export async function setAppearanceImpl({
     .set({ appearance: data.appearance, updatedAt: new Date() })
     .where(eq(users.id, user.id));
   return { success: true, appearance: data.appearance };
+}
+
+/** Whether to email the user when someone joins a meeting they host before they arrive. */
+export async function setMeetingJoinNotificationsImpl({
+  data,
+  context: { user, env, db },
+}: {
+  data: v.InferOutput<typeof setMeetingJoinNotificationsSchema>;
+  context: AuthFnContext;
+}) {
+  await enforceRateLimit(env, `account:meeting-join-notifications:${user.id}`);
+  await db
+    .update(users)
+    .set({ notifyOnMeetingJoin: data.enabled, updatedAt: new Date() })
+    .where(eq(users.id, user.id));
+  return { success: true, notifyOnMeetingJoin: data.enabled };
 }
 
 export async function listSessionsImpl({

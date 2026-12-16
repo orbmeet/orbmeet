@@ -79,9 +79,60 @@ const STATIC_CANDIDATE_FONTS: Record<"sans" | "sansBold" | "bengali" | "cjk" | "
 
 function isEmbeddableFontPath(filePath: string): boolean {
   const lower = filePath.toLowerCase();
-  if (!lower.endsWith(".ttf") && !lower.endsWith(".otf")) return false;
+  if (!lower.endsWith(".ttf") && !lower.endsWith(".otf") && !lower.endsWith(".ttc")) return false;
   if (lower.includes("lastresort")) return false;
   return true;
+}
+
+/**
+ * Extract the first standalone SFNT (`.ttf`/`.otf`) font face from an OpenType
+ * TrueType Collection (`.ttc`) buffer so `pdf-lib` / `fontkit` can subset-embed
+ * collection fonts (such as Alpine Linux's `NotoSansCJK-Regular.ttc`).
+ */
+export function extractFirstFontFromTtc(bytes: Uint8Array): Uint8Array | null {
+  if (bytes.byteLength < 16) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // Magic tag "ttcf" (0x74746366)
+  if (view.getUint32(0, false) !== 0x74746366) return null;
+  const numFonts = view.getUint32(8, false);
+  if (numFonts === 0 || 12 + numFonts * 4 > bytes.byteLength) return null;
+
+  const dirOffset = view.getUint32(12, false);
+  if (dirOffset + 12 > bytes.byteLength) return null;
+  const numTables = view.getUint16(dirOffset + 4, false);
+  const tableDirEnd = dirOffset + 12 + numTables * 16;
+  if (numTables === 0 || tableDirEnd > bytes.byteLength) return null;
+
+  const tables: Array<{ tag: number; checkSum: number; offset: number; length: number }> = [];
+  let dataSize = 0;
+  for (let i = 0; i < numTables; i += 1) {
+    const recOffset = dirOffset + 12 + i * 16;
+    const tag = view.getUint32(recOffset, false);
+    const checkSum = view.getUint32(recOffset + 4, false);
+    const offset = view.getUint32(recOffset + 8, false);
+    const length = view.getUint32(recOffset + 12, false);
+    if (offset + length > bytes.byteLength) return null;
+    tables.push({ tag, checkSum, offset, length });
+    dataSize += (length + 3) & ~3;
+  }
+
+  const headerSize = 12 + numTables * 16;
+  const out = new Uint8Array(headerSize + dataSize);
+  const outView = new DataView(out.buffer);
+  out.set(bytes.subarray(dirOffset, dirOffset + 12), 0);
+
+  let writeCursor = headerSize;
+  for (let i = 0; i < numTables; i += 1) {
+    const table = tables[i];
+    const recOffset = 12 + i * 16;
+    outView.setUint32(recOffset, table.tag, false);
+    outView.setUint32(recOffset + 4, table.checkSum, false);
+    outView.setUint32(recOffset + 8, writeCursor, false);
+    outView.setUint32(recOffset + 12, table.length, false);
+    out.set(bytes.subarray(table.offset, table.offset + table.length), writeCursor);
+    writeCursor += (table.length + 3) & ~3;
+  }
+  return out;
 }
 
 async function queryFontconfig(pattern: string): Promise<string[]> {
@@ -140,7 +191,10 @@ function readFontBytes(filePath: string): Uint8Array | null {
       FONT_BYTES_CACHE.set(filePath, null);
       return null;
     }
-    const bytes = new Uint8Array(readFileSync(filePath));
+    const rawBytes = new Uint8Array(readFileSync(filePath));
+    const bytes = filePath.toLowerCase().endsWith(".ttc")
+      ? extractFirstFontFromTtc(rawBytes)
+      : rawBytes;
     FONT_BYTES_CACHE.set(filePath, bytes);
     return bytes;
   } catch {

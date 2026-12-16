@@ -238,6 +238,15 @@ function tokenize(source: string): Token[] {
     let matchedMulti = false;
     for (const [lit, tex] of MULTI_CHAR_OPS) {
       if (source.startsWith(lit, i)) {
+        // Avoid misreading `x<-1` or `x<-.5` as `\leftarrow` when immediately
+        // followed by a numeric literal without intervening whitespace.
+        if (
+          lit === "<-"
+          && i + 2 < n
+          && ((source[i + 2] >= "0" && source[i + 2] <= "9") || source[i + 2] === ".")
+        ) {
+          continue;
+        }
         if (lit === "||") {
           tokens.push({ kind: "dbar", value: "||" });
         } else {
@@ -368,6 +377,10 @@ class AsciiMathParser {
     while (this.peek().kind !== "eof") {
       const tok = this.peek();
       if (stopAt !== null && tok.kind === stopAt) break;
+      if (stopAt === "bar" && tok.kind === "dbar") {
+        this.tokens.splice(this.pos, 1, { kind: "bar", value: "|" }, { kind: "bar", value: "|" });
+        break;
+      }
       if (stopAt === null && isGroupCloser(tok.kind)) {
         parts.push(this.next().value);
         continue;
@@ -446,9 +459,14 @@ class AsciiMathParser {
       return { tex: tok.value, unwrapped: tok.value };
     }
 
-    // Double bar norm: ||v||
+    // Double bar norm: ||v|| (when closing an open single-bar `|a||b|`, split
+    // `||` into two single bars so `|a|` closes and `|b|` opens cleanly).
     if (tok.kind === "dbar") {
       if (stopAt === "dbar") return { tex: "", unwrapped: "" };
+      if (stopAt === "bar") {
+        this.tokens.splice(this.pos, 1, { kind: "bar", value: "|" }, { kind: "bar", value: "|" });
+        return { tex: "", unwrapped: "" };
+      }
       this.next();
       const inner = this.parseExpression("dbar");
       if (this.peek().kind === "dbar") {
@@ -553,7 +571,7 @@ class AsciiMathParser {
       } else if (isGroupCloser(k)) {
         if (nesting === 0) return false;
         nesting -= 1;
-      } else if (k === "bar" && nesting === 0) {
+      } else if ((k === "bar" || k === "dbar") && nesting === 0) {
         return i > this.pos;
       }
     }

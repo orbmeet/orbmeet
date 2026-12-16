@@ -81,6 +81,9 @@ describe("isSuspiciousHostname", () => {
       "",
       "intranet",
       "0x7f000001",
+      "0x7f.0x0.0x0.0x1",
+      "127.0x1",
+      "169.254.0xa9.0xfe",
     ]) {
       expect(isSuspiciousHostname(host)).toBe(true);
     }

@@ -11,6 +11,7 @@ export interface DockAudioDeviceControls {
   audioOutputDevices: MediaDeviceInfo[];
   currentAudioOutputDeviceId: string | undefined;
   handleSelectAudioOutputDevice: (deviceId: string | undefined) => Promise<void>;
+  micTrack?: MediaStreamTrack | null;
 }
 
 export interface DockBackgroundControls {

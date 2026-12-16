@@ -383,6 +383,7 @@ export function PhoneDock({
     audioOutputDevices,
     currentAudioOutputDeviceId,
     handleSelectAudioOutputDevice: onSelectAudioOutputDevice,
+    micTrack,
   } = audio ?? {};
   const {
     mode: backgroundMode,
@@ -625,6 +626,7 @@ export function PhoneDock({
               {panel === "audio" && onSelectAudioDevice && (
                 <MeetingAudioDevicePanel
                   isMicOn={isMicOn}
+                  micTrack={micTrack}
                   audioDevices={audioDevices ?? []}
                   currentAudioDeviceId={currentAudioDeviceId}
                   onSelectAudioDevice={onSelectAudioDevice}

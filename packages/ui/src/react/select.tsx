@@ -111,7 +111,7 @@ export function Select({
         {/* No side/align/offset: under the default `alignItemWithTrigger` mode
             the positioner aligns the selected item over the trigger and ignores
             them. */}
-        <BaseSelect.Positioner {...stylex.props(listbox.positioner)}>
+        <BaseSelect.Positioner data-orbmeet-portal-overlay="" {...stylex.props(listbox.positioner)}>
           <BaseSelect.Popup {...stylex.props(motion.popup, motion.popupAnchored, listbox.popup, listbox.anchorWidth)}>
             <BaseSelect.ScrollUpArrow {...stylex.props(listbox.scrollArrow)}>
               <ChevronUp size={12} />

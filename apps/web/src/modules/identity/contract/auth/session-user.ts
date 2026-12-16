@@ -9,6 +9,8 @@ export interface SessionUser {
   timeZone: string | null;
   /** Light, dark, or the device's own setting. */
   appearance: (typeof APPEARANCES)[number];
+  /** Email this user when someone joins a meeting they host before they arrive. */
+  notifyOnMeetingJoin: boolean;
   /** The person's own plan. An Organization's plan applies to its Spaces only. */
   plan: Extract<SubscriptionTier, "free" | "pro">;
   role: "admin" | "user";

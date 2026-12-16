@@ -45,6 +45,10 @@ export const users = sqliteTable(
     // follows the person to another device; each browser also keeps a copy in
     // a cookie, which is what the first paint reads.
     appearance: text("appearance", { enum: APPEARANCE_VALUES }).default("system").notNull(),
+    // Whether to email this user when someone joins a meeting they host before
+    // they arrive (waiting on their personal link, or starting a shared Space
+    // meeting without a host or organizer).
+    notifyOnMeetingJoin: integer("notify_on_meeting_join", { mode: "boolean" }).default(true).notNull(),
     createdAt: integer("created_at", { mode: "timestamp" })
       .notNull()
       .$defaultFn(() => new Date()),

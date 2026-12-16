@@ -145,6 +145,11 @@ export class DeepgramAttempt {
       this.handleMessage(message, timeline);
     });
 
+    if (signal.aborted) {
+      socket.close();
+      return;
+    }
+
     try {
       await abortable(
         withDeadline(socket.waitForOpen(), CONNECTION_OPEN_TIMEOUT_MS, "Deepgram connection timed out while opening"),

@@ -3,8 +3,9 @@ import {
   meetings,
   meetingWhiteboardSurfaces,
 } from "@orbmeet/db/schema";
-import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { MeetingEndReason } from "@orbmeet/domain-model";
+import { clampedTimestamp } from "@/platform/database/db-invariants";
 
 /**
  * A meeting's end in D1, in two writes, both issued by the meeting's room:
@@ -17,12 +18,11 @@ import type { MeetingEndReason } from "@orbmeet/domain-model";
 
 /** Freeze presentation in the ending command's transaction. */
 export function beginMeetingCloseStatement(db: Database, meetingId: string, now: Date) {
-  const nowSeconds = Math.floor(now.getTime() / 1000);
   return db
     .update(meetings)
     .set({
       closingAt: now,
-      updatedAt: sql`max(${meetings.updatedAt}, ${clampedToStart(nowSeconds)})`,
+      updatedAt: sql`max(${meetings.updatedAt}, ${clampedTimestamp(meetings.startedAt, now)})`,
     })
     .where(and(eq(meetings.id, meetingId), eq(meetings.status, "open"), isNull(meetings.closingAt)));
 }
@@ -37,7 +37,6 @@ export async function finalizeMeetingEnd(
   db: Database,
   { meetingId, reason, now, summaryOwed }: { meetingId: string; reason: MeetingEndReason; now: Date; summaryOwed: boolean },
 ): Promise<boolean> {
-  const nowSeconds = Math.floor(now.getTime() / 1000);
   const meetingFilter = and(eq(meetings.id, meetingId), eq(meetings.status, "open"));
   const openMeeting = sql`(select ${meetings.id} from ${meetings} where ${meetingFilter})`;
 
@@ -51,8 +50,8 @@ export async function finalizeMeetingEnd(
       .set({
         status: "ended",
         endReason: reason,
-        endedAt: clampedToStart(nowSeconds),
-        updatedAt: sql`max(${meetings.updatedAt}, ${clampedToStart(nowSeconds)})`,
+        endedAt: clampedTimestamp(meetings.startedAt, now),
+        updatedAt: sql`max(${meetings.updatedAt}, ${clampedTimestamp(meetings.startedAt, now)})`,
         activeEgressId: null,
         activeStreamEgressId: null,
         summaryStatus: summaryOwed ? "pending" : null,
@@ -61,15 +60,4 @@ export async function finalizeMeetingEnd(
       .returning({ id: meetings.id }),
   ]);
   return finalizedRows.length > 0;
-}
-
-/**
- * A timestamp that can never precede the meeting's own start. Schema checks
- * require `ended_at >= started_at` and `updated_at >= started_at`, and
- * `started_at` was stamped by another Worker's clock: a skew of milliseconds
- * at second granularity would otherwise fail the whole batch, leaving the
- * meeting open.
- */
-function clampedToStart(epochSeconds: number): SQL {
-  return sql`max(${meetings.startedAt}, ${epochSeconds})`;
 }

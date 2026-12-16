@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import type { BoardController } from "@orbmeet/whiteboard-client/react";
 import { accent, border, danger, ink, surface } from "@orbmeet/ui/tokens/colors.stylex";
@@ -196,40 +196,64 @@ export function MathaticPagePill({
   const [detailError, setDetailError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
 
-  // Reset reveal state whenever we move to a different problem.
+  // Reset reveal state and abort any in-flight detail fetch whenever we move to a different problem.
   const problemKey = meta ? `${meta.problemId}:${meta.paperId ?? ""}:${meta.number ?? ""}:${meta.lang}` : null;
+  const activeProblemKeyRef = useRef<string | null>(problemKey);
+  const detailAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
+    activeProblemKeyRef.current = problemKey;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
     setShowAnswer(false);
     setShowSolution(false);
     setDetail(null);
     setDetailError(null);
+    setLoadingDetail(false);
+    return () => {
+      detailAbortRef.current?.abort();
+      detailAbortRef.current = null;
+    };
   }, [problemKey]);
 
   const ensureDetail = useCallback(async (): Promise<MathaticProblemDetail | null> => {
-    if (!meta) return null;
+    if (!meta || !problemKey) return null;
     if (detail && detail.problemId === meta.problemId) return detail;
+    const requestedKey = problemKey;
+    detailAbortRef.current?.abort();
+    const ac = new AbortController();
+    detailAbortRef.current = ac;
     setLoadingDetail(true);
     setDetailError(null);
     try {
-      const loaded = await client.getProblem({
-        id: meta.problemId,
-        paper: meta.paperId ?? undefined,
-        number: meta.number ?? undefined,
-        lang: meta.lang,
-        includeAnswer: true,
-        includeSolution: true,
-      });
+      const loaded = await client.getProblem(
+        {
+          id: meta.problemId,
+          paper: meta.paperId ?? undefined,
+          number: meta.number ?? undefined,
+          lang: meta.lang,
+          includeAnswer: true,
+          includeSolution: true,
+        },
+        ac.signal,
+      );
+      if (ac.signal.aborted || activeProblemKeyRef.current !== requestedKey) return null;
       setDetail(loaded);
       return loaded;
     } catch (error) {
+      if (ac.signal.aborted || activeProblemKeyRef.current !== requestedKey) return null;
       if (!isAbortError(error)) {
         setDetailError(error instanceof Error ? error.message : "Could not load answer/solution");
       }
       return null;
     } finally {
-      setLoadingDetail(false);
+      if (detailAbortRef.current === ac) {
+        detailAbortRef.current = null;
+        if (activeProblemKeyRef.current === requestedKey) {
+          setLoadingDetail(false);
+        }
+      }
     }
-  }, [client, detail, meta]);
+  }, [client, detail, meta, problemKey]);
 
   const handleToggleAnswer = async () => {
     if (showAnswer) {

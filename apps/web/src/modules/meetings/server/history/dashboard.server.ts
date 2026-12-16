@@ -9,6 +9,7 @@ import { meetings, meetingLinks } from "@orbmeet/db/schema";
 import { eq, and, isNull, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { getRunChanges } from "@/platform/database/db-utils";
+import { clampedTimestamp } from "@/platform/database/db-invariants";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import type { AuthFnContext } from "@/app/bootstrap/middleware";
 import type { UpdateMeetingLinkInput } from "./dashboard.functions";
@@ -23,7 +24,10 @@ export async function archiveMeetingLinkIfIdle(
 ): Promise<boolean> {
   const result = await db
     .update(meetingLinks)
-    .set({ archivedAt: now, updatedAt: now })
+    .set({
+      archivedAt: clampedTimestamp(meetingLinks.createdAt, now),
+      updatedAt: clampedTimestamp(meetingLinks.createdAt, now),
+    })
     .where(
       and(
         eq(meetingLinks.id, meetingLinkId),
@@ -54,9 +58,14 @@ export async function updateMeetingLinkImpl({
   const personalSpaceId = await findPersonalSpaceId(db, user.id);
   if (!personalSpaceId) throw Errors.NOT_FOUND("Meeting link");
 
-  const updates: Pick<typeof meetingLinks.$inferInsert, "updatedAt"> &
-    Partial<Pick<typeof meetingLinks.$inferInsert, "title" | "allowGuests" | "joinPolicy">> = {
-    updatedAt: new Date(),
+  const now = new Date();
+  const updates: {
+    updatedAt: ReturnType<typeof clampedTimestamp>;
+    title?: string | null;
+    allowGuests?: boolean;
+    joinPolicy?: typeof meetingLinks.$inferInsert["joinPolicy"];
+  } = {
+    updatedAt: clampedTimestamp(meetingLinks.createdAt, now),
   };
   if (data.title !== undefined) updates.title = data.title || null;
   if (data.allowGuests !== undefined) updates.allowGuests = data.allowGuests;

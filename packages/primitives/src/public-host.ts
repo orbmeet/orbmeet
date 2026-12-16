@@ -123,12 +123,14 @@ export function isSuspiciousHostname(hostname: string): boolean {
   // A dotless string is either an intranet short name or a dotless IP encoding
   // ("0x7f000001", "2130706433"); both are refused.
   if (!normalized.includes(".")) return true;
-  // Every real TLD contains a letter, so a hostname whose final label is all
-  // digits is not a resolvable DNS name. What lands here is a non-canonical IPv4
-  // encoding — "127.0.0.01", "127.1", "1.2.3.4.5" — which browsers still resolve
-  // to a loopback/private address while detectIpVersion deliberately does not
-  // classify it. Refuse rather than let it through as an ordinary hostname.
-  return /^\d+$/.test(normalized.slice(normalized.lastIndexOf(".") + 1));
+  // Every real TLD contains a letter outside hex-prefixed integers, so a hostname
+  // whose final label is all decimal digits or a `0x...` hex literal is not a
+  // resolvable DNS name. What lands here is a non-canonical IPv4 encoding —
+  // "127.0.0.01", "127.1", "0x7f.0x0.0x0.0x1", "127.0x1", "1.2.3.4.5" — which
+  // browsers still resolve to a loopback/private address while detectIpVersion
+  // deliberately does not classify it. Refuse rather than let it through.
+  const finalLabel = normalized.slice(normalized.lastIndexOf(".") + 1);
+  return /^(?:\d+|0x[0-9a-f]+)$/.test(finalLabel);
 }
 
 export function isPublicIpAddress(address: string): boolean {

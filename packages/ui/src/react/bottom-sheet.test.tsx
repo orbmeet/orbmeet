@@ -215,4 +215,28 @@ describe("BottomSheet", () => {
     finishExit();
     expect(document.activeElement).toBe(timeline);
   });
+
+  it("stays open and does not swallow clicks inside portalled overlays", () => {
+    const onPortalClick = vi.fn();
+    render(<Harness />);
+    openFromTrigger();
+    const portal = document.createElement("div");
+    portal.setAttribute("data-orbmeet-portal-overlay", "");
+    const option = document.createElement("button");
+    option.type = "button";
+    option.addEventListener("click", onPortalClick);
+    portal.appendChild(option);
+    document.body.appendChild(portal);
+    try {
+      act(() => {
+        press(option);
+        option.click();
+      });
+      finishExit();
+      expect(sheet()).not.toBeNull();
+      expect(onPortalClick).toHaveBeenCalledTimes(1);
+    } finally {
+      portal.remove();
+    }
+  });
 });

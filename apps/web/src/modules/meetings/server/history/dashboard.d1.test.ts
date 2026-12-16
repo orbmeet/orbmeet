@@ -70,7 +70,6 @@ describe("archiveMeetingLinkIfIdle", () => {
         recordingEnabled: true,
         joinPolicy: "open",
         startedAt,
-        linkExpiresAt: null,
         maxConcurrentMeetings: 1,
       }),
     ).resolves.toBe(true);

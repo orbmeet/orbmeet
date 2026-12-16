@@ -23,7 +23,7 @@ function sleep(ms: number): Promise<void> {
  * (such as error 10001). Callers must provide replayable bytes (`ArrayBuffer`
  * or `ArrayBufferView`) or a factory that yields a fresh body on retry.
  */
-export async function putR2ObjectWithRetry(
+async function putR2ObjectWithRetry(
   bucket: R2Bucket,
   key: string,
   bodyFactory: () => Promise<ArrayBuffer | ArrayBufferView | ReadableStream | null>,
@@ -142,13 +142,17 @@ export async function promoteImmutableUpload(
     if (payload.byteLength !== header.size) {
       throw Errors.CONFLICT("Uploaded file changed; retry finalization");
     }
-    const created = await putR2ObjectWithRetry(
+    const created = await putImmutableR2ObjectWithRetry(
       bucket,
       input.finalKey,
       async () => payload,
-      putOptions,
+      {
+        contentType: input.mimeType,
+        owner: input.owner,
+        customMetadata: { sourceEtag: header.etag },
+      },
     );
-    return validateFinal(created ?? (await bucket.head(input.finalKey)));
+    return validateFinal(created);
   }
 
   // Large objects (> 8 MiB, e.g. big PDFs): stream with explicit FixedLengthStream
@@ -181,4 +185,33 @@ export async function promoteImmutableUpload(
     }
   }
   throw lastError;
+}
+
+/**
+ * Write an immutable R2 object with `If-None-Match: "*"` and bounded retries.
+ * If an earlier attempt committed the object before returning a retryable error,
+ * a subsequent retry receives `null` from `If-None-Match`; verify ownership via
+ * `head()` and treat the already-committed object as success.
+ */
+export async function putImmutableR2ObjectWithRetry(
+  bucket: R2Bucket,
+  key: string,
+  bodyFactory: () => Promise<ArrayBuffer | ArrayBufferView | ReadableStream | null>,
+  input: {
+    contentType: string;
+    owner: string;
+    customMetadata?: Record<string, string>;
+  },
+): Promise<R2Object | null> {
+  const created = await putR2ObjectWithRetry(bucket, key, bodyFactory, {
+    onlyIf: new Headers({ "If-None-Match": "*" }),
+    httpMetadata: { contentType: input.contentType },
+    customMetadata: { ...input.customMetadata, uploadOwner: input.owner },
+  });
+  if (created) return created;
+  const existing = await bucket.head(key);
+  if (existing && existing.customMetadata?.uploadOwner === input.owner) {
+    return existing;
+  }
+  return null;
 }

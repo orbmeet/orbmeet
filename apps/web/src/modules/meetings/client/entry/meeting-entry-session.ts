@@ -600,7 +600,7 @@ export class MeetingEntrySession {
         this.access?.connectionId ?? episode.replacesConnectionId,
       );
     } else {
-      this.startEpisode("recover");
+      this.startEpisode("recover", 0, this.access?.connectionId);
     }
     this.changed();
   }

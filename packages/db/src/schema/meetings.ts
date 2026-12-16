@@ -92,6 +92,9 @@ export const meetings = sqliteTable(
     // When LiveKit first reported anyone in the room. Written once: only a
     // Meeting without it may be discarded as never started.
     firstJoinedAt: integer("first_joined_at", { mode: "timestamp" }),
+    // Claimed atomically once when Space hosts/organizers are notified that
+    // this occurrence started (or released if every send fails retryably).
+    hostNotifiedAt: integer("host_notified_at", { mode: "timestamp" }),
     // When the coordinator finished everything the end left to do: egress
     // settled, recordings registered, room deleted. A purge waits for it.
     drainedAt: integer("drained_at", { mode: "timestamp" }),

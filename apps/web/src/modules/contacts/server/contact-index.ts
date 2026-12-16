@@ -238,7 +238,7 @@ async function indexContactPage(
         where contact_user.id in (${sql.join(userIds.map((userId) => sql`${userId}`), sql`, `)})
         on conflict(owner_user_id, contact_user_id) do update set
           display_name = excluded.display_name,
-          first_met_at = coalesce(first_met_at, excluded.first_met_at),
+          first_met_at = min(coalesce(first_met_at, excluded.first_met_at), excluded.first_met_at),
           last_met_at = max(coalesce(last_met_at, excluded.last_met_at), excluded.last_met_at),
           meeting_count = (
             select count(distinct contact_meeting.id)
@@ -254,7 +254,7 @@ async function indexContactPage(
               then excluded.last_meeting_id
             else last_meeting_id
           end,
-          updated_at = excluded.updated_at
+          updated_at = max(updated_at, excluded.updated_at)
       `));
   if (writes.length > 0) {
     const [firstWrite, ...remainingWrites] = writes;

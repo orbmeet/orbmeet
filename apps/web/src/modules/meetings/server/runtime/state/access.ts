@@ -38,11 +38,27 @@ export function liveAdmissionOf(state: MeetingState, userId: string): Admission 
 
 /** Whether `attemptId` is one of the subject's own attempts that pruning forgot. */
 export function ownPrunedAttempt(state: MeetingState, subject: Subject, attemptId: string): boolean {
-  const admissionId = state.attempts[attemptId] ? undefined : state.prunedAttempts[attemptId]?.admissionId;
-  const admission = admissionId ? state.admissions[admissionId] : undefined;
-  if (!admission) return false;
-  if (!ownsAdmission(subject, admission)) throw Errors.FORBIDDEN();
-  return true;
+  if (state.attempts[attemptId]) return false;
+  const pruned = state.prunedAttempts[attemptId];
+  if (!pruned) return false;
+  const admission = state.admissions[pruned.admissionId];
+  if (admission) {
+    if (!ownsAdmission(subject, admission)) throw Errors.FORBIDDEN();
+    return true;
+  }
+  // A pruned guest attempt outlives its pruned guest admission via its saved
+  // `guestSecretHash`, which `resolveSubject` verifies into `subject.verified`.
+  if (pruned.guestSecretHash) {
+    if (
+      subject.kind === "guest" &&
+      subject.admissionId === pruned.admissionId &&
+      subject.verified
+    ) {
+      return true;
+    }
+    throw Errors.FORBIDDEN();
+  }
+  return false;
 }
 
 export function ownAttempt(state: MeetingState, subject: Subject, attemptId: string): Attempt {

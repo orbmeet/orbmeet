@@ -229,6 +229,20 @@ export function MeetingWhiteboardPanel({
     );
   }
 
+  if (historyQuery.isError) {
+    return (
+      <div {...stylex.props(styles.notice)} role="alert">
+        <span {...stylex.props(styles.errorText)}>
+          <AlertTriangle size={14} /> {getErrorMessage(historyQuery.error, "Could not load meeting whiteboards.")}
+        </span>
+        <Button size="sm" variant="secondary" onClick={() => void historyQuery.refetch()}>
+          <RefreshCw size={14} />
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
   if (whiteboards.length === 0) {
     if (isCapturing) {
       return (
@@ -378,10 +392,14 @@ export function MeetingWhiteboardPanel({
         </div>
       ) : (
         <div {...stylex.props(styles.notice)}>
-          {snapshotQuery.isPending || isCapturing ? (
+          {snapshotQuery.isLoading || isCapturing ? (
             <span {...stylex.props(styles.noticeStatus)}>
               <Spinner size="sm" />
               {isCapturing ? "Finalizing whiteboard snapshot…" : "Loading whiteboard snapshot…"}
+            </span>
+          ) : snapshotQuery.isError ? (
+            <span {...stylex.props(styles.errorText)}>
+              <AlertTriangle size={14} /> {getErrorMessage(snapshotQuery.error, "Could not load whiteboard snapshot.")}
             </span>
           ) : (
             "This whiteboard snapshot is not ready yet."

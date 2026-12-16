@@ -28,6 +28,7 @@ import { logError } from "@/lib/logger";
 import { normalizeEmail } from "@/modules/identity/contract/auth/email-normalization";
 import type { OrganizationRole } from "@/modules/organizations/contract/types";
 import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
+import { activeSpaceWhere } from "@/platform/database/db-invariants";
 import { enforceRateLimit } from "@/platform/http/rate-limit.server";
 import { loadOrganizationPlan, organizationHasOpenSeatSql } from "@/modules/billing/server/entitlements.server";
 import {
@@ -331,6 +332,7 @@ export async function removeOrganizationMember(
     .where(
       and(
         eq(spaces.organizationId, organizationId),
+        activeSpaceWhere(spaces),
         eq(spaceMembers.userId, memberUserId),
       ),
     )
@@ -366,6 +368,7 @@ export async function removeOrganizationMember(
           from ${spaceMembers} member
           inner join ${spaces} funded_space on funded_space.id = member.space_id
           where funded_space.organization_id = ${organizationId}
+            and funded_space.archived_at is null
             and member.user_id = ${memberUserId}
         )`,
           ),

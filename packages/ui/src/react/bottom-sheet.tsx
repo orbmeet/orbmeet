@@ -226,6 +226,7 @@ function useDismiss(element: HTMLElement | null, open: boolean, onClose: () => v
     const outside = (event: Event) =>
       event.target instanceof Node &&
       !element.contains(event.target) &&
+      !(event.target instanceof Element && event.target.closest("[data-orbmeet-portal-overlay]")) &&
       !(passThrough && event.target instanceof Element && event.target.closest(passThrough));
     const onPointerDown = (event: PointerEvent) => {
       if (!outside(event) || (event.pointerType === "mouse" && event.button !== 0)) return;
@@ -240,6 +241,8 @@ function useDismiss(element: HTMLElement | null, open: boolean, onClose: () => v
       event.stopPropagation();
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (document.querySelector("[data-orbmeet-portal-overlay]")) return;
       if (isKey(event, "Escape")) onCloseRef.current();
     };
     document.addEventListener("pointerdown", onPointerDown, true);

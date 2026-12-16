@@ -1,7 +1,5 @@
 import * as React from "react";
 import { Check } from "lucide-react";
-import { RoomEvent, Track, TrackEvent, type LocalTrack } from "livekit-client";
-import { useMaybeRoomContext } from "@/modules/meetings/client/livekit-react";
 import { layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
 import { accent, ink, neutral } from "@orbmeet/ui/tokens/colors.stylex";
 import { radii } from "@orbmeet/ui/tokens/radii.stylex";
@@ -64,13 +62,15 @@ const styles = stylex.create({
 
 export interface MeetingAudioDevicePanelProps {
   isMicOn: boolean;
+  /** Reactive local microphone track owned by `MeetingMedia`. */
+  micTrack?: MediaStreamTrack | null;
   audioDevices: MediaDeviceInfo[];
   currentAudioDeviceId?: string;
   onSelectAudioDevice: (deviceId: string | undefined) => Promise<void>;
   audioOutputDevices?: MediaDeviceInfo[];
   currentAudioOutputDeviceId?: string;
   onSelectAudioOutputDevice?: (deviceId: string | undefined) => Promise<void>;
-  /** Avoid room subscriptions while the containing popover or sheet is closed. */
+  /** Avoid metering while the containing popover or sheet is closed. */
   active?: boolean;
   sx?: StyleXStyles;
 }
@@ -82,6 +82,7 @@ export interface MeetingAudioDevicePanelProps {
  */
 export function MeetingAudioDevicePanel({
   isMicOn,
+  micTrack = null,
   audioDevices,
   currentAudioDeviceId,
   onSelectAudioDevice,
@@ -91,7 +92,7 @@ export function MeetingAudioDevicePanel({
   active = true,
   sx,
 }: MeetingAudioDevicePanelProps) {
-  const micTrack = useLocalMicrophoneTrack(active);
+  const liveTrack = active && micTrack?.readyState === "live" ? micTrack : null;
 
   return (
     <div {...stylex.props(styles.root, sx)}>
@@ -115,61 +116,10 @@ export function MeetingAudioDevicePanel({
       )}
       <div {...stylex.props(styles.section, styles.meter)}>
         <SectionLabel>Input level</SectionLabel>
-        <MicrophoneLevelMeter track={micTrack} enabled={isMicOn} />
+        <MicrophoneLevelMeter track={liveTrack} enabled={isMicOn} />
       </div>
     </div>
   );
-}
-
-/**
- * Follow the local microphone across publish, mute, and device replacement so
- * the level meter never holds a stopped MediaStreamTrack after a hot-plug.
- */
-function useLocalMicrophoneTrack(active: boolean): MediaStreamTrack | null {
-  const room = useMaybeRoomContext();
-  const [track, setTrack] = React.useState<MediaStreamTrack | null>(null);
-
-  React.useEffect(() => {
-    if (!active || !room) {
-      setTrack(null);
-      return;
-    }
-
-    let boundTrack: LocalTrack | null = null;
-    const update = () => {
-      const publication = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-      const localTrack = publication?.track ?? null;
-      if (localTrack !== boundTrack) {
-        boundTrack?.off(TrackEvent.Restarted, update);
-        boundTrack = localTrack;
-        boundTrack?.on(TrackEvent.Restarted, update);
-      }
-      const mediaTrack = publication?.track?.mediaStreamTrack ?? null;
-      setTrack(mediaTrack && mediaTrack.readyState === "live" ? mediaTrack : null);
-    };
-    const handleMuteEvent = (publication: { source?: Track.Source }, participant: unknown) => {
-      if (participant === room.localParticipant && publication.source === Track.Source.Microphone) {
-        update();
-      }
-    };
-
-    update();
-    room.on(RoomEvent.LocalTrackPublished, update);
-    room.on(RoomEvent.LocalTrackUnpublished, update);
-    room.on(RoomEvent.TrackMuted, handleMuteEvent);
-    room.on(RoomEvent.TrackUnmuted, handleMuteEvent);
-    room.on(RoomEvent.ActiveDeviceChanged, update);
-    return () => {
-      room.off(RoomEvent.LocalTrackPublished, update);
-      room.off(RoomEvent.LocalTrackUnpublished, update);
-      room.off(RoomEvent.TrackMuted, handleMuteEvent);
-      room.off(RoomEvent.TrackUnmuted, handleMuteEvent);
-      room.off(RoomEvent.ActiveDeviceChanged, update);
-      boundTrack?.off(TrackEvent.Restarted, update);
-    };
-  }, [active, room]);
-
-  return track;
 }
 
 function SectionLabel({ children }: { children: React.ReactNode }) {

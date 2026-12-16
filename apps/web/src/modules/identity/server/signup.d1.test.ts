@@ -65,6 +65,7 @@ describe("verifyOtpImpl", () => {
       image: null,
       timeZone: null,
       appearance: "system",
+      notifyOnMeetingJoin: true,
       plan: "free",
       role: "user",
       subscriptionStatus: null,

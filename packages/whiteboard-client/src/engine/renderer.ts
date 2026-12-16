@@ -526,7 +526,7 @@ function drawSelectionOverlay(
   const single = isSingle ? selected[0] : null;
   const bounds = isSingle && single
     ? { x: single.x, y: single.y, w: Math.max(1, single.w), h: Math.max(1, single.h) }
-    : selectionBounds(selected);
+    : selectionBounds(selected, doc);
   if (!bounds) return;
 
   ctx.save();

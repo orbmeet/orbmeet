@@ -156,6 +156,50 @@ describe("joining", () => {
     expect(m.state.attempts[newer.attemptId].endedAt).toBeNull();
   });
 
+  it("recognizes pruned guest attempts via saved guestSecretHash after admission pruning", () => {
+    const m = new Meeting({ allowGuests: true });
+    const h = m.admitted(host);
+    m.joined(h.identity);
+
+    const guestJoined = m.admitted(
+      { kind: "guest", admissionId: null, verified: false },
+      { guestSecretHash: "hashed_secret" },
+    );
+    m.joined(guestJoined.identity);
+    const verifiedGuest: Subject = {
+      kind: "guest",
+      admissionId: guestJoined.admissionId,
+      verified: true,
+    };
+    m.apply({ kind: "leave", subject: verifiedGuest, attemptId: guestJoined.attemptId });
+    m.apply({ kind: "removed", placement: m.here(), identity: guestJoined.identity });
+
+    // Advance past retention so both the attempt and guest admission are pruned.
+    m.advance(SETTLED_ATTEMPT_RETENTION_MS + 1_000);
+    m.advance(1_000);
+    expect(m.state.attempts[guestJoined.attemptId]).toBeUndefined();
+    expect(m.state.admissions[guestJoined.admissionId]).toBeUndefined();
+    expect(m.state.prunedAttempts[guestJoined.attemptId]?.guestSecretHash).toBe("hashed_secret");
+
+    // Delayed leave / raiseHand from the verified guest is recognized rather than NOT_FOUND.
+    expect(m.apply({ kind: "leave", subject: verifiedGuest, attemptId: guestJoined.attemptId }).reply).toEqual({
+      kind: "left",
+      found: false,
+    });
+    expect(
+      m.refuse({ kind: "raiseHand", subject: verifiedGuest, attemptId: guestJoined.attemptId, raiseId: "r1" }).code,
+    ).toBe("MEETING_CONNECTION_CLOSED");
+
+    // An unverified caller naming that pruned guest attempt receives FORBIDDEN.
+    expect(
+      m.refuse({
+        kind: "leave",
+        subject: { kind: "guest", admissionId: guestJoined.admissionId, verified: false },
+        attemptId: guestJoined.attemptId,
+      }).code,
+    ).toBe("FORBIDDEN");
+  });
+
   it("moves the meeting only for a join it lets in", () => {
     const m = new Meeting({ allowGuests: false, spaceKind: "shared" });
     const h = m.admitted(host);

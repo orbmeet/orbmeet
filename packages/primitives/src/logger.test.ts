@@ -77,4 +77,30 @@ describe("createLogger", () => {
     logger.error("loud");
     expect(lines.map((line) => line.entry.msg)).toEqual(["loud"]);
   });
+
+  it("never throws on throwing getters, preserves built-ins, and protects envelope fields", () => {
+    const { logger, lines } = capture("info");
+    const hostile = {
+      get boom() {
+        throw new Error("getter");
+      },
+    };
+    expect(() => logger.error("safe", hostile)).not.toThrow();
+    expect(lines[0].entry).toMatchObject({ level: "error", msg: "safe", args: "[Unserializable]" });
+
+    logger.error("builtins", {
+      at: new Date("2026-01-01T00:00:00.000Z"),
+      url: new URL("https://orbmeet.com/a"),
+      re: /abc/i,
+      level: "info",
+      msg: "spoofed",
+    });
+    expect(lines[1].entry).toMatchObject({
+      level: "error",
+      msg: "builtins",
+      at: "2026-01-01T00:00:00.000Z",
+      url: "https://orbmeet.com/a",
+      re: "/abc/i",
+    });
+  });
 });

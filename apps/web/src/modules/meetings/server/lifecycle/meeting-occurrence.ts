@@ -11,18 +11,21 @@ import type { PlanLimits } from "@/modules/billing/contract/plan-limits";
 import type { SubscriptionTier } from "@/modules/billing/contract/types";
 
 import { getRunChanges, isUniqueConstraintError } from "@/platform/database/db-utils";
+import { clampedTimestamp } from "@/platform/database/db-invariants";
 import { assertSpaceCapability, retainsSpaceViewerSql } from "@/modules/spaces/server/helpers";
 
 const OPEN_MEETING_COLUMNS = {
   id: true,
   title: true,
   startedByUserId: true,
+  organizerUserId: true,
   spaceId: true,
   spaceKind: true,
   allowGuests: true,
   recordingEnabled: true,
   joinPolicy: true,
   startedAt: true,
+  hostNotifiedAt: true,
   activeEgressId: true,
   activeStreamEgressId: true,
   egressStateRevision: true,
@@ -35,12 +38,14 @@ interface OpenMeetingOccurrence {
   id: string;
   title: string | null;
   startedByUserId: string | null;
+  organizerUserId: string | null;
   spaceId: string;
   spaceKind: "personal" | "shared";
   allowGuests: boolean;
   recordingEnabled: boolean;
   joinPolicy: "open" | "approval_required" | "closed";
   startedAt: Date;
+  hostNotifiedAt: Date | null;
   activeEgressId: string | null;
   activeStreamEgressId: string | null;
   egressStateRevision: number;
@@ -101,11 +106,12 @@ export async function insertMeetingForLinkWithinLimit(
     recordingEnabled: boolean;
     joinPolicy: "open" | "approval_required" | "closed";
     startedAt: Date;
-    linkExpiresAt: Date | null;
     maxConcurrentMeetings: number | null;
     /** One-time links host exactly one occurrence, open or ended. */
     requireLinkUnused?: boolean;
     meetingScheduleId?: string | null;
+    /** Reset any prior host-waiting notification cooldown when a host starts the meeting. */
+    clearHostNotification?: boolean;
   },
 ): Promise<boolean> {
   const startedAtSeconds = Math.floor(input.startedAt.getTime() / 1000);
@@ -218,13 +224,17 @@ export async function insertMeetingForLinkWithinLimit(
             and ${scheduledWindowCondition}`),
     ),
     db.update(meetingLinks).set({
-      lastUsedAt: input.startedAt,
-      updatedAt: input.startedAt,
+      lastUsedAt: clampedTimestamp(meetingLinks.createdAt, input.startedAt),
+      updatedAt: clampedTimestamp(meetingLinks.createdAt, input.startedAt),
       // A one-time link is spent by the occurrence it mints. The guarded
       // insert above and this write share the batch, so a spent link makes
       // both statements zero-row no-ops rather than a second meeting.
-      ...(input.requireLinkUnused ? { spentAt: input.startedAt } : {}),
-      ...(input.linkExpiresAt ? { expiresAt: input.linkExpiresAt } : {}),
+      ...(input.requireLinkUnused
+        ? { spentAt: clampedTimestamp(meetingLinks.createdAt, input.startedAt) }
+        : {}),
+      ...(input.clearHostNotification
+        ? { hostNotifiedAt: null, hostNotifiedWaitKey: null }
+        : {}),
     }).where(sql`
           ${meetingLinks.id} = ${input.meetingLinkId}
           and exists (
@@ -234,7 +244,10 @@ export async function insertMeetingForLinkWithinLimit(
         `),
     db
       .update(meetingSchedules)
-      .set({ meetingId: input.meetingId, updatedAt: input.startedAt })
+      .set({
+        meetingId: input.meetingId,
+        updatedAt: clampedTimestamp(meetingSchedules.createdAt, input.startedAt),
+      })
       .where(
         and(
           eq(meetingSchedules.id, input.meetingScheduleId ?? ""),
@@ -271,7 +284,7 @@ export async function acquireMeetingOccurrence(
   // Starting a meeting is a Space capability, whatever the space kind: the
   // personal space grants it to its owner only.
   if (!starter) throw Errors.MEETING_NOT_STARTED();
-  await assertSpaceCapability(db, meetingLink.spaceId, starter.id, "canStartMeetings").catch(
+  const starterAccess = await assertSpaceCapability(db, meetingLink.spaceId, starter.id, "canStartMeetings").catch(
     (error: unknown) => {
       // Hide authorization details from link visitors, but do not disguise a
       // database/provider outage as a normal "wait for the host" response.
@@ -316,10 +329,10 @@ export async function acquireMeetingOccurrence(
       recordingEnabled: limits.recordingEnabled,
       joinPolicy: schedule?.joinPolicy ?? meetingLink.joinPolicy,
       startedAt: now,
-      linkExpiresAt: meetingLink.reusePolicy === "reusable" ? null : meetingLink.expiresAt,
       maxConcurrentMeetings: limits.maxConcurrentMeetings,
       requireLinkUnused: meetingLink.reusePolicy === "one_time",
       meetingScheduleId: schedule?.id ?? null,
+      clearHostNotification: starterAccess.capabilities.canManage,
     });
     if (created) {
       // Whiteboard document and surface state are both created lazily. A

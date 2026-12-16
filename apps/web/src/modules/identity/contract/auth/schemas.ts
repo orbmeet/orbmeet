@@ -69,6 +69,8 @@ export const updateProfileSchema = v.object({
 
 export const setAppearanceSchema = v.object({ appearance: v.picklist(APPEARANCES) });
 
+export const setMeetingJoinNotificationsSchema = v.object({ enabled: v.boolean() });
+
 export const revokeSessionSchema = v.object({
   sessionId: idSchema,
   credential: stepUpCredentialSchema,

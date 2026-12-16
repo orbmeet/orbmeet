@@ -198,9 +198,18 @@ export class WhiteboardSyncClient {
       return;
     }
     while (this.sendQueue.length > 0) {
+      const next = this.sendQueue[0];
+      if (next.bytes === 0) {
+        // Ordered trailing ephemeral frame (e.g. `erase.preview { active: false }`):
+        // wait until preceding durable ops have flushed, without consuming op burst budget.
+        this.sendQueue.shift();
+        if (this.ws.bufferedAmount <= 256 * 1024) {
+          this.ws.send(next.payload);
+        }
+        continue;
+      }
       const now = Date.now();
       const usage = this.pruneSentHistory(now);
-      const next = this.sendQueue[0];
       const fitsCount = usage.count + 1 <= MAX_BURST_OPS_PER_WINDOW;
       const fitsBytes = usage.bytes === 0 || usage.bytes + next.bytes <= MAX_BURST_BYTES_PER_WINDOW;
       if (!fitsCount || !fitsBytes) {
@@ -222,7 +231,18 @@ export class WhiteboardSyncClient {
     // Drop ephemeral frames if socket is backed up so durable ops always win
     if (this.ws.bufferedAmount > 256 * 1024) return;
     const msg: ClientWireMessage = { type: "ephemeral", event };
-    this.ws.send(JSON.stringify(msg));
+    const payload = JSON.stringify(msg);
+    // Keep erase/transform preview teardowns ordered behind queued durable ops so
+    // erased/transformed elements don't flash back before their commit op sends.
+    if (
+      this.sendQueue.length > 0
+      && (event.kind === "erase.preview" || event.kind === "transform.preview")
+      && !event.active
+    ) {
+      this.sendQueue.push({ payload, bytes: 0 });
+      return;
+    }
+    this.ws.send(payload);
   }
 
   /** Force an immediate fresh token + reconnect (e.g. host switched boards). */

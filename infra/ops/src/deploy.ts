@@ -147,9 +147,11 @@ async function applyNode(ctx: Context, name: string): Promise<void> {
           + `rerun with --yes to restart its ${describe(live)} now`);
       }
     } else {
+      // Publish weight=0 BEFORE persisting `drained.json` so a failed Cloudflare
+      // secret publish never strands a healthy node drained on disk.
+      await publish(ctx, name);
       drained.add(name);
       writeDrained(ctx, drained);
-      await publish(ctx);
       let applyStarted = false;
       let applySucceeded = false;
       try {

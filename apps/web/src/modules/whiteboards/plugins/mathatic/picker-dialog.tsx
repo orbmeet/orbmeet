@@ -566,6 +566,21 @@ export interface MathaticPickerDialogProps {
   initialPaper?: MathaticInitialPaper | null;
 }
 
+const EMPTY_SITTINGS: MathaticSitting[] = [];
+const EMPTY_PROBLEMS: MathaticProblemSummary[] = [];
+
+type AsyncState<T> =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; data: T }
+  | { status: "error"; error: string };
+
+interface SearchPageData {
+  results: MathaticProblemSummary[];
+  total: number;
+  totalPages: number;
+}
+
 export function MathaticPickerDialog({
   open,
   onClose,
@@ -577,22 +592,16 @@ export function MathaticPickerDialog({
   const [mode, setMode] = useState<PickerMode>("papers");
   const [locale, setLocale] = useState<MathaticLocale>(() => readStoredLocale("en"));
 
-  // Archive metadata
-  const [meta, setMeta] = useState<MathaticMetaResponse | null>(null);
-  const [metaLoading, setMetaLoading] = useState(false);
-  const [metaError, setMetaError] = useState<string | null>(null);
-
-  // Paper-first browser state
+  // Explicit async state machines: impossible for stale data, loading flags, or
+  // error banners to leak across mode switches, aborts, or empty results.
+  const [metaState, setMetaState] = useState<AsyncState<MathaticMetaResponse>>({ status: "idle" });
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<MathaticCategory>(() => readStoredCategory("junior"));
-  const [sittings, setSittings] = useState<MathaticSitting[]>([]);
-  const [sittingsLoading, setSittingsLoading] = useState(false);
+  const [sittingsState, setSittingsState] = useState<AsyncState<MathaticSitting[]>>({ status: "idle" });
   const [selectedSittingKey, setSelectedSittingKey] = useState<string | null>(null);
-  const [paperProblems, setPaperProblems] = useState<MathaticProblemSummary[]>([]);
-  const [paperLoading, setPaperLoading] = useState(false);
-  const [paperError, setPaperError] = useState<string | null>(null);
+  const [paperState, setPaperState] = useState<AsyncState<MathaticProblemSummary[]>>({ status: "idle" });
 
-  // Search state
+  // Search filters + state
   const [searchText, setSearchText] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [searchCategory, setSearchCategory] = useState<MathaticCategory | "all">("all");
@@ -602,23 +611,23 @@ export function MathaticPickerDialog({
   const [withAnswer, setWithAnswer] = useState(false);
   const [withSolution, setWithSolution] = useState(false);
   const [searchPage, setSearchPage] = useState(1);
-  const [searchResults, setSearchResults] = useState<MathaticProblemSummary[]>([]);
-  const [searchTotal, setSearchTotal] = useState(0);
-  const [searchTotalPages, setSearchTotalPages] = useState(1);
-  const [searchLoading, setSearchLoading] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchState, setSearchState] = useState<AsyncState<SearchPageData>>({ status: "idle" });
 
-  // Random state
+  // Random roll trigger + unified preview state (covers both Papers/Search detail and Random)
   const [randomRollSeed, setRandomRollSeed] = useState(0);
-  const [randomLoading, setRandomLoading] = useState(false);
-  const [randomError, setRandomError] = useState<string | null>(null);
-
-  // Selected problem & detail preview
   const [selectedSummary, setSelectedSummary] = useState<MathaticProblemSummary | null>(null);
-  const [detail, setDetail] = useState<MathaticProblemDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [previewState, setPreviewState] = useState<AsyncState<MathaticProblemDetail>>({ status: "idle" });
   const [placing, setPlacing] = useState(false);
+
+  const meta = metaState.status === "ready" ? metaState.data : null;
+  const sittings = sittingsState.status === "ready" ? sittingsState.data : EMPTY_SITTINGS;
+  const paperProblems = paperState.status === "ready" ? paperState.data : EMPTY_PROBLEMS;
+  const searchResults = searchState.status === "ready" ? searchState.data.results : EMPTY_PROBLEMS;
+  const searchTotal = searchState.status === "ready" ? searchState.data.total : 0;
+  const searchTotalPages = searchState.status === "ready" ? searchState.data.totalPages : 1;
+  const detail = previewState.status === "ready" ? previewState.data : null;
+  const previewLoading = previewState.status === "loading";
+  const previewError = previewState.status === "error" ? previewState.error : null;
 
   const pendingPaperIdRef = useRef<string | null>(null);
 
@@ -664,38 +673,42 @@ export function MathaticPickerDialog({
 
   // 1. Load archive metadata on open.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setMetaState((prev) => (prev.status === "loading" ? { status: "idle" } : prev));
+      return;
+    }
     const ac = new AbortController();
-    setMetaLoading(true);
-    setMetaError(null);
+    setMetaState({ status: "loading" });
     void client
       .getMeta(ac.signal)
       .then((data) => {
         if (ac.signal.aborted) return;
-        setMeta(data);
+        setMetaState({ status: "ready", data });
         setSelectedYear((prev) => prev ?? data.years[0] ?? null);
       })
       .catch((error: unknown) => {
         if (isAbortError(error) || ac.signal.aborted) return;
-        setMetaError(error instanceof Error ? error.message : "Could not load Mathatic archive");
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setMetaLoading(false);
+        setMetaState({
+          status: "error",
+          error: error instanceof Error ? error.message : "Could not load Mathatic archive",
+        });
       });
     return () => ac.abort();
   }, [open, client]);
 
   // 2. Load sittings whenever year changes in Papers mode.
   useEffect(() => {
-    if (!open || mode !== "papers" || selectedYear === null) return;
+    if (!open || mode !== "papers" || selectedYear === null) {
+      setSittingsState((prev) => (prev.status === "loading" ? { status: "idle" } : prev));
+      return;
+    }
     const ac = new AbortController();
-    setSittingsLoading(true);
-    setPaperError(null);
+    setSittingsState({ status: "loading" });
     void client
       .getSittings(selectedYear, ac.signal)
       .then((data) => {
         if (ac.signal.aborted) return;
-        setSittings(data.sittings);
+        setSittingsState({ status: "ready", data: data.sittings });
 
         const targetPaperId = pendingPaperIdRef.current;
         if (targetPaperId) {
@@ -719,11 +732,10 @@ export function MathaticPickerDialog({
       })
       .catch((error: unknown) => {
         if (isAbortError(error) || ac.signal.aborted) return;
-        setPaperError(error instanceof Error ? error.message : "Could not load sittings");
-        setSittings([]);
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setSittingsLoading(false);
+        setSittingsState({
+          status: "error",
+          error: error instanceof Error ? error.message : "Could not load sittings",
+        });
       });
     return () => ac.abort();
   }, [open, mode, selectedYear, selectedCategory, client]);
@@ -745,19 +757,17 @@ export function MathaticPickerDialog({
 
   // 3. Load problems for the selected paper.
   useEffect(() => {
-    if (!open || mode !== "papers") return;
-    if (!activePaper) {
-      setPaperProblems([]);
+    if (!open || mode !== "papers" || !activePaper) {
+      setPaperState({ status: "idle" });
       return;
     }
     const ac = new AbortController();
-    setPaperLoading(true);
-    setPaperError(null);
+    setPaperState({ status: "loading" });
     void client
       .getPaper(activePaper.id, locale, ac.signal)
       .then((data) => {
         if (ac.signal.aborted) return;
-        setPaperProblems(data.problems);
+        setPaperState({ status: "ready", data: data.problems });
         setSelectedSummary((prev) => {
           if (prev && data.problems.some((p) => p.problemId === prev.problemId && p.paper.id === prev.paper.id)) {
             return data.problems.find((p) => p.problemId === prev.problemId) ?? data.problems[0] ?? null;
@@ -767,21 +777,22 @@ export function MathaticPickerDialog({
       })
       .catch((error: unknown) => {
         if (isAbortError(error) || ac.signal.aborted) return;
-        setPaperError(error instanceof Error ? error.message : "Could not load paper");
-        setPaperProblems([]);
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setPaperLoading(false);
+        setPaperState({
+          status: "error",
+          error: error instanceof Error ? error.message : "Could not load paper",
+        });
       });
     return () => ac.abort();
   }, [open, mode, activePaper, locale, client]);
 
   // 4. Run search in Search mode.
   useEffect(() => {
-    if (!open || mode !== "search") return;
+    if (!open || mode !== "search") {
+      setSearchState((prev) => (prev.status === "loading" ? { status: "idle" } : prev));
+      return;
+    }
     const ac = new AbortController();
-    setSearchLoading(true);
-    setSearchError(null);
+    setSearchState({ status: "loading" });
     void client
       .search(
         {
@@ -800,9 +811,14 @@ export function MathaticPickerDialog({
       )
       .then((data) => {
         if (ac.signal.aborted) return;
-        setSearchResults(data.results);
-        setSearchTotal(data.total);
-        setSearchTotalPages(data.totalPages);
+        setSearchState({
+          status: "ready",
+          data: {
+            results: data.results,
+            total: data.total,
+            totalPages: data.totalPages,
+          },
+        });
         setSelectedSummary((prev) => {
           if (prev && data.results.some((p) => p.problemId === prev.problemId)) {
             return data.results.find((p) => p.problemId === prev.problemId) ?? data.results[0] ?? null;
@@ -812,11 +828,10 @@ export function MathaticPickerDialog({
       })
       .catch((error: unknown) => {
         if (isAbortError(error) || ac.signal.aborted) return;
-        setSearchError(error instanceof Error ? error.message : "Could not search problems");
-        setSearchResults([]);
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setSearchLoading(false);
+        setSearchState({
+          status: "error",
+          error: error instanceof Error ? error.message : "Could not search problems",
+        });
       });
     return () => ac.abort();
   }, [
@@ -834,62 +849,50 @@ export function MathaticPickerDialog({
     client,
   ]);
 
-  // 5. Roll a random problem in Random mode.
+  // 5. Unified preview loader (Random mode OR selected problem detail in Papers/Search).
+  // A single AsyncState<MathaticProblemDetail> guarantees stale details, loading spinners,
+  // and errors can never bleed across tab switches or empty selections.
   useEffect(() => {
-    if (!open || mode !== "random") return;
-    const ac = new AbortController();
-    setRandomLoading(true);
-    setRandomError(null);
-    void client
-      .getRandom(
-        {
-          lang: locale,
-          level: searchCategory,
-          round: searchRound || null,
-          year: searchYear || null,
-          topics: searchTopics,
-          withAnswer,
-          withSolution,
-        },
-        ac.signal,
-      )
-      .then((picked) => {
-        if (ac.signal.aborted) return;
-        setDetail(picked);
-      })
-      .catch((error: unknown) => {
-        if (isAbortError(error) || ac.signal.aborted) return;
-        setRandomError(error instanceof Error ? error.message : "No matching problem found");
-        setDetail(null);
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setRandomLoading(false);
-      });
-    return () => ac.abort();
-  }, [
-    open,
-    mode,
-    locale,
-    searchCategory,
-    searchRound,
-    searchYear,
-    searchTopics,
-    withAnswer,
-    withSolution,
-    randomRollSeed,
-    client,
-  ]);
+    if (!open) {
+      setPreviewState({ status: "idle" });
+      return;
+    }
+    if (mode === "random") {
+      const ac = new AbortController();
+      setPreviewState({ status: "loading" });
+      void client
+        .getRandom(
+          {
+            lang: locale,
+            level: searchCategory,
+            round: searchRound || null,
+            year: searchYear || null,
+            topics: searchTopics,
+            withAnswer,
+            withSolution,
+          },
+          ac.signal,
+        )
+        .then((picked) => {
+          if (ac.signal.aborted) return;
+          setPreviewState({ status: "ready", data: picked });
+        })
+        .catch((error: unknown) => {
+          if (isAbortError(error) || ac.signal.aborted) return;
+          setPreviewState({
+            status: "error",
+            error: error instanceof Error ? error.message : "No matching problem found",
+          });
+        });
+      return () => ac.abort();
+    }
 
-  // 6. Load full problem detail whenever selectedSummary changes in Papers or Search mode.
-  useEffect(() => {
-    if (!open || mode === "random") return;
     if (!selectedSummary) {
-      setDetail(null);
+      setPreviewState({ status: "idle" });
       return;
     }
     const ac = new AbortController();
-    setDetailLoading(true);
-    setDetailError(null);
+    setPreviewState({ status: "loading" });
     void client
       .getProblem(
         {
@@ -902,18 +905,30 @@ export function MathaticPickerDialog({
       )
       .then((loaded) => {
         if (ac.signal.aborted) return;
-        setDetail(loaded);
+        setPreviewState({ status: "ready", data: loaded });
       })
       .catch((error: unknown) => {
         if (isAbortError(error) || ac.signal.aborted) return;
-        setDetailError(error instanceof Error ? error.message : "Could not load problem details");
-        setDetail(null);
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setDetailLoading(false);
+        setPreviewState({
+          status: "error",
+          error: error instanceof Error ? error.message : "Could not load problem details",
+        });
       });
     return () => ac.abort();
-  }, [open, mode, selectedSummary, locale, client]);
+  }, [
+    open,
+    mode,
+    selectedSummary,
+    locale,
+    searchCategory,
+    searchRound,
+    searchYear,
+    searchTopics,
+    withAnswer,
+    withSolution,
+    randomRollSeed,
+    client,
+  ]);
 
   const placeDetail = useCallback(
     async (problemDetail: MathaticProblemDetail, targetMode: MathaticPlacementMode) => {
@@ -983,7 +998,19 @@ export function MathaticPickerDialog({
   const quickYears = years.slice(0, QUICK_YEAR_COUNT);
   const olderYears = years.slice(QUICK_YEAR_COUNT);
   const listItems = mode === "papers" ? paperProblems : searchResults;
-  const listLoading = mode === "papers" ? (metaLoading || sittingsLoading || paperLoading) : searchLoading;
+  const searchLoading = searchState.status === "loading";
+  const listLoading =
+    mode === "papers"
+      ? (metaState.status === "loading" || sittingsState.status === "loading" || paperState.status === "loading")
+      : searchLoading;
+  const metaError = metaState.status === "error" ? metaState.error : null;
+  const paperError =
+    paperState.status === "error"
+      ? paperState.error
+      : sittingsState.status === "error"
+        ? sittingsState.error
+        : null;
+  const searchError = searchState.status === "error" ? searchState.error : null;
   const listError = metaError ?? (mode === "papers" ? paperError : searchError);
   const defaultPlaceMode: MathaticPlacementMode = activePageHasContent ? "new" : "current";
 
@@ -1213,7 +1240,7 @@ export function MathaticPickerDialog({
                     type="button"
                     {...stylex.props(styles.btn, styles.primaryBtn)}
                     onClick={() => setRandomRollSeed((s) => s + 1)}
-                    disabled={randomLoading}
+                    disabled={previewLoading}
                   >
                     <Shuffle size={13} />
                     <span>Roll another</span>
@@ -1313,6 +1340,7 @@ export function MathaticPickerDialog({
                         {...stylex.props(styles.problemRow, isSelected && styles.problemRowSelected)}
                         onClick={() => setSelectedSummary(item)}
                         onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
                             setSelectedSummary(item);
@@ -1390,24 +1418,24 @@ export function MathaticPickerDialog({
             {/* Preview & placement pane */}
             <div {...stylex.props(styles.previewPane)}>
               <div {...stylex.props(styles.previewScroll)}>
-                {(detailLoading || randomLoading) && (
+                {previewLoading && (
                   <div {...stylex.props(styles.emptyState)}>
                     <Loader2 size={18} />
                     <span>Loading problem…</span>
                   </div>
                 )}
 
-                {!detailLoading && !randomLoading && (detailError || randomError) && (
-                  <div {...stylex.props(styles.errorBanner)}>{detailError ?? randomError}</div>
+                {!previewLoading && previewError && (
+                  <div {...stylex.props(styles.errorBanner)}>{previewError}</div>
                 )}
 
-                {!detailLoading && !randomLoading && !detailError && !randomError && !detail && (
+                {!previewLoading && !previewError && !detail && (
                   <div {...stylex.props(styles.emptyState)}>
                     Select a problem to preview its full statement and diagrams.
                   </div>
                 )}
 
-                {!detailLoading && !randomLoading && detail && (
+                {!previewLoading && detail && (
                   <>
                     <div {...stylex.props(styles.problemRowTop)}>
                       <h3 {...stylex.props(styles.previewTitle)}>

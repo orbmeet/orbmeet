@@ -45,7 +45,12 @@ export function createLogger({ minLevel, write = writeToConsole, context }: Logg
   const min = LEVEL_RANK[minLevel];
   const log = (level: LogLevel, message: string, args: unknown[]) => {
     if (LEVEL_RANK[level] > min) return;
-    const entry = logEntry(level, message, args, context?.());
+    let entry: Record<string, unknown>;
+    try {
+      entry = logEntry(level, message, args, context?.());
+    } catch {
+      entry = { ts: new Date().toISOString(), level, msg: message, args: "[Unserializable]" };
+    }
     write(level, stringifyEntry(entry), entry);
   };
   return {
@@ -67,13 +72,18 @@ export function logEntry(
   args: readonly unknown[],
   context?: Record<string, unknown>,
 ): Record<string, unknown> {
-  const entry: Record<string, unknown> = { ts: new Date().toISOString(), level, msg: message };
+  const ts = new Date().toISOString();
+  const entry: Record<string, unknown> = { ts, level, msg: message };
   if (context) Object.assign(entry, serializeLogValue(context));
   let rest = args;
   if (rest.length > 0 && isPlainObject(rest[0])) {
     Object.assign(entry, serializeLogValue(rest[0]));
     rest = rest.slice(1);
   }
+  // Never allow merged context or field objects to overwrite reserved envelope keys.
+  entry.ts = ts;
+  entry.level = level;
+  entry.msg = message;
   if (rest.length > 0) entry.args = rest.map((value) => serializeLogValue(value));
   return entry;
 }
@@ -89,7 +99,9 @@ function stringifyEntry(entry: Record<string, unknown>): string {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Error);
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 const CYCLE = "[Circular]";
@@ -108,7 +120,12 @@ export function serializeLogValue(
   depth = 0,
 ): unknown {
   if (keyHint && SENSITIVE_KEY_RE.test(keyHint)) return REDACTED;
-  if (!(value instanceof Error) && !Array.isArray(value) && !isPlainObject(value)) return value;
+  if (value instanceof RegExp) return value.toString();
+  if (value instanceof URL) return value.href;
+  if (value instanceof Date) return value.toISOString();
+  if (!(value instanceof Error) && !Array.isArray(value) && !(value instanceof Map) && !(value instanceof Set) && !isPlainObject(value)) {
+    return value;
+  }
   if (depth >= MAX_SERIALIZE_DEPTH) return TRUNCATED;
   // Only the current path is tracked, so a value that legitimately appears
   // twice in a tree still serializes twice; only a genuine cycle is cut.
@@ -117,6 +134,15 @@ export function serializeLogValue(
   try {
     if (value instanceof Error) return serializeError(value, seen, depth);
     if (Array.isArray(value)) return value.map((item) => serializeLogValue(item, undefined, seen, depth + 1));
+    if (value instanceof Set) return [...value].map((item) => serializeLogValue(item, undefined, seen, depth + 1));
+    if (value instanceof Map) {
+      return Object.fromEntries(
+        [...value.entries()].map(([k, v]) => {
+          const key = String(k);
+          return [key, SENSITIVE_KEY_RE.test(key) ? REDACTED : serializeLogValue(v, key, seen, depth + 1)];
+        }),
+      );
+    }
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [
         key,

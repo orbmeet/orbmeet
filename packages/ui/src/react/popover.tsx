@@ -66,6 +66,7 @@ export function PopoverContent({
   return (
     <BasePopover.Portal>
       <BasePopover.Positioner
+        data-orbmeet-portal-overlay=""
         side={side}
         sideOffset={sideOffset}
         align={align}

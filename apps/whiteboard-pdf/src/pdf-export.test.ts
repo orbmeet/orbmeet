@@ -13,6 +13,7 @@ import {
   renderPagePreviewSvg,
   richTextToReadablePdfText,
 } from "./pdf-export.ts";
+import { extractFirstFontFromTtc } from "./pdf-text.ts";
 
 describe("whiteboard-pdf export & preview", () => {
   it("exports a BoardDocument with strokes, shapes, text, and table into a valid PDF and SVG preview", async () => {
@@ -425,5 +426,46 @@ describe("whiteboard-pdf export & preview", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("does not garble longer LaTeX commands and extracts standalone fonts from .ttc collections", () => {
+    const text = richTextToReadablePdfText({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "inlineMath", attrs: { input: "\\pmod{5} \\cdots \\leftrightarrow", latex: "\\pmod{5} \\cdots \\leftrightarrow", syntax: "latex" } },
+          ],
+        },
+      ],
+    });
+    expect(text).toContain("\\pmod{5}");
+    expect(text).toContain("\\cdots");
+    expect(text).toContain("<->");
+    expect(text).not.toContain("±od");
+    expect(text).not.toContain("·s");
+
+    const ttc = new Uint8Array(64);
+    const view = new DataView(ttc.buffer);
+    view.setUint32(0, 0x74746366, false); // "ttcf"
+    view.setUint16(4, 1, false);
+    view.setUint16(6, 0, false);
+    view.setUint32(8, 1, false);
+    view.setUint32(12, 16, false);
+    view.setUint32(16, 0x4f54544f, false); // "OTTO"
+    view.setUint16(20, 1, false);
+    view.setUint32(28, 0x43464620, false); // "CFF "
+    view.setUint32(32, 0x12345678, false);
+    view.setUint32(36, 48, false);
+    view.setUint32(40, 4, false);
+    ttc.set([1, 2, 3, 4], 48);
+
+    const extracted = extractFirstFontFromTtc(ttc);
+    expect(extracted).not.toBeNull();
+    const outView = new DataView(extracted!.buffer);
+    expect(outView.getUint32(0, false)).toBe(0x4f54544f);
+    expect(outView.getUint32(20, false)).toBe(28);
+    expect([...extracted!.subarray(28, 32)]).toEqual([1, 2, 3, 4]);
   });
 });

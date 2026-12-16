@@ -500,10 +500,7 @@ export function useMeetingOrb({
       mayCancel: (run) => run.requesterUserId === selfKey,
       showShapes: (pageId, ids) => boardRef.current?.focusElements(pageId, ids),
       removeShapes: (ids) => {
-        const ok = boardRef.current?.controller.dispatchOp({
-          op: "element.delete",
-          elementIds: [...ids],
-        });
+        const ok = boardRef.current?.controller.deleteElements([...ids]);
         return ok ? null : "Could not remove items from board";
       },
     }),

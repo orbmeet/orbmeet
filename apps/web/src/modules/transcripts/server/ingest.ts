@@ -7,6 +7,7 @@ import { generateId } from "@/lib/ids";
 import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
 import type { TranscriptIngest } from "@orbmeet/caption-protocol/transcript-ingest";
 import { getRunChanges, withD1Retry } from "@/platform/database/db-utils";
+import { clampDateToFloor } from "@/platform/database/db-invariants";
 import { requestMeetingSummary, summaryMissesCommittedTranscript } from "./summary-jobs";
 import { connectionIsEnded, connectionIsUnfinished } from "@/modules/meetings/server/connection/state";
 
@@ -106,25 +107,28 @@ export function buildDeepgramTranscriptRows(
   meeting: { startedAt: Date; endedAt: Date | null },
 ) {
   const now = new Date();
-  return input.segments.map((segment) => ({
-    id: generateId("TRANSCRIPT"),
-    meetingId: input.meetingId,
-    admissionId: participant.admissionId,
-    connectionId: participant.connectionId,
-    participantIdentity: participant.livekitIdentity,
-    participantName: participant.displayName,
-    text: segment.text,
-    segmentId: `deepgram:${segment.segmentId}`,
-    language: segment.language ?? null,
-    // The VPS and Worker clocks are independently synchronized. Clamping keeps
-    // the capture second at or before the ingest second (the DB checks it)
-    // under skew — which would otherwise reject a valid batch and block every
-    // later segment behind it — and confines the caller-supplied time to the
-    // meeting's own window. The capture time keeps its milliseconds: it is
-    // what orders overlapping speakers.
-    startedAt: clampSegmentStartedAt(segment.startedAt, meeting, now),
-    updatedAt: now,
-  }));
+  return input.segments.map((segment) => {
+    const startedAt = clampSegmentStartedAt(segment.startedAt, meeting, now);
+    return {
+      id: generateId("TRANSCRIPT"),
+      meetingId: input.meetingId,
+      admissionId: participant.admissionId,
+      connectionId: participant.connectionId,
+      participantIdentity: participant.livekitIdentity,
+      participantName: participant.displayName,
+      text: segment.text,
+      segmentId: `deepgram:${segment.segmentId}`,
+      language: segment.language ?? null,
+      // The VPS and Worker clocks are independently synchronized. Clamping keeps
+      // the capture second at or before the ingest second (the DB checks it)
+      // under skew — which would otherwise reject a valid batch and block every
+      // later segment behind it — and confines the caller-supplied time to the
+      // meeting's own window. The capture time keeps its milliseconds: it is
+      // what orders overlapping speakers.
+      startedAt,
+      updatedAt: clampDateToFloor(now, startedAt),
+    };
+  });
 }
 
 export async function ingestDeepgramTranscripts(

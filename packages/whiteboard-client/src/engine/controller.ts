@@ -228,6 +228,7 @@ export class BoardController {
   private readonly localErasingIds = new Set<ElementId>();
   private readonly remoteTransformPreviews = new Map<string, TrackedRemoteTransformPreview>();
   private readonly remoteErasePreviews = new Map<string, TrackedRemoteErasePreview>();
+  private ephemeralExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   private localLaser: LiveLaser | null = null;
   private eraserCursor: EraserCursor | null = null;
   private bindingHighlight: BoardElement | null = null;
@@ -617,7 +618,57 @@ export class BoardController {
     this.remoteTransformPreviews.clear();
     this.remoteErasePreviews.clear();
     this.remoteStrokes.clear();
+    this.clearEphemeralExpiryTimer();
     if (changed) this.emitEphemeral();
+  }
+
+  private clearEphemeralExpiryTimer(): void {
+    if (this.ephemeralExpiryTimer !== null) {
+      clearTimeout(this.ephemeralExpiryTimer);
+      this.ephemeralExpiryTimer = null;
+    }
+  }
+
+  private scheduleEphemeralExpiryCheck(): void {
+    this.clearEphemeralExpiryTimer();
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const entry of this.remoteTransformPreviews.values()) earliest = Math.min(earliest, entry.updatedAt);
+    for (const entry of this.remoteErasePreviews.values()) earliest = Math.min(earliest, entry.updatedAt);
+    for (const entry of this.remoteStrokes.values()) earliest = Math.min(earliest, entry.updatedAt);
+    for (const entry of this.remoteLasers.values()) earliest = Math.min(earliest, entry.updatedAt);
+    if (!Number.isFinite(earliest)) return;
+    const delayMs = Math.max(50, earliest + EPHEMERAL_STALE_TTL_MS - Date.now() + 25);
+    this.ephemeralExpiryTimer = setTimeout(() => {
+      this.ephemeralExpiryTimer = null;
+      const now = Date.now();
+      let pruned = false;
+      for (const [sid, entry] of this.remoteTransformPreviews) {
+        if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+          this.remoteTransformPreviews.delete(sid);
+          pruned = true;
+        }
+      }
+      for (const [sid, entry] of this.remoteErasePreviews) {
+        if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+          this.remoteErasePreviews.delete(sid);
+          pruned = true;
+        }
+      }
+      for (const [id, entry] of this.remoteStrokes) {
+        if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+          this.remoteStrokes.delete(id);
+          pruned = true;
+        }
+      }
+      for (const [sid, entry] of this.remoteLasers) {
+        if (now - entry.updatedAt > EPHEMERAL_STALE_TTL_MS) {
+          this.remoteLasers.delete(sid);
+          pruned = true;
+        }
+      }
+      if (pruned) this.emitEphemeral();
+      this.scheduleEphemeralExpiryCheck();
+    }, delayMs);
   }
 
   /** Clear all ephemeral overlays (cursor, laser, live strokes, transforms, erases) for a departed peer. */
@@ -775,6 +826,7 @@ export class BoardController {
         } else {
           this.remoteTransformPreviews.delete(sessionId);
         }
+        this.scheduleEphemeralExpiryCheck();
         this.emitEphemeral();
         break;
       case "erase.preview":
@@ -787,6 +839,7 @@ export class BoardController {
         } else {
           this.remoteErasePreviews.delete(sessionId);
         }
+        this.scheduleEphemeralExpiryCheck();
         this.emitEphemeral();
         break;
     }

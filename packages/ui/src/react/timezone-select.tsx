@@ -191,6 +191,7 @@ export function TimeZoneSelect({ label, value, onChange }: TimeZoneSelectProps) 
 
       <Combobox.Portal>
         <Combobox.Positioner
+          data-orbmeet-portal-overlay=""
           align="start"
           sideOffset={4}
           collisionPadding={12}

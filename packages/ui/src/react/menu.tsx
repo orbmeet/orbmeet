@@ -103,6 +103,7 @@ export function MenuContent({
   return (
     <BaseMenu.Portal>
       <BaseMenu.Positioner
+        data-orbmeet-portal-overlay=""
         side={side}
         align={align}
         sideOffset={sideOffset}

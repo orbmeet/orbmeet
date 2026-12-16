@@ -600,10 +600,10 @@ export class BoardStore {
         return false;
       }
       if (resolved.kind === "conflict") {
-        // For Redo, drop the conflicted entry so the user isn't permanently
-        // wedged behind one collaborator-modified item and can still redo
-        // unrelated edits underneath it.
-        if (kind === "redo" && this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+        // Drop the conflicted entry after reporting the conflict so the user
+        // isn't permanently wedged behind one collaborator-modified item and can
+        // still undo/redo earlier unrelated edits on the next press.
+        if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
           this.history.record({ kind: "forget", entry }, []);
         }
         this.onHistoryFailure?.(resolved.message);

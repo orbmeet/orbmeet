@@ -24,6 +24,7 @@ import type { JoinReply, SubjectInput } from "../runtime/api";
 import { callCoordinator, userSubject } from "../runtime/client.server";
 import { egressFields } from "../runtime/live.server";
 import { acquireMeetingOccurrence } from "./meeting-occurrence";
+import { scheduleHostJoinNotification } from "./host-join-notification.server";
 import { appErrorToJoinMeetingResult, endedOccurrenceJoinError, waitingForApproval } from "./join-results";
 import { participantKeyOf } from "@/modules/meetings/contract/live-state";
 import { manageableSpaceTranscription } from "@/modules/spaces/server/transcription.server";
@@ -122,7 +123,7 @@ async function reclaimEmptyConcurrentMeeting(
 /** Join through a meeting link and return LiveKit access for its open meeting. */
 export async function joinMeetingImpl({
   data,
-  context: { env, db, user, clientIP },
+  context: { env, db, executionCtx, user, clientIP },
   resolveJoinSurface,
 }: {
   data: v.InferOutput<typeof joinMeetingSchema>;
@@ -147,17 +148,20 @@ export async function joinMeetingImpl({
         space: {
           kind: spaces.kind,
           name: spaces.name,
+          ownerUserId: spaces.ownerUserId,
         },
         meeting: {
           id: meetings.id,
           title: meetings.title,
           startedByUserId: meetings.startedByUserId,
+          organizerUserId: meetings.organizerUserId,
           spaceId: meetings.spaceId,
           spaceKind: meetings.spaceKind,
           allowGuests: meetings.allowGuests,
           recordingEnabled: meetings.recordingEnabled,
           joinPolicy: meetings.joinPolicy,
           startedAt: meetings.startedAt,
+          hostNotifiedAt: meetings.hostNotifiedAt,
           activeEgressId: meetings.activeEgressId,
           activeStreamEgressId: meetings.activeStreamEgressId,
           egressStateRevision: meetings.egressStateRevision,
@@ -197,7 +201,7 @@ export async function joinMeetingImpl({
       meetingLink?.reusePolicy === "one_time"
         ? await db.query.meetingSchedules.findFirst({
             where: { meetingLinkId: meetingLink.id },
-            columns: { startsAt: true, canceledAt: true },
+            columns: { startsAt: true, canceledAt: true, title: true, joinPolicy: true },
           })
         : null;
     if (!meetingLink || meetingLink.archivedAt || schedule?.canceledAt) {
@@ -239,6 +243,28 @@ export async function joinMeetingImpl({
     };
     const { meeting, createdMeetingId } = await acquireMeetingOccurrence(db, acquireInput).catch(
       async (error: unknown) => {
+        if (
+          error instanceof AppError &&
+          error.code === "MEETING_NOT_STARTED" &&
+          !initialRow?.meeting &&
+          initialRow?.space.kind === "personal" &&
+          initialRow.space.ownerUserId &&
+          user?.id !== initialRow.space.ownerUserId &&
+          (user !== null || meetingLink.allowGuests)
+        ) {
+          scheduleHostJoinNotification(db, env, executionCtx, {
+            kind: "personal_waiting",
+            meetingLinkId: meetingLink.id,
+            reusePolicy: meetingLink.reusePolicy,
+            code: data.code,
+            ownerUserId: initialRow.space.ownerUserId,
+            title: schedule?.title?.trim() || meetingLink.title,
+            joinPolicy: schedule?.joinPolicy ?? meetingLink.joinPolicy,
+            joinerName: sanitizeDisplayName(user?.name ?? data.displayName ?? "A guest", "A guest"),
+            joinerIsGuest: user === null,
+            waitKey: data.firstJoinKey ?? (user ? `user:${user.id}` : null),
+          });
+        }
         if (
           !(error instanceof AppError) ||
           error.code !== "PLAN_LIMIT_REACHED" ||
@@ -302,6 +328,21 @@ export async function joinMeetingImpl({
 
     const { participant } = reply;
     if (guestSecret && reply.newGuestAdmission) setGuestCookie(participant.admissionId, guestSecret, cookieOptions);
+    if (initialRow?.space.kind === "shared" && user && meeting.hostNotifiedAt === null) {
+      scheduleHostJoinNotification(db, env, executionCtx, {
+        kind: "shared_started",
+        meetingId: meeting.id,
+        meetingLinkId: meetingLink.id,
+        code: data.code,
+        spaceId: meetingLink.spaceId,
+        spaceName: initialRow.space.name,
+        ownerUserId: initialRow.space.ownerUserId,
+        organizerUserId: meeting.organizerUserId,
+        starterUserId: meeting.startedByUserId ?? user.id,
+        title: meeting.title,
+        joinerName: sanitizeDisplayName(user.name, "Someone"),
+      });
+    }
     // These do not depend on one another, and each is a round trip to D1.
     const [, surface, spaceTranscription] = await Promise.all([
       renewPermanentLink(db, meetingLink),

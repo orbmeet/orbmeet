@@ -205,10 +205,13 @@ function ScheduleMeetingDialogForm({
     ?? deviceTimeZone();
   const timeZone = timeZoneOverride ?? defaultTimeZone;
 
+  // Buffer covers the 5s refresh interval plus submit latency so an untouched
+  // default start never drifts inside the server's 1-minute reminder lead floor.
+  const defaultNow = now + 15_000;
   const original = schedule ?? {
-    startsAt: initialStartsAt && Date.parse(initialStartsAt) > now + MIN_START_LEAD_MS
+    startsAt: initialStartsAt && Date.parse(initialStartsAt) > defaultNow + MIN_START_LEAD_MS
       ? initialStartsAt
-      : defaultStartIso(now),
+      : defaultStartIso(defaultNow),
     timeZone,
   };
   const startsAt = startsAtOverride ?? isoToWallClock(original.startsAt, original.timeZone);

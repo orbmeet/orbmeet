@@ -155,6 +155,8 @@ export interface WhiteboardUploadResult {
   src: string;
   width?: number;
   height?: number;
+  mimeType?: string;
+  blob?: Blob;
 }
 
 export interface WhiteboardFollowState {
@@ -1046,6 +1048,16 @@ export function SyncedWhiteboard({
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (touchPointersRef.current.size >= 2) return;
     if (e.target instanceof Element && e.target.closest("[data-wb-hud]")) return;
+    // Focus the canvas root on non-input canvas interactions so meeting-level
+    // shortcut handlers (e.g. `H` hand raise / `Escape` side panel) see
+    // `event.target` inside `[data-orbmeet-whiteboard-canvas]` and yield to the board.
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (
+      !targetEl?.closest("input, textarea, select, [contenteditable='true']")
+      && document.activeElement !== rootRef.current
+    ) {
+      rootRef.current?.focus({ preventScroll: true });
+    }
     const stylusOnlyFingerPan =
       e.pointerType === "touch"
       && ui.penOnlyTouch
@@ -1210,12 +1222,16 @@ export function SyncedWhiteboard({
           }> = [];
 
           succeeded.forEach(({ blob, fileName, uploaded }, index) => {
-            seedImage(uploaded.src, blob);
-            const natW = uploaded.width ?? 600;
-            const natH = uploaded.height ?? 450;
-            const scale = Math.min(1, (page.width * 0.7) / natW, (page.height * 0.7) / natH);
-            const w = Math.max(40, Math.round(natW * scale));
-            const h = Math.max(40, Math.round(natH * scale));
+            seedImage(uploaded.src, uploaded.blob ?? blob);
+            const natW = Math.max(1, uploaded.width ?? 600);
+            const natH = Math.max(1, uploaded.height ?? 450);
+            const fitScale = Math.min((page.width * 0.7) / natW, (page.height * 0.7) / natH);
+            const scale =
+              natW < 40 && natH < 40
+                ? Math.min(fitScale, 40 / Math.max(natW, natH))
+                : Math.min(1, fitScale);
+            const w = Math.max(1, Math.round(natW * scale));
+            const h = Math.max(1, Math.round(natH * scale));
             const assetId = `asset_${crypto.randomUUID().slice(0, 12)}`;
             const elementId = `img_${crypto.randomUUID().slice(0, 12)}`;
             const offset = index * 28;
@@ -1241,7 +1257,7 @@ export function SyncedWhiteboard({
             assets.push({
               id: assetId,
               src: uploaded.src,
-              mimeType: blob.type || "image/png",
+              mimeType: uploaded.mimeType ?? (blob.type || "image/png"),
               width: natW,
               height: natH,
               ...(fileName ? { name: fileName } : {}),
@@ -1251,8 +1267,10 @@ export function SyncedWhiteboard({
 
           const inserted = controller.insertElements(elements, assets);
           if (!inserted) throw new Error("Couldn’t insert image");
-          // Always select the inserted image(s) AND switch to Select mode so the user can move/resize immediately.
-          controller.select(insertedIds);
+          // Select the inserted image(s) unless the user started an inline edit while uploading.
+          if (!controller.ui.editingElementId) {
+            controller.select(insertedIds);
+          }
         }
 
         if (failed > 0) {
@@ -1556,7 +1574,7 @@ export function SyncedWhiteboard({
   };
 
   return (
-    <div ref={rootRef} className="om-wb-root" data-orbmeet-whiteboard-canvas>
+    <div ref={rootRef} className="om-wb-root" data-orbmeet-whiteboard-canvas tabIndex={-1} style={{ outline: "none" }}>
       <div {...stylex.props(styles.stage)}>
         <div
           ref={stageRef}

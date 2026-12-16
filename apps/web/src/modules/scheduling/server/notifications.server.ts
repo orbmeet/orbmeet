@@ -17,6 +17,7 @@ import { AUTOMATED_EMAIL_HEADERS, deliverEmail, isEmailConfigured } from "@/plat
 import { normalizeEmailAddress } from "@/platform/email/address";
 import { loadSuppressedEmails, recordEmailSuppression } from "@/platform/email/suppression.server";
 import { buildUnsubscribeHeaders } from "@/platform/email/unsubscribe-token";
+import { activeMeetingLinkWhere, activeSpaceWhere, activeUserWhere } from "@/platform/database/db-invariants";
 
 /**
  * Messages one pass sends. The queue is shared by every Space and a pass runs
@@ -31,18 +32,23 @@ const DELIVERY_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const MAX_DELIVERY_ATTEMPTS = 8;
 const OUTCOME_UNKNOWN = "Delivery outcome unknown; not sent again, to avoid a duplicate";
 
-function formatScheduledTime(startsAt: Date, endsAt: Date, timeZone: string): string {
-  const date = new Intl.DateTimeFormat("en", {
+export function formatScheduledTime(startsAt: Date, endsAt: Date, timeZone: string): string {
+  const dateFormatter = new Intl.DateTimeFormat("en", {
     dateStyle: "full",
     timeZone,
-  }).format(startsAt);
-  const time = new Intl.DateTimeFormat("en", {
+  });
+  const timeFormatter = new Intl.DateTimeFormat("en", {
     hour: "numeric",
     minute: "2-digit",
     timeZone,
     timeZoneName: "short",
   });
-  return `${date}, ${time.format(startsAt)}–${time.format(endsAt)}`;
+  const startDate = dateFormatter.format(startsAt);
+  const endDate = dateFormatter.format(endsAt);
+  if (startDate !== endDate) {
+    return `${startDate}, ${timeFormatter.format(startsAt)}–${endDate}, ${timeFormatter.format(endsAt)}`;
+  }
+  return `${startDate}, ${timeFormatter.format(startsAt)}–${timeFormatter.format(endsAt)}`;
 }
 
 function buildScheduleEmail(input: {
@@ -189,9 +195,10 @@ export async function runMeetingScheduleNotificationMaintenance(
               eq(meetingScheduleNotifications.kind, "rescheduled"),
             ),
             isNull(meetingSchedules.canceledAt),
-            isNull(meetingLinks.archivedAt),
+            activeMeetingLinkWhere(now, meetingLinks),
+            activeUserWhere(users),
             // Personal spaces never archive, so this covers both kinds.
-            isNull(spaces.archivedAt),
+            activeSpaceWhere(spaces),
           ),
         ),
       ),
@@ -288,10 +295,13 @@ export async function runMeetingScheduleNotificationMaintenance(
         .select({
           schedule: meetingSchedules,
           linkArchivedAt: meetingLinks.archivedAt,
+          linkExpiresAt: meetingLinks.expiresAt,
           spaceArchivedAt: spaces.archivedAt,
+          organizerDeletionStartedAt: users.deletionStartedAt,
         })
         .from(meetingSchedules)
         .innerJoin(meetingLinks, eq(meetingLinks.id, meetingSchedules.meetingLinkId))
+        .innerJoin(users, eq(users.id, meetingSchedules.organizerUserId))
         .leftJoin(spaces, eq(spaces.id, meetingSchedules.spaceId))
         .where(eq(meetingSchedules.id, item.schedule.id))
         .limit(1)
@@ -302,10 +312,15 @@ export async function runMeetingScheduleNotificationMaintenance(
         currentSchedule &&
         (currentSchedule.meetingId !== null || claimedAt >= currentSchedule.startsAt),
       );
+      const linkExpired = Boolean(
+        current?.linkExpiresAt && claimedAt >= current.linkExpiresAt,
+      );
       const invalidNonCancellation =
         item.notification.kind !== "canceled" &&
         Boolean(
           current?.linkArchivedAt ||
+          linkExpired ||
+          current?.organizerDeletionStartedAt ||
           currentSchedule?.canceledAt ||
           (currentSchedule?.spaceId && current?.spaceArchivedAt),
         );

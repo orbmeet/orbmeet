@@ -42,6 +42,12 @@ export const meetingLinks = sqliteTable(
     allowGuests: integer("allow_guests", { mode: "boolean" }).notNull().default(false),
     joinPolicy: text("join_policy", { enum: JOIN_POLICY_VALUES }).notNull().default("open"),
     lastUsedAt: integer("last_used_at", { mode: "timestamp" }),
+    // Cooldown and wait-session fence for host-waiting emails on this link.
+    // Claimed atomically before sending so lobby polling from one waiting tab
+    // notifies once per wait, concurrent joiners obey the cooldown, and a host
+    // starting the meeting resets both.
+    hostNotifiedAt: integer("host_notified_at", { mode: "timestamp" }),
+    hostNotifiedWaitKey: text("host_notified_wait_key"),
     expiresAt: integer("expires_at", { mode: "timestamp" }),
     archivedAt: integer("archived_at", { mode: "timestamp" }),
     createdAt: integer("created_at", { mode: "timestamp" })
@@ -100,6 +106,10 @@ export const meetingLinks = sqliteTable(
       sql`${table.reusePolicy} = 'one_time' OR ${table.spentAt} IS NULL`,
     ),
     check("meeting_links_title_length_check", optionalTextLength(table.title, 200)),
+    check(
+      "meeting_links_host_notified_wait_key_length_check",
+      optionalTextLength(table.hostNotifiedWaitKey, 128),
+    ),
     check(
       "meeting_links_expiry_after_created_check",
       sql`${table.expiresAt} IS NULL OR ${table.expiresAt} >= ${table.createdAt}`,

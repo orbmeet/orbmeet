@@ -191,6 +191,7 @@ interface RichTextBlockProps {
   canEdit: boolean;
   onCommit: (nextContent: TextElement["content"], nextHeight?: number) => void;
   onExitEdit: () => void;
+  subscribeReset?: (listener: () => void) => () => void;
 }
 
 /**
@@ -206,6 +207,7 @@ export function RichTextBlock({
   canEdit,
   onCommit,
   onExitEdit,
+  subscribeReset,
 }: RichTextBlockProps) {
   const initialSource = useMemo(() => richTextToMarkdown(element.content), [element.content]);
   const [draft, setDraft] = useState(initialSource);
@@ -239,6 +241,15 @@ export function RichTextBlock({
       textareaRef.current?.focus();
     }
   }, [isEditing, initialSource]);
+
+  useEffect(() => {
+    if (!subscribeReset) return;
+    return subscribeReset(() => {
+      // Discard unsaved pre-restore drafts so `welcome { reset: true }`
+      // cannot be overwritten when `isEditing` flips false or unmounts.
+      dirtyRef.current = false;
+    });
+  }, [subscribeReset]);
 
   useEffect(() => () => {
     commitIfDirty();

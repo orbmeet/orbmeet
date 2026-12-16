@@ -3,6 +3,7 @@ import { serverInput } from "@/lib/validation";
 import {
   revokeSessionSchema,
   setAppearanceSchema,
+  setMeetingJoinNotificationsSchema,
   stepUpBodySchema,
   updateProfileSchema,
 } from "@/modules/identity/contract/auth/schemas";
@@ -14,6 +15,7 @@ import {
   revokeAllOtherSessionsImpl,
   getDeletionPendingAccountImpl,
   setAppearanceImpl,
+  setMeetingJoinNotificationsImpl,
 } from "./account.server";
 
 export const updateProfile = createServerFn({ method: "POST" })
@@ -28,6 +30,13 @@ export const setAppearance = createServerFn({ method: "POST" })
   .validator(serverInput(setAppearanceSchema))
   .handler(async ({ data, context }) => {
     return setAppearanceImpl({ data, context });
+  });
+
+export const setMeetingJoinNotifications = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(serverInput(setMeetingJoinNotificationsSchema))
+  .handler(async ({ data, context }) => {
+    return setMeetingJoinNotificationsImpl({ data, context });
   });
 
 export const listSessions = createServerFn({ method: "GET" })

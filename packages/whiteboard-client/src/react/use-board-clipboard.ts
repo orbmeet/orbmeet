@@ -63,7 +63,7 @@ export function useBoardClipboard({
       // delete a newer revision, a locked object, or a different selection.
       const ids = elements.map(el => el.id);
       if (ids.some(id => controller.document.elements[id] !== doc.elements[id])
-        || !controller.dispatchOp({ op: "element.delete", elementIds: ids })) {
+        || !controller.deleteElements(ids)) {
         controller.showToast("Copied, but the selection changed. Nothing was cut.", "info");
         return;
       }

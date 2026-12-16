@@ -21,6 +21,7 @@ export const organizer: AuthenticatedUser = {
   image: null,
   timeZone: "Asia/Dhaka",
   appearance: "system",
+  notifyOnMeetingJoin: true,
   plan: "pro",
   role: "user",
   subscriptionStatus: "active",

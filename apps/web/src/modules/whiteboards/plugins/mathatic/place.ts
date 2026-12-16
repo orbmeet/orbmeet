@@ -178,7 +178,7 @@ export async function placeMathaticProblem({
           uploadedFigures.push({
             figure,
             upload,
-            mimeType: blob.type || "image/png",
+            mimeType: upload.mimeType || blob.type || "image/png",
             filename,
           });
         } catch (error) {

@@ -102,7 +102,6 @@ describe("Space meeting lifecycle", () => {
         recordingEnabled: true,
         joinPolicy: "open",
         startedAt: now,
-        linkExpiresAt: null,
         maxConcurrentMeetings: 5,
       }),
     ).resolves.toBe(true);

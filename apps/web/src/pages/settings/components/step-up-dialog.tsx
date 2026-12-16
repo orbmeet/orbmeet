@@ -75,8 +75,12 @@ export function StepUpDialog({
   const [confirmedThisOpening, setConfirmedThisOpening] = useState(false);
   const requestedKeyRef = useRef<string | null>(null);
   const requestMutation = useMutation({
-    mutationFn: () => requestStepUp({ data: { action, targetId } }),
-    onSuccess: (result) => setFlowToken(result.flowToken),
+    mutationFn: (request: { key: string; action: StepUpAction; targetId?: string }) =>
+      requestStepUp({ data: { action: request.action, targetId: request.targetId } }),
+    onSuccess: (result, request) => {
+      if (requestedKeyRef.current !== request.key) return;
+      setFlowToken(result.flowToken);
+    },
   });
   const requestCode = requestMutation.mutate;
   const resetRequest = requestMutation.reset;
@@ -96,7 +100,7 @@ export function StepUpDialog({
     setFlowToken("");
     setOtp("");
     resetRequest();
-    requestCode();
+    requestCode({ key: requestKey, action, targetId });
   }, [action, open, requestCode, resetRequest, targetId]);
 
   const requestError = requestMutation.isError
@@ -153,7 +157,11 @@ export function StepUpDialog({
           {requestMutation.isError ? (
             <Button
               type="button"
-              onClick={() => requestMutation.mutate()}
+              onClick={() => {
+                const requestKey = `${action}:${targetId ?? ""}`;
+                requestedKeyRef.current = requestKey;
+                requestMutation.mutate({ key: requestKey, action, targetId });
+              }}
               loading={requestMutation.isPending}
             >
               Try again

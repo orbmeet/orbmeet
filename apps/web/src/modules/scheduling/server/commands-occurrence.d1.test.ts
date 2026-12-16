@@ -57,7 +57,6 @@ describe("Scheduled meeting commands: the occurrence and canceling", () => {
         recordingEnabled: true,
         joinPolicy: "approval_required",
         startedAt: startsAt,
-        linkExpiresAt: new Date("2026-07-17T09:45:00.000Z"),
         maxConcurrentMeetings: null,
         requireLinkUnused: true,
       }),

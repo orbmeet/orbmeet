@@ -26,6 +26,7 @@ import {
   anotherSpaceManagerRemainsSql,
   assertSpaceCapability,
   findSpaceMembership,
+  getSpaceAccess,
   isSpaceOwnerMembershipSql,
   retainsSpaceAdminGrantAuthoritySql,
   retainsSpaceManagerSql,
@@ -232,13 +233,15 @@ export async function addMemberByEmailImpl({
   // H3: use the same rate-limit key as the byId path so both share one budget
   await enforceRateLimit(env, `space:addMember:${user.id}`);
 
-  // Check caller is admin/owner and grab the space owner (for the member cap)
-  // in one query — assertSpaceRole already proves the space exists via FK cascade.
-  const access = await assertSpaceCapability(db, data.spaceId, user.id, "canManageMembers");
-
-  if (data.role === "admin" && !access.capabilities.canGrantAdmins) {
-    throw Errors.FORBIDDEN();
-  }
+  // Adding an admin requires `canGrantAdmins` (which an Organization owner
+  // holds on Organization-funded Spaces even without direct Space membership,
+  // avoiding admin deadlocks); adding an ordinary member requires `canManageMembers`.
+  await assertSpaceCapability(
+    db,
+    data.spaceId,
+    user.id,
+    data.role === "admin" ? "canGrantAdmins" : "canManageMembers",
+  );
 
   // The conditional insert below handles both the cap and existing members
   // atomically, against the plan funding the Space as it runs. A count
@@ -317,7 +320,10 @@ export async function removeMemberImpl({
     throw Errors.VALIDATION("Use Leave to remove yourself from a space.");
   }
 
-  const access = await assertSpaceCapability(db, data.spaceId, user.id, "canManageMembers");
+  const access = await getSpaceAccess(db, data.spaceId, user.id);
+  if (!access || (!access.capabilities.canManageMembers && !access.capabilities.canGrantAdmins)) {
+    throw Errors.FORBIDDEN();
+  }
 
   // Look up the target member's role
   const targetMembership = await findSpaceMembership(db, data.spaceId, data.userId);
@@ -325,7 +331,8 @@ export async function removeMemberImpl({
 
   if (
     targetMembership.role === "owner" ||
-    (targetMembership.role === "admin" && !access.capabilities.canGrantAdmins)
+    (targetMembership.role === "admin" && !access.capabilities.canGrantAdmins) ||
+    (targetMembership.role === "member" && !access.capabilities.canManageMembers)
   ) {
     throw Errors.FORBIDDEN();
   }
@@ -379,6 +386,16 @@ export async function updateMemberRoleImpl({
   if (targetMembership.role === "owner") throw Errors.FORBIDDEN();
 
   const now = new Date();
+  const keepsOrgSpaceAdmin =
+    data.role === "member"
+      ? sql`(
+          exists (
+            select 1 from ${spaces}
+            where ${spaces.id} = ${data.spaceId} and ${spaces.organizationId} is null
+          )
+          or ${anotherSpaceManagerRemainsSql(data.spaceId, data.userId)}
+        )`
+      : undefined;
   const roleUpdateResult = await db
     .update(spaceMembers)
     .set({ role: data.role })
@@ -387,6 +404,7 @@ export async function updateMemberRoleImpl({
         eq(spaceMembers.spaceId, data.spaceId),
         eq(spaceMembers.userId, data.userId),
         sql`not ${isSpaceOwnerMembershipSql}`,
+        keepsOrgSpaceAdmin,
         retainsSpaceAdminGrantAuthoritySql(data.spaceId, user.id),
       ),
     );

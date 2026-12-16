@@ -218,10 +218,12 @@ function InlineShapeLabelEditor({
   element,
   onCommit,
   onExit,
+  subscribeReset,
 }: {
   element: ShapeElement;
   onCommit: (text: string) => void;
   onExit: () => void;
+  subscribeReset?: (listener: () => void) => () => void;
 }) {
   const initial = useMemo(() => elementPlainText(element), [element]);
   const [draft, setDraft] = useState(initial);
@@ -231,6 +233,12 @@ function InlineShapeLabelEditor({
   useEffect(() => {
     onCommitRef.current = onCommit;
   }, [onCommit]);
+  useEffect(() => {
+    if (!subscribeReset) return;
+    return subscribeReset(() => {
+      dirtyRef.current = false;
+    });
+  }, [subscribeReset]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     inputRef.current?.focus();
@@ -1725,6 +1733,7 @@ export function PageView({
               });
             }}
             onExitEdit={() => controller.patchUi({ editingElementId: null })}
+            subscribeReset={(listener) => controller.subscribeReset(listener)}
           />
         ))}
 
@@ -1751,6 +1760,7 @@ export function PageView({
               });
             }}
             onExit={() => controller.patchUi({ editingElementId: null })}
+            subscribeReset={(listener) => controller.subscribeReset(listener)}
           />
         )}
 

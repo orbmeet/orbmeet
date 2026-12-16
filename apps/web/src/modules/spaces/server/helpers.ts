@@ -206,7 +206,7 @@ function buildSpaceAccess(
       canView,
       canManage,
       canManageMembers: canManage,
-      canGrantAdmins: isOwner || (canManage && isOrganizationSpace && organizationRole === "owner"),
+      canGrantAdmins: isOwner || (isOrganizationSpace && organizationRole === "owner"),
       canStartMeetings: canView,
       canDelete: isOwner || (isOrganizationSpace && isOrganizationManager),
       canTransferOwnership: isOwner && space.organizationId === null,
@@ -469,25 +469,31 @@ export function anotherSpaceManagerRemainsSql(spaceId: string | AnyColumn | SQL,
 }
 
 /**
- * Stronger write fence for creating or changing Space admins. A direct Space
- * admin may manage ordinary members, but may grant admin only when they also
- * own the funding Organization. This mirrors `canGrantAdmins` at the mutation
+ * Stronger write fence for creating or changing Space admins. A Space owner,
+ * or the owner of the Organization funding an Organization Space, may grant
+ * or revoke the admin role without needing to hold a direct Space admin row
+ * first (preventing admin-grant deadlocks after Org-admin Space creation or
+ * Organization ownership transfer). Mirrors `canGrantAdmins` at the mutation
  * boundary so an Organization ownership transfer cannot race the write.
  */
 export function retainsSpaceAdminGrantAuthoritySql(spaceId: string, userId: string) {
   return sql`EXISTS (
     SELECT 1
-    FROM space_members AS actor_membership
-    INNER JOIN spaces AS governed_space
-      ON governed_space.id = actor_membership.space_id
-    WHERE actor_membership.space_id = ${spaceId}
-      AND actor_membership.user_id = ${userId}
+    FROM spaces AS governed_space
+    WHERE governed_space.id = ${spaceId}
       AND governed_space.archived_at IS NULL
       AND (
-        governed_space.owner_user_id = ${userId}
+        (
+          governed_space.owner_user_id = ${userId}
+          AND EXISTS (
+            SELECT 1
+            FROM space_members AS actor_membership
+            WHERE actor_membership.space_id = governed_space.id
+              AND actor_membership.user_id = ${userId}
+          )
+        )
         OR (
-          actor_membership.role = 'admin'
-          AND governed_space.organization_id IS NOT NULL
+          governed_space.organization_id IS NOT NULL
           AND EXISTS (
             SELECT 1 FROM organizations AS governing_org
             WHERE governing_org.id = governed_space.organization_id

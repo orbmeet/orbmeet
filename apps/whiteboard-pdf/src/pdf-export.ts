@@ -14,7 +14,18 @@ import {
 } from "@orbmeet/whiteboard-core/math";
 import { isDarkPageBackground, type PageBackground } from "@orbmeet/whiteboard-core/page-background";
 import { PDF_A4_WIDTH_PT } from "@orbmeet/whiteboard-core/pdf-geometry";
-import { degrees, LineCapStyle, PDFDocument, type PDFImage, rgb, type RGB } from "pdf-lib";
+import {
+  degrees,
+  LineCapStyle,
+  LineJoinStyle,
+  PDFDocument,
+  type PDFImage,
+  popGraphicsState,
+  pushGraphicsState,
+  rgb,
+  type RGB,
+  setLineJoin,
+} from "pdf-lib";
 import { transcodeImageToPng } from "./mutool.ts";
 import { PdfTextRenderer } from "./pdf-text.ts";
 
@@ -220,19 +231,19 @@ export async function exportBoardDocumentsToPdf(
       const loaded = await resolveAssetBytes(src);
       if (!loaded) return null;
       try {
-        const isPng = isPngBytes(loaded.bytes) || (!isJpegBytes(loaded.bytes) && loaded.mimeType.includes("png"));
-        const isJpg = isJpegBytes(loaded.bytes) || (!isPng && /jpe?g/i.test(loaded.mimeType));
-        if (isPng) {
+        // Sniff actual magic bytes — every supported format has a fixed signature,
+        // so missing/fallback Content-Type headers never shadow real image bytes.
+        if (isPngBytes(loaded.bytes)) {
           return await pdf.embedPng(loaded.bytes);
         }
-        if (isJpg) {
+        if (isJpegBytes(loaded.bytes)) {
           return await pdf.embedJpg(loaded.bytes);
         }
-        if (isGifBytes(loaded.bytes) || loaded.mimeType.includes("gif")) {
+        if (isGifBytes(loaded.bytes)) {
           const png = await transcodeImageToPng(loaded.bytes, "gif");
           return png ? await pdf.embedPng(png) : null;
         }
-        if (isWebpBytes(loaded.bytes) || loaded.mimeType.includes("webp")) {
+        if (isWebpBytes(loaded.bytes)) {
           const png = await transcodeImageToPng(loaded.bytes, "webp");
           return png ? await pdf.embedPng(png) : null;
         }
@@ -409,6 +420,28 @@ async function drawElementOnPdfPage(
         return;
       }
       const lastIdx = el.points.length - 1;
+      if (isHighlighter || opacity < 1) {
+        // Draw translucent/highlighter strokes as one continuous path with uniform
+        // opacity so overlapping round caps never darken into a chain of dots.
+        const coords: string[] = [];
+        for (let i = 0; i <= lastIdx; i += 1) {
+          const p = el.points[i];
+          const s = rotatePoint(el.x + p[0], el.y + p[1], cx, cy, el.rotation);
+          const cmd = i === 0 ? "M" : "L";
+          coords.push(`${cmd} ${Number((s.x * scale).toFixed(2))} ${Number((s.y * scale).toFixed(2))}`);
+        }
+        pdfPage.pushOperators(pushGraphicsState(), setLineJoin(LineJoinStyle.Round));
+        pdfPage.drawSvgPath(coords.join(" "), {
+          x: 0,
+          y: pdfHeight,
+          borderColor: color,
+          borderWidth: baseThickness,
+          borderOpacity: opacity,
+          borderLineCap: LineCapStyle.Round,
+        });
+        pdfPage.pushOperators(popGraphicsState());
+        return;
+      }
       for (let i = 1; i <= lastIdx; i += 1) {
         const p0 = el.points[i - 1];
         const p1 = el.points[i];
@@ -683,18 +716,19 @@ function formatReadableLatex(latex: string): string {
   return latex
     .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1)/($2)")
     .replace(/\\sqrt\{([^}]+)\}/g, "sqrt($1)")
-    .replace(/\\times/g, "×")
-    .replace(/\\div/g, "÷")
-    .replace(/\\pm/g, "±")
-    .replace(/\\cdot/g, "·")
-    .replace(/\\le\b|\\leq\b/g, "<=")
-    .replace(/\\ge\b|\\geq\b/g, ">=")
-    .replace(/\\ne\b|\\neq\b/g, "!=")
-    .replace(/\\to\b|\\rightarrow\b/g, "->")
-    .replace(/\\leftarrow\b/g, "<-")
-    .replace(/\\pi\b/g, "pi")
-    .replace(/\\infty\b/g, "inf")
-    .replace(/\\left|\\right/g, "");
+    .replace(/\\times(?![A-Za-z])/g, "×")
+    .replace(/\\div(?![A-Za-z])/g, "÷")
+    .replace(/\\pm(?![A-Za-z])/g, "±")
+    .replace(/\\cdot(?![A-Za-z])/g, "·")
+    .replace(/\\(?:le|leq)(?![A-Za-z])/g, "<=")
+    .replace(/\\(?:ge|geq)(?![A-Za-z])/g, ">=")
+    .replace(/\\(?:ne|neq)(?![A-Za-z])/g, "!=")
+    .replace(/\\leftrightarrow(?![A-Za-z])/g, "<->")
+    .replace(/\\(?:to|rightarrow)(?![A-Za-z])/g, "->")
+    .replace(/\\leftarrow(?![A-Za-z])/g, "<-")
+    .replace(/\\pi(?![A-Za-z])/g, "pi")
+    .replace(/\\infty(?![A-Za-z])/g, "inf")
+    .replace(/\\(?:left|right)(?![A-Za-z])/g, "");
 }
 
 /**

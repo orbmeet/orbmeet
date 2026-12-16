@@ -4,10 +4,15 @@ import {
   meetingScheduleAttendees,
   meetingScheduleNotifications,
   meetingSchedules,
+  spaceMembers,
+  spaces,
+  users,
 } from "@orbmeet/db/schema";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
+import { ID_PREFIX } from "@/lib/ids";
 import { getRunChanges, isUniqueConstraintError } from "@/platform/database/db-utils";
+import { clampedTimestamp } from "@/platform/database/db-invariants";
 import {
   MINIMUM_SCHEDULING_LEAD_MS,
   SPACE_SCHEDULE_OVERLAP_MESSAGE,
@@ -95,7 +100,7 @@ export async function rescheduleMeetingScheduleRecord(
       reminderMinutesBefore,
       revision: nextRevision,
       writeToken,
-      updatedAt: now,
+      updatedAt: clampedTimestamp(meetingSchedules.createdAt, now),
     })
     .where(
       and(
@@ -125,7 +130,10 @@ export async function rescheduleMeetingScheduleRecord(
     );
   const updateLink = db
     .update(meetingLinks)
-    .set({ expiresAt: timing.linkExpiresAt, updatedAt: now })
+    .set({
+      expiresAt: timing.linkExpiresAt,
+      updatedAt: clampedTimestamp(meetingLinks.createdAt, now),
+    })
     .where(
       and(
         eq(meetingLinks.id, schedule.meetingLinkId),
@@ -136,6 +144,32 @@ export async function rescheduleMeetingScheduleRecord(
         writtenBy(schedule.id, writeToken),
       ),
     );
+  const attendeeIdSql = sql.raw(`'${ID_PREFIX.MEETING_SCHEDULE_ATTENDEE}' || lower(hex(randomblob(16)))`);
+  const syncSpaceAttendees =
+    requiresOverlapGate && schedule.spaceId
+      ? db
+          .insert(meetingScheduleAttendees)
+          .select(sql`
+            select
+              ${attendeeIdSql},
+              ${schedule.id},
+              member.user_id,
+              member_user.email,
+              member_user.normalized_email,
+              member_user.name,
+              1,
+              ${nowSeconds}
+            from ${spaceMembers} member
+            inner join ${users} member_user on member_user.id = member.user_id
+            inner join ${spaces} current_space on current_space.id = member.space_id
+            where member.space_id = ${schedule.spaceId}
+              and member.user_id <> ${organizerUserId}
+              and member_user.deletion_started_at is null
+              and current_space.archived_at is null
+              and ${writtenBy(schedule.id, writeToken)}
+          `)
+          .onConflictDoNothing()
+      : null;
   const insertNotifications = db
     .insert(meetingScheduleNotifications)
     .select(sql`
@@ -179,6 +213,7 @@ export async function rescheduleMeetingScheduleRecord(
     const [result] = await db.batch([
       updateSchedule,
       updateLink,
+      ...(syncSpaceAttendees ? [syncSpaceAttendees] : []),
       supersedePendingNotifications,
       insertNotifications,
       ...(insertReminderNotifications ? [insertReminderNotifications] : []),
@@ -261,7 +296,7 @@ export async function cancelMeetingScheduleRecord(
       cancelReason: input.reason?.trim() || null,
       revision: nextRevision,
       writeToken,
-      updatedAt: now,
+      updatedAt: clampedTimestamp(meetingSchedules.createdAt, now),
     })
     .where(
       and(
@@ -275,7 +310,10 @@ export async function cancelMeetingScheduleRecord(
     );
   const archiveLink = db
     .update(meetingLinks)
-    .set({ archivedAt: now, updatedAt: now })
+    .set({
+      archivedAt: clampedTimestamp(meetingLinks.createdAt, now),
+      updatedAt: clampedTimestamp(meetingLinks.createdAt, now),
+    })
     .where(
       and(
         eq(meetingLinks.id, schedule.meetingLinkId),

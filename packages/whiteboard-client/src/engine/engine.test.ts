@@ -8,7 +8,7 @@ import { generateNKeysBetween } from "@orbmeet/whiteboard-core/fractional-index"
 import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
 import type { BoardOp } from "@orbmeet/whiteboard-core/ops";
 import { computePageStack } from "@orbmeet/whiteboard-core/page-geometry";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   cameraForPage,
   clampCamera,
@@ -764,6 +764,59 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     // Alice presses Undo -> restores Bob's committed "theirs", NOT stale "old"
     expect(store.undo()).toBe(true);
     expect(store.document.elements.grid).toMatchObject({ cells: [["theirs", ""]] });
+  });
+
+  it("drops a conflicted undo entry after reporting so earlier edits remain undoable", () => {
+    const failures: string[] = [];
+    const store = tableStore();
+    store.setHistoryFailureHandler((msg) => failures.push(msg));
+    store.applyRemoteOp(1, "seed", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "v0" });
+    store.applyRemoteOp(2, "seed", { op: "table.cell", elementId: "grid", row: 0, column: 1, value: "c0" });
+
+    // Edit 1 (unrelated cell)
+    const edit1 = { op: "table.cell" as const, elementId: "grid", row: 0, column: 1, value: "c1" };
+    expect(store.dispatch(edit1)).toBe(true);
+    store.applyRemoteOp(3, "me", edit1, store.getPendingOps()[0].clientOpId);
+
+    // Edit 2 (later overwritten by a peer)
+    const edit2 = { op: "table.cell" as const, elementId: "grid", row: 0, column: 0, value: "mine" };
+    expect(store.dispatch(edit2)).toBe(true);
+    store.applyRemoteOp(4, "me", edit2, store.getPendingOps()[0].clientOpId);
+    store.applyRemoteOp(5, "peer", { op: "table.cell", elementId: "grid", row: 0, column: 0, value: "peer_edit" });
+
+    // First undo reports conflict and forgets the conflicted top entry.
+    expect(store.undo()).toBe(false);
+    expect(failures).toHaveLength(1);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["peer_edit", "c1"]] });
+
+    // Second undo unwinds Edit 1 instead of staying wedged forever.
+    expect(store.undo()).toBe(true);
+    expect(store.document.elements.grid).toMatchObject({ cells: [["peer_edit", "c0"]] });
+  });
+
+  it("auto-expires stale remote erase previews and notifies repaint listeners when idle", () => {
+    vi.useFakeTimers();
+    try {
+      const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+      const controller = new BoardController(store);
+      const onEphemeral = vi.fn();
+      controller.subscribeEphemeral(onEphemeral);
+
+      controller.applyRemoteEphemeral("peer_1", "u1", "Peer", {
+        kind: "erase.preview",
+        pageId: "page_1",
+        elementIds: ["el_1"],
+        active: true,
+      });
+      expect(controller.getHiddenStaticIdsForPage("page_1").has("el_1")).toBe(true);
+      onEphemeral.mockClear();
+
+      vi.advanceTimersByTime(13_000);
+      expect(onEphemeral).toHaveBeenCalledTimes(1);
+      expect(controller.getHiddenStaticIdsForPage("page_1").has("el_1")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects oversized single-element wire ops before enqueueing into pending queue", () => {
