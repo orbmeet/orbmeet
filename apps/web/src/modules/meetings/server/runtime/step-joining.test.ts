@@ -130,7 +130,7 @@ describe("joining", () => {
 
     expect(m.refuse({
       kind: "join", subject: ada, admissionId: older.admissionId, clientAttemptId: "recheck", displayName: "ada",
-      captionLanguage: "en", replacesAttemptId: older.attemptId, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null, guestNetworkKey: null,
+      captionLanguage: "en", replacesAttemptId: older.attemptId, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null,
     }).code).toBe("MEETING_OPEN_ELSEWHERE");
     expect(m.state.attempts[newer.attemptId].endedAt).toBeNull();
 
@@ -151,7 +151,7 @@ describe("joining", () => {
 
     expect(m.refuse({
       kind: "join", subject: ada, admissionId: older.admissionId, clientAttemptId: "recheck", displayName: "ada",
-      captionLanguage: "en", replacesAttemptId: older.attemptId, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null, guestNetworkKey: null,
+      captionLanguage: "en", replacesAttemptId: older.attemptId, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null,
     }).code).toBe("MEETING_OPEN_ELSEWHERE");
     expect(m.state.attempts[newer.attemptId].endedAt).toBeNull();
   });
@@ -211,7 +211,7 @@ describe("joining", () => {
       kind: "join", subject: { kind: "guest", admissionId: null, verified: false }, admissionId: null,
       clientAttemptId: "guest", displayName: "Guest", captionLanguage: "en-US", replacesAttemptId: null,
       newAdmissionId: "admission_guest", newAttemptId: "connection_guest", newGuestSecretHash: "hash",
-      guestNetworkKey: null, placement,
+      placement,
     });
     expect(m.state.meta.nodeId).toBe("node-a");
     expect(m.state.attempts[h.attemptId].endedAt).toBeNull();
@@ -278,7 +278,7 @@ describe("joining", () => {
     const m = new Meeting({ joinPolicy: "closed" });
     expect(m.refuse({
       kind: "join", subject: ada, admissionId: null, clientAttemptId: "c", displayName: "Ada",
-      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null, guestNetworkKey: null,
+      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null,
     }).code).toBe("MEETING_CLOSED");
     expect(m.admitted(host).role).toBe("host");
   });
@@ -301,7 +301,7 @@ describe("joining", () => {
     const a = m.admitted(ada);
     expect(m.refuse({
       kind: "join", subject: bob, admissionId: a.admissionId, clientAttemptId: "c", displayName: "Bob",
-      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null, guestNetworkKey: null,
+      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null,
     }).code).toBe("FORBIDDEN");
   });
 
@@ -310,8 +310,8 @@ describe("joining", () => {
     m.admitted(ada);
     expect(m.refuse({
       kind: "join", subject: bob, admissionId: null, clientAttemptId: "c", displayName: "Bob",
-      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null, guestNetworkKey: null,
-    }).code).toBe("PLAN_LIMIT_REACHED");
+      captionLanguage: "en", replacesAttemptId: null, newAdmissionId: "x", newAttemptId: "y", newGuestSecretHash: null, placement: null,
+    }).code).toBe("MEETING_FULL");
     expect(m.admitted(host).role).toBe("host");
   });
 
@@ -322,8 +322,8 @@ describe("joining", () => {
     for (const attempt of ["g1", "g2", "g3"]) {
       expect(m.refuse({
         kind: "join", subject: guest, admissionId: null, clientAttemptId: attempt, displayName: "Guest",
-        captionLanguage: "en", replacesAttemptId: null, newAdmissionId: `adm-${attempt}`, newAttemptId: `att-${attempt}`, newGuestSecretHash: "hash", placement: null, guestNetworkKey: null,
-      }).code).toBe("PLAN_LIMIT_REACHED");
+        captionLanguage: "en", replacesAttemptId: null, newAdmissionId: `adm-${attempt}`, newAttemptId: `att-${attempt}`, newGuestSecretHash: "hash", placement: null,
+      }).code).toBe("MEETING_FULL");
     }
     expect(Object.keys(m.state.admissions)).toHaveLength(1);
   });

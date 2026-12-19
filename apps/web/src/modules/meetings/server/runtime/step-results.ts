@@ -123,15 +123,25 @@ export function applyResult(state: MeetingState, input: EffectResult, now: numbe
       return;
     }
     case "whiteboardAuthorityApplied": {
-      const admission = state.admissions[input.admissionId];
-      if (admission && state.surface.focus?.syncRoomId === input.syncRoomId) {
-        admission.whiteboardAuthority = input.hash;
+      if (state.surface.focus?.syncRoomId === input.syncRoomId) {
+        for (const entry of input.applied) {
+          const admission = state.admissions[entry.admissionId];
+          if (admission) admission.whiteboardAuthority = entry.hash;
+        }
+        if (input.suspendAll && state.surface.authoritySuspendSyncRoomId === input.syncRoomId) {
+          state.surface.authoritySuspendSyncRoomId = null;
+        }
       }
       return;
     }
     case "whiteboardMeetingRevoked": {
       if (state.surface.pendingRevocations[input.syncRoomId] === input.revision) {
         delete state.surface.pendingRevocations[input.syncRoomId];
+        if (state.surface.focus?.syncRoomId !== input.syncRoomId) {
+          state.surface.presentedSyncRoomIds = state.surface.presentedSyncRoomIds.filter(
+            (id) => id !== input.syncRoomId,
+          );
+        }
       }
       return;
     }

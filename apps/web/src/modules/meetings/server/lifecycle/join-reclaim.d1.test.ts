@@ -207,7 +207,7 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
     expect(newMeetings).toHaveLength(1);
   });
 
-  it("still blocks with PLAN_LIMIT_REACHED when the coordinator refuses to end an occupied meeting", async () => {
+  it("still blocks with CONCURRENT_MEETING_LIMIT when the coordinator refuses to end an occupied meeting", async () => {
     await seedPersonalMeetings({ stillConnected: true });
     mocks.callCoordinator.mockRejectedValueOnce(Errors.CONFLICT("Meeting is not empty"));
 
@@ -217,7 +217,7 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
       resolveJoinSurface: async () => ({}),
     });
 
-    expect(result).toMatchObject({ state: "blocked", code: "PLAN_LIMIT_REACHED" });
+    expect(result).toMatchObject({ state: "blocked", code: "CONCURRENT_MEETING_LIMIT" });
     expect(mocks.callCoordinator).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -242,7 +242,7 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
       resolveJoinSurface: async () => ({}),
     });
 
-    expect(result).toMatchObject({ state: "blocked", code: "PLAN_LIMIT_REACHED" });
+    expect(result).toMatchObject({ state: "blocked", code: "CONCURRENT_MEETING_LIMIT" });
   });
 
   it("still reclaims an empty meeting whose approved lobby attendee never showed up past ISSUE_GRACE_MS (c#8)", async () => {
@@ -327,5 +327,75 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
 
     expect(result.state).toBe("joined");
     expect(reclaimedIds).toEqual(["meet_old"]);
+  });
+
+  it("reuses the newly opened one-time occurrence on concurrent host and guest starts", async () => {
+    const { acquireMeetingOccurrence } = await import("./meeting-occurrence");
+    const now = new Date();
+    await db.insert(users).values({
+      id: "usr_onetime",
+      name: "Host",
+      email: "onetime@example.com",
+      normalizedEmail: "onetime@example.com",
+      role: "user",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const spaceId = await seedPersonalSpace(db, "usr_onetime", { now });
+    await db.insert(meetingLinks).values({
+      id: "link_ot_race",
+      code: "otx-race-lnk",
+      reusePolicy: "one_time",
+      spaceId,
+      spaceKind: "personal",
+      allowGuests: true,
+      joinPolicy: "open",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const link = {
+      id: "link_ot_race",
+      reusePolicy: "one_time" as const,
+      isSpaceDefault: false,
+      spaceId,
+      title: null,
+      allowGuests: true,
+      joinPolicy: "open" as const,
+      expiresAt: null,
+    };
+    const entitlement = {
+      billingPrincipal: { type: "user" as const, id: "usr_onetime" },
+      plan: "free" as const,
+      limits: { recordingEnabled: false, maxConcurrentMeetings: 1 },
+    };
+
+    // Host starts the one-time occurrence first.
+    const hostAcquired = await acquireMeetingOccurrence(db, {
+      meetingLink: link,
+      existingMeeting: null,
+      starter: { id: "usr_onetime" },
+      entitlement,
+    });
+    expect(hostAcquired.createdMeetingId).not.toBeNull();
+
+    // Concurrent guest (and concurrent second host) whose initial read saw `existingMeeting: null`
+    // must both reuse the newly opened occurrence rather than failing with MEETING_ENDED.
+    const guestAcquired = await acquireMeetingOccurrence(db, {
+      meetingLink: link,
+      existingMeeting: null,
+      starter: null,
+      entitlement,
+    });
+    expect(guestAcquired.meeting.id).toBe(hostAcquired.meeting.id);
+    expect(guestAcquired.createdMeetingId).toBeNull();
+
+    const secondHostAcquired = await acquireMeetingOccurrence(db, {
+      meetingLink: link,
+      existingMeeting: null,
+      starter: { id: "usr_onetime" },
+      entitlement,
+    });
+    expect(secondHostAcquired.meeting.id).toBe(hostAcquired.meeting.id);
+    expect(secondHostAcquired.createdMeetingId).toBeNull();
   });
 });

@@ -177,7 +177,6 @@ export function emulatedSyncServer(
       rooms.delete(whiteboardId);
       return { ok: true, status: "purged" };
     },
-    updatePermissions: async () => ({ ok: true, status: "updated", updatedSessions: 1 }),
     restore: async ({ commandId, startBefore, whiteboardId, sourceKey, restorePointKey }) => {
       const finished = restoreResults.get(commandId);
       if (finished) return finished;

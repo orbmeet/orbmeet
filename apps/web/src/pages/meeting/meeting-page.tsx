@@ -513,8 +513,7 @@ function LiveMeetingRoute() {
 
   const waitingMessage =
     phase === "leaving" ? "Leaving meeting..." : phase === "recovering" ? "Reconnecting to meeting..." : "Joining meeting...";
-  const intent = session.intent.get();
-  if (!link || !access || !clock || !intent) {
+  if (!link || !access || !clock) {
     return <ConnectingCard message={waitingMessage} />;
   }
 

@@ -187,8 +187,12 @@ export function usePreJoinMedia(providedMedia?: MeetingMedia): PreJoinDevicesVie
     onVideoDeviceChange,
     onAudioDeviceChange,
     onAudioOutputDeviceChange,
-    onVideoToggle: media.toggleCamera,
-    onAudioToggle: media.toggleMic,
+    onVideoToggle: () => {
+      void media.toggleCamera();
+    },
+    onAudioToggle: () => {
+      void media.toggleMic();
+    },
     retryDevices: media.retryDevices,
   };
 }

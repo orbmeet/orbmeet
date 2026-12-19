@@ -22,25 +22,22 @@ export type JoinOutcome =
 
 const GENERIC_FAILURE = "Could not join meeting. Please try again.";
 
-/** The server's wording when a plan's one running meeting is already taken. */
-export function isConcurrentMeetingLimit(message: string | null | undefined): boolean {
-  return /concurrent meeting/i.test(message ?? "");
-}
-
 /** The line printed for a refusal; the error screen adds its own copy per code. */
 function getJoinFailureMessage(code: string | null | undefined, serverMessage = ""): string {
   switch (code) {
     case "MEETING_NOT_STARTED": return "Meeting hasn't started yet.";
     case "MEETING_ENDED": return "This meeting has ended.";
     case "MEETING_CLOSED": return "This meeting is closed to new participants.";
+    case "MEETING_FULL": return "Meeting is full.";
+    case "CONCURRENT_MEETING_LIMIT":
+      return serverMessage || "You already have a meeting running on your plan.";
+    case "MEETING_LOBBY_FULL":
+      return "Too many people are waiting to join. Please try again after moderators review requests.";
     case "MEETING_OPEN_ELSEWHERE": return "This meeting is open in another tab or device.";
     case "MEETING_ADMISSION_DENIED":
       return serverMessage || "A moderator denied your request to join.";
     case "PLAN_LIMIT_REACHED":
-      // Two different refusals share the code: a full room, and a host whose
-      // plan already has a meeting running. Only the server's words tell
-      // them apart, so the second keeps its own.
-      return isConcurrentMeetingLimit(serverMessage) ? serverMessage : "Meeting is full.";
+      return serverMessage || "Plan limit reached.";
     case "UNAUTHORIZED": return "Sign in to join this meeting.";
     case "FORBIDDEN":
       return serverMessage && serverMessage !== "Forbidden"

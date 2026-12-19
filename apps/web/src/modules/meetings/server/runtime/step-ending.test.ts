@@ -475,8 +475,8 @@ describe("state size", () => {
       kind: "join", subject: { kind: "guest", admissionId: null, verified: false }, admissionId: null,
       clientAttemptId: "one-more", displayName: "Guest", captionLanguage: "en-US", replacesAttemptId: null,
       newAdmissionId: "admission_more", newAttemptId: "connection_more", newGuestSecretHash: "h-more",
-      placement: null, guestNetworkKey: null,
-    }).code).toBe("PLAN_LIMIT_REACHED");
+      placement: null,
+    }).code).toBe("MEETING_LOBBY_FULL");
     expect(m.admitted({ kind: "user", userId: "admin", spaceRole: "admin" })).toBeDefined();
   });
 
@@ -563,7 +563,7 @@ describe("every command, repeated", () => {
     replacesAttemptId: null, newAdmissionId: retry ? "admission_retry" : "admission_new",
     newAttemptId: retry ? "attempt_retry" : "attempt_new",
     newGuestSecretHash: subject.kind === "guest" ? "guest-secret-hash" : null,
-    placement: null, guestNetworkKey: subject.kind === "guest" ? "network-a" : null,
+    placement: null,
   });
 
   const cases: Record<Command["kind"], Record<string, Case>> = {

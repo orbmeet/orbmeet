@@ -1,7 +1,7 @@
 import "@tanstack/react-start/server-only";
 import type { Database } from "@orbmeet/db";
 import { meetingConnections, meetings } from "@orbmeet/db/schema";
-import { placeNode, type NodeLatencies } from "@orbmeet/nodes";
+import { placeNode } from "@orbmeet/nodes";
 import { and, count, eq, inArray, isNotNull, ne } from "drizzle-orm";
 import { Errors } from "@/lib/app-errors";
 import { logError, logWarn } from "@/lib/logger";
@@ -55,11 +55,9 @@ function chooseMediaNode(
   nodes: readonly MediaNode[],
   health: ReadonlyMap<string, NodeHealthRow>,
   loads: ReadonlyMap<string, number>,
-  latencies: NodeLatencies,
   spreadKey: string,
 ): MediaNode | null {
   return placeNode(nodes.filter((node) => isServiceHealthy(health.get(node.id))), {
-    latency: (node) => latencies[node.id],
     load: (node) => loads.get(node.id) ?? 0,
     capacity: (node) => node.capacity,
     spreadKey,
@@ -98,7 +96,6 @@ export async function choosePlacement(
   db: Database,
   env: Pick<Env, "NODES">,
   currentNodeId: string | null,
-  latencies: NodeLatencies,
   spreadKey = "",
   now = new Date(),
   options: { reconnecting?: boolean } = {},
@@ -116,12 +113,12 @@ export async function choosePlacement(
   }
 
   const loads = await readMediaNodeLoads(db);
-  let target = chooseMediaNode(nodes, health, loads, latencies, spreadKey);
+  let target = chooseMediaNode(nodes, health, loads, spreadKey);
   if (!target) {
     const weighted = nodes.filter((node) => node.weight > 0 || node.id === current?.id);
     const askable = weighted.length > 0 ? weighted : nodes;
     health = await probeNow(db, askable, health, now);
-    target = chooseMediaNode(nodes, health, loads, latencies, spreadKey);
+    target = chooseMediaNode(nodes, health, loads, spreadKey);
   }
   if (current && isServiceHealthy(health.get(current.id))) return current;
   if (!target) throw Errors.MEDIA_UNAVAILABLE();

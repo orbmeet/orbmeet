@@ -32,7 +32,7 @@ vi.mock("@/modules/meetings/server/runtime/live.functions", () => ({
 }));
 
 const { useMeetingScreenShare } = await import("./use-meeting-screen-share");
-const { MicChannel } = await import("./media/mic-channel");
+const { MeetingMedia } = await import("./media/meeting-media");
 
 let root: Root | null = null;
 beforeAll(() => {
@@ -193,37 +193,58 @@ describe("a LiveKit full reconnect while sharing a screen", () => {
 });
 
 describe("a LiveKit full reconnect and the microphone", () => {
-  it("keeps a user-provided microphone live across republish without restarting", async () => {
+  it("delegates wake-from-sleep mic restart to LiveKit on full reconnect (userProvidedTrack: false)", async () => {
     const room = connectedRoom();
-    const raw = Object.assign(new EventTarget(), {
-      kind: "audio",
-      id: "mic-1",
-      readyState: "live",
-      muted: false,
-      enabled: true,
-      getConstraints: () => ({}),
-      getSettings: () => ({}),
-      stop: vi.fn(),
-    }) as unknown as MediaStreamTrack;
+    const makeRaw = (id: string) =>
+      Object.assign(new EventTarget(), {
+        kind: "audio",
+        id,
+        readyState: "live",
+        muted: false,
+        enabled: true,
+        getConstraints: () => ({}),
+        getSettings: () => ({}),
+        stop: vi.fn(function (this: { readyState: string }) {
+          this.readyState = "ended";
+        }),
+      }) as unknown as MediaStreamTrack & { stop: ReturnType<typeof vi.fn> };
+
+    const raw1 = makeRaw("mic-1");
+    const raw2 = makeRaw("mic-2");
+    let callCount = 0;
 
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
-        getUserMedia: vi.fn(async () => ({ getAudioTracks: () => [raw], getTracks: () => [raw] })),
+        getUserMedia: vi.fn(async (c: MediaStreamConstraints) => {
+          if (!c.audio) return { getAudioTracks: () => [], getVideoTracks: () => [], getTracks: () => [] };
+          const track = callCount++ === 0 ? raw1 : raw2;
+          return { getAudioTracks: () => [track], getVideoTracks: () => [], getTracks: () => [track] };
+        }),
+        enumerateDevices: vi.fn(async () => []),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
       },
     });
 
-    const mic = new MicChannel();
-    await mic.attachRoom(room);
-    expect(mic.getSnapshot().isOn).toBe(true);
-    expect(mic.getSnapshot().localTrack?.isUserProvided).toBe(true);
+    const media = new MeetingMedia();
+    await media.setCameraEnabled(false);
+    media.attachRoom(room);
+    await vi.waitFor(() =>
+      expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBeDefined(),
+    );
+
+    const publishedMic = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
+    expect(publishedMic?.isUserProvided).toBe(false);
 
     await room.localParticipant.republishAllTracks(undefined, true);
     room.emit(RoomEvent.Reconnected);
 
-    expect(mic.getSnapshot()).toMatchObject({ isOn: true, pending: false });
-    expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBe(mic.getSnapshot().localTrack);
-    expect(raw.stop).not.toHaveBeenCalled();
-    mic.dispose();
+    expect(media.getSnapshot()).toMatchObject({ isMicOn: true, isMicPending: false });
+    expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBe(publishedMic);
+    // LiveKit stopped the pre-sleep raw track and reacquired a fresh one via restartTrack().
+    expect(raw1.stop).toHaveBeenCalled();
+    expect(media.getSnapshot().micMediaTrack).toBe(raw2);
+    media.dispose();
   });
 });

@@ -97,7 +97,7 @@ export const SETTLED_ATTEMPT_RETENTION_MS = 10 * 60_000;
 export const MAX_PENDING_ADMISSIONS = 100;
 /** How many forgotten attempts are still recognized, so a late request gets a graceful answer. */
 export const PRUNED_ATTEMPT_MEMORY = 500;
-/** How many barred users, and barred guest networks, a meeting remembers; the oldest go first. */
+/** How many barred users a meeting remembers; the oldest go first. */
 export const BARRED_MEMORY = 1_000;
 /** How many users' Space authority a meeting remembers beyond those it admitted; the stalest go first. */
 export const AUTHORITY_MEMORY = 1_000;
@@ -224,14 +224,9 @@ export interface Admission {
   transcriptionStopRequested: boolean;
   hand: { raiseId: string; raisedAt: number } | null;
   /**
-   * A guest's network, as the Worker keyed it (../access/guest-network.server.ts):
-   * what removing them bars. Null for a user, or when the address was unknown.
-   */
-  networkKey: string | null;
-  /**
    * {@link whiteboardAuthorityHash} as the presented whiteboard's sync room
-   * last re-read it. A change is planned as `whiteboard.authority`, so no
-   * command has to remember to tell the room.
+   * last re-read it. Changes on the focused board coalesce into one
+   * `whiteboard.authority` effect per room.
    */
   whiteboardAuthority: string;
 }
@@ -269,12 +264,16 @@ interface SurfaceState {
   /** Rooms whose sessions for this meeting must re-validate after the meeting ends. */
   pendingRevocations: Record<string, number>;
   /**
-   * Sync room IDs that have already been presented during this meeting.
-   * Returning to an already-presented board must push any permission changes
-   * that occurred while another board was shown rather than assuming the room
-   * already holds current authority.
+   * Sync room IDs that have been presented during this meeting and have not yet
+   * completed a switch-away revocation.
    */
   presentedSyncRoomIds: string[];
+  /**
+   * Set when returning to a board whose switch-away revocation had not yet
+   * landed, so the next `whiteboard.authority` refresh suspends meeting writes
+   * until the room re-reads D1.
+   */
+  authoritySuspendSyncRoomId?: string | null;
   /** The ended meeting's whiteboard capture job has been started. */
   captureStarted: boolean;
 }
@@ -396,8 +395,7 @@ export interface MeetingState {
   /** Bumped when the pending-admission list changes; moderators refetch on it. */
   admissionsVersion: number;
   /**
-   * Who a moderator removed, kept out for the rest of the meeting: users by
-   * id, guests by the network they joined from.
+   * Signed-in users a moderator removed, kept out for the rest of the meeting.
    */
   barred: { userIds: string[] };
   /**
@@ -512,6 +510,7 @@ export function initialState(snapshot: MeetingSnapshot, now: number): MeetingSta
       pins: {},
       pendingRevocations: {},
       presentedSyncRoomIds: [],
+      authoritySuspendSyncRoomId: null,
       captureStarted: false,
     },
     countdown: { endsAt: null, version: 0 },
@@ -708,18 +707,47 @@ export function grantHash(grant: ParticipantGrant): string {
   return JSON.stringify([grant.role, grant.canScreenShare, grant.attributes]);
 }
 
-/**
- * What a whiteboard sync room reads about an admission from D1: the focused
- * sync room, whether the admission is still approved, its role, and whether
- * it may edit the meeting's boards. Any change is announced to that room.
- */
-export function whiteboardAuthorityHash(state: MeetingState, admission: Admission, syncRoomId: string): string {
-  return JSON.stringify([syncRoomId, admission.status, roleOf(state, admission), admission.boardEdit]);
+/** Ordered whiteboard authority level for an admission in this meeting. */
+export type WhiteboardAuthorityLevel = 0 | 1 | 2 | 3;
+
+export function whiteboardAuthorityLevel(state: MeetingState, admission: Admission): WhiteboardAuthorityLevel {
+  if (admission.status !== "approved") return 0;
+  if (roleOf(state, admission) !== "attendee") return 3;
+  return admission.boardEdit ? 2 : 1;
 }
 
-/** Whether an admission's current authority includes whiteboard management. */
-export function managesWhiteboards(state: MeetingState, admission: Admission): boolean {
-  return admission.status === "approved" && roleOf(state, admission) !== "attendee";
+/**
+ * What a whiteboard sync room reads about an admission from D1: the focused
+ * sync room and its ordered whiteboard authority level.
+ */
+export function whiteboardAuthorityHash(state: MeetingState, admission: Admission, syncRoomId: string): string {
+  return JSON.stringify([syncRoomId, whiteboardAuthorityLevel(state, admission)]);
+}
+
+/**
+ * Parse the last acknowledged authority level for `syncRoomId` from
+ * `admission.whiteboardAuthority` (including legacy 4-tuple hashes).
+ */
+export function parseWhiteboardAuthorityLevel(
+  stored: string,
+  syncRoomId: string,
+): WhiteboardAuthorityLevel | null {
+  if (!stored) return null;
+  try {
+    const parsed = JSON.parse(stored) as unknown;
+    if (!Array.isArray(parsed) || parsed[0] !== syncRoomId) return null;
+    if (parsed[1] === 0 || parsed[1] === 1 || parsed[1] === 2 || parsed[1] === 3) {
+      return parsed[1];
+    }
+    if (parsed.length === 4 && typeof parsed[1] === "string") {
+      if (parsed[1] !== "approved") return 0;
+      if (parsed[2] !== "attendee") return 3;
+      return parsed[3] === true ? 2 : 1;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export type RoomMetadata = MeetingRoomState;

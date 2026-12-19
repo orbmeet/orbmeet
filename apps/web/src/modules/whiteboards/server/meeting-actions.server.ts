@@ -194,28 +194,11 @@ export async function grantWhiteboardEditAccessImpl({
     throw Errors.VALIDATION("Invalid whiteboard grant principal");
   }
   const subject = await requestSubject(db, meeting.id, context.user, { attemptId: callerIdentity.connectionId });
-  const reply = await callCoordinator(env, {
+  await callCoordinator(env, {
     kind: "command",
     meetingId: meeting.id,
     command: { kind: "grantBoardEdit", subject, principal },
   });
-  // Push in-place permission update ONLY for attendees, scoped to meeting sessions
-  // so hosts, moderators, and standalone solo tabs are never downgraded.
-  if (reply.kind === "boardEdit" && reply.targetRole === "attendee") {
-    const activeBoard = await findMeetingWhiteboardDocument(db, meeting.id);
-    if (activeBoard && activeBoard.status === "active") {
-      await runSyncCommand(env, "updatePermissions", {
-        whiteboardRoomId: toWhiteboardRoomId(activeBoard.syncRoomId),
-        meetingId: meeting.id,
-        principalKey: data.targetPrincipalKey,
-        capabilities: {
-          canEditWhiteboard: reply.canEditWhiteboard,
-          canControlSurface: false,
-          canManageWhiteboard: false,
-        },
-      }).catch(() => undefined);
-    }
-  }
   return { success: true, status: "approved" as const };
 }
 
@@ -265,28 +248,11 @@ export async function revokeWhiteboardEditAccessImpl({
   const subject = await requestSubject(db, meeting.id, context.user, {
     attemptId: callerIdentity.connectionId,
   });
-  const reply = await callCoordinator(env, {
+  await callCoordinator(env, {
     kind: "command",
     meetingId: meeting.id,
     command: { kind: "revokeBoardEdit", subject, principal },
   });
-  // Push in-place downgrade ONLY for attendees, scoped to meeting sessions
-  // so hosts, moderators, and standalone solo tabs are never downgraded.
-  if (reply.kind === "boardEdit" && reply.targetRole === "attendee") {
-    const activeBoard = await findMeetingWhiteboardDocument(db, meeting.id);
-    if (activeBoard && activeBoard.status === "active") {
-      await runSyncCommand(env, "updatePermissions", {
-        whiteboardRoomId: toWhiteboardRoomId(activeBoard.syncRoomId),
-        meetingId: meeting.id,
-        principalKey: data.targetPrincipalKey,
-        capabilities: {
-          canEditWhiteboard: reply.canEditWhiteboard,
-          canControlSurface: false,
-          canManageWhiteboard: false,
-        },
-      }).catch(() => undefined);
-    }
-  }
   return { success: true };
 }
 

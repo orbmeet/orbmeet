@@ -1,7 +1,7 @@
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import { invertBoardOpFull, type AtomicBoardOp, type BoardOp } from "@orbmeet/whiteboard-core/ops";
 
-const LIMIT = 100;
+const LIMIT = 500;
 let nextHistoryEntrySeq = 0;
 
 export interface HistoryEntry {
@@ -25,23 +25,28 @@ export interface HistoryStacks {
   redo: HistoryEntry[];
 }
 
-export function applyHistoryChange(stacks: HistoryStacks, { kind, entry }: HistoryChange): void {
+export function applyHistoryChange(stacks: HistoryStacks, { kind, entry }: HistoryChange): boolean {
   if (kind === "edit") {
     stacks.undo.push(entry);
-    if (stacks.undo.length > LIMIT) stacks.undo.shift();
+    let trimmed = false;
+    if (stacks.undo.length > LIMIT) {
+      stacks.undo.shift();
+      trimmed = true;
+    }
     stacks.redo.length = 0;
-    return;
+    return trimmed;
   }
   if (kind === "forget") {
     stacks.undo = stacks.undo.filter((item) => item.id !== entry.id);
     stacks.redo = stacks.redo.filter((item) => item.id !== entry.id);
-    return;
+    return false;
   }
   const from = stacks[kind];
   const index = from.findIndex((item) => item.id === entry.id);
-  if (index === -1) return;
+  if (index === -1) return false;
   const [matched] = from.splice(index, 1);
   stacks[kind === "undo" ? "redo" : "undo"].push(matched);
+  return false;
 }
 
 /**
@@ -82,6 +87,11 @@ export class BoardHistory {
   private readonly confirmed: HistoryStacks = { undo: [], redo: [] };
   private readonly pending: PendingHistoryAction[] = [];
   private visible: HistoryStacks = this.confirmed;
+  private onTrimmed?: () => void;
+
+  setTrimmedHandler(handler?: () => void): void {
+    this.onTrimmed = handler;
+  }
 
   next(kind: "undo" | "redo"): HistoryEntry | undefined {
     return this.visible[kind].at(-1);
@@ -239,12 +249,16 @@ export class BoardHistory {
   }
 
   private refresh(): void {
+    let trimmed = false;
     while (this.pending[0]?.waiting.size === 0) {
-      applyHistoryChange(this.confirmed, this.pending.shift()!.change);
+      if (applyHistoryChange(this.confirmed, this.pending.shift()!.change)) {
+        trimmed = true;
+      }
     }
     this.visible = this.pending.length
       ? { undo: this.confirmed.undo.slice(), redo: this.confirmed.redo.slice() }
       : this.confirmed;
     for (const { change } of this.pending) applyHistoryChange(this.visible, change);
+    if (trimmed) this.onTrimmed?.();
   }
 }

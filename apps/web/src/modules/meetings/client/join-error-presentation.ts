@@ -12,8 +12,6 @@
  * button, a permanent one gets a way out instead.
  */
 
-import { isConcurrentMeetingLimit } from "./entry/join-outcome";
-
 export type JoinErrorKind =
   | "full"
   | "busy"
@@ -63,25 +61,39 @@ export function selectJoinErrorPresentation(
 ): JoinErrorPresentation {
   const { message, isSignedIn = false } = context;
   switch (code) {
-    case "PLAN_LIMIT_REACHED":
-      // Starting a meeting while your plan's one running meeting is still
-      // open used to say "This meeting is full — everyone allowed by the
-      // host's plan is already in the meeting" to the host of an empty room.
-      if (isConcurrentMeetingLimit(message)) {
-        return {
-          kind: "busy",
-          title: "You already have a meeting running",
-          detail:
-            "Your plan runs one meeting at a time. Rejoin or end the one that’s open on Home, then start this one.",
-          canRetry: true,
-          retryLabel: "Try again",
-        };
-      }
+    case "MEETING_FULL":
       return {
         kind: "full",
         title: "This meeting is full",
         detail:
           "Everyone allowed by the host's plan is already in the meeting. You'll get in as soon as someone leaves.",
+        canRetry: true,
+        retryLabel: "Try again",
+      };
+    case "CONCURRENT_MEETING_LIMIT":
+      return {
+        kind: "busy",
+        title: "You already have a meeting running",
+        detail:
+          "Your plan runs one meeting at a time. Rejoin or end the one that’s open on Home, then start this one.",
+        canRetry: true,
+        retryLabel: "Try again",
+      };
+    case "MEETING_LOBBY_FULL":
+      return {
+        kind: "busy",
+        title: "Waiting room is full",
+        detail:
+          "Too many people are waiting to join. Retry after moderators review pending requests.",
+        canRetry: true,
+        retryLabel: "Try again",
+      };
+    case "PLAN_LIMIT_REACHED":
+      return {
+        kind: "full",
+        title: "Plan limit reached",
+        detail:
+          message?.trim() || "This action exceeds the current plan's limits.",
         canRetry: true,
         retryLabel: "Try again",
       };

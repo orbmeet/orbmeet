@@ -160,7 +160,7 @@ describe("settleEndedScreenSharePart", () => {
     const participant = sharing([Track.Source.ScreenShareAudio]);
     const onShareOver = vi.fn();
     settleEndedScreenSharePart(participant, part(Track.Source.ScreenShare), onShareOver);
-    expect(participant.unpublishTrack).toHaveBeenCalledWith(participant.sound);
+    expect(participant.unpublishTrack).toHaveBeenCalledWith(participant.sound, true);
     expect(onShareOver).not.toHaveBeenCalled();
   });
 

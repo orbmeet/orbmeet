@@ -3,21 +3,27 @@ import { selectJoinErrorPresentation } from "./join-error-presentation";
 
 describe("selectJoinErrorPresentation", () => {
   it("explains a full meeting instead of only stating it", () => {
-    const presentation = selectJoinErrorPresentation("PLAN_LIMIT_REACHED");
+    const presentation = selectJoinErrorPresentation("MEETING_FULL");
+    expect(presentation.kind).toBe("full");
     expect(presentation.title).toBe("This meeting is full");
-    // The screen used to say "Meeting is full." and stop there, leaving the
-    // reader to guess whether waiting would help.
     expect(presentation.detail).toContain("as soon as someone leaves");
     expect(presentation.canRetry).toBe(true);
   });
 
   it("tells a host whose plan already has a meeting running so, rather than calling their empty room full", () => {
-    const presentation = selectJoinErrorPresentation("PLAN_LIMIT_REACHED", {
-      message: "Maximum 1 concurrent meeting(s) on your plan",
-    });
+    const presentation = selectJoinErrorPresentation("CONCURRENT_MEETING_LIMIT");
     expect(presentation.kind).toBe("busy");
     expect(presentation.title).toBe("You already have a meeting running");
     expect(presentation.detail).not.toContain("full");
+    expect(presentation.canRetry).toBe(true);
+  });
+
+  it("explains a full waiting room accurately", () => {
+    const lobbyFull = selectJoinErrorPresentation("MEETING_LOBBY_FULL");
+    expect(lobbyFull.kind).toBe("busy");
+    expect(lobbyFull.title).toContain("Waiting room");
+    expect(lobbyFull.detail).toContain("moderators review");
+    expect(lobbyFull.canRetry).toBe(true);
   });
 
   it("does not offer retry for outcomes retrying cannot change", () => {
@@ -27,7 +33,14 @@ describe("selectJoinErrorPresentation", () => {
   });
 
   it("offers retry for transient outcomes", () => {
-    for (const code of ["PLAN_LIMIT_REACHED", "MEETING_NOT_STARTED", "RATE_LIMITED", undefined]) {
+    for (const code of [
+      "MEETING_FULL",
+      "CONCURRENT_MEETING_LIMIT",
+      "MEETING_LOBBY_FULL",
+      "MEETING_NOT_STARTED",
+      "RATE_LIMITED",
+      undefined,
+    ]) {
       expect(selectJoinErrorPresentation(code).canRetry).toBe(true);
     }
   });

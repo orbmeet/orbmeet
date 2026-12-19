@@ -60,6 +60,14 @@ const ENV = {
     userAgent:
       "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
     uaDataPlatform: "Android",
+    uaDataMobile: true,
+    maxTouchPoints: 5,
+  },
+  chromeAndroidTablet: {
+    userAgent:
+      "Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    uaDataPlatform: "Android",
+    uaDataMobile: false,
     maxTouchPoints: 5,
   },
 } satisfies Record<string, PlatformEnvironment>;
@@ -104,9 +112,11 @@ describe("detectEngine", () => {
 });
 
 describe("isAppleTouchDevice / isHandset", () => {
-  it("counts the iPad as an Apple touch device but not as a handset", () => {
+  it("counts tablets (iPad and Android tablets) as non-handsets", () => {
     expect(isAppleTouchDevice(ENV.safariIPadDesktop)).toBe(true);
     expect(isHandset(ENV.safariIPadDesktop)).toBe(false);
+    expect(isHandset(ENV.chromeAndroidTablet)).toBe(false);
+    expect(prefersMobileCaptureProfile(ENV.chromeAndroidTablet)).toBe(false);
   });
 
   it("counts phones as both", () => {

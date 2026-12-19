@@ -7,28 +7,19 @@ import {
 
 describe("sync-commands", () => {
   it("validates Durable Object whiteboard commands", () => {
-    const ok = parseSyncCommandRequest("updatePermissions", {
+    const ok = parseSyncCommandRequest("refreshAuthority", {
       whiteboardRoomId: "meet-wb_123",
       meetingId: "meeting_1",
       principalKey: "user:u_1",
-      capabilities: {
-        canEditWhiteboard: true,
-        canControlSurface: false,
-        canManageWhiteboard: false,
-      },
+      suspendWrites: false,
     });
     expect("ok" in ok).toBe(false);
 
-    const missingMeeting = parseSyncCommandRequest("updatePermissions", {
+    const badPrincipal = parseSyncCommandRequest("refreshAuthority", {
       whiteboardRoomId: "meet-wb_123",
-      principalKey: "user:u_1",
-      capabilities: {
-        canEditWhiteboard: true,
-        canControlSurface: false,
-        canManageWhiteboard: false,
-      },
+      principalKey: "bad-key",
     });
-    expect("ok" in missingMeeting && !missingMeeting.ok && missingMeeting.reason === "invalid").toBe(true);
+    expect("ok" in badPrincipal && !badPrincipal.ok && badPrincipal.reason === "invalid").toBe(true);
 
     const bad = parseSyncCommandRequest("open", { whiteboardRoomId: "bad" });
     expect("ok" in bad && !bad.ok && bad.reason === "invalid").toBe(true);

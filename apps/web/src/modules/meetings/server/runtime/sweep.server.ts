@@ -3,6 +3,7 @@ import { createDb } from "@orbmeet/db";
 import { meetings } from "@orbmeet/db/schema";
 import { and, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { logError } from "@/lib/logger";
+import { startMeetingFollowUp, startMeetingWhiteboardCapture } from "../lifecycle/follow-up.server";
 import { callCoordinator } from "./client.server";
 
 /** How long an open meeting's row may stay unchanged before it is checked on. */
@@ -55,12 +56,35 @@ export async function sweepQuietMeetings(env: Env, now: Date): Promise<void> {
       .orderBy(sql`random()`)
       .limit(UNDRAINED_ENDED_SWEEP_LIMIT),
   ]);
+  const undrainedEndedIds = new Set(undrainedEndedRows.map((row) => row.id));
   const ids = [...new Set([...quietOpenRows, ...undrainedEndedRows].map((row) => row.id))];
   await Promise.all(ids.map(async (id) => {
     try {
       await callCoordinator(env, { kind: "wake", meetingId: id });
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
+      if (code === "MEETING_ENDED" && undrainedEndedIds.has(id)) {
+        // The Durable Object lost its storage after D1 finalized the meeting
+        // as ended (`drainedAt IS NULL`). Run the idempotent post-meeting tail
+        // directly so follow-up jobs, whiteboard capture, and drainage finish.
+        try {
+          await Promise.all([
+            startMeetingFollowUp(env, id),
+            startMeetingWhiteboardCapture(env, id),
+          ]);
+          const nowSeconds = Math.floor(now.getTime() / 1000);
+          await db
+            .update(meetings)
+            .set({
+              drainedAt: now,
+              updatedAt: sql`max(${meetings.updatedAt}, max(${meetings.startedAt}, ${nowSeconds}))`,
+            })
+            .where(and(eq(meetings.id, id), eq(meetings.status, "ended"), isNull(meetings.drainedAt)));
+        } catch (recoveryError) {
+          logError("[meetings] Could not recover undrained ended meeting", { meetingId: id }, recoveryError);
+        }
+        return;
+      }
       if (code === "MEETING_ENDED" || code === "NOT_FOUND") return;
       logError("[meetings] Could not wake a meeting", { meetingId: id }, error);
     }

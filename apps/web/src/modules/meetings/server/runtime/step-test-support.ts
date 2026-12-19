@@ -71,7 +71,6 @@ export class Meeting {
       clientAttemptId?: string;
       replacesAttemptId?: string;
       guestSecretHash?: string;
-      guestNetworkKey?: string;
       /** Where placement would move the meeting: a rejoin that reports its node unreachable. */
       placement?: { nodeId: string; from: string | null };
     } = {},
@@ -88,7 +87,6 @@ export class Meeting {
       newAdmissionId: `admission_${this.seq}`,
       newAttemptId: `connection_${this.seq}`,
       newGuestSecretHash: subject.kind === "guest" ? options.guestSecretHash ?? "hash" : null,
-      guestNetworkKey: subject.kind === "guest" ? options.guestNetworkKey ?? null : null,
       placement: options.placement ?? null,
     });
     return outcome.reply!;

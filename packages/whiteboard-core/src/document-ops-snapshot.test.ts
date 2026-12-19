@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  createDefaultTableElement,
   createEmptyBoardDocument,
   createPageRecord,
   elementPlainText,
   hasUnsafeObjectKeyDeep,
   isValidId,
+  pageElements,
   type BoardElement,
   type ShapeElement,
+  type TableElement,
 } from "./document.ts";
 import { generateKeyBetween } from "./fractional-index.ts";
 import { markdownToRichText, plainTextToRichText, richTextToMarkdown } from "./math/rich-text.ts";
@@ -628,5 +631,130 @@ describe("BoardDocument, Ops, and Snapshot invariants", () => {
     expect(undone.ok).toBe(true);
     if (!undone.ok) throw new Error("expected undone ok");
     expect(undone.doc.pages.map((p) => p.id)).toEqual(["p1", "p2", "p4"]);
+  });
+
+  it("creates plain 3x3 header tables, enforces atomic batch undo, preserves concurrent table resize, and blocks conflicting page reorder undo", () => {
+    const doc0 = createEmptyBoardDocument("p1");
+    const table = createDefaultTableElement({
+      id: "tbl_plain",
+      pageId: "p1",
+      zIndex: "a0",
+      x: 40,
+      y: 40,
+    });
+    expect(table.headerRow).toBe(true);
+    expect(table.cells).toEqual([
+      ["", "", ""],
+      ["", "", ""],
+      ["", "", ""],
+    ]);
+
+    // Batch undo atomicity (r9 #6): if one element in a 2-element move batch was changed by Bob,
+    // abort the entire batch instead of reverting only the other element.
+    const makeBox = (id: string, x: number): ShapeElement => ({
+      id,
+      type: "shape",
+      kind: "rect",
+      pageId: "p1",
+      zIndex: "a0",
+      x,
+      y: 20,
+      w: 80,
+      h: 50,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "#fff",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    });
+    const batchDoc = createEmptyBoardDocument("p1");
+    batchDoc.elements.a = makeBox("a", 10);
+    batchDoc.elements.b = makeBox("b", 120);
+    const moveBatch = {
+      op: "batch" as const,
+      ops: [
+        { op: "element.patch" as const, elementId: "a", patch: { x: 60 } },
+        { op: "element.patch" as const, elementId: "b", patch: { x: 170 } },
+      ],
+    };
+    const afterAlice = applyBoardOp(batchDoc, moveBatch);
+    expect(afterAlice.ok).toBe(true);
+    if (!afterAlice.ok) return;
+    const invBatch = invertBoardOpFull(batchDoc, moveBatch)!;
+    // Bob moves `a` to x=300
+    const afterBob = applyBoardOp(afterAlice.doc, { op: "element.patch", elementId: "a", patch: { x: 300 } });
+    expect(afterBob.ok).toBe(true);
+    if (!afterBob.ok) return;
+    expect(resolveCollaborativeUndoOp(afterBob.doc, moveBatch, invBatch)).toEqual({
+      kind: "conflict",
+      message: "Another collaborator changed this item",
+    });
+
+    // table.resize undo (r2 #1): undoing Alice's row append preserves Bob's concurrent height resize via delta
+    const tDoc = createEmptyBoardDocument("p1");
+    tDoc.elements[table.id] = { ...table, h: 120 };
+    const appendRow = {
+      op: "table.resize" as const,
+      elementId: table.id,
+      axis: "row" as const,
+      action: "append" as const,
+      index: 3,
+      values: ["", "", ""],
+      extent: 156,
+    };
+    const afterAppend = applyBoardOp(tDoc, appendRow);
+    expect(afterAppend.ok).toBe(true);
+    if (!afterAppend.ok) return;
+    const invAppend = invertBoardOpFull(tDoc, appendRow)!;
+    // Bob stretches height from 156 -> 300
+    const afterBobStretch = applyBoardOp(afterAppend.doc, {
+      op: "element.patch",
+      elementId: table.id,
+      patch: { h: 300 },
+    });
+    expect(afterBobStretch.ok).toBe(true);
+    if (!afterBobStretch.ok) return;
+    const resolvedResizeUndo = resolveCollaborativeUndoOp(afterBobStretch.doc, appendRow, invAppend);
+    expect(resolvedResizeUndo.kind).toBe("apply");
+    if (resolvedResizeUndo.kind !== "apply") return;
+    const afterUndoResize = applyBoardOp(afterBobStretch.doc, resolvedResizeUndo.op);
+    expect(afterUndoResize.ok).toBe(true);
+    if (!afterUndoResize.ok) return;
+    const undoneTable = afterUndoResize.doc.elements[table.id] as TableElement;
+    expect(undoneTable.cells).toHaveLength(3);
+    expect(undoneTable.h).toBe(264); // 300 - (156 - 120), preserving Bob's +144 resize
+
+    // page.reorder undo (r2 #2): Alice swaps [p1, p2, p3] -> [p2, p1, p3], Bob swaps -> [p2, p3, p1]
+    let pDoc = createEmptyBoardDocument("p1");
+    for (const id of ["p2", "p3"]) {
+      const ins = applyBoardOp(pDoc, { op: "page.insert", page: createPageRecord({ id }) });
+      if (ins.ok) pDoc = ins.doc;
+    }
+    const aliceSwap = { op: "page.reorder" as const, pageIds: ["p2", "p1", "p3"] };
+    const afterAliceSwap = applyBoardOp(pDoc, aliceSwap);
+    expect(afterAliceSwap.ok).toBe(true);
+    if (!afterAliceSwap.ok) return;
+    const invAliceSwap = invertBoardOpFull(pDoc, aliceSwap)!;
+    const afterBobSwap = applyBoardOp(afterAliceSwap.doc, { op: "page.reorder", pageIds: ["p2", "p3", "p1"] });
+    expect(afterBobSwap.ok).toBe(true);
+    if (!afterBobSwap.ok) return;
+    expect(resolveCollaborativeUndoOp(afterBobSwap.doc, aliceSwap, invAliceSwap)).toEqual({
+      kind: "conflict",
+      message: "Another collaborator changed this item",
+    });
+
+    // Batch failure rolls back cleanly without mutating original doc.elements
+    const failedBatch = applyBoardOp(batchDoc, {
+      op: "batch",
+      ops: [
+        { op: "element.patch", elementId: "a", patch: { x: 999 } },
+        { op: "element.patch", elementId: "nonexistent", patch: { x: 1 } },
+      ],
+    });
+    expect(failedBatch.ok).toBe(false);
+    expect(batchDoc.elements.a.x).toBe(10);
+    expect(pageElements(doc0, "p1")).toHaveLength(0);
   });
 });

@@ -160,6 +160,111 @@ export function buildAttachedLineSyncPatches(
   return ops;
 }
 
+/**
+ * Compute moved copies of `elements` shifted by `(dx, dy)`, automatically
+ * detaching arrow/line endpoints whose binding target is not also being moved.
+ */
+export function computeMovedElements(
+  doc: BoardDocument,
+  elements: readonly BoardElement[],
+  dx: number,
+  dy: number,
+): BoardElement[] {
+  const movedIds = new Set(elements.map((el) => el.id));
+  const out: BoardElement[] = [];
+  for (const orig of elements) {
+    if (
+      orig.type === "shape"
+      && (orig.kind === "line" || orig.kind === "arrow")
+      && (orig.startBinding || orig.endBinding)
+    ) {
+      const detachStart = Boolean(orig.startBinding && !movedIds.has(orig.startBinding.elementId));
+      const detachEnd = Boolean(orig.endBinding && !movedIds.has(orig.endBinding.elementId));
+      if (detachStart || detachEnd) {
+        const { points } = resolveLinePagePoints(doc, orig);
+        const nextPts: Array<[number, number]> = points.map(([px, py]) => [px + dx, py + dy]);
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        for (const [px, py] of nextPts) {
+          if (px < minX) minX = px;
+          if (py < minY) minY = py;
+          if (px > maxX) maxX = px;
+          if (py > maxY) maxY = py;
+        }
+        out.push({
+          ...orig,
+          x: minX,
+          y: minY,
+          w: Math.max(2, maxX - minX),
+          h: Math.max(2, maxY - minY),
+          points: nextPts.map(([px, py]) => [px - minX, py - minY]),
+          startBinding: detachStart ? null : orig.startBinding,
+          endBinding: detachEnd ? null : orig.endBinding,
+        });
+        continue;
+      }
+    }
+    out.push({ ...orig, x: orig.x + dx, y: orig.y + dy });
+  }
+  return out;
+}
+
+/**
+ * Build canonical `element.patch` ops to move `elements` by `(dx, dy)` — used
+ * by BOTH pointer drags and keyboard nudging so bound arrows detach cleanly
+ * when moved without their targets and surviving bound arrows stay synced.
+ */
+export function buildMoveOps(
+  doc: BoardDocument,
+  elements: readonly BoardElement[],
+  dx: number,
+  dy: number,
+): AtomicBoardOp[] {
+  if (elements.length === 0) return [];
+  const origById = new Map(elements.map((el) => [el.id, el]));
+  const moved = computeMovedElements(doc, elements, dx, dy);
+  const overrides = new Map<string, BoardElement>();
+  const movedIds = new Set<string>();
+  const ops: AtomicBoardOp[] = [];
+  for (const el of moved) {
+    const orig = origById.get(el.id);
+    if (!orig) continue;
+    movedIds.add(el.id);
+    overrides.set(el.id, el);
+    if (
+      el.type === "shape"
+      && orig.type === "shape"
+      && (el.kind === "line" || el.kind === "arrow")
+      && (el.startBinding !== orig.startBinding || el.endBinding !== orig.endBinding)
+    ) {
+      ops.push({
+        op: "element.patch",
+        elementId: el.id,
+        patch: {
+          x: el.x,
+          y: el.y,
+          w: el.w,
+          h: el.h,
+          points: el.points,
+          startBinding: el.startBinding ?? null,
+          endBinding: el.endBinding ?? null,
+        },
+      });
+    } else {
+      ops.push({ op: "element.patch", elementId: el.id, patch: { x: el.x, y: el.y } });
+    }
+  }
+  ops.push(
+    ...buildAttachedLineSyncPatches(doc, movedIds, {
+      overrides,
+      skipIds: movedIds,
+    }),
+  );
+  return ops;
+}
+
 /** Evaluate midpoint on a straight or quadratic-bent line/arrow. */
 export function lineVisualMidpoint(
   points: readonly [number, number][],

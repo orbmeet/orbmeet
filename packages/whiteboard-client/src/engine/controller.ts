@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import {
   createPageRecord,
   pageElements,
@@ -22,6 +23,7 @@ import type { BoardStore } from "./store.ts";
 import { BoardEphemeralTracker } from "./ephemeral-tracker.ts";
 import {
   buildAttachedLineSyncPatches,
+  buildMoveOps,
   materializeLineGeometry,
   selectionBounds,
 } from "./hit-test.ts";
@@ -35,7 +37,6 @@ export type BoardTool =
   | "laser"
   | "shape"
   | "text"
-  | "table"
   | "snip";
 
 export interface BoardToast {
@@ -103,6 +104,7 @@ export interface BoardUiState {
   activePageId: PageId;
   capabilities: WhiteboardCapabilities;
   syncStatus: "connecting" | "online" | "offline" | "fatal";
+  pendingOpsCount: number;
   fatalReason: string | null;
   roomState: WhiteboardRoomState | null;
   following: boolean;
@@ -157,6 +159,8 @@ export class BoardController {
   private readonly ephemeral: BoardEphemeralTracker;
   private clipboard: BoardElement[] = [];
   private pendingNavigatePageId: PageId | null = null;
+  private lastActivePageDark = false;
+  private lastHistoryTrimToastAt = -Infinity;
 
   private pageCaptureHandler: ((pageId: PageId) => Promise<string | null>) | null = null;
   private navigateToPageHandler: ((pageId: PageId) => void) | null = null;
@@ -176,6 +180,14 @@ export class BoardController {
     this.store = store;
     this.ephemeral = new BoardEphemeralTracker(() => this.store.document, () => this.emitEphemeral());
     this.store.setHistoryFailureHandler((message) => this.showToast(message, "info"));
+    this.store.setDispatchErrorHandler((message) => this.showToast(message, "error"));
+    this.store.setHistoryTrimmedHandler(() => {
+      const now = Date.now();
+      if (now - this.lastHistoryTrimToastAt > 30_000) {
+        this.lastHistoryTrimToastAt = now;
+        this.showToast("Undo history limit reached (500 steps) — oldest step removed", "info");
+      }
+    });
     this.onAddPageRpc = options.onAddPageRpc;
     this.onToastExternal = options.onToast;
     const caps = options.initialCapabilities ?? {
@@ -183,10 +195,12 @@ export class BoardController {
       canControlSurface: false,
       canManageWhiteboard: false,
     };
+    const firstPage = store.document.pages[0];
+    this.lastActivePageDark = isDarkPageBackground(firstPage?.background ?? "white");
     this.state = {
       tool: caps.canEditWhiteboard ? "pen" : "hand",
       shapeKind: "rect",
-      strokeColor: BOARD_COLORS[0],
+      strokeColor: this.lastActivePageDark ? "#ffffff" : BOARD_COLORS[0],
       fillColor: "transparent",
       strokeSize: 3.5,
       dash: "solid",
@@ -195,9 +209,10 @@ export class BoardController {
       selectedIds: new Set(),
       editingElementId: null,
       isTransforming: false,
-      activePageId: store.document.pages[0]?.id ?? "page_1",
+      activePageId: firstPage?.id ?? "page_1",
       capabilities: caps,
       syncStatus: "online",
+      pendingOpsCount: store.pendingCount,
       fatalReason: null,
       roomState: null,
       following: true,
@@ -205,16 +220,23 @@ export class BoardController {
       toasts: [],
       progressTasks: [],
     };
-    // Reconcile page removals, pending RPC page navigation, and deleted edited/selected elements.
+    // Reconcile page removals, pending RPC page navigation, dark/light ink tone
+    // adaptation (covering toggle, Undo/Redo, and remote updates), pending op
+    // count, and deleted edited/selected elements.
     let previousPages = store.document.pages;
     store.subscribe((doc) => {
       const { pages, elements } = doc;
       const patch: Partial<BoardUiState> = {};
 
+      if (store.pendingCount !== this.state.pendingOpsCount) {
+        patch.pendingOpsCount = store.pendingCount;
+      }
+
       if (this.pendingNavigatePageId && pages.some((page) => page.id === this.pendingNavigatePageId)) {
         const targetId = this.pendingNavigatePageId;
         this.pendingNavigatePageId = null;
         previousPages = pages;
+        if (patch.pendingOpsCount !== undefined) this.patchUi({ pendingOpsCount: patch.pendingOpsCount });
         this.navigateToPage(targetId);
         return;
       }
@@ -226,6 +248,20 @@ export class BoardController {
         if (pages.length && !pages.some(page => page.id === active)) {
           const index = Math.max(0, before.findIndex(page => page.id === active));
           patch.activePageId = pages[Math.min(index, pages.length - 1)].id;
+        }
+      }
+
+      const activePageId = patch.activePageId ?? this.state.activePageId;
+      const activePage = pages.find((p) => p.id === activePageId);
+      if (activePage) {
+        const nextDark = isDarkPageBackground(activePage.background);
+        if (nextDark !== this.lastActivePageDark) {
+          this.lastActivePageDark = nextDark;
+          if (nextDark && this.state.strokeColor === "#111827") {
+            patch.strokeColor = "#ffffff";
+          } else if (!nextDark && this.state.strokeColor === "#ffffff") {
+            patch.strokeColor = "#111827";
+          }
         }
       }
 
@@ -338,6 +374,20 @@ export class BoardController {
 
     if (next.tool !== "eraser" && this.ephemeral.getEraserCursor() !== null) {
       this.ephemeral.setEraserCursor(null);
+    }
+
+    if (patch.activePageId !== undefined && patch.activePageId !== this.state.activePageId) {
+      const targetPage = this.store.document.pages.find((p) => p.id === patch.activePageId);
+      if (targetPage) {
+        const nextDark = isDarkPageBackground(targetPage.background);
+        if (nextDark !== this.lastActivePageDark) {
+          this.lastActivePageDark = nextDark;
+          if (patch.strokeColor === undefined) {
+            if (nextDark && next.strokeColor === "#111827") next.strokeColor = "#ffffff";
+            else if (!nextDark && next.strokeColor === "#ffffff") next.strokeColor = "#111827";
+          }
+        }
+      }
     }
 
     const toolChanged = next.tool !== this.state.tool;
@@ -621,6 +671,24 @@ export class BoardController {
     );
     const clones: BoardElement[] = [];
     for (const [pageId, group] of byPage) {
+      const page = doc.pages.find((p) => p.id === pageId);
+      const bounds = selectionBounds(group, doc);
+      let dx = offset;
+      let dy = offset;
+      if (page && bounds) {
+        const maxX = Math.max(0, page.width - bounds.w);
+        const maxY = Math.max(0, page.height - bounds.h);
+        const nextX = bounds.x + offset;
+        const nextY = bounds.y + offset;
+        const clampedX = nextX > maxX
+          ? (bounds.x >= maxX ? Math.min(maxX, 16) : maxX)
+          : Math.max(0, nextX);
+        const clampedY = nextY > maxY
+          ? (bounds.y >= maxY ? Math.min(maxY, 16) : maxY)
+          : Math.max(0, nextY);
+        dx = clampedX - bounds.x;
+        dy = clampedY - bounds.y;
+      }
       const zs = this.nextZIndices(pageId, group.length);
       for (let i = 0; i < group.length; i += 1) {
         const el = group[i];
@@ -629,8 +697,8 @@ export class BoardController {
         cloned.zIndex = zs[i];
         if (el.type === "shape" && cloned.type === "shape" && (cloned.kind === "line" || cloned.kind === "arrow")) {
           const geom = materializeLineGeometry(doc, el);
-          cloned.x = geom.x + offset;
-          cloned.y = geom.y + offset;
+          cloned.x = geom.x + dx;
+          cloned.y = geom.y + dy;
           cloned.w = geom.w;
           cloned.h = geom.h;
           cloned.points = geom.points;
@@ -641,8 +709,8 @@ export class BoardController {
             else delete cloned[key];
           }
         } else {
-          cloned.x = el.x + offset;
-          cloned.y = el.y + offset;
+          cloned.x = el.x + dx;
+          cloned.y = el.y + dy;
         }
         clones.push(cloned);
       }
@@ -717,23 +785,8 @@ export class BoardController {
   nudgeSelected(dx: number, dy: number): boolean {
     const selected = this.getSelectedElements().filter((el) => !el.locked);
     if (selected.length === 0) return false;
-    const overrides = new Map<string, BoardElement>();
-    const movedIds = new Set<string>();
-    const ops: AtomicBoardOp[] = selected.map((el) => {
-      movedIds.add(el.id);
-      overrides.set(el.id, { ...el, x: el.x + dx, y: el.y + dy });
-      return {
-        op: "element.patch",
-        elementId: el.id,
-        patch: { x: el.x + dx, y: el.y + dy },
-      };
-    });
-    ops.push(
-      ...buildAttachedLineSyncPatches(this.store.document, movedIds, {
-        overrides,
-        skipIds: movedIds,
-      }),
-    );
+    const ops = buildMoveOps(this.store.document, selected, dx, dy);
+    if (ops.length === 0) return false;
     return this.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
   }
 
@@ -834,6 +887,10 @@ export class BoardController {
 
   async addPage(afterPageNumber?: number): Promise<PageId | null> {
     if (!this.canMutate) return null;
+    if (this.store.document.pages.length >= WHITEBOARD_CONFIG.MAX_PAGES) {
+      this.showToast(`Boards may have at most ${WHITEBOARD_CONFIG.MAX_PAGES} pages`, "error");
+      return null;
+    }
     if (this.onAddPageRpc) {
       try {
         const res = await this.onAddPageRpc(afterPageNumber);
@@ -909,16 +966,7 @@ export class BoardController {
   }
 
   setPageBackground(pageId: PageId, background: PageBackground): boolean {
-    const ok = this.dispatchOp({ op: "page.update", pageId, patch: { background } });
-    if (ok && pageId === this.state.activePageId) {
-      const dark = isDarkPageBackground(background);
-      if (dark && this.state.strokeColor === "#111827") {
-        this.patchUi({ strokeColor: "#ffffff" });
-      } else if (!dark && this.state.strokeColor === "#ffffff") {
-        this.patchUi({ strokeColor: "#111827" });
-      }
-    }
-    return ok;
+    return this.dispatchOp({ op: "page.update", pageId, patch: { background } });
   }
 
   clearPage(pageId: PageId): boolean {

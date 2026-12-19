@@ -67,15 +67,6 @@ export interface SyncCommands {
     request: DocumentTarget & { meetingId?: string };
     result: { status: "initialized" | "already_initialized" };
   };
-  /** Update a connected meeting attendee's capabilities in-place over their live WebSocket (zero reconnect). */
-  updatePermissions: {
-    request: RoomTarget & {
-      meetingId: string;
-      principalKey: string;
-      capabilities: WhiteboardCapabilities;
-    };
-    result: { status: "updated" | "not_resident"; updatedSessions: number };
-  };
   capture: {
     request: DocumentTarget & { toKey: string; meetingId?: string };
     result: { copy: SnapshotMeta; touchedPages?: TouchedMeetingPage[] };
@@ -156,11 +147,6 @@ const principalKey = v.pipe(
   v.string(),
   v.check((value) => parseWhiteboardGrantPrincipalKey(value) !== null, "Invalid principal key"),
 );
-const capabilitiesSchema = v.strictObject({
-  canEditWhiteboard: v.boolean(),
-  canControlSurface: v.boolean(),
-  canManageWhiteboard: v.boolean(),
-});
 
 const importedPdfPageSchema = v.strictObject({
   pageNumber: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
@@ -176,12 +162,6 @@ const documentTarget = { ...roomTarget, whiteboardId, commandId, startBefore: v.
 
 export const SYNC_COMMAND_REQUESTS = {
   open: v.object({ ...documentTarget, meetingId: v.optional(meetingId) }),
-  updatePermissions: v.object({
-    ...roomTarget,
-    meetingId,
-    principalKey,
-    capabilities: capabilitiesSchema,
-  }),
   capture: v.object({ ...documentTarget, toKey: objectKey, meetingId: v.optional(meetingId) }),
   restore: v.object({ ...documentTarget, sourceKey: objectKey, restorePointKey: objectKey }),
   seed: v.object({

@@ -2,9 +2,11 @@ import {
   AudioPresets,
   VideoPresets,
   VideoPresets43,
+  type AudioCaptureOptions,
   type RoomOptions,
   type ScreenShareCaptureOptions,
   type TrackPublishOptions,
+  type VideoCaptureOptions,
 } from "livekit-client";
 import {
   canCaptureDisplayAudio,
@@ -88,6 +90,9 @@ export function describeAudioPolicy(
 
 /**
  * Microphone `MediaTrackConstraints` for `getUserMedia`.
+ * Always sets `deviceId` (defaulting to `{ ideal: "default" }`) so LiveKit's
+ * `LocalTrack.restart()` preserves `echoCancellation`, `noiseSuppression`,
+ * `autoGainControl`, and `channelCount` instead of falling back to `audio: true`.
  * Note: WebKit honors `echoCancellation` and silently ignores the other fields.
  */
 export function buildAudioTrackConstraints(
@@ -101,7 +106,34 @@ export function buildAudioTrackConstraints(
     channelCount: 1,
     echoCancellation: policy.echoCancellation,
     noiseSuppression: true,
-    ...(deviceId ? { deviceId: exact ? { exact: deviceId } : { ideal: deviceId } } : {}),
+    deviceId: deviceId
+      ? exact
+        ? { exact: deviceId }
+        : { ideal: deviceId }
+      : { ideal: "default" },
+  };
+}
+
+/**
+ * LiveKit `AudioCaptureOptions` for `LocalAudioTrack.restartTrack()` and
+ * `RoomOptions.audioCaptureDefaults`.
+ */
+export function buildAudioCaptureOptions(
+  deviceId?: string,
+  exact = false,
+  env: PlatformEnvironment = getPlatformEnvironment(),
+): AudioCaptureOptions {
+  const policy = resolveAudioPolicy(env);
+  return {
+    autoGainControl: true,
+    channelCount: 1,
+    echoCancellation: policy.echoCancellation,
+    noiseSuppression: true,
+    deviceId: deviceId
+      ? exact
+        ? { exact: deviceId }
+        : { ideal: deviceId }
+      : { ideal: "default" },
   };
 }
 
@@ -119,6 +151,22 @@ export function buildCameraTrackConstraints(
     width: { ideal: preset.resolution.width },
     height: { ideal: preset.resolution.height },
     frameRate: { ideal: preset.resolution.frameRate },
+    ...(deviceId ? { deviceId: exact ? { exact: deviceId } : { ideal: deviceId } } : {}),
+  };
+}
+
+/**
+ * LiveKit `VideoCaptureOptions` for `LocalVideoTrack.restartTrack()` and
+ * `RoomOptions.videoCaptureDefaults`.
+ */
+export function buildVideoCaptureOptions(
+  deviceId?: string,
+  exact = false,
+  env: PlatformEnvironment = getPlatformEnvironment(),
+): VideoCaptureOptions {
+  const preset = prefersMobileCaptureProfile(env) ? VideoPresets43.h540 : VideoPresets.h720;
+  return {
+    resolution: preset.resolution,
     ...(deviceId ? { deviceId: exact ? { exact: deviceId } : { ideal: deviceId } } : {}),
   };
 }
@@ -177,9 +225,11 @@ export const RECORDER_ROOM_MEDIA_OPTIONS: RoomOptions = {
 /**
  * Interactive Room options.
  *
- * `stopLocalTrackOnUnpublish: false` keeps `MeetingMedia`-owned tracks alive
- * across LiveKit reconnects and replacement `Room` failovers; `MeetingMedia`
- * stops hardware tracks explicitly on camera-off or leave.
+ * Delegates track lifecycle to `livekit-client`:
+ * - `stopLocalTrackOnUnpublish: true` stops screen-share and local tracks
+ *   cleanly on unpublish, `TrackEnded`, and terminal disconnect.
+ * - `publishDefaults.stopMicTrackOnMute: false` keeps the mic hardware warm on
+ *   mute (0ms mute/unmute, zero Bluetooth HFP flaps).
  */
 export function buildInteractiveRoomOptions(
   audioOutputDeviceId?: string,
@@ -189,8 +239,10 @@ export function buildInteractiveRoomOptions(
     dynacast: true,
     adaptiveStream: true,
     disconnectOnPageLeave: false,
-    stopLocalTrackOnUnpublish: false,
+    stopLocalTrackOnUnpublish: true,
     reconnectPolicy: new MeetingReconnectPolicy(),
+    audioCaptureDefaults: buildAudioCaptureOptions(undefined, false, env),
+    videoCaptureDefaults: buildVideoCaptureOptions(undefined, false, env),
     publishDefaults: {
       ...getCameraPublishOptions(env),
       ...AUDIO_PUBLISH_OPTIONS,
@@ -205,6 +257,13 @@ export function getScreenShareCaptureOptionsForEnvironment(
   withSound = true,
 ): ScreenShareCaptureOptions {
   const audio = withSound && canCaptureDisplayAudio(env);
+  const supportsRestrictOwnAudio =
+    env.supportsRestrictOwnAudio ??
+    (typeof navigator !== "undefined" &&
+      Boolean(
+        (navigator.mediaDevices?.getSupportedConstraints?.() as Record<string, boolean> | undefined)
+          ?.restrictOwnAudio,
+      ));
   const ua = env.userAgent ?? "";
   // Safari 17 has WebKit bug 263015 where passing `max` resolution constraints
   // produces degraded screen-share quality; Safari 18+ caps cleanly at 720p.
@@ -215,8 +274,10 @@ export function getScreenShareCaptureOptionsForEnvironment(
       ? undefined
       : VideoPresets.h720.resolution;
   return {
-    audio: audio ? { restrictOwnAudio: true } : false,
-    ...(audio ? { systemAudio: "include" as const } : {}),
+    audio: audio ? (supportsRestrictOwnAudio ? { restrictOwnAudio: true } : true) : false,
+    ...(audio
+      ? { systemAudio: supportsRestrictOwnAudio ? ("include" as const) : ("exclude" as const) }
+      : {}),
     selfBrowserSurface: "exclude",
     video: true,
     contentHint: "detail",

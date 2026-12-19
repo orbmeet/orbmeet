@@ -265,11 +265,7 @@ export function applyCommand(
         changed = true;
       }
       if (changed) touch(target, now);
-      return {
-        kind: "boardEdit",
-        targetRole,
-        canEditWhiteboard: targetRole !== "attendee" || target.boardEdit,
-      };
+      return { kind: "ok" };
     }
     case "denyBoardEdit": {
       requireModerator(state, input.subject);
@@ -290,17 +286,12 @@ export function applyCommand(
       if (!target || target.status !== "approved" || (input.principal.type === "guest_admission" && target.userId !== null)) {
         throw Errors.VALIDATION("The revoke target is not an admitted participant of this Meeting");
       }
-      const targetRole = roleOf(state, target);
       if (target.boardEdit || target.boardEditRequested) {
         target.boardEdit = false;
         target.boardEditRequested = false;
         touch(target, now);
       }
-      return {
-        kind: "boardEdit",
-        targetRole,
-        canEditWhiteboard: targetRole !== "attendee" || target.boardEdit,
-      };
+      return { kind: "ok" };
     }
     case "requestBoardEdit": {
       const admission = ownApprovedAdmission(state, input.subject, input.attemptId);

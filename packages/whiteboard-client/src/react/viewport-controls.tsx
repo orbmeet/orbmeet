@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import * as stylex from "@stylexjs/stylex";
 import {
   ChevronLeft,
@@ -112,6 +113,10 @@ const styles = stylex.create({
     width: 26,
     height: 26,
     borderRadius: 999,
+  },
+  btnDisabled: {
+    opacity: 0.4,
+    cursor: "not-allowed",
   },
   btnActive: {
     backgroundColor: { default: "#f0ecff", ":hover": "#f0ecff" },
@@ -335,9 +340,14 @@ export function ViewportControls({
             {canMutate && (
               <button
                 type="button"
-                title="Add page"
+                title={pageCount >= WHITEBOARD_CONFIG.MAX_PAGES ? `Maximum ${WHITEBOARD_CONFIG.MAX_PAGES} pages reached` : "Add page"}
                 aria-label="Add page"
-                {...stylex.props(styles.btn, styles.btnCompact)}
+                disabled={pageCount >= WHITEBOARD_CONFIG.MAX_PAGES}
+                {...stylex.props(
+                  styles.btn,
+                  styles.btnCompact,
+                  pageCount >= WHITEBOARD_CONFIG.MAX_PAGES && styles.btnDisabled,
+                )}
                 onClick={onAddPage}
               >
                 <Plus size={15} />

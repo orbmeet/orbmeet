@@ -29,6 +29,7 @@ import {
   resolveLinePagePoints,
   rotateHandlePosition,
 } from "./hit-test.ts";
+import { renderMathToHtml } from "./katex.ts";
 import {
   buildStrokeOutline,
   hitTestStrokeSegment,
@@ -1547,5 +1548,157 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     expect(store.document.elements.s1).toBeUndefined();
     expect(store.document.elements.s2).toBeDefined();
     expect(sent.some((item) => item.op.op === "element.upsert" && item.op.element.id === "s2")).toBe(true);
+  });
+
+  it("unbinds nudged bound arrows when moved without their target", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    const ellipse: ShapeElement = {
+      id: "ell_1",
+      type: "shape",
+      kind: "ellipse",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 100,
+      y: 100,
+      w: 100,
+      h: 100,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "#fff",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const boundArrow: ShapeElement = {
+      id: "arr_bound",
+      type: "shape",
+      kind: "arrow",
+      pageId: "page_1",
+      zIndex: "a2",
+      x: 200,
+      y: 150,
+      w: 120,
+      h: 0,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "transparent",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+      points: [[0, 0], [120, 0]],
+      startBinding: { elementId: "ell_1", anchorX: 1, anchorY: 0.5 },
+    };
+    doc.elements.ell_1 = ellipse;
+    doc.elements.arr_bound = boundArrow;
+    const store = new BoardStore({ initialDocument: doc });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    ctrl.select(["arr_bound"]);
+    expect(ctrl.nudgeSelected(20, 10)).toBe(true);
+    const nudged = ctrl.document.elements.arr_bound as ShapeElement;
+    expect(nudged.startBinding).toBeNull();
+    expect(nudged.x).toBe(220);
+    expect(nudged.y).toBe(160);
+  });
+
+  it("adapts black/white ink on dark background via store.subscribe for toggle, undo/redo, and remote updates (r2 #3)", () => {
+    const store = new BoardStore({ initialDocument: createEmptyBoardDocument("page_1") });
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    expect(ctrl.ui.strokeColor).toBe("#111827");
+
+    // Local toggle -> white ink
+    expect(ctrl.setPageBackground("page_1", "dark")).toBe(true);
+    expect(ctrl.ui.strokeColor).toBe("#ffffff");
+
+    // Undo -> adapts back to black ink
+    expect(store.undo()).toBe(true);
+    expect(ctrl.ui.strokeColor).toBe("#111827");
+
+    // Redo -> adapts back to white ink
+    expect(store.redo()).toBe(true);
+    expect(ctrl.ui.strokeColor).toBe("#ffffff");
+
+    // Remote collaborator switches page back to light -> adapts to black ink
+    expect(store.applyRemoteOp(1, "peer", { op: "page.update", pageId: "page_1", patch: { background: "white-grid" } })).toBe(true);
+    expect(ctrl.ui.strokeColor).toBe("#111827");
+  });
+
+  it("supports O(1) head-ack fast path, 500-step history roll-off notice, duplicate bounds clamping, and KaTeX maxSize", () => {
+    // 1. O(1) head-ack fast path in applyRemoteOp
+    const sent: Array<{ id: string; op: BoardOp }> = [];
+    const doc = createEmptyBoardDocument("page_1");
+    doc.elements.r1 = {
+      id: "r1",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 10,
+      y: 10,
+      w: 50,
+      h: 50,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#000",
+      fillColor: "#fff",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const store = new BoardStore({
+      initialDocument: doc,
+      actorProvider: () => ({ userId: "alice", userName: "Alice" }),
+      onLocalOp: (id, op) => sent.push({ id, op }),
+    });
+    expect(store.dispatch({ op: "element.patch", elementId: "r1", patch: { x: 20 } })).toBe(true);
+    expect(store.dispatch({ op: "element.patch", elementId: "r1", patch: { x: 30 } })).toBe(true);
+    const effectiveBeforeAck = store.document;
+    // Acking head pending[0] via applyRemoteOp preserves effectiveDoc reference in O(1)!
+    expect(store.applyRemoteOp(1, "alice", sent[0].op, sent[0].id)).toBe(true);
+    expect(store.document).toBe(effectiveBeforeAck);
+    expect(store.pendingCount).toBe(1);
+    expect(store.applyRemoteOp(2, "alice", sent[1].op, sent[1].id)).toBe(true);
+    expect(store.pendingCount).toBe(0);
+    expect(store.document.elements.r1.x).toBe(30);
+
+    // 2. 500-step history roll-off notification
+    let trimmedCount = 0;
+    const histStore = new BoardStore({
+      initialDocument: createEmptyBoardDocument("page_1"),
+      onHistoryTrimmed: () => { trimmedCount += 1; },
+    });
+    histStore.dispatch({
+      op: "element.upsert",
+      element: doc.elements.r1,
+    });
+    for (let i = 1; i <= 500; i += 1) {
+      histStore.dispatch({ op: "element.patch", elementId: "r1", patch: { x: i } });
+    }
+    expect(trimmedCount).toBe(1);
+
+    // 3. duplicateSelected clamps/wraps within page bounds
+    const ctrl = new BoardController(histStore, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    const page = ctrl.document.pages[0];
+    histStore.dispatch({ op: "element.patch", elementId: "r1", patch: { x: page.width - 55, y: page.height - 55 } });
+    ctrl.select(["r1"]);
+    for (let i = 0; i < 6; i += 1) {
+      expect(ctrl.duplicateSelected(24)).toBe(true);
+      const dup = ctrl.getSelectedElements()[0];
+      expect(dup.x).toBeGreaterThanOrEqual(0);
+      expect(dup.x + dup.w).toBeLessThanOrEqual(page.width);
+      expect(dup.y).toBeGreaterThanOrEqual(0);
+      expect(dup.y + dup.h).toBeLessThanOrEqual(page.height);
+    }
+
+    // 4. KaTeX maxSize / maxExpand guard
+    const huge = renderMathToHtml("\\rule{999em}{999em}", { syntax: "latex" });
+    expect(huge.html).not.toContain("999em");
   });
 });

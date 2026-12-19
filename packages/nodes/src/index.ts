@@ -5,28 +5,13 @@ import * as v from "valibot";
  * The self-hosted nodes, as both sides of the deployment see them.
  *
  * A node is one machine running some services (media: LiveKit with TURN,
- * Egress and transcription; whiteboard: the sync server) and sharing nothing
- * with other nodes. Nodes come and go: the operator lists them in
+ * Egress and transcription; whiteboard: the isolated PDF worker) and sharing
+ * nothing with other nodes. Nodes come and go: the operator lists them in
  * infra/ops/inventory.json, the deploy tool publishes them to the Worker as
- * NODES, and the Worker places every Meeting and board on one, by the
- * latency the user's browser measured to each (or, failing that, the latency
- * from the Cloudflare data centre the user came in through). Both sides parse
- * NODES with this module, name hosts with it, and place with it, so neither
- * can drift from the other.
- *
- * Nodes in one region (two machines in Singapore, say) are interchangeable:
- * whoever is fastest to one of them is served as well by any of them, and
- * load decides between them.
+ * NODES, and the Worker places Meetings and jobs on healthy nodes by capacity,
+ * load, and weight. Both sides parse NODES with this module, name hosts with
+ * it, and place with it, so neither can drift from the other.
  */
-
-/**
- * Nodes whose latency is within this much of the fastest count as equally
- * near, as every node in the fastest node's region does.
- */
-export const NEAR_MS = 30;
-
-/** Milliseconds from someone to each node, by node id; a node not measured is absent. */
-export type NodeLatencies = Readonly<Record<string, number>>;
 
 // ---------------------------------------------------------------------------
 // Names
@@ -47,23 +32,16 @@ export function nodeHostnames(domain: string, id: string): { rtc: string; turn: 
 
 export interface PlacementCandidate {
   id: string;
-  /** Relative share of new work among nodes about equally near; 0 takes none, to retire the node. */
+  /** Relative share of new work; 0 takes none, to retire the node. */
   weight: number;
-  /** Nodes sharing a region are equally near to anyone; absent, the node is a region of its own. */
-  region?: string;
 }
 
 export interface PlacementOptions<T> {
-  /**
-   * Milliseconds from whoever the work is for to the node, or undefined where
-   * it was not measured. Without any, every candidate is equally near.
-   */
-  latency?: (node: T) => number | undefined;
   /** What the node carries now, in the unit `capacity` is in. */
   load?: (node: T) => number;
   /** What the node can carry; a node at capacity takes new work only when every node is. */
   capacity?: (node: T) => number;
-  /** Spreads exact ties across nodes, deterministically for the same key: a board's id, say. */
+  /** Spreads exact ties across nodes, deterministically for the same key: a meeting's id, say. */
   spreadKey?: string;
 }
 
@@ -80,26 +58,6 @@ function hash(text: string): number {
   return value >>> 0;
 }
 
-/**
- * The candidates nearest by latency: those in the fastest one's region, and
- * any within NEAR_MS of it. A candidate not measured while others were is left
- * out, since it did not answer; with no measurements at all, every candidate
- * is near.
- */
-export function nearestByLatency<T extends { id: string; region?: string }>(
-  candidates: readonly T[],
-  latency: (node: T) => number | undefined,
-): T[] {
-  const measured = candidates.filter((node) => {
-    const ms = latency(node);
-    return ms !== undefined && Number.isFinite(ms) && ms >= 0;
-  });
-  if (measured.length === 0) return [...candidates];
-  const fastest = measured.reduce((best, node) => (latency(node)! < latency(best)! ? node : best));
-  const region = regionOf(fastest);
-  return measured.filter((node) => regionOf(node) === region || latency(node)! <= latency(fastest)! + NEAR_MS);
-}
-
 function weightedHashScore(spreadKey: string, nodeId: string, weight: number): number {
   // Exponential-order weighted rendezvous hashing: deterministic, order-independent,
   // and distributes ties proportionally to `weight` instead of sending 100% to the heaviest node.
@@ -107,22 +65,18 @@ function weightedHashScore(spreadKey: string, nodeId: string, weight: number): n
   return -Math.log(u) / Math.max(weight, 1);
 }
 
-function regionOf(node: { id: string; region?: string }): string {
-  return node.region ?? node.id;
-}
-
 /**
  * The node new work goes to, from candidates already known to be up.
  *
  * Candidates that take new work (weight above 0) and have room come first;
  * then those that take new work; then any, so work is never refused while a
- * node answers. Of the first nonempty tier, the nodes nearest by latency, and
- * of those the one with the lowest load for its weight; then the faster, and
- * weighted rendezvous hash of `spreadKey` (proportional to `weight`).
+ * node answers. Within the first nonempty tier, picks the node with the lowest
+ * load for its weight, breaking ties by weighted rendezvous hash of `spreadKey`
+ * (proportional to `weight`).
  */
 export function placeNode<T extends PlacementCandidate>(
   candidates: readonly T[],
-  { latency = () => undefined, load, capacity, spreadKey = "" }: PlacementOptions<T>,
+  { load, capacity, spreadKey = "" }: PlacementOptions<T> = {},
 ): T | null {
   const hasRoom = (node: T) => !load || !capacity || load(node) < capacity(node);
   const tiers = [
@@ -132,14 +86,12 @@ export function placeNode<T extends PlacementCandidate>(
   ];
   const pool = tiers.find((tier) => tier.length > 0);
   if (!pool) return null;
-  const near = nearestByLatency(pool, latency);
   const score = (node: T) => (load ? load(node) : 0) / Math.max(node.weight, 1);
   const rank = (node: T) => [
     score(node),
-    latency(node) ?? 0,
     weightedHashScore(spreadKey, node.id, node.weight),
   ];
-  return near.reduce((best, node) => {
+  return pool.reduce((best, node) => {
     const [a, b] = [rank(node), rank(best)];
     const first = a.findIndex((value, index) => value !== b[index]);
     return first !== -1 && a[first] < b[first] ? node : best;

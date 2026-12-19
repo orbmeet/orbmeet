@@ -11,7 +11,7 @@ export interface RenderedMath {
 const cache = new Map<string, RenderedMath>();
 const MAX_CACHE = 400;
 
-/** Compile AsciiMath/LaTeX and render HTML safely via KaTeX with LRU-ish memoization. */
+/** Compile AsciiMath/LaTeX and render HTML safely via KaTeX with true LRU memoization. */
 export function renderMathToHtml(
   input: string,
   options: { display?: boolean; syntax?: MathSyntax } = {},
@@ -19,7 +19,12 @@ export function renderMathToHtml(
   const display = options.display ?? false;
   const cacheKey = `${display ? "D" : "I"}:${options.syntax ?? "auto"}:${input}`;
   const cached = cache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh recency order for true LRU eviction.
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
+    return cached;
+  }
 
   let html = "";
   let latex = "";
@@ -37,6 +42,8 @@ export function renderMathToHtml(
         strict: false,
         trust: false,
         output: "html",
+        maxSize: 20,
+        maxExpand: 1000,
       });
     }
   } catch (err) {

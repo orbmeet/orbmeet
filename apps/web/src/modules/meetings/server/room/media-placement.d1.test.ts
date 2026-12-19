@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { meetingLinks, meetings, nodeHealth, users } from "@orbmeet/db/schema";
 import { createTestDb, type TestDb } from "@/test/db";
 import { seedPersonalSpace } from "@/test/fixtures";
-import type { NodeLatencies } from "@orbmeet/nodes";
 import type { MediaNode } from "@/platform/realtime/nodes";
 import { liveKitMeetingRoomName } from "@/modules/meetings/contract/livekit-room";
 
@@ -32,10 +31,10 @@ async function placeMeeting(
   database: typeof db,
   config: Pick<Env, "NODES">,
   meetingId: string,
-  options: { latencies?: NodeLatencies; now: Date },
+  options: { now: Date },
 ) {
   const meeting = await database.query.meetings.findFirst({ where: { id: meetingId }, columns: { mediaNodeId: true } });
-  const node = await choosePlacement(database, config, meeting?.mediaNodeId ?? null, options.latencies ?? {}, meetingId, options.now);
+  const node = await choosePlacement(database, config, meeting?.mediaNodeId ?? null, meetingId, options.now);
   return { node };
 }
 
@@ -121,21 +120,25 @@ async function seedHealth(nodeId: string, failures: number) {
 }
 
 describe("choosePlacement", () => {
-  it("places a new Meeting on the fastest healthy node for the joiner", async () => {
+  it("places a new Meeting on the least loaded healthy node for its weight", async () => {
     await seedHealth("sg1", 0);
     await seedHealth("my1", 0);
+    // Load sg1 heavily (weight 2 -> score 3/2 = 1.5) while my1 is idle (score 0).
+    await seedMeeting("mtg_load_1", "sg1");
+    await seedMeeting("mtg_load_2", "sg1");
+    await seedMeeting("mtg_load_3", "sg1");
     await seedMeeting("mtg_1", null);
 
-    const { node } = await placeMeeting(db, env, "mtg_1", { latencies: { sg1: 180, my1: 20 }, now: NOW });
+    const { node } = await placeMeeting(db, env, "mtg_1", { now: NOW });
     expect(node.id).toBe("my1");
   });
 
-  it("keeps a Meeting pinned on its node through one failed probe and wherever a later joiner is", async () => {
+  it("keeps a Meeting pinned on its node through one failed probe", async () => {
     await seedHealth("sg1", 1);
     await seedHealth("my1", 0);
     await seedMeeting("mtg_1", "sg1");
 
-    const { node } = await placeMeeting(db, env, "mtg_1", { latencies: { sg1: 200, my1: 10 }, now: NOW });
+    const { node } = await placeMeeting(db, env, "mtg_1", { now: NOW });
     expect(node.id).toBe("sg1");
   });
 

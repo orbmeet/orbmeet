@@ -214,17 +214,23 @@ export async function executeEffect(
       });
       return { kind: "whiteboardPinned", usageId: effect.pin.usageId, commandId: effect.pin.commandId };
 
-    case "whiteboard.authority":
+    case "whiteboard.authority": {
+      const suspendWrites = Boolean(effect.suspendAll || effect.narrowedPrincipalKeys.length > 0);
+      const singlePrincipalKey = !effect.suspendAll && effect.narrowedPrincipalKeys.length === 1
+        ? effect.narrowedPrincipalKeys[0]
+        : undefined;
       await whiteboardEffects.refreshAuthority(env, effect.syncRoomId, {
         meetingId: effect.meetingId,
-        ...(effect.narrowed ? { principalKey: effect.principalKey, suspendWrites: true } : { suspendWrites: false }),
+        ...(singlePrincipalKey !== undefined ? { principalKey: singlePrincipalKey } : {}),
+        suspendWrites,
       });
       return {
         kind: "whiteboardAuthorityApplied",
-        admissionId: effect.admissionId,
         syncRoomId: effect.syncRoomId,
-        hash: effect.hash,
+        applied: effect.applied,
+        ...(effect.suspendAll ? { suspendAll: true } : {}),
       };
+    }
 
     case "whiteboard.revokeMeeting":
       await whiteboardEffects.refreshAuthority(env, effect.syncRoomId, {

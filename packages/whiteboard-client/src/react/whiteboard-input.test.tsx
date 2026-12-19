@@ -7,8 +7,11 @@ import { WhiteboardSyncClient } from "../engine/sync-client.ts";
 import { SyncedWhiteboard, type SyncedWhiteboardHandle, type SyncedWhiteboardProps } from "./synced-whiteboard.tsx";
 
 let root: Root;
+let mountedContainer: HTMLDivElement | null = null;
 afterEach(() => {
   act(() => root.unmount());
+  mountedContainer?.remove();
+  mountedContainer = null;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -26,6 +29,8 @@ function mountBoard(
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
 
   const container = document.createElement("div");
+  document.body.appendChild(container);
+  mountedContainer = container;
   const ref = createRef<SyncedWhiteboardHandle>();
   root = createRoot(container);
   act(() =>
@@ -444,4 +449,270 @@ it("keeps in-board copy/paste working when system clipboard access is denied, an
   Object.defineProperty(dropEvent, "dataTransfer", { value: { files: [pdf], types: ["Files"] } });
   act(() => { stage.dispatchEvent(dropEvent); });
   expect(onImportPdfFile).toHaveBeenCalledWith(pdf);
+});
+
+it("keeps focus in newly placed text and table editors without mousedown stealing focus to the board root", () => {
+  const { canvas, container, controller, pointer, elements } = mountBoard();
+
+  // Text tool: pointerdown prevents the follow-up mousedown (and any fallback mousedown is also prevented)
+  // so `.om-wb-root` never steals focus and discards the newly created text box before the user types.
+  act(() => controller.setTool("text"));
+  const textDown = pointer("pointerdown", "mouse", 1, 150);
+  expect(textDown.defaultPrevented).toBe(true);
+  const textMouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 150, clientY: 100 });
+  act(() => { canvas.dispatchEvent(textMouseDown); });
+  expect(textMouseDown.defaultPrevented).toBe(true);
+
+  const textarea = container.querySelector<HTMLTextAreaElement>("textarea.om-wb-text-editor")!;
+  expect(textarea).toBeTruthy();
+  expect(document.activeElement).toBe(textarea);
+  expect(elements()).toHaveLength(1);
+
+  // Clicking outer padding of the active RichTextBlock must not let stage capture or mousedown steal focus
+  const editorBox = textarea.closest<HTMLElement>("[data-wb-editor-ui='true']")!;
+  expect(editorBox).toBeTruthy();
+  const padPointerDown = new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 2 });
+  const padMouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 });
+  act(() => {
+    editorBox.dispatchEvent(padPointerDown);
+    editorBox.dispatchEvent(padMouseDown);
+  });
+  expect(padMouseDown.defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(textarea);
+
+  // Clicking blank canvas still blurs and discards the untouched empty text box
+  pointer("pointerdown", "mouse", 3, 500);
+  expect(controller.ui.editingElementId).toBeNull();
+  expect(elements()).toHaveLength(0);
+
+  // Table insertion: clicking Table focuses cell (0,0) and cell padding / toolbar button mousedowns preventDefault (Safari/iPad)
+  const tableBtn = container.querySelector<HTMLButtonElement>('[aria-label="Table"]')!;
+  act(() => { tableBtn.click(); });
+
+  const cellInputs = container.querySelectorAll<HTMLInputElement>("table input");
+  expect(cellInputs).toHaveLength(9);
+  expect(document.activeElement).toBe(cellInputs[0]);
+
+  const secondCell = cellInputs[1].closest("td")!;
+  const cellPadDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 });
+  act(() => { secondCell.dispatchEvent(cellPadDown); });
+  expect(cellPadDown.defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(cellInputs[1]);
+  expect(controller.ui.editingElementId).not.toBeNull();
+});
+
+it("inserts a table immediately when clicking the Table toolbar button and focuses the first cell", () => {
+  const { container, controller, elements } = mountBoard();
+  const tableBtn = container.querySelector<HTMLButtonElement>('[aria-label="Table"]')!;
+
+  act(() => { tableBtn.click(); });
+  expect(elements()).toHaveLength(1);
+  expect(elements()[0].type).toBe("table");
+  expect(controller.ui.tool).toBe("select");
+  expect(controller.ui.editingElementId).toBe(elements()[0].id);
+  const firstInput = container.querySelector<HTMLInputElement>("table input")!;
+  expect(firstInput).toBeTruthy();
+  expect(document.activeElement).toBe(firstInput);
+
+  // Clicking Table a second time inserts another table staggered from the first
+  const firstPos = { x: elements()[0].x, y: elements()[0].y };
+  act(() => { tableBtn.click(); });
+  expect(elements()).toHaveLength(2);
+  expect(elements()[1].x !== firstPos.x || elements()[1].y !== firstPos.y).toBe(true);
+});
+
+it("composes page background from independent Light/Dark tone and 4 pattern choices", async () => {
+  const { container, controller } = mountBoard();
+  const bgTrigger = container.querySelector<HTMLButtonElement>('[aria-label="Page background"]')!;
+  await act(async () => { bgTrigger.click(); });
+
+  const findBtn = (text: string) =>
+    Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.trim() === text)!;
+
+  expect(controller.document.pages[0].background).toBe("white");
+
+  await act(async () => { findBtn("Dots").click(); });
+  expect(controller.document.pages[0].background).toBe("white-dots");
+
+  // Switching to Dark preserves the Dots pattern
+  await act(async () => { findBtn("Dark").click(); });
+  expect(controller.document.pages[0].background).toBe("dark-dots");
+
+  // Switching pattern to Grid preserves Dark tone
+  await act(async () => { findBtn("Grid").click(); });
+  expect(controller.document.pages[0].background).toBe("dark-grid");
+
+  // Switching back to Light preserves Grid pattern
+  await act(async () => { findBtn("Light").click(); });
+  expect(controller.document.pages[0].background).toBe("white-grid");
+});
+
+it("drags large/sparse multi-selections from empty space inside bounds, hides table toolbar when multi-selected, and keeps hover move cursor", () => {
+  const { canvas, container, controller } = mountBoard();
+  const pageId = controller.ui.activePageId;
+
+  // Insert two widely separated shapes + a plain 3x3 table
+  act(() => {
+    controller.insertElements([
+      {
+        id: "box_left",
+        type: "shape",
+        kind: "rect",
+        pageId,
+        zIndex: "a0",
+        x: 60,
+        y: 60,
+        w: 80,
+        h: 60,
+        rotation: 0,
+        locked: false,
+        strokeColor: "#111827",
+        fillColor: "#ffffff",
+        strokeWidth: 2,
+        dash: "solid",
+        opacity: 1,
+      },
+      {
+        id: "box_right",
+        type: "shape",
+        kind: "rect",
+        pageId,
+        zIndex: "a1",
+        x: 500,
+        y: 300,
+        w: 80,
+        h: 60,
+        rotation: 0,
+        locked: false,
+        strokeColor: "#111827",
+        fillColor: "#ffffff",
+        strokeWidth: 2,
+        dash: "solid",
+        opacity: 1,
+      },
+    ]);
+  });
+
+  // Insert a table via toolbar and check plain empty 3x3 header starter
+  const tableBtn = container.querySelector<HTMLButtonElement>('[aria-label="Table"]')!;
+  act(() => { tableBtn.click(); });
+  const tbl = Object.values(controller.document.elements).find((e) => e.type === "table")!;
+  expect(tbl.type === "table" && tbl.headerRow).toBe(true);
+  expect(tbl.type === "table" && tbl.cells).toEqual([
+    ["", "", ""],
+    ["", "", ""],
+    ["", "", ""],
+  ]);
+
+  // Safari/iPad toolbar button mousedown prevents default so edit mode doesn't blur before click
+  const addRowBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "+Row")!;
+  expect(addRowBtn).toBeTruthy();
+  const btnMouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 });
+  act(() => { addRowBtn.dispatchEvent(btnMouseDown); });
+  expect(btnMouseDown.defaultPrevented).toBe(true);
+
+  // Typing in cell (0,0) updates the table element optimistically
+  const firstInput = container.querySelector<HTMLInputElement>("table input")!;
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(firstInput, "Heading");
+    firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const tblAfterEdit = controller.document.elements[tbl.id];
+  expect(tblAfterEdit?.type === "table" && tblAfterEdit.cells[0][0]).toBe("Heading");
+
+  // Select both boxes + table -> table toolbar MUST be hidden during multi-selection
+  act(() => { controller.select(["box_left", "box_right", tbl.id]); });
+  const addRowDuringMulti = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "+Row");
+  expect(addRowDuringMulti).toBeUndefined();
+
+  // Select only the two sparse boxes: empty whitespace at page (300, 200) -> clientX=250, clientY=237 (1000x800 rect over 1200x675 page)
+  act(() => { controller.select(["box_left", "box_right"]); });
+  const pageToClient = (px: number, py: number) => ({
+    clientX: (px / 1200) * 1000,
+    clientY: (py / 675) * 800,
+  });
+
+  // Hovering empty space inside multi-selection bounds switches cursor to "move"
+  const midClient = pageToClient(300, 200);
+  act(() => {
+    canvas.dispatchEvent(new PointerEvent("pointermove", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 30, ...midClient,
+    }));
+  });
+  expect(canvas.style.cssText).toContain("move");
+
+  // Click without moving in empty space inside multi-selection bounds keeps selection intact (no crash / no collapse)
+  act(() => {
+    canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 31, button: 0, ...midClient,
+    }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 31, button: 0, ...midClient,
+    }));
+  });
+  expect(controller.ui.selectedIds.size).toBe(2);
+
+  // Drag from empty space inside multi-selection bounds moves BOTH boxes together!
+  const endClient = pageToClient(420, 260);
+  act(() => {
+    canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 32, button: 0, ...midClient,
+    }));
+    canvas.dispatchEvent(new PointerEvent("pointermove", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 32, button: 0, ...endClient,
+    }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 32, button: 0, ...endClient,
+    }));
+  });
+  expect(controller.document.elements.box_left.x).toBeCloseTo(180, 0);
+  expect(controller.document.elements.box_right.x).toBeCloseTo(620, 0);
+  expect(controller.document.elements.box_left.y).toBeCloseTo(120, 0);
+});
+
+it("avoids ghost selection after empty-text blur dismissal (r3 #1) and simplifies dense drawn strokes", () => {
+  const { canvas, controller, pointer, elements } = mountBoard();
+
+  // Place an empty text box
+  act(() => controller.setTool("text"));
+  pointer("pointerdown", "mouse", 40, 200);
+  expect(elements()).toHaveLength(1);
+  const emptyId = elements()[0].id;
+
+  // Start marquee drag across where the empty text box sat; blurring discards it before pointerup
+  act(() => {
+    canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 41, button: 0, clientX: 50, clientY: 50,
+    }));
+    // Simulate blur dismissal occurring during gesture
+    controller.discardUntouchedElement(emptyId);
+    canvas.dispatchEvent(new PointerEvent("pointermove", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 41, button: 0, clientX: 400, clientY: 250,
+    }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 41, button: 0, clientX: 400, clientY: 250,
+    }));
+  });
+  expect(controller.ui.selectedIds.has(emptyId)).toBe(false);
+  expect(elements()).toHaveLength(0);
+
+  // Dense collinear stroke gets simplified via simplifyStrokePoints on commit
+  act(() => controller.setTool("pen"));
+  act(() => {
+    canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerType: "pen", pointerId: 50, clientX: 100, clientY: 100,
+    }));
+    for (let x = 105; x <= 400; x += 5) {
+      canvas.dispatchEvent(new PointerEvent("pointermove", {
+        bubbles: true, cancelable: true, pointerType: "pen", pointerId: 50, clientX: x, clientY: 100,
+      }));
+    }
+    canvas.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerType: "pen", pointerId: 50, clientX: 400, clientY: 100,
+    }));
+  });
+  expect(elements()).toHaveLength(1);
+  const stroke = elements()[0];
+  expect(stroke.type === "stroke" && stroke.points.length).toBeLessThan(10);
 });

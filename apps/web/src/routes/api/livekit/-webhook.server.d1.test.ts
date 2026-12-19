@@ -85,8 +85,8 @@ async function endedMeeting() {
     kind: "join",
     join: {
       subject: { kind: "user", userId: "host" }, admissionId: null, clientAttemptId: crypto.randomUUID(),
-      displayName: "host", captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null,
-      newGuestSecretHash: null, guestNetworkKey: null,
+      displayName: "host", captionLanguage: "en-US", replacesAttemptId: null,
+      newGuestSecretHash: null,
     },
   }) as Extract<JoinReply, { kind: "admitted" }>;
   const identity = reply.participant.identity;

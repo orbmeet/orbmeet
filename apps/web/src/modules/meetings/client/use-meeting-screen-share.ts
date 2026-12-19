@@ -172,7 +172,7 @@ export async function publishScreenTracksPerKind(
 export function settleEndedScreenSharePart(
   participant: {
     getTrackPublication: (source: Track.Source) => { track?: LocalTrack } | undefined;
-    unpublishTrack: (track: LocalTrack) => Promise<unknown>;
+    unpublishTrack: (track: LocalTrack, stopOnUnpublish?: boolean) => Promise<unknown>;
   },
   publication: { source: Track.Source; track?: LocalTrack },
   onShareOver: () => void,
@@ -182,8 +182,9 @@ export function settleEndedScreenSharePart(
   if (publication.track?.mediaStreamTrack.readyState === "live") return;
   const sound = participant.getTrackPublication(Track.Source.ScreenShareAudio)?.track;
   if (source === Track.Source.ScreenShare && sound) {
-    // Its own unpublish comes back here, with nothing left: the share is over then.
-    void participant.unpublishTrack(sound).catch((error: unknown) => {
+    // Explicitly stop + unpublish the sibling screen-share audio track; its own
+    // unpublish comes back here with nothing left, ending the share.
+    void participant.unpublishTrack(sound, true).catch((error: unknown) => {
       logError("[Meeting] Failed to stop screen share sound:", error);
       if (!participant.getTrackPublication(Track.Source.ScreenShare)) {
         onShareOver();

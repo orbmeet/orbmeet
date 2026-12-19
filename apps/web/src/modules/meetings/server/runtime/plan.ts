@@ -15,10 +15,11 @@ import {
   grantFor,
   grantHash,
   isOpen,
-  managesWhiteboards,
+  parseWhiteboardAuthorityLevel,
   placementOf,
   roomMetadataFor,
   whiteboardAuthorityHash,
+  whiteboardAuthorityLevel,
   type MeetingState,
 } from "./model";
 import type { Effect } from "./protocol";
@@ -113,25 +114,39 @@ function wantedEffects(state: MeetingState, now: number): Effect[] {
 
   // Keep pushing authority changes for the focused board even while the surface
   // panel is closed so a removed or demoted participant cannot continue writing
-  // over an already-open board socket.
+  // over an already-open board socket. Coalesce all dirty admissions into one
+  // room-level refresh per board, skipping dead/unchanged admissions.
   const focus = state.surface.focus;
   if (isOpen(state) && focus) {
+    const applied: Array<{ admissionId: string; hash: string }> = [];
+    const narrowedPrincipalKeys = new Set<string>();
     for (const admission of Object.values(state.admissions)) {
+      const currentLevel = whiteboardAuthorityLevel(state, admission);
       const hash = whiteboardAuthorityHash(state, admission, focus.syncRoomId);
       if (hash === admission.whiteboardAuthority) continue;
+      const previousLevel = parseWhiteboardAuthorityLevel(admission.whiteboardAuthority, focus.syncRoomId);
+      if (currentLevel === 0 && (previousLevel === null || previousLevel === 0)) continue;
+      applied.push({ admissionId: admission.id, hash });
+      if (previousLevel !== null && currentLevel < previousLevel) {
+        narrowedPrincipalKeys.add(
+          whiteboardGrantPrincipalKey(
+            admission.userId
+              ? { type: "user", id: admission.userId }
+              : { type: "guest_admission", id: admission.id },
+          ),
+        );
+      }
+    }
+    if (applied.length > 0) {
+      const suspendAll = state.surface.authoritySuspendSyncRoomId === focus.syncRoomId;
       add({
-        key: `whiteboard.authority:${admission.id}:${focus.syncRoomId}`,
+        key: `whiteboard.authority:${focus.syncRoomId}`,
         kind: "whiteboard.authority",
         meetingId: meta.meetingId,
-        admissionId: admission.id,
         syncRoomId: focus.syncRoomId,
-        principalKey: whiteboardGrantPrincipalKey(
-          admission.userId
-            ? { type: "user", id: admission.userId }
-            : { type: "guest_admission", id: admission.id },
-        ),
-        narrowed: !managesWhiteboards(state, admission),
-        hash,
+        narrowedPrincipalKeys: [...narrowedPrincipalKeys].sort(),
+        ...(suspendAll ? { suspendAll: true } : {}),
+        applied,
       });
     }
   }

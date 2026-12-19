@@ -1,8 +1,13 @@
 import { useEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import {
-  PAGE_BACKGROUNDS,
+  composePageBackground,
+  PAGE_BACKGROUND_PATTERNS,
+  PAGE_BACKGROUND_TONES,
+  splitPageBackground,
   type PageBackground,
+  type PageBackgroundPattern,
+  type PageBackgroundTone,
 } from "@orbmeet/whiteboard-core/page-background";
 import type { DashStyle, ShapeKind } from "@orbmeet/whiteboard-core/document";
 import * as stylex from "@stylexjs/stylex";
@@ -13,7 +18,6 @@ import {
   Crop,
   Diamond,
   Eraser,
-  Grid,
   Highlighter,
   ImagePlus,
   Minus,
@@ -24,7 +28,6 @@ import {
   Shapes,
   Square,
   StickyNote,
-  Table,
   Triangle,
   Type,
   Undo2,
@@ -217,6 +220,61 @@ const styles = stylex.create({
     gridTemplateColumns: "repeat(2, 1fr)",
     gap: 6,
   },
+  bgToneBtn: {
+    flex: "1",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingBlock: 6,
+    paddingInline: 8,
+    borderRadius: 7,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "#e2e8f0",
+    backgroundColor: { default: "#f8fafc", ":hover": "#eef2f7" },
+    color: "#0f172a",
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: "pointer",
+  },
+  bgToneDot: (dark: boolean) => ({
+    width: 12,
+    height: 12,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: dark ? "rgba(255, 255, 255, 0.25)" : "rgba(15, 23, 42, 0.22)",
+    backgroundColor: dark ? "#141417" : "#ffffff",
+    flexShrink: 0,
+  }),
+  bgPatternBtn: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 5,
+    paddingBlock: 7,
+    paddingInline: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "#e2e8f0",
+    backgroundColor: { default: "#f8fafc", ":hover": "#eef2f7" },
+    color: "#0f172a",
+    fontSize: 11.5,
+    fontWeight: 500,
+    cursor: "pointer",
+  },
+  bgActive: {
+    borderColor: "#c4b5fd",
+    backgroundColor: { default: "#f0ecff", ":hover": "#f0ecff" },
+    color: "#5838ee",
+  },
+  bgPreviewSvg: {
+    display: "block",
+    borderRadius: 4,
+    boxShadow: "0 0 0 1px rgba(15, 23, 42, 0.14)",
+  },
 });
 
 const STROKE_SIZES = [
@@ -236,15 +294,16 @@ const SHAPE_OPTIONS: readonly { kind: ShapeKind; label: string; icon: typeof Squ
   { kind: "sticky", label: "Sticky note", icon: StickyNote },
 ];
 
-const BG_LABELS: Record<PageBackground, string> = {
-  white: "Plain",
-  "white-dots": "Dots",
-  "white-lines": "Lines",
-  "white-grid": "Grid",
+const BG_TONE_LABELS: Record<PageBackgroundTone, string> = {
+  white: "Light",
   dark: "Dark",
-  "dark-dots": "Dark Dots",
-  "dark-lines": "Dark Lines",
-  "dark-grid": "Dark Grid",
+};
+
+const BG_PATTERN_LABELS: Record<PageBackgroundPattern, string> = {
+  plain: "Plain",
+  dots: "Dots",
+  lines: "Lines",
+  grid: "Grid",
 };
 
 const COLOR_NAMES: Record<string, string> = {
@@ -281,6 +340,7 @@ interface WhiteboardToolbarProps {
   /** Renders inline inside the unified 48px top studio bar rather than floating over the canvas. */
   embedded?: boolean;
   onPaste: () => void;
+  onInsertTable?: () => void;
   onTriggerImageUpload?: () => void;
   onTriggerPdfImport?: () => void;
 }
@@ -306,6 +366,113 @@ function LaserBeamIcon() {
   );
 }
 
+/** Landscape data-table glyph with a shaded header band so it never looks like a plain background grid. */
+function TableInsertIcon() {
+  return (
+    <svg
+      width={17}
+      height={17}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2.5" y="4.5" width="19" height="4.8" rx="1.5" fill="currentColor" fillOpacity={0.22} stroke="none" />
+      <rect x="2.5" y="4.5" width="19" height="15" rx="2" />
+      <path d="M2.5 9.3h19" />
+      <path d="M2.5 14.4h19" strokeWidth={1.5} />
+      <path d="M9 9.3v10.2M15 9.3v10.2" strokeWidth={1.5} />
+    </svg>
+  );
+}
+
+/** Folded-corner paper sheet whose fill and pattern mirror the active page background. */
+function PageBackgroundIcon({ background }: { background: PageBackground }) {
+  const { tone, pattern } = splitPageBackground(background);
+  const isDark = tone === "dark";
+  const ink = isDark ? "#ffffff" : "currentColor";
+
+  return (
+    <svg
+      width={17}
+      height={17}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path
+        d="M6 2.5h7.5l5 5V20a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 20V4A1.5 1.5 0 0 1 6 2.5Z"
+        fill={isDark ? "currentColor" : "none"}
+        fillOpacity={isDark ? 0.85 : 0}
+      />
+      <path
+        d="M13.5 2.5v5h5"
+        stroke={isDark ? "#ffffff" : "currentColor"}
+        strokeWidth={1.65}
+      />
+      {pattern === "plain" && !isDark && (
+        <path d="M8 18.5l7.5-7.5v7.5H8Z" fill="currentColor" fillOpacity={0.18} stroke="none" />
+      )}
+      {pattern === "dots" && (
+        <>
+          <circle cx="8.5" cy="12" r="1.05" fill={ink} stroke="none" />
+          <circle cx="14.5" cy="12" r="1.05" fill={ink} stroke="none" />
+          <circle cx="8.5" cy="17" r="1.05" fill={ink} stroke="none" />
+          <circle cx="14.5" cy="17" r="1.05" fill={ink} stroke="none" />
+        </>
+      )}
+      {pattern === "lines" && (
+        <path d="M8 12h7M8 15.2h7M8 18.2h5" stroke={ink} strokeWidth={1.55} />
+      )}
+      {pattern === "grid" && (
+        <path d="M8 12.2h7M8 16.5h7M10.2 10.5v7.8M13.8 10.5v7.8" stroke={ink} strokeWidth={1.35} />
+      )}
+    </svg>
+  );
+}
+
+/** Miniature paper-tile preview for the 4×2 page background picker. */
+function PagePatternPreview({ tone, pattern }: { tone: PageBackgroundTone; pattern: PageBackgroundPattern }) {
+  const isDark = tone === "dark";
+  const paper = isDark ? "#141417" : "#ffffff";
+  const mark = isDark ? "rgba(255, 255, 255, 0.34)" : "rgba(15, 23, 42, 0.24)";
+  return (
+    <svg
+      width={56}
+      height={32}
+      viewBox="0 0 56 32"
+      aria-hidden="true"
+      {...stylex.props(styles.bgPreviewSvg)}
+    >
+      <rect width="56" height="32" rx="4" fill={paper} />
+      {pattern === "dots" && (
+        <g fill={mark}>
+          {[10, 22, 34, 46].map((cx) =>
+            [8, 16, 24].map((cy) => <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r="1.25" />),
+          )}
+        </g>
+      )}
+      {pattern === "lines" && (
+        <path d="M6 9h44M6 16h44M6 23h44" stroke={mark} strokeWidth={1.1} />
+      )}
+      {pattern === "grid" && (
+        <path
+          d="M6 10h44M6 21h44M16 4v24M28 4v24M40 4v24"
+          stroke={mark}
+          strokeWidth={1}
+        />
+      )}
+    </svg>
+  );
+}
+
 type ToolbarPopover = "shapes" | "style" | "insert" | "bg" | null;
 
 export function WhiteboardToolbar({
@@ -314,6 +481,7 @@ export function WhiteboardToolbar({
   railOffsetPx = 0,
   embedded = false,
   onPaste,
+  onInsertTable,
   onTriggerImageUpload,
   onTriggerPdfImport,
 }: WhiteboardToolbarProps) {
@@ -464,16 +632,20 @@ export function WhiteboardToolbar({
             <Type size={17} />
           </button>
 
-          <button
-            type="button"
-            title="Truth Table / Grid"
-            aria-label="Table"
-            aria-pressed={ui.tool === "table"}
-            {...stylex.props(styles.btn, ui.tool === "table" && styles.btnActive)}
-            onClick={() => selectTool("table")}
-          >
-            <Table size={17} />
-          </button>
+          {onInsertTable && (
+            <button
+              type="button"
+              title="Insert table"
+              aria-label="Table"
+              {...stylex.props(styles.btn)}
+              onClick={() => {
+                setOpenMenu(null);
+                onInsertTable();
+              }}
+            >
+              <TableInsertIcon />
+            </button>
+          )}
 
           <button
             type="button"
@@ -646,39 +818,58 @@ export function WhiteboardToolbar({
             </Popover.Portal>
           </Popover.Root>
 
-          {/* Page background popover */}
-          {activePage && (
-            <Popover.Root
-              open={openMenu === "bg"}
-              onOpenChange={(open) => setOpenMenu(open ? "bg" : null)}
-            >
-              <Popover.Trigger aria-label="Page background" title="Page background" {...stylex.props(styles.btn)}>
-                <Grid size={17} />
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Positioner side={popoverSide} sideOffset={8}>
-                  <Popover.Popup aria-label="Page background" {...stylex.props(styles.popover)}>
-                    <div {...stylex.props(styles.bgGrid)}>
-                      {PAGE_BACKGROUNDS.map((bg) => (
-                        <button
-                          key={bg}
-                          type="button"
-                          aria-pressed={activePage.background === bg}
-                          {...stylex.props(styles.sizeBtn, activePage.background === bg && styles.btnActive)}
-                          onClick={() => {
-                            setOpenMenu(null);
-                            controller.setPageBackground(activePage.id, bg);
-                          }}
-                        >
-                          {BG_LABELS[bg]}
-                        </button>
-                      ))}
-                    </div>
-                  </Popover.Popup>
-                </Popover.Positioner>
-              </Popover.Portal>
-            </Popover.Root>
-          )}
+          {/* Page background popover (2 tones × 4 patterns) */}
+          {activePage && (() => {
+            const { tone: activeTone, pattern: activePattern } = splitPageBackground(activePage.background);
+            return (
+              <Popover.Root
+                open={openMenu === "bg"}
+                onOpenChange={(open) => setOpenMenu(open ? "bg" : null)}
+              >
+                <Popover.Trigger aria-label="Page background" title="Page background" {...stylex.props(styles.btn)}>
+                  <PageBackgroundIcon background={activePage.background} />
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Positioner side={popoverSide} sideOffset={8}>
+                    <Popover.Popup aria-label="Page background" {...stylex.props(styles.popover)}>
+                      <div role="group" aria-label="Paper tone" {...stylex.props(styles.sizeRow)}>
+                        {PAGE_BACKGROUND_TONES.map((tone) => (
+                          <button
+                            key={tone}
+                            type="button"
+                            aria-pressed={activeTone === tone}
+                            {...stylex.props(styles.bgToneBtn, activeTone === tone && styles.bgActive)}
+                            onClick={() =>
+                              controller.setPageBackground(activePage.id, composePageBackground(tone, activePattern))
+                            }
+                          >
+                            <span {...stylex.props(styles.bgToneDot(tone === "dark"))} />
+                            <span>{BG_TONE_LABELS[tone]}</span>
+                          </button>
+                        ))}
+                      </div>
+                      <div role="group" aria-label="Paper pattern" {...stylex.props(styles.bgGrid)}>
+                        {PAGE_BACKGROUND_PATTERNS.map((pattern) => (
+                          <button
+                            key={pattern}
+                            type="button"
+                            aria-pressed={activePattern === pattern}
+                            {...stylex.props(styles.bgPatternBtn, activePattern === pattern && styles.bgActive)}
+                            onClick={() =>
+                              controller.setPageBackground(activePage.id, composePageBackground(activeTone, pattern))
+                            }
+                          >
+                            <PagePatternPreview tone={activeTone} pattern={pattern} />
+                            <span>{BG_PATTERN_LABELS[pattern]}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </Popover.Popup>
+                  </Popover.Positioner>
+                </Popover.Portal>
+              </Popover.Root>
+            );
+          })()}
 
           <div {...stylex.props(styles.dividerV)} />
 

@@ -111,17 +111,17 @@ function renderCellContent(value: string) {
 
 interface TableBlockProps {
   element: TableElement;
-  isSelected: boolean;
+  showToolbar: boolean;
   isEditing: boolean;
   canEdit: boolean;
   onEdit: (op: Extract<AtomicBoardOp, { op: "table.cell" | "table.resize" | "element.patch" }>) => void;
   onExitEdit: () => void;
 }
 
-/** Lightweight truth-table / structured grid block with inline KaTeX math in cells. */
+/** Structured grid / table block with inline KaTeX math in cells. */
 export function TableBlock({
   element,
-  isSelected,
+  showToolbar,
   isEditing,
   canEdit,
   onEdit,
@@ -160,12 +160,21 @@ export function TableBlock({
   return (
     <div
       ref={rootRef}
+      role="presentation"
+      data-wb-editor-ui={isEditing ? "true" : undefined}
       {...stylex.props(
         styles.root(element.x, element.y, element.w, element.h, element.color, rotDeg),
         isEditing ? styles.interactive : styles.passthrough,
       )}
       onPointerDown={(e) => {
         if (isEditing) e.stopPropagation();
+      }}
+      onMouseDown={(e) => {
+        if (!isEditing) return;
+        const target = e.target as Element | null;
+        if (target?.closest("input")) return;
+        e.preventDefault();
+        target?.closest("td")?.querySelector<HTMLInputElement>("input")?.focus();
       }}
       onBlur={(e) => {
         if (!isEditing) return;
@@ -209,7 +218,7 @@ export function TableBlock({
           ))}
         </tbody>
       </table>
-      {canEdit && (isSelected || isEditing) && (
+      {showToolbar && (
         <div
           data-wb-editor-ui="true"
           {...stylex.props(styles.bar, styles.interactive)}

@@ -5,6 +5,7 @@ import {
   PRUNED_ATTEMPT_MEMORY,
   SCREEN_SHARE_ASK_TTL_MS,
   SETTLED_ATTEMPT_RETENTION_MS,
+  holdsSeat,
   initialState,
   isCurrentPlacement,
   isOpen,
@@ -187,9 +188,11 @@ function advance(state: MeetingState, now: number, outcome: Outcome, options: St
     if (admission.status === "pending" && now - admission.createdAt >= ADMISSION_PENDING_TTL_MS) {
       decide(state, admission, "expired", null, "expired", now);
     }
-    // A request lives as long as the attempt that made it, which holds the
-    // capture it is for, and no longer than the wait for an answer.
-    if (admission.screenShare === "requested") {
+    // Screen-share grants and requests only live while the admission holds a
+    // seat; a request also lives no longer than its asking attempt or ask TTL.
+    if (admission.screenShare !== "none" && !holdsSeat(state, admission.id)) {
+      setScreenShare(admission, "none", now);
+    } else if (admission.screenShare === "requested") {
       const ask = admission.screenShareAsk;
       const asker = ask ? state.attempts[ask.attemptId] : undefined;
       if (!ask || !asker || asker.endedAt !== null || now - ask.at >= SCREEN_SHARE_ASK_TTL_MS) {
@@ -232,7 +235,7 @@ function pruneSettled(state: MeetingState, now: number): void {
     // cookie makes one: kept for good, they would grow the state with every
     // visit for as long as the meeting runs. Once none of its attempts is
     // remembered it is forgotten like an expired request; the guest asks
-    // again. A bar is kept on the guest's network, not on the admission.
+    // again.
     else if (admission.userId === null && admission.status !== "pending" && !withAttempts.has(id)) {
       delete state.admissions[id];
     }

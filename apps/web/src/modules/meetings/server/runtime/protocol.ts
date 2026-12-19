@@ -55,8 +55,6 @@ export type Command =
       newAdmissionId: string;
       newAttemptId: string;
       newGuestSecretHash: string | null;
-      /** A guest's network key (../access/guest-network.server.ts); null for a user. */
-      guestNetworkKey: string | null;
       /**
        * Where placement, decided outside the room's queue, would have the
        * meeting go, given the node it saw it on (`from`). Only a join that is
@@ -208,7 +206,12 @@ export type EffectResult =
   | { kind: "finalized" }
   | { kind: "postTasksDone" }
   | { kind: "whiteboardPinned"; usageId: string; commandId: string }
-  | { kind: "whiteboardAuthorityApplied"; admissionId: string; syncRoomId: string; hash: string }
+  | {
+      kind: "whiteboardAuthorityApplied";
+      syncRoomId: string;
+      applied: Array<{ admissionId: string; hash: string }>;
+      suspendAll?: boolean;
+    }
   | { kind: "whiteboardMeetingRevoked"; syncRoomId: string; revision: number }
   | { kind: "whiteboardCaptureStarted" }
   | { kind: "drained" }
@@ -288,10 +291,9 @@ export type Reply =
   | { kind: "transcription"; on: boolean }
   | { kind: "duration"; endsAt: number | null }
   | { kind: "left"; found: boolean }
-  | { kind: "boardEdit"; targetRole: MeetingRole; canEditWhiteboard: boolean }
   /**
-   * Who a removal keeps out: their account, the network a guest joined from,
-   * or nobody (a guest whose network was unknown can come back as a new guest).
+   * Who a removal keeps out: a signed-in user's account, or nobody (a removed
+   * guest admission is revoked without barring other guests on the same network).
    */
   | { kind: "removed"; keptOut: KeptOut }
   | { kind: "ok" };
@@ -354,17 +356,17 @@ export type Effect =
       meetingId: string;
       pin: WhiteboardPinEffect;
     }
-  /** Have the presented board's sync room re-read an admission's authority. */
+  /** Have the presented board's sync room re-read changed authority in one room-level push. */
   | {
       key: `whiteboard.authority:${string}`;
       kind: "whiteboard.authority";
       meetingId: string;
-      admissionId: string;
       syncRoomId: string;
-      principalKey: string;
-      /** The admission lost whiteboard management: suspend its writes until re-read. */
-      narrowed: boolean;
-      hash: string;
+      /** Principals whose whiteboard authority narrowed: suspend their writes until re-read. */
+      narrowedPrincipalKeys: string[];
+      /** Returning to a board whose switch-away revocation had not yet settled. */
+      suspendAll?: boolean;
+      applied: Array<{ admissionId: string; hash: string }>;
     }
   /** Have a board's sync room re-read all sessions for this meeting after close, switch-away, or end. */
   | {

@@ -26,7 +26,6 @@ import {
 } from "@orbmeet/whiteboard-core/sync-commands";
 import { buildWhiteboardAssetApiPath } from "@orbmeet/whiteboard-core/whiteboard-asset-key";
 import type { WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
-import type { ServerWireMessage } from "@orbmeet/whiteboard-core/wire";
 import type { WhiteboardSessionAttachment } from "./room-helpers";
 import type { CommandReceipt, WhiteboardRoomStore } from "./room-store.server";
 
@@ -48,7 +47,6 @@ export interface WhiteboardRoomCommandHost {
   setRestoring(value: boolean): void;
   setNavController(userId: string | null): void;
   persistSession(ws: WebSocket, session: WhiteboardSessionAttachment): void;
-  sendMessage(ws: WebSocket, message: ServerWireMessage): void;
   broadcastRoomState(): void;
   revalidateAuthority(): Promise<void>;
   scheduleAuthorityAlarmIfNeeded(): Promise<void>;
@@ -89,8 +87,6 @@ export async function executeWhiteboardRoomCommand<C extends SyncCommandName>(
   switch (name) {
     case "open":
       return cmdOpen(host, req as SyncCommandRequest<"open">);
-    case "updatePermissions":
-      return cmdUpdatePermissions(host, req as SyncCommandRequest<"updatePermissions">);
     case "capture":
       return cmdCapture(host, req as SyncCommandRequest<"capture">);
     case "restore":
@@ -111,6 +107,8 @@ export async function executeWhiteboardRoomCommand<C extends SyncCommandName>(
       return cmdNavControllerSet(host, req as SyncCommandRequest<"navigationControllerSet">);
     case "navigationControllerRelease":
       return cmdNavControllerRelease(host, req as SyncCommandRequest<"navigationControllerRelease">);
+    default:
+      return syncCommandFailure("invalid", `Unsupported sync command: ${name}`);
   }
 }
 
@@ -136,32 +134,6 @@ async function cmdOpen(
   const result: SyncCommandResult<"open"> = { ok: true, status };
   store.saveCommandResult(req.commandId, result);
   return result;
-}
-
-async function cmdUpdatePermissions(
-  host: WhiteboardRoomCommandHost,
-  req: SyncCommandRequest<"updatePermissions">,
-): Promise<SyncCommandResult<"updatePermissions">> {
-  if (!host.hasActiveSockets()) {
-    return { ok: true, status: "not_resident", updatedSessions: 0 };
-  }
-  await host.ensureSessionsLoaded(req.whiteboardRoomId);
-  let updated = 0;
-  for (const [ws, session] of host.sessions) {
-    if (session.service !== "meeting") continue;
-    if (session.meetingId !== req.meetingId) continue;
-    if (session.principalKey !== req.principalKey) continue;
-    session.capabilities = { ...req.capabilities };
-    session.writesSuspended = false;
-    session.authorityEpoch += 1;
-    host.persistSession(ws, session);
-    updated += 1;
-    if (session.welcomed) {
-      host.sendMessage(ws, { type: "permissions", capabilities: session.capabilities });
-    }
-  }
-  if (updated > 0) host.broadcastRoomState();
-  return { ok: true, status: "updated", updatedSessions: updated };
 }
 
 async function cmdCapture(
@@ -319,15 +291,15 @@ async function cmdRefreshAuthority(
   }
   await host.ensureSessionsLoaded(req.whiteboardRoomId);
   const shouldSuspend = req.suspendWrites ?? Boolean(req.principalKey);
-  if (shouldSuspend && (req.meetingId || req.principalKey)) {
-    for (const [ws, session] of host.sessions) {
-      const matchesMeeting = req.meetingId === undefined
-        || ((session.service === "meeting" || session.service === "recorder") && session.meetingId === req.meetingId);
-      const matchesPrincipal = req.principalKey === undefined
-        || session.principalKey === req.principalKey;
-      if (matchesMeeting && matchesPrincipal) {
+  for (const [ws, session] of host.sessions) {
+    const matchesMeeting = req.meetingId === undefined
+      || ((session.service === "meeting" || session.service === "recorder") && session.meetingId === req.meetingId);
+    const matchesPrincipal = req.principalKey === undefined
+      || session.principalKey === req.principalKey;
+    if (matchesMeeting && matchesPrincipal) {
+      session.authorityEpoch += 1;
+      if (shouldSuspend) {
         session.writesSuspended = true;
-        session.authorityEpoch += 1;
         host.persistSession(ws, session);
       }
     }

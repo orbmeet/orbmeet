@@ -197,8 +197,8 @@ export function observeEgress(
  * The tracked egress is over; say whether that was asked for. One already
  * reported failed (`lastFailure`, cleared by every start) was announced when
  * the failure was decided, and teardown still advances the egress revision
- * with `"sync"` so any stop button clicked during teardown settles cleanly
- * without repeating the failure toast.
+ * with `"failed"` so any client whose metadata update coalesced the failure
+ * and teardown still receives it while pending Stop clicks settle cleanly.
  */
 export function settleEgress(state: MeetingState, error: string | null, providerFailed = false): void {
   const egress = state.egress;

@@ -96,8 +96,16 @@ export function InlineShapeLabelEditor({
 
   return (
     <div
+      role="presentation"
+      data-wb-editor-ui="true"
       {...stylex.props(styles.shapeLabelBox(element.x, element.y, element.w, element.h, rotDeg, isSticky))}
       onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => {
+        if (e.target !== inputRef.current) {
+          e.preventDefault();
+          inputRef.current?.focus();
+        }
+      }}
     >
       <textarea
         ref={inputRef}

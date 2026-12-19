@@ -25,7 +25,6 @@ const SYNC_COMMAND_BACKOFF_MS = 100;
  */
 const RETRYABLE_SYNC_COMMANDS: ReadonlySet<SyncCommandName> = new Set([
   "open",
-  "updatePermissions",
   "capture",
   "restore",
   "seed",

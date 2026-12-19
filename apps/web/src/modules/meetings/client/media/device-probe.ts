@@ -1,11 +1,11 @@
 import { emitMeetingEntryDiagnostic } from "../entry/diagnostics";
 import { classifyDeviceFailure, type MediaKindStatus } from "../pre-join-device-status";
-import { stopTrack } from "./capture";
 import {
   getConcreteTrackDeviceId,
   isMediaPermissionFailure,
   isSystemPermissionDenial,
   queryMediaPermission,
+  stopTrack,
   withProbeTimeout,
   type DeviceInventory,
   type DeviceInventorySnapshot,

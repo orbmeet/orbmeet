@@ -204,19 +204,21 @@ describe("whiteboard surface", () => {
 
     m.apply({ kind: "setModerator", subject: host, identity: a.identity, moderator: true });
     const [promoted] = m.plan().filter((effect) => effect.kind === "whiteboard.authority");
-    expect(promoted).toMatchObject({ syncRoomId: "room_a", principalKey: "user:ada", narrowed: false });
+    expect(promoted).toMatchObject({ syncRoomId: "room_a", narrowedPrincipalKeys: [] });
     if (promoted.kind !== "whiteboard.authority") throw new Error("expected authority");
+    expect(promoted.applied.map((entry) => entry.admissionId)).toEqual([a.admissionId]);
     m.apply({
       kind: "whiteboardAuthorityApplied",
-      admissionId: promoted.admissionId,
       syncRoomId: promoted.syncRoomId,
-      hash: promoted.hash,
+      applied: promoted.applied,
     });
     expect(m.plan().filter((effect) => effect.kind === "whiteboard.authority")).toEqual([]);
 
     // A demotion suspends their board writes until the room re-reads it.
     m.apply({ kind: "setModerator", subject: host, identity: a.identity, moderator: false });
-    expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "whiteboard.authority", narrowed: true }));
+    expect(m.plan()).toContainEqual(
+      expect.objectContaining({ kind: "whiteboard.authority", narrowedPrincipalKeys: ["user:ada"] }),
+    );
   });
 });
 
@@ -290,9 +292,19 @@ describe("authoritative whiteboard edit requests and meeting-wide revocations", 
     m.joined(h.identity);
     m.apply({ kind: "setSurface", subject: host, open: true, fallback: boardA });
 
-    // Switching boards or closing the surface while open is a UI change, not a hard revocation.
+    // Switching boards immediately enqueues a revocation for the previous board;
+    // closing the surface while open is a UI change, not a hard revocation.
     m.apply({ kind: "present", subject: host, focus: boardB });
-    expect(m.plan().filter((e) => e.kind === "whiteboard.revokeMeeting")).toEqual([]);
+    expect(m.plan()).toContainEqual(
+      expect.objectContaining({ kind: "whiteboard.revokeMeeting", syncRoomId: "room_a" }),
+    );
+    const revA = m.state.surface.pendingRevocations.room_a;
+    m.apply({
+      kind: "effectSucceeded",
+      key: "whiteboard.revokeMeeting:room_a",
+      result: { kind: "whiteboardMeetingRevoked", syncRoomId: "room_a", revision: revA },
+    });
+    expect(m.state.surface.presentedSyncRoomIds).toEqual(["room_b"]);
     m.apply({ kind: "setSurface", subject: host, open: false, fallback: null });
     expect(m.plan().filter((e) => e.kind === "whiteboard.revokeMeeting")).toEqual([]);
 
@@ -303,9 +315,14 @@ describe("authoritative whiteboard edit requests and meeting-wide revocations", 
     m.apply({ kind: "setSurface", subject: host, open: false, fallback: null });
     m.apply({ kind: "setModerator", subject: host, identity: a.identity, moderator: true });
     m.apply({ kind: "setSurface", subject: host, open: true, fallback: boardB });
-    expect(m.plan()).toContainEqual(
-      expect.objectContaining({ kind: "whiteboard.authority", admissionId: a.admissionId, syncRoomId: "room_b" }),
-    );
+    const [authorityB] = m.plan().filter((effect) => effect.kind === "whiteboard.authority");
+    expect(authorityB).toMatchObject({
+      kind: "whiteboard.authority",
+      syncRoomId: "room_b",
+      narrowedPrincipalKeys: [],
+    });
+    if (authorityB.kind !== "whiteboard.authority") throw new Error("expected authority");
+    expect(authorityB.applied.map((entry) => entry.admissionId)).toContain(a.admissionId);
 
     // Ending the meeting schedules revocation of the focused board and gates readyToDrain.
     m.apply({ kind: "end", subject: host, reason: "host" });

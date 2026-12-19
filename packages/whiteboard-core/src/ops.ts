@@ -778,6 +778,8 @@ export function resolveCollaborativeUndoOp(
   const expectedElementPatches = new Map<ElementId, Record<string, unknown>>();
   const expectedPagePatches = new Map<PageId, Record<string, unknown>>();
   const expectedUpsertedElements = new Map<ElementId, BoardElement>();
+  const expectedTableResizes = new Map<string, Extract<AtomicBoardOp, { op: "table.resize" }>>();
+  let expectedPageReorder: readonly PageId[] | null = null;
 
   for (const sub of fwdOps) {
     if (sub.op === "table.cell") {
@@ -792,6 +794,10 @@ export function resolveCollaborativeUndoOp(
       const existing = expectedPagePatches.get(sub.pageId) ?? {};
       Object.assign(existing, sub.patch);
       expectedPagePatches.set(sub.pageId, existing);
+    } else if (sub.op === "table.resize") {
+      expectedTableResizes.set(`${sub.elementId}\0${sub.axis}`, sub);
+    } else if (sub.op === "page.reorder") {
+      expectedPageReorder = sub.pageIds;
     }
   }
 
@@ -814,6 +820,38 @@ export function resolveCollaborativeUndoOp(
         continue;
       }
       kept.push(sub);
+      continue;
+    }
+
+    if (sub.op === "table.resize") {
+      const table = getOwnElement(currentDoc.elements, sub.elementId);
+      if (table?.type !== "table") continue;
+      const { cells } = table;
+      const isRow = sub.axis === "row";
+      const isAppend = sub.action === "append";
+      const size = isRow ? cells.length : cells[0].length;
+      const length = isRow ? cells[0].length : cells.length;
+      if (sub.index !== (isAppend ? size : size - 1) || sub.values.length !== length) {
+        sawConflict = true;
+        continue;
+      }
+      if (!isAppend && sub.values.some((value, i) => value !== (isRow ? cells[sub.index][i] : cells[i][sub.index]))) {
+        sawConflict = true;
+        continue;
+      }
+      const expectedResize = expectedTableResizes.get(`${sub.elementId}\0${sub.axis}`);
+      const currentExtent = isRow ? table.h : table.w;
+      if (expectedResize && currentExtent !== expectedResize.extent) {
+        const delta = expectedResize.extent - sub.extent;
+        const minExtent = isRow ? 48 : 120;
+        const adjustedExtent = Math.max(
+          minExtent,
+          Math.min(WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION * 2, currentExtent - delta),
+        );
+        kept.push({ ...sub, extent: adjustedExtent });
+      } else {
+        kept.push(sub);
+      }
       continue;
     }
 
@@ -893,9 +931,22 @@ export function resolveCollaborativeUndoOp(
 
     if (sub.op === "page.reorder") {
       // Reconcile the recorded page order against the current page list while
-      // keeping newly inserted collaborator pages pinned in their current slots.
+      // keeping newly inserted collaborator pages pinned in their current slots,
+      // and refuse to clobber a collaborator's concurrent reorder of known pages.
       const currentIds = currentDoc.pages.map((p) => p.id);
       const currentSet = new Set(currentIds);
+      if (expectedPageReorder) {
+        const expectedSet = new Set(expectedPageReorder);
+        const expectedSurviving = expectedPageReorder.filter((pid) => currentSet.has(pid));
+        const currentKnown = currentIds.filter((pid) => expectedSet.has(pid));
+        if (
+          expectedSurviving.length !== currentKnown.length
+          || expectedSurviving.some((pid, i) => pid !== currentKnown[i])
+        ) {
+          sawConflict = true;
+          continue;
+        }
+      }
       const targetOrder: PageId[] = [];
       const seenTarget = new Set<PageId>();
       for (const pid of sub.pageIds) {
@@ -914,6 +965,17 @@ export function resolveCollaborativeUndoOp(
     }
 
     kept.push(sub);
+  }
+
+  // Batches and multi-element deletes are atomic: if any sub-op conflicted with
+  // a collaborator's edit, abort the entire undo instead of applying a partial subset.
+  if (
+    sawConflict
+    && (inverse.op === "batch"
+      || forward.op === "batch"
+      || (inverse.op === "element.delete" && inverse.elementIds.length > 1))
+  ) {
+    return { kind: "conflict", message: "Another collaborator changed this item" };
   }
 
   if (kept.length > 0) {

@@ -892,14 +892,11 @@ export class WhiteboardRoomHost {
     }
 
     const entries = [...groups.values()];
-    let verdicts: Awaited<ReturnType<typeof validateRoomAuthorityClaims>>;
-    try {
-      verdicts = await validateRoomAuthorityClaims(
-        createDb(this.env.DB),
-        syncRoomId,
-        entries.map((e) => e.claim),
-      );
-    } catch (error) {
+    const decisions = await validateRoomAuthorityClaims(
+      createDb(this.env.DB),
+      syncRoomId,
+      entries.map((e) => e.claim),
+    ).catch((error: unknown) => {
       logWarn(`[whiteboard-do ${this.roomId}] authority check failed`, error);
       if (Date.now() - this.lastAuthoritySuccessAt > AUTHORITY_STALE_ALLOW_MS) {
         for (const [ws, session] of this.sessions) {
@@ -907,23 +904,36 @@ export class WhiteboardRoomHost {
           this.persistSession(ws, session);
         }
       }
-      return;
-    }
+      return null;
+    });
+    if (!decisions) return;
 
     this.lastAuthoritySuccessAt = Date.now();
     this.store?.setLastAuthoritySuccessAt(this.lastAuthoritySuccessAt);
     const evictedSessionIds: string[] = [];
+    let capabilitiesChanged = false;
     for (let i = 0; i < entries.length; i += 1) {
-      const verdict = verdicts[i];
+      const decision = decisions[i];
       const groupSessions = entries[i].sessions;
-      if (verdict === "active") {
+      if (decision.verdict === "active") {
         for (const { ws, session, epoch } of groupSessions) {
           if (session.authorityEpoch === epoch && session.writesSuspended) {
             session.writesSuspended = false;
             this.persistSession(ws, session);
           }
         }
-      } else if (verdict === "refresh") {
+      } else if (decision.verdict === "update_capabilities") {
+        for (const { ws, session, epoch } of groupSessions) {
+          if (session.authorityEpoch !== epoch) continue;
+          session.capabilities = { ...decision.capabilities };
+          session.writesSuspended = false;
+          this.persistSession(ws, session);
+          if (session.welcomed) {
+            this.sendMessage(ws, { type: "permissions", capabilities: session.capabilities });
+          }
+          capabilitiesChanged = true;
+        }
+      } else if (decision.verdict === "refresh") {
         for (const { ws, session, epoch } of groupSessions) {
           if (session.authorityEpoch !== epoch) continue;
           this.sendMessage(ws, { type: "reconnect", reason: "authority" });
@@ -953,6 +963,8 @@ export class WhiteboardRoomHost {
           if (peer.welcomed) this.sendRaw(peerWs, leftMsg);
         }
       }
+      this.broadcastRoomState();
+    } else if (capabilitiesChanged && this.sessions.size > 0) {
       this.broadcastRoomState();
     }
   }
@@ -1001,7 +1013,6 @@ export class WhiteboardRoomHost {
         this.store!.setNavController(userId);
       },
       persistSession: (ws, session) => this.persistSession(ws, session),
-      sendMessage: (ws, message) => this.sendMessage(ws, message),
       broadcastRoomState: () => this.broadcastRoomState(),
       revalidateAuthority: () => this.revalidateAuthority(),
       scheduleAuthorityAlarmIfNeeded: () => this.scheduleAuthorityAlarmIfNeeded(),

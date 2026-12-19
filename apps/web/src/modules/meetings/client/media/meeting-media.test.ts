@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionState, Track, type Room } from "livekit-client";
 import { deferred } from "@/test/deferred";
-import { MeetingMedia } from "./meeting-media";
+import { MeetingMedia, shouldMirrorCameraTrack } from "./meeting-media";
+import { DeviceInventory } from "./devices";
 
 function makeTrack(kind: "audio" | "video", id: string) {
   const track = Object.assign(new EventTarget(), {
@@ -106,7 +107,7 @@ describe("MeetingMedia", () => {
     expect(media.getSnapshot().microphoneStatus).toEqual({ state: "unavailable", reason: "not-found" });
 
     // User turns camera off before retrying mic.
-    media.toggleCamera();
+    void media.toggleCamera();
     await vi.waitFor(() => expect(media.getSnapshot().videoEnabled).toBe(false));
     const videoCallsBeforeRetry = getUserMedia.mock.calls.filter((c) => Boolean(c[0]?.video)).length;
 
@@ -140,8 +141,8 @@ describe("MeetingMedia", () => {
     try {
       media.startPreJoin();
       await vi.waitFor(() => expect(media.getSnapshot().isLoadingDevices).toBe(false));
-      media.toggleMic();
-      media.toggleCamera();
+      void media.toggleMic();
+      void media.toggleCamera();
       await vi.waitFor(() => expect(media.getSnapshot().cameraStatus.state).toBe("ready"));
       mic.resolve();
       await vi.waitFor(() => expect(media.getSnapshot().microphoneStatus.state).toBe("ready"));
@@ -171,14 +172,19 @@ describe("MeetingMedia", () => {
     try {
       media.startPreJoin();
       await vi.waitFor(() => expect(media.getSnapshot().micMediaTrack?.readyState).toBe("live"));
-      const original = media.mic.getSnapshot().localTrack;
+      const originalRaw = media.getSnapshot().micMediaTrack;
+      // Failing switch rejects once on the target device, then recovers the previous mic.
       getUserMedia.mockRejectedValueOnce(new DOMException("Device busy", "NotReadableError"));
       await media.selectAudioDevice("busy");
       expect(media.getSnapshot().microphoneStatus.state).toBe("ready");
+      expect(media.getSnapshot().micMediaTrack?.readyState).toBe("live");
+      expect(originalRaw).toBeTruthy();
       media.prepareForJoin();
       const room = makeRoom();
       media.attachRoom(room);
-      await vi.waitFor(() => expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBe(original));
+      await vi.waitFor(() =>
+        expect(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track).toBeDefined(),
+      );
     } finally {
       media.dispose();
     }
@@ -216,8 +222,8 @@ describe("MeetingMedia", () => {
     await vi.waitFor(() => expect(media.getSnapshot().isLoadingDevices).toBe(false));
 
     // User clicks Join (prepareForJoin), then immediately mutes both mic & camera while joining!
-    media.toggleMic();
-    media.toggleCamera();
+    void media.toggleMic();
+    void media.toggleCamera();
     await vi.waitFor(() => {
       expect(media.getSnapshot().audioEnabled).toBe(false);
       expect(media.getSnapshot().videoEnabled).toBe(false);
@@ -255,7 +261,7 @@ describe("MeetingMedia", () => {
 
     // Kick off a stalled refresh, then immediately mute.
     void media.refreshDevices();
-    await media.mic.setEnabled(false);
+    await media.setMicEnabled(false);
 
     expect(media.getSnapshot().isMicOn).toBe(false);
     expect(micTrack.enabled).toBe(false);
@@ -415,5 +421,152 @@ describe("MeetingMedia", () => {
     expect(getUserMedia.mock.calls.length).toBeGreaterThan(initialCalls);
     expect(media.getSnapshot().cameraStatus.state).toBe("ready");
     media.dispose();
+  });
+
+  it("stopAllHardware enters suspended mode, detaches devicechange, and prevents hardware restart", async () => {
+    const mediaDevices = Object.assign(new EventTarget(), {
+      getUserMedia: vi.fn(async (c?: MediaStreamConstraints) => {
+        const tracks: MediaStreamTrack[] = [];
+        if (c?.video) tracks.push(makeTrack("video", "cam"));
+        if (c?.audio) tracks.push(makeTrack("audio", "mic"));
+        return {
+          getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+          getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+          getTracks: () => tracks,
+        };
+      }),
+      enumerateDevices: vi.fn(async () => [
+        { deviceId: "cam-1", kind: "videoinput", label: "Camera", groupId: "g1" } as MediaDeviceInfo,
+        { deviceId: "mic-1", kind: "audioinput", label: "Mic", groupId: "g2" } as MediaDeviceInfo,
+      ]),
+    });
+    const removeSpy = vi.spyOn(mediaDevices, "removeEventListener");
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: mediaDevices });
+
+    const media = new MeetingMedia();
+    media.startPreJoin();
+    await vi.waitFor(() => expect(media.getSnapshot().isCameraOn).toBe(true));
+
+    media.stopAllHardware();
+    expect(media.getMode()).toBe("suspended");
+    expect(removeSpy).toHaveBeenCalledWith("devicechange", expect.any(Function));
+
+    const callsAfterStop = mediaDevices.getUserMedia.mock.calls.length;
+    // Device hotplug while suspended (e.g. error screen) MUST NOT restart hardware.
+    mediaDevices.dispatchEvent(new Event("devicechange"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mediaDevices.getUserMedia.mock.calls.length).toBe(callsAfterStop);
+    expect(media.getSnapshot().isCameraOn).toBe(false);
+    expect(media.getSnapshot().isMicOn).toBe(false);
+    media.dispose();
+  });
+
+  it("creates LiveKit-managed tracks (userProvidedTrack: false) and re-acquires cleanly on failover room", async () => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async (c?: MediaStreamConstraints) => {
+          const tracks: MediaStreamTrack[] = [];
+          if (c?.video) tracks.push(makeTrack("video", "cam-1"));
+          if (c?.audio) tracks.push(makeTrack("audio", "mic-1"));
+          return {
+            getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+            getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+            getTracks: () => tracks,
+          };
+        }),
+        enumerateDevices: vi.fn(async () => []),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    const room1 = makeRoom();
+    media.attachRoom(room1);
+    await vi.waitFor(() => expect(room1.localParticipant.publishTrack).toHaveBeenCalledTimes(2));
+
+    const micPub1 = room1.localParticipant.getTrackPublication(Track.Source.Microphone)?.track as { isUserProvided?: boolean };
+    const camPub1 = room1.localParticipant.getTrackPublication(Track.Source.Camera)?.track as { isUserProvided?: boolean };
+    expect(micPub1.isUserProvided).toBe(false);
+    expect(camPub1.isUserProvided).toBe(false);
+
+    // Full-node failover: room1 detaches, room2 attaches -> re-acquires cleanly from desired intent.
+    media.detachRoom(room1);
+    const room2 = makeRoom();
+    media.attachRoom(room2);
+    await vi.waitFor(() => expect(room2.localParticipant.publishTrack).toHaveBeenCalledTimes(2));
+    expect(media.getSnapshot().isMicOn).toBe(true);
+    expect(media.getSnapshot().isCameraOn).toBe(true);
+    media.dispose();
+  });
+
+  it("serializes speaker switches so delayed applySpeakerToRoom never overrides a newer user choice", async () => {
+    Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", {
+      configurable: true,
+      value: vi.fn(async () => undefined),
+    });
+    const scan = deferred<MediaDeviceInfo[]>();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async (c?: MediaStreamConstraints) => ({
+          getVideoTracks: () => (c?.video ? [makeTrack("video", "cam")] : []),
+          getAudioTracks: () => (c?.audio ? [makeTrack("audio", "mic")] : []),
+          getTracks: () => [],
+        })),
+        enumerateDevices: vi.fn(() => scan.promise),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const media = new MeetingMedia();
+    await media.selectAudioOutputDevice("speaker-old");
+    const room = makeRoom();
+    media.attachRoom(room);
+
+    // User switches to speaker-new while attachRoom's inventory refresh is still pending.
+    await media.selectAudioOutputDevice("speaker-new");
+    expect(media.getSnapshot().selectedAudioOutputDevice).toBe("speaker-new");
+
+    // Delayed scan resolves WITHOUT speaker-new (stale relative to selection); must NOT overwrite!
+    scan.resolve([
+      { deviceId: "speaker-old", kind: "audiooutput", label: "Old Speaker", groupId: "g1" } as MediaDeviceInfo,
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(media.getSnapshot().selectedAudioOutputDevice).toBe("speaker-new");
+    expect(room.switchActiveDevice).toHaveBeenLastCalledWith("audiooutput", "speaker-new");
+    media.dispose();
+  });
+
+  it("detects Safari/Firefox devices[0] as default audio input when no literal 'default' entry exists", async () => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        enumerateDevices: vi.fn(async () => [
+          { deviceId: "airpods-id", kind: "audioinput", label: "AirPods Pro", groupId: "g-airpods" } as MediaDeviceInfo,
+          { deviceId: "mac-mic-id", kind: "audioinput", label: "MacBook Pro Mic", groupId: "g-mac" } as MediaDeviceInfo,
+        ]),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+    const inv = new DeviceInventory();
+    const snap = await inv.refresh();
+    expect(snap?.defaultAudioInputDeviceId).toBe("airpods-id");
+    expect(snap?.defaultAudioInputGroupId).toBe("g-airpods");
+    inv.dispose();
+  });
+
+  it("shouldMirrorCameraTrack reads getSourceTrackSettings() for front vs rear cameras", () => {
+    expect(shouldMirrorCameraTrack(null)).toBe(true);
+    expect(
+      shouldMirrorCameraTrack({ getSourceTrackSettings: () => ({ facingMode: "user" }) } as never),
+    ).toBe(true);
+    expect(
+      shouldMirrorCameraTrack({ getSourceTrackSettings: () => ({ facingMode: "environment" }) } as never),
+    ).toBe(false);
   });
 });

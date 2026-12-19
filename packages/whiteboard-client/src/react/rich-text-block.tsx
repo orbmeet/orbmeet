@@ -237,6 +237,7 @@ export function RichTextBlock({
 }: RichTextBlockProps) {
   const initialSource = useMemo(() => richTextToMarkdown(element.content), [element.content]);
   const [draft, setDraft] = useState(initialSource);
+  const boxRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef(draft);
   const dirtyRef = useRef(false);
@@ -313,6 +314,9 @@ export function RichTextBlock({
 
   return (
     <div
+      ref={boxRef}
+      role="presentation"
+      data-wb-editor-ui={isEditing ? "true" : undefined}
       {...stylex.props(
         styles.box(
           element.x,
@@ -329,9 +333,22 @@ export function RichTextBlock({
       onPointerDown={(e) => {
         if (isEditing) e.stopPropagation();
       }}
+      onMouseDown={(e) => {
+        // Keep focus in the textarea when clicking padding, toolbar buttons, or
+        // the math preview instead of letting mousedown focus `.om-wb-root`.
+        if (isEditing && e.target !== textareaRef.current) {
+          e.preventDefault();
+        }
+      }}
+      onBlur={(e) => {
+        if (!isEditing) return;
+        const next = e.relatedTarget as Node | null;
+        if (next && boxRef.current?.contains(next)) return;
+        flushAndExit();
+      }}
     >
       {isEditing && canEdit ? (
-        <div data-wb-editor-ui="true">
+        <div>
           <div
             role="toolbar"
             aria-label="Text formatting"
@@ -362,7 +379,6 @@ export function RichTextBlock({
             value={draft}
             placeholder="Type text, **bold**, or $math$..."
             onChange={(e) => updateDraft(e.target.value)}
-            onBlur={flushAndExit}
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey))) {

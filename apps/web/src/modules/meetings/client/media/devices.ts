@@ -141,7 +141,41 @@ export function withProbeTimeout<T>(
   });
 }
 
+export function stopTrack(track: MediaStreamTrack): void {
+  if (track.readyState === "ended") return;
+  try {
+    track.stop();
+  } catch {
+    // A device can disappear between the readyState check and stop().
+  }
+}
+
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  message: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  signal?.throwIfAborted();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let abort: (() => void) | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+    if (signal) {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+    if (abort) signal?.removeEventListener("abort", abort);
+  }
+}
+
 export interface DeviceInventorySnapshot {
+  generation: number;
   videoInputs: MediaDeviceInfo[];
   audioInputs: MediaDeviceInfo[];
   audioOutputs: MediaDeviceInfo[];
@@ -150,10 +184,12 @@ export interface DeviceInventorySnapshot {
   hasUnexposedVideo: boolean;
   hasUnexposedAudio: boolean;
   defaultAudioInputGroupId: string | undefined;
+  defaultAudioInputDeviceId: string | undefined;
   timedOut: boolean;
 }
 
 const EMPTY_INVENTORY: DeviceInventorySnapshot = {
+  generation: 0,
   videoInputs: [],
   audioInputs: [],
   audioOutputs: [],
@@ -162,25 +198,34 @@ const EMPTY_INVENTORY: DeviceInventorySnapshot = {
   hasUnexposedVideo: false,
   hasUnexposedAudio: false,
   defaultAudioInputGroupId: undefined,
+  defaultAudioInputDeviceId: undefined,
   timedOut: false,
 };
 
 function snapshotFromRawDevices(
   devices: readonly MediaDeviceInfo[],
   timedOut: boolean,
+  generation: number,
 ): DeviceInventorySnapshot {
-  const defaultMic = devices.find(
-    (d) => d.kind === "audioinput" && d.deviceId === BROWSER_DEFAULT_DEVICE_ID,
-  );
+  const audioInputs = getConcreteMediaDevices(devices, "audioinput");
+  // Chromium exposes a literal `"default"` audioinput entry; Safari and Firefox
+  // omit it and put the OS default microphone first (`audioInputs[0]`).
+  const defaultMic =
+    devices.find((d) => d.kind === "audioinput" && d.deviceId === BROWSER_DEFAULT_DEVICE_ID) ??
+    audioInputs[0];
   return {
+    generation,
     videoInputs: getConcreteMediaDevices(devices, "videoinput"),
-    audioInputs: getConcreteMediaDevices(devices, "audioinput"),
+    audioInputs,
     audioOutputs: canSelectAudioOutput() ? getConcreteMediaDevices(devices, "audiooutput") : [],
     rawVideoCount: devices.filter((d) => d.kind === "videoinput").length,
     rawAudioCount: devices.filter((d) => d.kind === "audioinput").length,
     hasUnexposedVideo: hasUnexposedMediaDevices(devices, "videoinput"),
     hasUnexposedAudio: hasUnexposedMediaDevices(devices, "audioinput"),
     defaultAudioInputGroupId: defaultMic?.groupId || undefined,
+    defaultAudioInputDeviceId: isConcreteMediaDeviceId(defaultMic?.deviceId)
+      ? defaultMic.deviceId
+      : undefined,
     timedOut,
   };
 }
@@ -201,6 +246,10 @@ export class DeviceInventory {
   constructor(private readonly enumerateTimeoutMs = 8_000) {}
 
   getSnapshot = (): DeviceInventorySnapshot => this.snapshot;
+
+  getGeneration(): number {
+    return this.generation;
+  }
 
   subscribe(listener: (snapshot: DeviceInventorySnapshot) => void): () => void {
     this.listeners.add(listener);
@@ -248,12 +297,12 @@ export class DeviceInventory {
       (late) => {
         // Only apply a late enumeration if no newer scan or devicechange superseded it.
         if (!this.disposed && gen === this.generation && late.status === "fulfilled") {
-          this.publish(snapshotFromRawDevices(late.value, false));
+          this.publish(snapshotFromRawDevices(late.value, false, gen));
         }
       },
     );
     if (this.disposed || gen !== this.generation || raw === null) return null;
-    const next = snapshotFromRawDevices(raw, false);
+    const next = snapshotFromRawDevices(raw, false, gen);
     this.publish(next);
     return next;
   }

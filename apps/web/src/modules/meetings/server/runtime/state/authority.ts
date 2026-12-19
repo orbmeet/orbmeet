@@ -3,6 +3,7 @@ import type { MeetingRole } from "@/modules/meetings/contract/constants";
 import {
   AUTHORITY_MEMORY,
   BARRED_MEMORY,
+  holdsSeat,
   roleOf,
   type Admission,
   type Attempt,
@@ -36,6 +37,10 @@ export function endAttempt(
   attempt.endReason = reason;
   // Only an attempt that reached the room has anything to remove from it.
   attempt.removed = attempt.joinedAt === null;
+  const admission = state.admissions[attempt.admissionId];
+  if (admission && admission.screenShare !== "none" && !holdsSeat(state, admission.id)) {
+    setScreenShare(admission, "none", now);
+  }
 }
 
 export function decide(
@@ -259,12 +264,7 @@ function remember(list: string[], value: string): void {
  * Refuse a join by a signed-in user whom a moderator removed, whichever
  * admission it names.
  */
-export function refuseBarred(
-  state: MeetingState,
-  subject: Subject,
-  _admission: Admission | undefined,
-  _guestNetworkKey: string | null,
-): void {
+export function refuseBarred(state: MeetingState, subject: Subject): void {
   const { barred } = state;
   if (subject.kind === "user" && barred.userIds.includes(subject.userId)) {
     throw Errors.MEETING_ADMISSION_DENIED("A moderator removed you from this meeting.");

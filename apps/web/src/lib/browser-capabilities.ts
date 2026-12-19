@@ -31,20 +31,31 @@ export interface PlatformEnvironment {
   userAgent?: string;
   /** `navigator.userAgentData.platform` — Chromium-only, and trustworthy where present. */
   uaDataPlatform?: string;
+  /** `navigator.userAgentData.mobile` — distinguishes Android phones from Android tablets. */
+  uaDataMobile?: boolean;
   maxTouchPoints?: number;
   /** Whether `navigator.mediaDevices.getDisplayMedia` exists. Neither Chrome nor Firefox on Android has it. */
   displayMedia?: boolean;
+  /** Whether `navigator.mediaDevices.getSupportedConstraints().restrictOwnAudio` is true (Chrome 140+). */
+  supportsRestrictOwnAudio?: boolean;
 }
 
 /** Snapshot the live browser. Returns an empty environment off the main thread or on the server. */
 export function getPlatformEnvironment(): PlatformEnvironment {
   if (typeof navigator === "undefined") return {};
-  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const nav = navigator as Navigator & {
+    userAgentData?: { platform?: string; mobile?: boolean };
+  };
+  const supportedConstraints = navigator.mediaDevices?.getSupportedConstraints?.() as
+    | Record<string, boolean>
+    | undefined;
   return {
     userAgent: navigator.userAgent,
     uaDataPlatform: nav.userAgentData?.platform,
+    uaDataMobile: nav.userAgentData?.mobile,
     maxTouchPoints: navigator.maxTouchPoints,
     displayMedia: typeof navigator.mediaDevices?.getDisplayMedia === "function",
+    supportsRestrictOwnAudio: Boolean(supportedConstraints?.restrictOwnAudio),
   };
 }
 
@@ -116,11 +127,17 @@ export function isApplePlatform(env: PlatformEnvironment): boolean {
 
 /**
  * A phone-class device that should not be asked to run several encoders at
- * desktop resolutions. Deliberately excludes iPad, which has the headroom.
+ * desktop resolutions. Excludes tablets (both iPad and Android tablets),
+ * which have the headroom for desktop profiles.
  */
 export function isHandset(env: PlatformEnvironment): boolean {
   const os = detectOS(env);
-  return os === "ios" || os === "android";
+  if (os === "ios") return true;
+  if (os === "android") {
+    if (typeof env.uaDataMobile === "boolean") return env.uaDataMobile;
+    return /\bmobile\b/i.test(env.userAgent ?? "");
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

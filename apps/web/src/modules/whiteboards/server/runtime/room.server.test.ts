@@ -11,6 +11,7 @@ import {
 import { toWhiteboardRoomId, type WhiteboardRoomId } from "@orbmeet/whiteboard-core/whiteboard-room-id";
 import type { WhiteboardJWTClaims } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import type { ServerWireMessage } from "@orbmeet/whiteboard-core/wire";
+import * as authorityServer from "./authority.server";
 import {
   WHITEBOARD_AUTHORITY_INTERVAL_MS,
   WhiteboardRoomHost,
@@ -386,14 +387,26 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     );
     expect(viewerWs.messages().some((m) => m.type === "nack" && m.clientOpId === "op_denied")).toBe(true);
 
-    // Grant edit in-place without reconnecting
-    const updated = await wokenHost.executeCommand("updatePermissions", {
+    // Grant edit in-place via unified refreshAuthority (no updatePermissions, zero reconnect)
+    const authoritySpy = vi.spyOn(authorityServer, "validateRoomAuthorityClaims").mockImplementationOnce(
+      async (_db, _syncRoomId, claims) =>
+        claims.map((claim) =>
+          claim.grantPrincipalKey === "user:user_2"
+            ? {
+                verdict: "update_capabilities" as const,
+                capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+              }
+            : { verdict: "active" as const },
+        ),
+    );
+    const updated = await wokenHost.executeCommand("refreshAuthority", {
       whiteboardRoomId: roomId,
       meetingId: "mtg_1",
-      principalKey: "user:user_2",
-      capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+      suspendWrites: false,
     });
-    expect(updated).toEqual({ ok: true, status: "updated", updatedSessions: 1 });
+    authoritySpy.mockRestore();
+    expect(updated).toEqual({ ok: true, status: "scheduled" });
+    expect(viewerWs.closed).toBeNull();
     expect(viewerWs.messages().some((m) => m.type === "permissions" && m.capabilities.canEditWhiteboard)).toBe(true);
 
     // Disconnect both sockets clears the periodic authority alarm
@@ -916,14 +929,28 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     await host.webSocketMessage(wsA as unknown as WebSocket, JSON.stringify({ type: "hello" }));
     await host.webSocketMessage(wsB as unknown as WebSocket, JSON.stringify({ type: "hello" }));
 
-    // Meeting B revoking Alice's edit permission must NOT downgrade Meeting A's session
-    const permRes = await host.executeCommand("updatePermissions", {
+    // Meeting B revoking Alice's edit permission via refreshAuthority must downgrade Meeting B in-place
+    // and NOT downgrade Meeting A's session
+    const authoritySpy = vi.spyOn(authorityServer, "validateRoomAuthorityClaims").mockImplementationOnce(
+      async (_db, _syncRoomId, claims) =>
+        claims.map((claim) =>
+          claim.meetingId === "mtg_B" && claim.grantPrincipalKey === "user:u_alice"
+            ? {
+                verdict: "update_capabilities" as const,
+                capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+              }
+            : { verdict: "active" as const },
+        ),
+    );
+    const permRes = await host.executeCommand("refreshAuthority", {
       whiteboardRoomId: roomId,
       meetingId: "mtg_B",
       principalKey: "user:u_alice",
-      capabilities: { canEditWhiteboard: false, canControlSurface: false, canManageWhiteboard: false },
+      suspendWrites: true,
     });
-    expect(permRes).toEqual({ ok: true, status: "updated", updatedSessions: 1 });
+    authoritySpy.mockRestore();
+    expect(permRes).toEqual({ ok: true, status: "scheduled" });
+    expect(wsB.closed).toBeNull();
     expect(wsB.messages().some((m) => m.type === "permissions" && !m.capabilities.canEditWhiteboard)).toBe(true);
     expect(wsA.messages().some((m) => m.type === "permissions")).toBe(false);
 

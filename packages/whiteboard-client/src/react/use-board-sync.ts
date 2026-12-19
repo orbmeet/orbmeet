@@ -2,6 +2,7 @@ import { useEffect, useRef, type RefObject } from "react";
 import { buildWhiteboardConnectUrl } from "@orbmeet/whiteboard-core/protocol";
 import type { EphemeralEvent } from "@orbmeet/whiteboard-core/wire";
 import type { BoardController } from "../engine/controller.ts";
+import { clearPendingOps, loadPendingOps } from "../engine/pending-ops-idb.ts";
 import type { BoardStore, PendingOp } from "../engine/store.ts";
 import { WhiteboardSyncClient, type WhiteboardConnectAttempt } from "../engine/sync-client.ts";
 
@@ -9,6 +10,7 @@ export interface UseBoardSyncOptions {
   store: BoardStore;
   controller: BoardController;
   syncClientRef: RefObject<WhiteboardSyncClient | null>;
+  boardStorageKey?: string;
   whiteboardUrl: string;
   token: string;
   getWebSocketUri?: (attempt: WhiteboardConnectAttempt) => Promise<string>;
@@ -28,6 +30,7 @@ export function useBoardSync({
   store,
   controller,
   syncClientRef,
+  boardStorageKey,
   whiteboardUrl,
   token,
   getWebSocketUri,
@@ -48,6 +51,31 @@ export function useBoardSync({
   const onHydratedRef = useRef(onHydrated);
   const onPeerLeftRef = useRef(onPeerLeft);
   const onRemotePresenterViewRef = useRef(onRemotePresenterView);
+  const boardStorageKeyRef = useRef(boardStorageKey);
+  const restoredOfflineOpsRef = useRef<PendingOp[] | null>(null);
+  const didReplayOfflineOpsRef = useRef(false);
+
+  useEffect(() => {
+    boardStorageKeyRef.current = boardStorageKey;
+    if (!boardStorageKey) return;
+    let cancelled = false;
+    void loadPendingOps(boardStorageKey).then((ops) => {
+      if (cancelled || ops.length === 0) return;
+      if (didReplayOfflineOpsRef.current) return;
+      if (store.hydrated) {
+        didReplayOfflineOpsRef.current = true;
+        const restored = store.restorePendingOps(ops);
+        for (const pending of restored) {
+          syncClientRef.current?.sendOp(pending.clientOpId, pending.op, pending.collaborativeGuard);
+        }
+      } else {
+        restoredOfflineOpsRef.current = ops;
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [boardStorageKey, store, syncClientRef]);
 
   useEffect(() => {
     tokenRef.current = token;
@@ -119,6 +147,16 @@ export function useBoardSync({
               controller.reconcileCommittedOp(entry.op);
             }
             toResend = delta.pending;
+          }
+          if (isReset) {
+            didReplayOfflineOpsRef.current = true;
+            restoredOfflineOpsRef.current = null;
+            if (boardStorageKeyRef.current) void clearPendingOps(boardStorageKeyRef.current);
+          } else if (!didReplayOfflineOpsRef.current && restoredOfflineOpsRef.current && restoredOfflineOpsRef.current.length > 0) {
+            didReplayOfflineOpsRef.current = true;
+            const restoredOps = restoredOfflineOpsRef.current;
+            restoredOfflineOpsRef.current = null;
+            toResend = store.restorePendingOps(restoredOps, welcome.committedClientOpIds);
           }
           controller.clearAllRemoteEphemeral();
           if (isReset) controller.notifyDocumentReset();

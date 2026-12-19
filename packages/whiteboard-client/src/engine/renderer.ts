@@ -149,7 +149,7 @@ function drawPageBackground(
   ctx.stroke();
 }
 
-const strokePathCache = new WeakMap<StrokeElement, Path2D>();
+const strokePathCache = new WeakMap<readonly StrokePoint[], { size: number; path: Path2D }>();
 
 function buildPath2DFromOutline(outline: readonly { x: number; y: number }[]): Path2D | null {
   if (typeof Path2D === "undefined" || outline.length < 3) return null;
@@ -223,18 +223,18 @@ function drawStrokePoints(
   ctx.globalAlpha = opacity;
   ctx.fillStyle = color;
 
-  const cachedEl = options.strokeElement;
-  if (cachedEl && typeof Path2D !== "undefined") {
-    let cached = strokePathCache.get(cachedEl);
-    if (!cached) {
+  const cachedPoints = options.strokeElement?.points;
+  if (cachedPoints && typeof Path2D !== "undefined") {
+    let entry = strokePathCache.get(cachedPoints);
+    if (!entry || entry.size !== size) {
       const built = buildPath2DFromOutline(buildStrokeOutline(points, size));
       if (built) {
-        strokePathCache.set(cachedEl, built);
-        cached = built;
+        entry = { size, path: built };
+        strokePathCache.set(cachedPoints, entry);
       }
     }
-    if (cached) {
-      ctx.fill(cached);
+    if (entry && entry.size === size) {
+      ctx.fill(entry.path);
       ctx.restore();
       return;
     }

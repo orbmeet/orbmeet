@@ -12,11 +12,11 @@ import {
   type BoardElement,
   type ElementBinding,
   type ElementId,
+  type PageId,
   type PageRecord,
   type Rect,
   type ShapeElement,
   type StrokePoint,
-  type TableElement,
   type TextElement,
 } from "@orbmeet/whiteboard-core/document";
 import { createEmptyRichTextDoc } from "@orbmeet/whiteboard-core/math";
@@ -25,6 +25,8 @@ import type { EphemeralEvent } from "@orbmeet/whiteboard-core/wire";
 import type { BoardController, BoardUiState } from "../engine/controller.ts";
 import {
   buildAttachedLineSyncPatches,
+  buildMoveOps,
+  computeMovedElements,
   findBindingTarget,
   hitTestLineHandle,
   hitTestPageMarquee,
@@ -32,12 +34,14 @@ import {
   hitTestResizeHandle,
   hitTestRotateHandle,
   resolveLinePagePoints,
+  selectionBounds,
   type LineHandle,
   type ResizeHandle,
 } from "../engine/hit-test.ts";
 import {
   hitTestStrokeSegment,
   normalizeStrokePoints,
+  simplifyStrokePoints,
   simulateVelocityPressure,
 } from "../engine/ink.ts";
 import type { PageSurfaceNodes } from "./page-view.tsx";
@@ -48,6 +52,10 @@ type ActiveGesture =
     pointerId: number;
     pointerType: string;
     strokeId: string;
+    pageId: PageId;
+    pageWidth: number;
+    pageHeight: number;
+    startRect: { left: number; top: number; width: number; height: number };
     points: StrokePoint[];
     lastSentIdx: number;
     lastTime: number;
@@ -72,10 +80,11 @@ type ActiveGesture =
     pointerId: number;
     startX: number;
     startY: number;
-    hitId: ElementId;
+    lastDx: number;
+    lastDy: number;
+    hitId: ElementId | null;
     wasAlreadySelected: boolean;
     originals: Map<ElementId, BoardElement>;
-    lastPreviews: Map<ElementId, BoardElement>;
     moved: boolean;
   }
   | {
@@ -120,6 +129,15 @@ const PRESENCE_THROTTLE_MS = 50;
 const TRANSFORM_PREVIEW_THROTTLE_MS = 40;
 const PALM_REJECTION_PEN_GRACE_MS = 900;
 
+function pointInRect(x: number, y: number, rect: Rect, pad = 0): boolean {
+  return (
+    x >= rect.x - pad
+    && x <= rect.x + rect.w + pad
+    && y >= rect.y - pad
+    && y <= rect.y + rect.h + pad
+  );
+}
+
 export interface UsePageGesturesOptions {
   doc: BoardDocument;
   page: PageRecord;
@@ -133,6 +151,7 @@ export interface UsePageGesturesOptions {
   readOnly: boolean;
   spacePanActive: boolean;
   isMultiTouchActive?: () => boolean;
+  onGestureActiveChange?: (active: boolean) => void;
   onEphemeral?: (event: EphemeralEvent) => void;
   onPresenterFocus?: (pageId: string, point: { x: number; y: number }) => void;
   onSnipCapture?: (page: PageRecord, rect: Rect, nodes: PageSurfaceNodes) => void;
@@ -147,7 +166,6 @@ export interface UsePageGesturesOptions {
  * line-handle bending/binding, marquee selection, snip capture, and palm rejection.
  */
 export function usePageGestures({
-  doc,
   page,
   elements,
   zoom,
@@ -159,6 +177,7 @@ export function usePageGestures({
   readOnly,
   spacePanActive,
   isMultiTouchActive,
+  onGestureActiveChange,
   onEphemeral,
   onPresenterFocus,
   onSnipCapture,
@@ -171,8 +190,35 @@ export function usePageGestures({
   const lastPresenceAtRef = useRef(0);
   const lastPreviewAtRef = useRef(0);
   const lastTapRef = useRef<{ time: number; x: number; y: number; elementId: ElementId } | null>(null);
+  const suppressNextMouseDownRef = useRef(false);
+  const hoverMoveRef = useRef(false);
+  const [hoverMoveCursor, setHoverMoveCursor] = useState(false);
   const [marqueeRect, setMarqueeRect] = useState<Rect | null>(null);
   const [snipRect, setSnipRect] = useState<Rect | null>(null);
+
+  const setGesture = useCallback(
+    (next: ActiveGesture | null) => {
+      const wasActive = gestureRef.current !== null;
+      const isActive = next !== null;
+      gestureRef.current = next;
+      if (wasActive !== isActive) {
+        onGestureActiveChange?.(isActive);
+      }
+    },
+    [onGestureActiveChange],
+  );
+
+  const updateHoverMove = useCallback((next: boolean) => {
+    if (hoverMoveRef.current === next) return;
+    hoverMoveRef.current = next;
+    setHoverMoveCursor(next);
+  }, []);
+
+  useEffect(() => {
+    if (ui.tool !== "select" || ui.selectedIds.size === 0) {
+      updateHoverMove(false);
+    }
+  }, [ui.tool, ui.selectedIds.size, updateHoverMove]);
 
   const toPagePoint = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
     const canvas = activeCanvasRef.current;
@@ -227,10 +273,10 @@ export function usePageGestures({
   const abortActiveGesture = useCallback(() => {
     const g = gestureRef.current;
     if (!g) return;
-    gestureRef.current = null;
+    setGesture(null);
     if (g.kind === "stroke") {
       controller.setLocalLiveStroke(null);
-      onEphemeral?.({ kind: "stroke.end", strokeId: g.strokeId, pageId: page.id });
+      onEphemeral?.({ kind: "stroke.end", strokeId: g.strokeId, pageId: g.pageId });
     } else if (g.kind === "laser") {
       controller.setLocalLaser(null);
       onEphemeral?.({ kind: "laser", pageId: page.id, points: [], active: false });
@@ -249,7 +295,7 @@ export function usePageGestures({
     } else if (g.kind === "snip") {
       setSnipRect(null);
     }
-  }, [controller, onEphemeral, page.id, emitThrottledTransformPreview]);
+  }, [controller, onEphemeral, page.id, emitThrottledTransformPreview, setGesture]);
 
   const abortActiveGestureRef = useRef<() => void>(abortActiveGesture);
   useEffect(() => {
@@ -276,6 +322,7 @@ export function usePageGestures({
   }, []);
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    suppressNextMouseDownRef.current = false;
     controller.notifyCanvasInteraction();
     // Only primary mouse button (0) draws/creates/selects; ignore middle (1) and right (2) clicks.
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -301,6 +348,7 @@ export function usePageGestures({
     }
 
     const pt = toPagePoint(e.clientX, e.clientY);
+    const liveDoc = controller.document;
     controller.patchUi({ activePageId: page.id });
 
     // Laser works for any participant
@@ -308,7 +356,7 @@ export function usePageGestures({
       e.stopPropagation();
       e.currentTarget.setPointerCapture(e.pointerId);
       const points: [number, number][] = [[pt.x, pt.y]];
-      gestureRef.current = { kind: "laser", pointerId: e.pointerId, points };
+      setGesture({ kind: "laser", pointerId: e.pointerId, points });
       controller.setLocalLaser({ sessionId: "local", pageId: page.id, color: "#ef4444", points });
       onEphemeral?.({ kind: "laser", pageId: page.id, points, color: "#ef4444", active: true });
       onPresenterFocus?.(page.id, pt);
@@ -328,12 +376,17 @@ export function usePageGestures({
       const color = tool === "highlighter" ? ui.highlighterColor : ui.strokeColor;
       const size = tool === "highlighter" ? ui.strokeSize * 2 : ui.strokeSize;
       const opacity = tool === "highlighter" ? 0.36 : 1;
+      const canvasRect = e.currentTarget.getBoundingClientRect();
       const startPt: StrokePoint = [pt.x, pt.y, pressure];
-      gestureRef.current = {
+      setGesture({
         kind: "stroke",
         pointerId: e.pointerId,
         pointerType: e.pointerType,
         strokeId,
+        pageId: page.id,
+        pageWidth: page.width,
+        pageHeight: page.height,
+        startRect: { left: canvasRect.left, top: canvasRect.top, width: canvasRect.width, height: canvasRect.height },
         points: [startPt],
         lastSentIdx: 0,
         lastTime: e.timeStamp || performance.now(),
@@ -342,7 +395,7 @@ export function usePageGestures({
         color,
         size,
         opacity,
-      };
+      });
       controller.setLocalLiveStroke({ strokeId, pageId: page.id, tool, color, size, opacity, points: [startPt] });
       onEphemeral?.({
         kind: "stroke.start",
@@ -376,20 +429,23 @@ export function usePageGestures({
         controller.setLocalErasingIds(ids);
         onEphemeral?.({ kind: "erase.preview", pageId: page.id, elementIds: ids.slice(0, 500), active: true });
       }
-      gestureRef.current = {
+      setGesture({
         kind: "eraser",
         pointerId: e.pointerId,
         prevX: pt.x,
         prevY: pt.y,
         deleted,
         lastPreviewSentAt: deleted.size > 0 ? now : 0,
-      };
+      });
       controller.setEraserCursor({ pageId: page.id, x: pt.x, y: pt.y, radius });
       onPresenterFocus?.(page.id, pt);
       return;
     }
 
     if (ui.tool === "text") {
+      // Prevent the follow-up `mousedown` from focusing `.om-wb-root` and
+      // immediately blurring/discarding the newly focused text editor.
+      e.preventDefault();
       e.stopPropagation();
       const id = `txt_${crypto.randomUUID().slice(0, 12)}`;
       const textEl: TextElement = {
@@ -410,41 +466,12 @@ export function usePageGestures({
         autoHeight: true,
       };
       if (controller.insertElements([textEl])) {
+        suppressNextMouseDownRef.current = true;
         controller.patchUi({
           tool: "select",
           selectedIds: new Set([id]),
           editingElementId: id,
         });
-        onPresenterFocus?.(page.id, pt);
-      }
-      return;
-    }
-
-    if (ui.tool === "table") {
-      e.stopPropagation();
-      const id = `tbl_${crypto.randomUUID().slice(0, 12)}`;
-      const tableEl: TableElement = {
-        id,
-        type: "table",
-        pageId: page.id,
-        zIndex: controller.topZIndex(page.id),
-        x: Math.max(16, Math.min(page.width - 320, pt.x)),
-        y: Math.max(16, Math.min(page.height - 160, pt.y)),
-        w: 320,
-        h: 144,
-        rotation: 0,
-        locked: false,
-        cells: [
-          ["$p$", "$q$", "$p and q$"],
-          ["T", "T", "T"],
-          ["T", "F", "F"],
-          ["F", "F", "F"],
-        ],
-        headerRow: true,
-        color: "#111827",
-      };
-      if (controller.insertElements([tableEl])) {
-        controller.patchUi({ tool: "select", selectedIds: new Set([id]), editingElementId: id });
         onPresenterFocus?.(page.id, pt);
       }
       return;
@@ -456,7 +483,7 @@ export function usePageGestures({
       const id = `shp_${crypto.randomUUID().slice(0, 12)}`;
       const isSticky = ui.shapeKind === "sticky";
       const isLine = ui.shapeKind === "line" || ui.shapeKind === "arrow";
-      const startBind = isLine ? findBindingTarget(doc, page.id, id, pt.x, pt.y) : null;
+      const startBind = isLine ? findBindingTarget(liveDoc, page.id, id, pt.x, pt.y) : null;
       const startX = startBind ? startBind.point[0] : pt.x;
       const startY = startBind ? startBind.point[1] : pt.y;
 
@@ -482,14 +509,14 @@ export function usePageGestures({
       controller.clearSelection();
       controller.setLocalPreviews([draft]);
       if (startBind) controller.setBindingHighlight(startBind.target);
-      gestureRef.current = { kind: "shape", pointerId: e.pointerId, draft, startX, startY, moved: false };
+      setGesture({ kind: "shape", pointerId: e.pointerId, draft, startX, startY, moved: false });
       return;
     }
 
     if (ui.tool === "snip") {
       e.stopPropagation();
       e.currentTarget.setPointerCapture(e.pointerId);
-      gestureRef.current = { kind: "snip", pointerId: e.pointerId, startX: pt.x, startY: pt.y };
+      setGesture({ kind: "snip", pointerId: e.pointerId, startX: pt.x, startY: pt.y });
       setSnipRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
       return;
     }
@@ -505,21 +532,22 @@ export function usePageGestures({
 
         // 1. Line / arrow endpoint & bend handles
         if (single.type === "shape" && (single.kind === "line" || single.kind === "arrow")) {
-          const lh = hitTestLineHandle(doc, single, pt.x, pt.y, zoom, isCoarse);
+          const lh = hitTestLineHandle(liveDoc, single, pt.x, pt.y, zoom, isCoarse);
           if (lh) {
-            gestureRef.current = {
+            const resolved = resolveLinePagePoints(liveDoc, single);
+            setGesture({
               kind: "lineHandle",
               pointerId: e.pointerId,
               element: single,
               handle: lh,
-              startPoint: resolveLinePagePoints(doc, single).points[0] ?? [single.x, single.y],
-              endPoint: resolveLinePagePoints(doc, single).points.at(-1) ?? [single.x + single.w, single.y + single.h],
+              startPoint: resolved.points[0] ?? [single.x, single.y],
+              endPoint: resolved.points.at(-1) ?? [single.x + single.w, single.y + single.h],
               startBinding: single.startBinding ?? null,
               endBinding: single.endBinding ?? null,
               bend: single.bend ?? 0,
               lastPreview: null,
               moved: false,
-            };
+            });
             controller.setTransforming(true);
             return;
           }
@@ -531,7 +559,7 @@ export function usePageGestures({
           if (hitTestRotateHandle(origBounds, pt.x, pt.y, zoom, single.rotation, isCoarse)) {
             const cx = single.x + single.w / 2;
             const cy = single.y + single.h / 2;
-            gestureRef.current = {
+            setGesture({
               kind: "rotate",
               pointerId: e.pointerId,
               element: single,
@@ -541,7 +569,7 @@ export function usePageGestures({
               origRotation: single.rotation ?? 0,
               lastPreview: null,
               moved: false,
-            };
+            });
             controller.setTransforming(true);
             return;
           }
@@ -552,7 +580,7 @@ export function usePageGestures({
           const origBounds: Rect = { x: single.x, y: single.y, w: single.w, h: single.h };
           const handle = hitTestResizeHandle(origBounds, pt.x, pt.y, zoom, single.rotation, isCoarse);
           if (handle) {
-            gestureRef.current = {
+            setGesture({
               kind: "resize",
               pointerId: e.pointerId,
               element: single,
@@ -562,14 +590,44 @@ export function usePageGestures({
               orig: origBounds,
               lastPreview: null,
               moved: false,
-            };
+            });
             controller.setTransforming(true);
             return;
           }
         }
       }
 
-      const hit = hitTestPagePoint(doc, page.id, pt.x, pt.y, (isCoarse ? 12 : 8) / Math.max(0.4, zoom));
+      // 4. Multi-selection bounding box drag: hit-test the combined selection box
+      //    BEFORE falling through to individual element hit-test / marquee so
+      //    dragging in empty space inside a large or sparse selection moves it.
+      const hitTolerance = (isCoarse ? 12 : 8) / Math.max(0.4, zoom);
+      if (selected.length > 1 && !e.shiftKey) {
+        const multiBounds = selectionBounds(selected, liveDoc);
+        const boundsPad = (isCoarse ? 10 : 4) / Math.max(0.4, zoom);
+        if (multiBounds && pointInRect(pt.x, pt.y, multiBounds, boundsPad)) {
+          lastTapRef.current = null;
+          const directHit = hitTestPagePoint(liveDoc, page.id, pt.x, pt.y, hitTolerance);
+          const originals = new Map<ElementId, BoardElement>();
+          for (const el of selected) {
+            if (!el.locked) originals.set(el.id, el);
+          }
+          setGesture({
+            kind: "drag",
+            pointerId: e.pointerId,
+            startX: pt.x,
+            startY: pt.y,
+            lastDx: 0,
+            lastDy: 0,
+            hitId: directHit ? directHit.id : null,
+            wasAlreadySelected: true,
+            originals,
+            moved: false,
+          });
+          return;
+        }
+      }
+
+      const hit = hitTestPagePoint(liveDoc, page.id, pt.x, pt.y, hitTolerance);
       if (hit) {
         // Custom double-tap editing for touch/Apple Pencil (iPad Safari often drops dblclick on touch-action:none).
         const now = performance.now();
@@ -585,6 +643,7 @@ export function usePageGestures({
             || (hit.type === "shape" && hit.kind !== "line" && hit.kind !== "arrow"))
         ) {
           lastTapRef.current = null;
+          suppressNextMouseDownRef.current = true;
           controller.patchUi({ tool: "select", selectedIds: new Set([hit.id]), editingElementId: hit.id });
           return;
         }
@@ -599,27 +658,28 @@ export function usePageGestures({
         controller.patchUi({ tool: "select", selectedIds: nextSelection, editingElementId: null });
         const originals = new Map<ElementId, BoardElement>();
         for (const id of nextSelection) {
-          const el = doc.elements[id];
+          const el = liveDoc.elements[id];
           if (el && el.pageId === page.id && !el.locked) {
             originals.set(id, el);
           }
         }
-        gestureRef.current = {
+        setGesture({
           kind: "drag",
           pointerId: e.pointerId,
           startX: pt.x,
           startY: pt.y,
+          lastDx: 0,
+          lastDy: 0,
           hitId: hit.id,
           wasAlreadySelected,
           originals,
-          lastPreviews: new Map(),
           moved: false,
-        };
+        });
       } else {
         lastTapRef.current = null;
         controller.clearSelection();
         controller.setTransforming(true);
-        gestureRef.current = { kind: "marquee", pointerId: e.pointerId, startX: pt.x, startY: pt.y };
+        setGesture({ kind: "marquee", pointerId: e.pointerId, startX: pt.x, startY: pt.y });
         setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
       }
     }
@@ -627,29 +687,51 @@ export function usePageGestures({
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const pt = toPagePoint(e.clientX, e.clientY);
-    emitThrottledPresence(pt, true);
+    const g = gestureRef.current;
+
+    // Pause redundant cursor presence while drawing or lasering (peers already see the active tip).
+    if (g?.kind !== "stroke" && g?.kind !== "laser") {
+      emitThrottledPresence(pt, true);
+    }
 
     if (isMultiTouchActive?.()) {
       abortActiveGesture();
       return;
     }
 
-    const g = gestureRef.current;
     if (!g) {
       if (ui.tool === "eraser" && canEdit) {
         controller.setEraserCursor({ pageId: page.id, x: pt.x, y: pt.y, radius: 14 / Math.max(0.5, zoom) });
       } else if (controller.getEraserCursor()?.pageId === page.id) {
         controller.setEraserCursor(null);
       }
+      if (ui.tool === "select" && canEdit && ui.selectedIds.size > 0) {
+        const liveDoc = controller.document;
+        const selected = controller.getSelectedElements().filter((el) => el.pageId === page.id);
+        const bounds = selectionBounds(selected, liveDoc);
+        const pad = 4 / Math.max(0.4, zoom);
+        updateHoverMove(Boolean(bounds && pointInRect(pt.x, pt.y, bounds, pad)));
+      } else {
+        updateHoverMove(false);
+      }
       return;
     }
     if (e.pointerId !== g.pointerId) return;
     e.stopPropagation();
     if (g.kind !== "marquee" && g.kind !== "snip") {
-      onPresenterFocus?.(page.id, pt);
+      onPresenterFocus?.(g.kind === "stroke" ? g.pageId : page.id, pt);
     }
 
+    const liveDoc = controller.document;
+
     if (g.kind === "stroke") {
+      // Pin active stroke coordinates to its starting page & camera rect so
+      // mid-stroke layout shifts never introduce jagged jumps.
+      const toPinnedPoint = (clientX: number, clientY: number) => ({
+        x: ((clientX - g.startRect.left) / Math.max(1, g.startRect.width)) * g.pageWidth,
+        y: ((clientY - g.startRect.top) / Math.max(1, g.startRect.height)) * g.pageHeight,
+      });
+
       // Read coalesced pointer events for silky 120Hz / Apple Pencil curves
       const coalesced = typeof e.nativeEvent.getCoalescedEvents === "function"
         ? e.nativeEvent.getCoalescedEvents()
@@ -657,7 +739,7 @@ export function usePageGestures({
       const samples = coalesced.length > 0 ? coalesced : [e.nativeEvent];
 
       for (const sample of samples) {
-        const spt = toPagePoint(sample.clientX, sample.clientY);
+        const spt = toPinnedPoint(sample.clientX, sample.clientY);
         const last = g.points[g.points.length - 1];
         const dx = spt.x - last[0];
         const dy = spt.y - last[1];
@@ -675,7 +757,7 @@ export function usePageGestures({
 
       controller.setLocalLiveStroke({
         strokeId: g.strokeId,
-        pageId: page.id,
+        pageId: g.pageId,
         tool: g.tool,
         color: g.color,
         size: g.size,
@@ -690,7 +772,7 @@ export function usePageGestures({
           onEphemeral?.({
             kind: "stroke.points",
             strokeId: g.strokeId,
-            pageId: page.id,
+            pageId: g.pageId,
             points: chunk.slice(i, i + 256),
           });
         }
@@ -737,7 +819,7 @@ export function usePageGestures({
       if (isLine) {
         let endX = pt.x;
         let endY = pt.y;
-        const endBind = findBindingTarget(doc, page.id, g.draft.id, pt.x, pt.y);
+        const endBind = findBindingTarget(liveDoc, page.id, g.draft.id, pt.x, pt.y);
         if (endBind) {
           endX = endBind.point[0];
           endY = endBind.point[1];
@@ -793,39 +875,9 @@ export function usePageGestures({
         g.moved = true;
         controller.setTransforming(true);
       }
-      const previews: BoardElement[] = [];
-      g.lastPreviews.clear();
-      for (const orig of g.originals.values()) {
-        let nextEl: BoardElement;
-        if (orig.type === "shape" && (orig.kind === "line" || orig.kind === "arrow") && (orig.startBinding || orig.endBinding)) {
-          const detachStart = orig.startBinding && !g.originals.has(orig.startBinding.elementId);
-          const detachEnd = orig.endBinding && !g.originals.has(orig.endBinding.elementId);
-          if (detachStart || detachEnd) {
-            const { points } = resolveLinePagePoints(doc, orig);
-            const nextPts: Array<[number, number]> = points.map(([px, py]) => [px + dx, py + dy]);
-            const minX = Math.min(...nextPts.map(([px]) => px));
-            const minY = Math.min(...nextPts.map(([, py]) => py));
-            const maxX = Math.max(...nextPts.map(([px]) => px));
-            const maxY = Math.max(...nextPts.map(([, py]) => py));
-            nextEl = {
-              ...orig,
-              x: minX,
-              y: minY,
-              w: Math.max(2, maxX - minX),
-              h: Math.max(2, maxY - minY),
-              points: nextPts.map(([px, py]) => [px - minX, py - minY]),
-              startBinding: detachStart ? null : orig.startBinding,
-              endBinding: detachEnd ? null : orig.endBinding,
-            };
-          } else {
-            nextEl = { ...orig, x: orig.x + dx, y: orig.y + dy };
-          }
-        } else {
-          nextEl = { ...orig, x: orig.x + dx, y: orig.y + dy };
-        }
-        previews.push(nextEl);
-        g.lastPreviews.set(nextEl.id, nextEl);
-      }
+      g.lastDx = dx;
+      g.lastDy = dy;
+      const previews = computeMovedElements(liveDoc, [...g.originals.values()], dx, dy);
       controller.setLocalPreviews(previews);
       emitThrottledTransformPreview(previews, true);
       return;
@@ -941,7 +993,7 @@ export function usePageGestures({
         const proj = ((pt.x - mx) * nx + (pt.y - my) * ny) * 2;
         g.bend = Math.abs(proj) < 8 ? 0 : proj;
       } else {
-        const bind = findBindingTarget(doc, page.id, g.element.id, pt.x, pt.y);
+        const bind = findBindingTarget(liveDoc, page.id, g.element.id, pt.x, pt.y);
         const snapped: [number, number] = bind ? bind.point : [pt.x, pt.y];
         controller.setBindingHighlight(bind ? bind.target : null);
         if (g.handle === "start") {
@@ -989,21 +1041,24 @@ export function usePageGestures({
   const finishGesture = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const g = gestureRef.current;
     if (!g || e.pointerId !== g.pointerId) return;
-    gestureRef.current = null;
+    setGesture(null);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
 
+    const liveDoc = controller.document;
+
     if (g.kind === "stroke") {
-      // Commit the real stroke before ending the live preview so remote peers
+      // Commit the simplified stroke before ending the live preview so remote peers
       // never see a 1-frame flicker between preview teardown and committed op.
-      const norm = normalizeStrokePoints(g.points);
+      const simplified = simplifyStrokePoints(g.points);
+      const norm = normalizeStrokePoints(simplified);
       controller.insertElements([
         {
           id: g.strokeId,
           type: "stroke",
-          pageId: page.id,
-          zIndex: controller.topZIndex(page.id),
+          pageId: g.pageId,
+          zIndex: controller.topZIndex(g.pageId),
           x: norm.x,
           y: norm.y,
           w: norm.w,
@@ -1018,7 +1073,7 @@ export function usePageGestures({
         },
       ]);
       controller.setLocalLiveStroke(null);
-      onEphemeral?.({ kind: "stroke.end", strokeId: g.strokeId, pageId: page.id });
+      onEphemeral?.({ kind: "stroke.end", strokeId: g.strokeId, pageId: g.pageId });
       return;
     }
 
@@ -1065,48 +1120,16 @@ export function usePageGestures({
     }
 
     if (g.kind === "drag") {
-      const previewMap = g.lastPreviews;
-      const previews = [...previewMap.values()];
       if (g.moved) {
-        const ops: AtomicBoardOp[] = [];
-        const movedIds = new Set<string>();
-        for (const el of previews) {
-          const orig = g.originals.get(el.id);
-          if (!orig) continue;
-          movedIds.add(el.id);
-          if (
-            el.type === "shape"
-            && orig.type === "shape"
-            && (el.kind === "line" || el.kind === "arrow")
-            && (el.startBinding !== orig.startBinding || el.endBinding !== orig.endBinding)
-          ) {
-            ops.push({
-              op: "element.patch",
-              elementId: el.id,
-              patch: {
-                x: el.x,
-                y: el.y,
-                w: el.w,
-                h: el.h,
-                points: el.points,
-                startBinding: el.startBinding ?? null,
-                endBinding: el.endBinding ?? null,
-              },
-            });
-          } else {
-            ops.push({ op: "element.patch", elementId: el.id, patch: { x: el.x, y: el.y } });
-          }
+        const survivingOriginals: BoardElement[] = [];
+        for (const orig of g.originals.values()) {
+          if (Object.hasOwn(liveDoc.elements, orig.id)) survivingOriginals.push(orig);
         }
-        ops.push(
-          ...buildAttachedLineSyncPatches(doc, movedIds, {
-            overrides: previewMap,
-            skipIds: movedIds,
-          }),
-        );
+        const ops = buildMoveOps(liveDoc, survivingOriginals, g.lastDx, g.lastDy);
         if (ops.length > 0) {
           controller.dispatchOp(ops.length === 1 ? ops[0] : { op: "batch", ops });
         }
-      } else if (!e.shiftKey && g.wasAlreadySelected && controller.ui.selectedIds.size > 1) {
+      } else if (!e.shiftKey && g.wasAlreadySelected && controller.ui.selectedIds.size > 1 && g.hitId !== null) {
         controller.select([g.hitId]);
       }
       controller.clearLocalPreviews();
@@ -1126,7 +1149,7 @@ export function usePageGestures({
             elementId: g.element.id,
             patch: { x: preview.x, y: preview.y, w: preview.w, h: preview.h },
           },
-          ...buildAttachedLineSyncPatches(doc, affected, {
+          ...buildAttachedLineSyncPatches(liveDoc, affected, {
             overrides: previewMap,
             skipIds: affected,
           }),
@@ -1150,7 +1173,7 @@ export function usePageGestures({
             elementId: g.element.id,
             patch: { rotation: preview.rotation ?? 0 },
           },
-          ...buildAttachedLineSyncPatches(doc, affected, {
+          ...buildAttachedLineSyncPatches(liveDoc, affected, {
             overrides: previewMap,
             skipIds: affected,
           }),
@@ -1198,7 +1221,7 @@ export function usePageGestures({
         h: Math.abs(pt.y - g.startY),
       };
       if (finalRect.w > 4 || finalRect.h > 4) {
-        const hits = hitTestPageMarquee(doc, page.id, finalRect);
+        const hits = hitTestPageMarquee(liveDoc, page.id, finalRect);
         controller.select(hits.map((el) => el.id));
       }
       setMarqueeRect(null);
@@ -1226,15 +1249,23 @@ export function usePageGestures({
 
   const handlePointerLeave = () => {
     emitThrottledPresence(null, false);
+    updateHoverMove(false);
     if (controller.getEraserCursor()?.pageId === page.id && !gestureRef.current) {
       controller.setEraserCursor(null);
+    }
+  };
+
+  const handleMouseDown = (e: ReactMouseEvent<HTMLCanvasElement>) => {
+    if (suppressNextMouseDownRef.current) {
+      suppressNextMouseDownRef.current = false;
+      e.preventDefault();
     }
   };
 
   const handleDoubleClick = (e: ReactMouseEvent<HTMLCanvasElement>) => {
     if (!canEdit || ui.tool !== "select") return;
     const pt = toPagePoint(e.clientX, e.clientY);
-    const hit = hitTestPagePoint(doc, page.id, pt.x, pt.y);
+    const hit = hitTestPagePoint(controller.document, page.id, pt.x, pt.y);
     if (
       hit
       && (hit.type === "text"
@@ -1254,6 +1285,7 @@ export function usePageGestures({
   };
 
   return {
+    hoverMoveCursor,
     marqueeRect,
     snipRect,
     handlePointerDown,
@@ -1261,6 +1293,7 @@ export function usePageGestures({
     handlePointerUp: finishGesture,
     handlePointerCancel,
     handlePointerLeave,
+    handleMouseDown,
     handleDoubleClick,
   };
 }

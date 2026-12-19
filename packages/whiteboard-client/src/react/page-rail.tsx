@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import { pageElements, type BoardDocument, type PageRecord } from "@orbmeet/whiteboard-core/document";
 import { richTextToPlainText } from "@orbmeet/whiteboard-core/math";
 import * as stylex from "@stylexjs/stylex";
@@ -123,6 +124,10 @@ const styles = stylex.create({
     backgroundColor: { default: "rgba(17, 18, 24, 0.05)", ":hover": "rgba(17, 18, 24, 0.1)" },
     color: "#52525c",
     cursor: "pointer",
+  },
+  btnDisabled: {
+    opacity: 0.4,
+    cursor: "not-allowed",
   },
   addBtn: {
     display: "flex",
@@ -301,6 +306,8 @@ export function WhiteboardPageRail({
   resolveImage,
   canEdit,
 }: PageRailProps) {
+  const atPageLimit = pages.length >= WHITEBOARD_CONFIG.MAX_PAGES;
+
   const movePage = (index: number, delta: -1 | 1) => {
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= pages.length) return;
@@ -371,9 +378,10 @@ export function WhiteboardPageRail({
                 )}
                 <button
                   type="button"
-                  title="Duplicate page"
+                  title={atPageLimit ? `Maximum ${WHITEBOARD_CONFIG.MAX_PAGES} pages reached` : "Duplicate page"}
                   aria-label="Duplicate page"
-                  {...stylex.props(styles.iconBtn)}
+                  disabled={atPageLimit}
+                  {...stylex.props(styles.iconBtn, atPageLimit && styles.btnDisabled)}
                   onClick={() => controller.duplicatePage(page.id)}
                 >
                   <Copy size={13} />
@@ -407,7 +415,9 @@ export function WhiteboardPageRail({
       {canEdit && (
         <button
           type="button"
-          {...stylex.props(styles.addBtn)}
+          title={atPageLimit ? `Maximum ${WHITEBOARD_CONFIG.MAX_PAGES} pages reached` : "Add page"}
+          disabled={atPageLimit}
+          {...stylex.props(styles.addBtn, atPageLimit && styles.btnDisabled)}
           onClick={() => void controller.addPage()}
         >
           <Plus size={14} />
@@ -459,6 +469,7 @@ export function WhiteboardPageIndex({
   onAddPage,
 }: WhiteboardPageIndexProps) {
   const entries = visibleIndexEntries(pages.length, activeIndex);
+  const atPageLimit = pages.length >= WHITEBOARD_CONFIG.MAX_PAGES;
   return (
     <nav
       data-wb-hud="true"
@@ -500,9 +511,10 @@ export function WhiteboardPageIndex({
             <div {...stylex.props(styles.indexDivider)} />
             <button
               type="button"
-              title="Add page"
+              title={atPageLimit ? `Maximum ${WHITEBOARD_CONFIG.MAX_PAGES} pages reached` : "Add page"}
               aria-label="Add page"
-              {...stylex.props(styles.indexBtn)}
+              disabled={atPageLimit}
+              {...stylex.props(styles.indexBtn, atPageLimit && styles.btnDisabled)}
               onClick={onAddPage}
             >
               <Plus size={14} />

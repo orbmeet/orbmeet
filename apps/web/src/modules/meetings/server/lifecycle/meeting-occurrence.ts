@@ -273,27 +273,21 @@ export async function acquireMeetingOccurrence(
   }
 
   const { meetingLink, starter, entitlement } = input;
-  if (meetingLink.reusePolicy === "one_time") {
-    const priorMeeting = await db.query.meetings.findFirst({
-      where: { meetingLinkId: meetingLink.id },
-      columns: { id: true },
-    });
-    if (priorMeeting) throw Errors.MEETING_ENDED();
-  }
 
   // Starting a meeting is a Space capability, whatever the space kind: the
   // personal space grants it to its owner only.
-  if (!starter) throw Errors.MEETING_NOT_STARTED();
-  const starterAccess = await assertSpaceCapability(db, meetingLink.spaceId, starter.id, "canStartMeetings").catch(
-    (error: unknown) => {
-      // Hide authorization details from link visitors, but do not disguise a
-      // database/provider outage as a normal "wait for the host" response.
-      if (error instanceof AppError && error.code === "FORBIDDEN") {
-        throw Errors.MEETING_NOT_STARTED();
-      }
-      throw error;
-    },
-  );
+  if (!starter) return resolveUnstartedNonStarter(db, meetingLink);
+  let starterAccess;
+  try {
+    starterAccess = await assertSpaceCapability(db, meetingLink.spaceId, starter.id, "canStartMeetings");
+  } catch (error: unknown) {
+    // Hide authorization details from link visitors, but do not disguise a
+    // database/provider outage as a normal "wait for the host" response.
+    if (error instanceof AppError && error.code === "FORBIDDEN") {
+      return resolveUnstartedNonStarter(db, meetingLink);
+    }
+    throw error;
+  }
   const startedByUserId = starter.id;
 
   const space = await db.query.spaces.findFirst({
@@ -349,6 +343,7 @@ export async function acquireMeetingOccurrence(
       db,
       meetingLink,
       startedByUserId,
+      entitlement.billingPrincipal,
       limits,
       schedule?.id ?? null,
     );
@@ -362,10 +357,30 @@ export async function acquireMeetingOccurrence(
   }
 }
 
+async function resolveUnstartedNonStarter(
+  db: Database,
+  meetingLink: MeetingLinkForOccurrence,
+): Promise<AcquireMeetingOccurrenceResult> {
+  // Concurrent host + guest start: if the host opened an occurrence after this
+  // caller read `existingMeeting = null`, reuse it immediately instead of
+  // failing a one-time link as ended or making the guest wait a poll cycle.
+  const open = await findOpenMeetingForEntry(db, meetingLink);
+  if (open) return { meeting: open, createdMeetingId: null };
+  if (meetingLink.reusePolicy === "one_time") {
+    const consumed = await db.query.meetings.findFirst({
+      where: { meetingLinkId: meetingLink.id },
+      columns: { id: true },
+    });
+    if (consumed) throw Errors.MEETING_ENDED();
+  }
+  throw Errors.MEETING_NOT_STARTED();
+}
+
 async function diagnoseOccurrenceInsertDecline(
   db: Database,
   meetingLink: MeetingLinkForOccurrence,
   startedByUserId: string,
+  billingPrincipal: OccurrenceEntitlement["billingPrincipal"],
   limits: OccurrenceEntitlement["limits"],
   meetingScheduleId: string | null,
 ): Promise<OpenMeetingOccurrence> {
@@ -380,18 +395,16 @@ async function diagnoseOccurrenceInsertDecline(
     if (consumed) throw Errors.MEETING_ENDED();
   }
   const activeSpace = await db.query.spaces.findFirst({
-    where: {
-      RAW: (row) => and(eq(row.id, meetingLink.spaceId), isNull(row.archivedAt))!,
-    },
+    where: { RAW: (row) => and(eq(row.id, meetingLink.spaceId), isNull(row.archivedAt))! },
     columns: { id: true },
   });
   if (!activeSpace) throw Errors.NOT_FOUND("Meeting");
-  // Lost between the capability check and the insert: answered as that check
-  // answers a visitor who cannot start the meeting.
+
   const starter = await db.get<{ retained: number }>(
     sql`select ${retainsSpaceViewerSql(meetingLink.spaceId, startedByUserId)} as retained`,
   );
   if (!starter?.retained) throw Errors.MEETING_NOT_STARTED();
+
   const activeLink = await db.query.meetingLinks.findFirst({
     where: { RAW: (row) => and(eq(row.id, meetingLink.id), isNull(row.archivedAt))! },
     columns: { id: true, expiresAt: true },
@@ -399,17 +412,7 @@ async function diagnoseOccurrenceInsertDecline(
   if (!activeLink || (activeLink.expiresAt && activeLink.expiresAt < new Date())) {
     throw Errors.NOT_FOUND("Meeting");
   }
-  // The gated insert also fences on the schedule window, which the organizer
-  // can move or cancel between this joiner reading the schedule and the insert
-  // running. Diagnose it before the plan branch, or a scheduling race is
-  // reported to the joiner as a billing problem on a plan with zero open
-  // meetings.
   if (meetingScheduleId) {
-    // The same three conditions the gated insert fences on, including the time
-    // window. Checking only "unclaimed and not canceled" diagnosed a
-    // cancellation but not a reschedule: an organizer moving the meeting while
-    // someone was joining left this to fall through to the plan branch, which
-    // reported a scheduling race as a billing limit.
     const nowSeconds = Math.floor(Date.now() / 1000);
     const claimableSchedule = await db.query.meetingSchedules.findFirst({
       where: {
@@ -418,14 +421,8 @@ async function diagnoseOccurrenceInsertDecline(
             eq(row.id, meetingScheduleId),
             isNull(row.meetingId),
             isNull(row.canceledAt),
-            lte(
-              row.startsAt,
-              new Date((nowSeconds + Math.floor(SCHEDULED_MEETING_EARLY_JOIN_MS / 1000)) * 1000),
-            ),
-            gte(
-              row.endsAt,
-              new Date((nowSeconds - Math.floor(SCHEDULED_MEETING_LATE_JOIN_MS / 1000)) * 1000),
-            ),
+            lte(row.startsAt, new Date((nowSeconds + Math.floor(SCHEDULED_MEETING_EARLY_JOIN_MS / 1000)) * 1000)),
+            gte(row.endsAt, new Date((nowSeconds - Math.floor(SCHEDULED_MEETING_LATE_JOIN_MS / 1000)) * 1000)),
           )!,
       },
       columns: { id: true },
@@ -433,9 +430,16 @@ async function diagnoseOccurrenceInsertDecline(
     if (!claimableSchedule) throw Errors.MEETING_NOT_STARTED();
   }
   if (limits.maxConcurrentMeetings !== null) {
-    throw Errors.PLAN_LIMIT_REACHED(
-      `Maximum ${limits.maxConcurrentMeetings} concurrent meeting(s) on your plan`,
-    );
+    const open = await db.get<{ count: number }>(sql`
+      select count(*) as count from ${meetings}
+      where ${meetings.billingPrincipalType} = ${billingPrincipal.type}
+        and ${meetings.billingPrincipalId} = ${billingPrincipal.id}
+        and ${meetings.status} = 'open'
+        and ${meetings.closingAt} is null
+    `);
+    if ((open?.count ?? 0) >= limits.maxConcurrentMeetings) {
+      throw Errors.CONCURRENT_MEETING_LIMIT(limits.maxConcurrentMeetings);
+    }
   }
   throw Errors.CONFLICT("The meeting could not be started. Please try again.");
 }

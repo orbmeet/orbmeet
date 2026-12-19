@@ -107,6 +107,8 @@ export class MeetingRoomHost {
   private projectedFrom: MeetingState | null | undefined;
   private tail: Promise<unknown> = Promise.resolve();
   private readonly running = new Map<string, Promise<void>>();
+  /** In-flight placement probes coalesced by `(from, reconnecting)` so reconnect storms probe once. */
+  private readonly placementProbes = new Map<string, Promise<{ nodeId: string; from: string | null } | null>>();
   /** The alarm this instance last set; undefined until it has set one. */
   private alarmAt: number | null | undefined;
 
@@ -214,7 +216,6 @@ export class MeetingRoomHost {
         newAdmissionId,
         newAttemptId,
         newGuestSecretHash: join.newGuestSecretHash,
-        guestNetworkKey: join.subject.kind === "guest" ? join.guestNetworkKey : null,
         placement,
       });
       return inputs;
@@ -246,16 +247,26 @@ export class MeetingRoomHost {
     const seen = await this.peek((state) => (state === null ? null : { open: isOpen(state), nodeId: state.meta.nodeId }));
     if (seen && !seen.open) return null;
     const from = seen ? seen.nodeId : (await this.snapshot()).nodeId;
-    const node = await choosePlacement(
+    const reconnecting = Boolean(join.replacesAttemptId);
+    const key = `${from ?? ""}:${reconnecting ? 1 : 0}`;
+    const existing = this.placementProbes.get(key);
+    if (existing) return existing;
+    const probe = choosePlacement(
       this.db,
       this.env,
       from,
-      join.nodeLatencies,
       this.meetingId,
       new Date(this.now()),
-      { reconnecting: Boolean(join.replacesAttemptId) },
-    );
-    return node.id === from ? null : { nodeId: node.id, from };
+      { reconnecting },
+    )
+      .then((node) => (node.id === from ? null : { nodeId: node.id, from }))
+      .finally(() => {
+        if (this.placementProbes.get(key) === probe) {
+          this.placementProbes.delete(key);
+        }
+      });
+    this.placementProbes.set(key, probe);
+    return probe;
   }
 
   private async command(command: CoordinatorCommand, deadline: number | undefined): Promise<CoordinatorReply> {
@@ -630,6 +641,7 @@ export class MeetingRoomHost {
 
 function upgradeMeetingState(state: MeetingState): MeetingState {
   state.surface.pendingRevocations ??= {};
+  state.surface.presentedSyncRoomIds ??= [];
   for (const admission of Object.values(state.admissions)) {
     admission.boardEditRequested ??= false;
   }

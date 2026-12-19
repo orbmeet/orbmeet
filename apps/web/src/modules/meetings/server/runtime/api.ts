@@ -1,4 +1,3 @@
-import type { NodeLatencies } from "@orbmeet/nodes";
 import type { Command, Observation, ParticipantView, Reply, Subject } from "./protocol";
 
 /**
@@ -26,15 +25,8 @@ export interface JoinRequest {
   clientAttemptId: string;
   displayName: string;
   captionLanguage: string;
-  /**
-   * Each node's latency from the Cloudflare data centre the joiner came in
-   * through: a Meeting placed by their join goes to a node fast for them.
-   */
-  nodeLatencies: NodeLatencies;
   replacesAttemptId: string | null;
   newGuestSecretHash: string | null;
-  /** The guest's network key; null for a user or an unknown address. */
-  guestNetworkKey: string | null;
 }
 
 export type CoordinatorRequest =

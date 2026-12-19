@@ -59,29 +59,58 @@ function expandPageClearOp(before: BoardDocument, op: BoardOp): BoardOp | null {
 }
 
 const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 160;
+const GUARD_FIELD_OVERHEAD_BYTES = 32;
+
+function combineChunkInverses(chunkInverses: readonly AtomicBoardOp[][]): BoardOp | null {
+  const combined: AtomicBoardOp[] = [];
+  for (let i = chunkInverses.length - 1; i >= 0; i -= 1) {
+    combined.push(...chunkInverses[i]);
+  }
+  if (combined.length === 0) return null;
+  return combined.length === 1 ? combined[0] : { op: "batch", ops: combined };
+}
+
+function opContainsUpsert(op: BoardOp): boolean {
+  if (op.op === "element.upsert") return true;
+  if (op.op === "batch") return op.ops.some((sub) => sub.op === "element.upsert");
+  return false;
+}
+
+function historyDirectionOps(
+  kind: "undo" | "redo",
+  entry: HistoryEntry,
+): { expectedOp: BoardOp; targetOp: BoardOp } {
+  return kind === "undo"
+    ? { expectedOp: entry.forward, targetOp: entry.inverse }
+    : { expectedOp: entry.inverse, targetOp: entry.forward };
+}
 
 /**
  * Extract collaborative preconditions from an undo/redo reference op so
  * `WhiteboardRoom` can verify them atomically before committing. Includes
- * `element.upsert` (protecting peer edits to newly created elements from
- * stale `element.delete` undo races) within a bounded frame budget.
+ * `element.upsert`, `table.resize`, and `page.reorder` within a bounded frame budget.
  */
-function buildCollaborativeGuard(expectedOp: BoardOp): { expectedOp: BoardOp } | undefined {
+function buildCollaborativeGuard(
+  expectedOp: BoardOp,
+  maxBytes = Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 2),
+): { expectedOp: BoardOp } | undefined {
+  if (maxBytes <= 96) return undefined;
   const subs: readonly AtomicBoardOp[] = expectedOp.op === "batch" ? expectedOp.ops : [expectedOp];
-  const budget = Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 2);
   const guarded: AtomicBoardOp[] = [];
   let usedBytes = 64;
   for (const sub of subs) {
     if (
       sub.op !== "table.cell"
+      && sub.op !== "table.resize"
       && sub.op !== "element.patch"
       && sub.op !== "page.update"
+      && sub.op !== "page.reorder"
       && sub.op !== "element.upsert"
     ) {
       continue;
     }
     const subBytes = estimateJsonBytes(sub) + 2;
-    if (usedBytes + subBytes > budget) continue;
+    if (usedBytes + subBytes > maxBytes) continue;
     guarded.push(sub);
     usedBytes += subBytes;
   }
@@ -127,19 +156,26 @@ export class BoardStore {
   private readonly listeners = new Set<StoreListener>();
   private onLocalOp?: (clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }) => void;
   private onHistoryFailure?: (message: string) => void;
+  private onDispatchError?: (message: string, reason: OpRejectReason) => void;
   private actorProvider: () => OpActor | null;
 
   constructor(options: {
     initialDocument?: BoardDocument;
     onLocalOp?: (clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }) => void;
     onHistoryFailure?: (message: string) => void;
+    onDispatchError?: (message: string, reason: OpRejectReason) => void;
+    onHistoryTrimmed?: () => void;
     actorProvider?: () => OpActor | null;
   } = {}) {
     this.confirmedDoc = options.initialDocument ?? createEmptyBoardDocument();
     this.effectiveDoc = this.confirmedDoc;
     this.onLocalOp = options.onLocalOp;
     this.onHistoryFailure = options.onHistoryFailure;
+    this.onDispatchError = options.onDispatchError;
     this.actorProvider = options.actorProvider ?? (() => null);
+    if (options.onHistoryTrimmed) {
+      this.history.setTrimmedHandler(options.onHistoryTrimmed);
+    }
   }
 
   setLocalOpSink(sink?: (clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }) => void): void {
@@ -148,6 +184,14 @@ export class BoardStore {
 
   setHistoryFailureHandler(handler?: (message: string) => void): void {
     this.onHistoryFailure = handler;
+  }
+
+  setDispatchErrorHandler(handler?: (message: string, reason: OpRejectReason) => void): void {
+    this.onDispatchError = handler;
+  }
+
+  setHistoryTrimmedHandler(handler?: () => void): void {
+    this.history.setTrimmedHandler(handler);
   }
 
   setActorProvider(provider: () => OpActor | null): void {
@@ -250,11 +294,9 @@ export class BoardStore {
       let op: BoardOp | null = null;
       if (action.kind === "edit") {
         op = expandPageClearOp(doc, action.op);
-      } else if (action.kind === "undo") {
-        const resolved = resolveCollaborativeUndoOp(doc, action.entry.forward, action.entry.inverse);
-        op = resolved.kind === "apply" ? resolved.op : null;
       } else {
-        const resolved = resolveCollaborativeUndoOp(doc, action.entry.inverse, action.entry.forward);
+        const { expectedOp, targetOp } = historyDirectionOps(action.kind, action.entry);
+        const resolved = resolveCollaborativeUndoOp(doc, expectedOp, targetOp);
         op = resolved.kind === "apply" ? resolved.op : null;
       }
       if (!op) continue;
@@ -264,12 +306,56 @@ export class BoardStore {
     this.effectiveDoc = doc;
   }
 
+  private resolveAndSubmitHistoryStep(
+    kind: "undo" | "redo",
+    entry: HistoryEntry,
+    options: { collectChanged?: Set<PageId>; suppressSink?: boolean; retireOnConflict?: boolean } = {},
+  ): "applied" | "obsolete" | "conflict" | "error" {
+    const { expectedOp, targetOp } = historyDirectionOps(kind, entry);
+    const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, expectedOp, targetOp);
+    if (resolved.kind === "obsolete") {
+      if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+        this.history.record({ kind: "forget", entry }, []);
+      }
+      return "obsolete";
+    }
+    if (resolved.kind === "conflict") {
+      if (options.retireOnConflict && this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+        this.history.record({ kind: "forget", entry }, []);
+      }
+      this.onHistoryFailure?.(resolved.message);
+      return "conflict";
+    }
+
+    const opBytes = estimateJsonBytes(resolved.op);
+    const guardBudget = Math.min(
+      Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 2),
+      WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES - opBytes - OP_WIRE_ENVELOPE_OVERHEAD_BYTES - GUARD_FIELD_OVERHEAD_BYTES,
+    );
+    const res = this.submit(resolved.op, { kind, entry }, {
+      collectChanged: options.collectChanged,
+      suppressSink: options.suppressSink,
+      collaborativeGuard: buildCollaborativeGuard(expectedOp, guardBudget),
+    });
+    if (res.ok) return "applied";
+    if (res.reason === "not_found") {
+      this.history.record({ kind: "forget", entry }, []);
+      return "obsolete";
+    }
+    if (res.reason === "conflict" && options.retireOnConflict && this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
+      this.history.record({ kind: "forget", entry }, []);
+    }
+    this.onHistoryFailure?.(res.message);
+    return res.reason === "conflict" ? "conflict" : "error";
+  }
+
   private flushDeferred(options: { suppressSink?: boolean } = {}): PageId[] {
     const changed = new Set<PageId>();
+    // Recompute confirmed + pending ONCE before draining deferred actions so
+    // invalidated pending ops settle their history actions first. Each submitted
+    // deferred action advances `this.effectiveDoc` incrementally.
+    this.effectiveDoc = this.recomputePendingDoc();
     while (this.deferred.length > 0) {
-      // Recompute confirmed + pending FIRST so invalidated pending ops settle
-      // their history actions before checking whether the deferred head is blocked.
-      this.effectiveDoc = this.recomputePendingDoc();
       const head = this.deferred[0];
       if ((head.kind === "undo" || head.kind === "redo") && this.history.isEntryPending(head.entry)) {
         break;
@@ -277,68 +363,24 @@ export class BoardStore {
       this.deferred.shift();
 
       if (head.kind === "edit") {
-        const res = this.submit(
+        this.submit(
           head.op,
           head.recordHistory ? { kind: "edit", entryId: head.previewEntry?.id } : null,
           { collectChanged: changed, suppressSink: options.suppressSink },
         );
-        if (!res.ok) continue;
         continue;
       }
 
       const liveEntry = this.history.findEntry(head.kind, head.entry.id);
-      if (!liveEntry) {
-        continue;
-      }
-
-      if (head.kind === "undo") {
-        const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, liveEntry.forward, liveEntry.inverse);
-        if (resolved.kind === "obsolete") {
-          this.history.record({ kind: "forget", entry: liveEntry }, []);
-          continue;
-        }
-        if (resolved.kind === "conflict") {
-          this.onHistoryFailure?.(resolved.message);
-          continue;
-        }
-        const res = this.submit(resolved.op, { kind: "undo", entry: liveEntry }, {
-          collectChanged: changed,
-          suppressSink: options.suppressSink,
-          collaborativeGuard: buildCollaborativeGuard(liveEntry.forward),
-        });
-        if (!res.ok) {
-          if (res.reason === "not_found") {
-            this.history.record({ kind: "forget", entry: liveEntry }, []);
-          } else {
-            this.onHistoryFailure?.(res.message);
-          }
-        }
-        continue;
-      }
-
-      const resolvedRedo = resolveCollaborativeUndoOp(this.effectiveDoc, liveEntry.inverse, liveEntry.forward);
-      if (resolvedRedo.kind === "obsolete") {
-        this.history.record({ kind: "forget", entry: liveEntry }, []);
-        continue;
-      }
-      if (resolvedRedo.kind === "conflict") {
-        this.onHistoryFailure?.(resolvedRedo.message);
-        continue;
-      }
-      const res = this.submit(resolvedRedo.op, { kind: "redo", entry: liveEntry }, {
+      if (!liveEntry) continue;
+      this.resolveAndSubmitHistoryStep(head.kind, liveEntry, {
         collectChanged: changed,
         suppressSink: options.suppressSink,
-        collaborativeGuard: buildCollaborativeGuard(liveEntry.inverse),
       });
-      if (!res.ok) {
-        if (res.reason === "not_found") {
-          this.history.record({ kind: "forget", entry: liveEntry }, []);
-        } else {
-          this.onHistoryFailure?.(res.message);
-        }
-      }
     }
-    this.recomputeEffective();
+    if (this.deferred.length > 0) {
+      this.recomputeEffective();
+    }
     return [...changed];
   }
 
@@ -371,6 +413,25 @@ export class BoardStore {
       this.history = new BoardHistory();
       this.effectiveDoc = doc;
     }
+    this.emit(this.effectiveDoc.pages.map((p) => p.id), false);
+    return this.pending;
+  }
+
+  /**
+   * Restore persisted offline pending ops (e.g. from IndexedDB on page reload),
+   * deduplicating against already-committed or queued IDs and rebasing onto `confirmedDoc`.
+   */
+  restorePendingOps(
+    ops: readonly PendingOp[],
+    committedClientOpIds?: readonly string[],
+  ): readonly PendingOp[] {
+    if (ops.length === 0) return this.pending;
+    const skip = new Set<string>(committedClientOpIds ?? []);
+    for (const item of this.pending) skip.add(item.clientOpId);
+    const toAppend = ops.filter((item) => !skip.has(item.clientOpId));
+    if (toAppend.length === 0) return this.pending;
+    this.pending.push(...toAppend);
+    this.recomputeEffective();
     this.emit(this.effectiveDoc.pages.map((p) => p.id), false);
     return this.pending;
   }
@@ -448,6 +509,8 @@ export class BoardStore {
 
   /**
    * Reconcile a single broadcast server op (including idempotent reconnect echoes).
+   * Uses an O(1) head-drop fast path when the server acks `pending[0]` with no
+   * deferred actions, avoiding O(P) replay of remaining pending ops.
    * Returns `false` if a forward sequence gap or rejected op indicates local
    * divergence and the caller must request full hydration.
    */
@@ -471,6 +534,8 @@ export class BoardStore {
     if (!res.ok) {
       return false;
     }
+    const headPending = this.pending[0];
+    const isHeadAck = Boolean(clientOpId && headPending && headPending.clientOpId === clientOpId);
     if (clientOpId) {
       this.history.rebaseInverse(clientOpId, this.confirmedDoc, op);
       this.settle(clientOpId, true);
@@ -478,7 +543,22 @@ export class BoardStore {
     this.confirmedDoc = res.doc;
     this.confirmedSeq = seq;
     const changed = new Set<PageId>(res.changedPageIds);
-    for (const p of this.flushDeferred()) changed.add(p);
+    if (this.deferred.length === 0) {
+      if (this.pending.length === 0) {
+        // O(1): no pending ops remain; effective state IS confirmed state.
+        this.effectiveDoc = this.confirmedDoc;
+      } else if (
+        isHeadAck
+        && !headPending.collaborativeGuard
+        && (this.actorProvider()?.userId === actorId || !opContainsUpsert(op))
+      ) {
+        // O(1) head-drop fast path: `effectiveDoc` already equals `apply(confirmedDoc, pending[1..N])`.
+      } else {
+        this.effectiveDoc = this.recomputePendingDoc();
+      }
+    } else {
+      for (const p of this.flushDeferred()) changed.add(p);
+    }
     this.emit([...changed]);
     return true;
   }
@@ -510,20 +590,30 @@ export class BoardStore {
     const recordHistory = options.recordHistory !== false;
     if (this.onLocalOp && this.deferred.length > 0) {
       const checked = this.validateForLocalApply(this.effectiveDoc, op);
-      if (!checked.ok) return false;
-      const previewInverse = recordHistory ? invertBoardOpFull(this.effectiveDoc, checked.op) : null;
+      if (!checked.ok) {
+        if (checked.reason !== "not_found") {
+          this.onDispatchError?.(checked.message, checked.reason);
+        }
+        return false;
+      }
+      const previewInverse = recordHistory ? combineChunkInverses(checked.chunkInverses) : null;
       const previewEntry = previewInverse ? createHistoryEntry(checked.op, previewInverse) : null;
       this.deferred.push({ kind: "edit", op: checked.op, recordHistory, previewEntry });
       this.effectiveDoc = checked.doc;
       this.emit([...checked.changed], true);
       return true;
     }
-    return this.submit(op, recordHistory ? { kind: "edit" } : null).ok;
+    const res = this.submit(op, recordHistory ? { kind: "edit" } : null);
+    if (!res.ok && res.reason !== "not_found") {
+      this.onDispatchError?.(res.message, res.reason);
+    }
+    return res.ok;
   }
 
   private validateForLocalApply(
     before: BoardDocument,
     rawOp: BoardOp,
+    collaborativeGuard?: { expectedOp: BoardOp },
   ):
     | {
         ok: true;
@@ -539,11 +629,18 @@ export class BoardStore {
     const actor = this.actorProvider();
     const chunks = splitBoardOpForWire(op);
 
-    // Reject single-element ops whose wire frame exceeds the server's frame cap
-    // before enqueueing them, preventing an unsendable pending op / reconnect loop.
+    // Reject single-element ops whose wire frame (including any collaborativeGuard)
+    // exceeds the server's 1 MiB frame cap before enqueueing them, preventing an
+    // unsendable pending op / reconnect loop.
     if (this.onLocalOp) {
+      const guardBytes = chunks.length === 1 && collaborativeGuard
+        ? estimateJsonBytes(collaborativeGuard) + GUARD_FIELD_OVERHEAD_BYTES
+        : 0;
       for (const chunk of chunks) {
-        if (estimateJsonBytes(chunk) + OP_WIRE_ENVELOPE_OVERHEAD_BYTES > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES) {
+        if (
+          estimateJsonBytes(chunk) + guardBytes + OP_WIRE_ENVELOPE_OVERHEAD_BYTES
+          > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES
+        ) {
           return { ok: false, reason: "limit_exceeded", message: "Edit exceeds maximum frame size" };
         }
       }
@@ -576,7 +673,7 @@ export class BoardStore {
     } = {},
   ): SubmitResult {
     const before = this.effectiveDoc;
-    const checked = this.validateForLocalApply(before, rawOp);
+    const checked = this.validateForLocalApply(before, rawOp, options.collaborativeGuard);
     if (!checked.ok) return checked;
 
     const attachGuard = checked.chunks.length === 1 ? options.collaborativeGuard : undefined;
@@ -603,28 +700,27 @@ export class BoardStore {
       }
     }
 
+    const fullInverse = combineChunkInverses(checked.chunkInverses);
     let resolvedHistory: HistoryChange | null = null;
     if (history && "entry" in history) {
       resolvedHistory = history;
     } else if (history?.kind === "edit") {
-      const inverse = invertBoardOpFull(before, checked.op);
-      resolvedHistory = inverse
-        ? { kind: "edit", entry: createHistoryEntry(checked.op, inverse, history.entryId) }
+      resolvedHistory = fullInverse
+        ? { kind: "edit", entry: createHistoryEntry(checked.op, fullInverse, history.entryId) }
         : null;
     }
     if (resolvedHistory) {
       // In local-only mode (no server sink), keep forward/inverse symmetrically
       // narrowed immediately when an undo or redo applied a partial op.
       if (!this.onLocalOp && (resolvedHistory.kind === "undo" || resolvedHistory.kind === "redo")) {
-        const counterOp = invertBoardOpFull(before, checked.op);
-        if (!counterOp) {
+        if (!fullInverse) {
           resolvedHistory = { kind: "forget", entry: resolvedHistory.entry };
         } else if (resolvedHistory.kind === "undo") {
           resolvedHistory.entry.inverse = checked.op;
-          resolvedHistory.entry.forward = counterOp;
+          resolvedHistory.entry.forward = fullInverse;
         } else {
           resolvedHistory.entry.forward = checked.op;
-          resolvedHistory.entry.inverse = counterOp;
+          resolvedHistory.entry.inverse = fullInverse;
         }
       }
       this.history.record(
@@ -653,35 +749,16 @@ export class BoardStore {
       const entry = this.virtualStacks()[kind].at(-1);
       if (!entry) return false;
 
-      const expectedOp = kind === "undo" ? entry.forward : entry.inverse;
-      const targetOp = kind === "undo" ? entry.inverse : entry.forward;
-      const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, expectedOp, targetOp);
-      if (resolved.kind === "obsolete") {
-        if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
-          this.history.record({ kind: "forget", entry }, []);
-          continue;
-        }
-        return false;
-      }
-      if (resolved.kind === "conflict") {
-        // Drop the conflicted entry after reporting the conflict so the user
-        // isn't permanently wedged behind one collaborator-modified item and can
-        // still undo/redo earlier unrelated edits on the next press.
-        if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
-          this.history.record({ kind: "forget", entry }, []);
-        }
-        this.onHistoryFailure?.(resolved.message);
-        return false;
-      }
-      const opToApply = resolved.op;
-
       if (this.onLocalOp && (this.deferred.length > 0 || this.history.isEntryPending(entry))) {
-        const checked = this.validateForLocalApply(this.effectiveDoc, opToApply);
+        const { expectedOp, targetOp } = historyDirectionOps(kind, entry);
+        const resolved = resolveCollaborativeUndoOp(this.effectiveDoc, expectedOp, targetOp);
+        if (resolved.kind === "obsolete") return false;
+        if (resolved.kind === "conflict") {
+          this.onHistoryFailure?.(resolved.message);
+          return false;
+        }
+        const checked = this.validateForLocalApply(this.effectiveDoc, resolved.op);
         if (!checked.ok) {
-          if (checked.reason === "not_found" && this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
-            this.history.record({ kind: "forget", entry }, []);
-            continue;
-          }
           this.onHistoryFailure?.(checked.message);
           return false;
         }
@@ -691,25 +768,9 @@ export class BoardStore {
         return true;
       }
 
-      const res = this.submit(opToApply, { kind, entry }, {
-        collaborativeGuard: buildCollaborativeGuard(expectedOp),
-      });
-      if (res.ok) return true;
-      if (res.reason === "not_found") {
-        // Target was deleted by a peer; drop only this obsolete entry.
-        this.history.record({ kind: "forget", entry }, []);
-        continue;
-      }
-      if (res.reason === "conflict") {
-        // Retire the conflicted entry after reporting the failure so subsequent
-        // Undo/Redo presses can reach earlier unrelated edits instead of
-        // retrying the same blocked entry forever.
-        if (this.deferred.length === 0 && !this.history.isEntryPending(entry)) {
-          this.history.record({ kind: "forget", entry }, []);
-        }
-      }
-      // Never silently skip to an earlier history entry on conflict or limit failure.
-      this.onHistoryFailure?.(res.message);
+      const outcome = this.resolveAndSubmitHistoryStep(kind, entry, { retireOnConflict: true });
+      if (outcome === "applied") return true;
+      if (outcome === "obsolete") continue;
       return false;
     }
   }

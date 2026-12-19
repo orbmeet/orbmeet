@@ -12,13 +12,10 @@ import {
   type JoinOutcome,
   type MeetingWaitingReason,
 } from "./join-outcome";
-import {
-  DEFAULT_CAPTION_LANGUAGE,
-  LocalMediaIntentStore,
-  intentFromPreJoin,
-} from "./local-media-intent";
 import { meetingClockFrom, type MeetingClockSync } from "@/modules/meetings/client/meeting-clock";
 import { MeetingConversation } from "@/modules/meetings/client/meeting-conversation";
+
+const DEFAULT_CAPTION_LANGUAGE = "en-US";
 
 // ── Schedules ────────────────────────────────────────────────────────────────
 
@@ -214,7 +211,6 @@ function scheduleFor(kind: Exclude<Episode["kind"], "lobby">): readonly number[]
  * tested without it.
  */
 export class MeetingEntrySession {
-  readonly intent = new LocalMediaIntentStore();
   /** The meeting's chat for this stay, kept across every connection in it. */
   readonly conversation = new MeetingConversation();
 
@@ -239,6 +235,7 @@ export class MeetingEntrySession {
 
   private submitLocked = false;
   private displayName: string | null = null;
+  private _captionLanguage = DEFAULT_CAPTION_LANGUAGE;
   private lastRemovalRecheckAt: number | null = null;
   /** The first join under way, until the server names its admission. */
   private firstJoinKey: string | null = null;
@@ -258,6 +255,14 @@ export class MeetingEntrySession {
   };
 
   getSnapshot = (): MeetingEntrySnapshot => this.snapshot;
+
+  get captionLanguage(): string {
+    return this._captionLanguage;
+  }
+
+  setCaptionLanguage(language: string): void {
+    this._captionLanguage = language;
+  }
 
   /**
    * The page is showing this session again. A paused episode carries on where
@@ -327,16 +332,11 @@ export class MeetingEntrySession {
    */
   pageRestoredFromBfcache(): void {
     if (!this.active) return;
-    if (this.phase === "leaving") {
-      // Returning via browser Back after leaving: reset cleanly to prejoin so
-      // the user is never stuck on a frozen "Leaving meeting..." screen.
+    if (this.phase === "leaving" || this.phase === "ended") {
+      // Returning via browser Back after leaving or after an ended-meeting
+      // redirect: reset cleanly to prejoin (which invalidates the route loader)
+      // instead of stranding the user on a frozen spinner.
       this.retry();
-      return;
-    }
-    if (this.phase === "ended") {
-      this.endEpisode();
-      this.link = null;
-      this.changed();
       return;
     }
     if ((this.phase === "connecting" || this.phase === "connected") && this.link) {
@@ -366,7 +366,7 @@ export class MeetingEntrySession {
       return;
     }
     this.submitLocked = true;
-    this.intent.replace(intentFromPreJoin(submission));
+    this._captionLanguage = submission.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE;
     this.displayName = submission.displayName ?? null;
     this.lastRemovalRecheckAt = null;
     this.access = null;
@@ -386,7 +386,9 @@ export class MeetingEntrySession {
   updateLobbyChoices(submission: PreJoinSubmission): void {
     const inLobby = this.phase === "prejoin" && this.lobby !== null;
     if (!inLobby && this.phase !== "joining") return;
-    this.intent.replace(intentFromPreJoin(submission));
+    if (submission.captionLanguage) {
+      this._captionLanguage = submission.captionLanguage;
+    }
     if (submission.displayName) {
       this.displayName = submission.displayName;
     }
@@ -620,7 +622,7 @@ export class MeetingEntrySession {
         displayName: this.displayName ?? this.deps.defaultDisplayName(),
         reconnectAdmissionId,
         firstJoinKey: reconnectAdmissionId ? undefined : (this.firstJoinKey ??= crypto.randomUUID()),
-        captionLanguage: this.intent.get()?.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE,
+        captionLanguage: this._captionLanguage,
         replacesConnectionId: episode.replacesConnectionId,
         resumeMeetingId: episode.kind === "recover" || episode.kind === "removal"
           ? this.access?.meetingId

@@ -84,7 +84,7 @@ describe("RichTextBlock security", () => {
         }}
         isEditing={false}
         canEdit={false}
-        isSelected={false}
+        showToolbar={false}
         onEdit={() => {}}
         onExitEdit={() => {}}
       />,
@@ -139,7 +139,7 @@ describe("RichTextBlock security", () => {
         }}
         isEditing={false}
         canEdit={false}
-        isSelected={false}
+        showToolbar={false}
         onEdit={() => {}}
         onExitEdit={() => {}}
       />,

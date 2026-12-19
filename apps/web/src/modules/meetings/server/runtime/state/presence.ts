@@ -20,6 +20,22 @@ export function observe(state: MeetingState, input: Observation, now: number): v
       if (isOpen(state)) state.room.unreachableSince = null;
       const attempt = attemptByIdentity(state, input.identity);
       if (!attempt || attempt.endedAt !== null) {
+        if (
+          attempt &&
+          attempt.endedAt !== null &&
+          attempt.joinedAt === null &&
+          attempt.endReason !== "unused" &&
+          attempt.endReason !== "released"
+        ) {
+          const joinedAt = Math.max(Math.min(input.at, now), attempt.issuedAt);
+          attempt.joinedAt = joinedAt;
+          attempt.endedAt = Math.max(attempt.endedAt, joinedAt);
+          attempt.sid ??= input.sid;
+          if (state.meta.phase === "provisional") {
+            state.meta.phase = "live";
+            state.meta.firstJoinedAt = joinedAt;
+          }
+        }
         addStray(state, input.identity);
         return;
       }
@@ -85,13 +101,16 @@ function markJoined(
     // A report of a session that joined before the current one (a listing
     // taken before a reconnect, applied after it) is old news about it. Each
     // clock is compared only with itself: LiveKit's join times when it gave
-    // both, otherwise when the listing was asked for against when this
-    // coordinator first knew of the current session.
+    // both, falling back to request time vs `sidKnownSince` on equal-second
+    // ties or missing timestamps.
     const current = attempt.sessionJoinedAt;
-    const stale = current !== null && sessionJoinedAt !== null
-      ? sessionJoinedAt < current
-      : report.requestedAt !== null && attempt.sidKnownSince !== null && report.requestedAt < attempt.sidKnownSince;
-    if (stale) return;
+    const staleByJoinTime = current !== null && sessionJoinedAt !== null && sessionJoinedAt < current;
+    const staleByRequestTime =
+      (current === null || sessionJoinedAt === null || sessionJoinedAt === current) &&
+      report.requestedAt !== null &&
+      attempt.sidKnownSince !== null &&
+      report.requestedAt < attempt.sidKnownSince;
+    if (staleByJoinTime || staleByRequestTime) return;
     // A new session, first or after a full reconnect, was admitted on one of
     // the attempt's join tokens: which one, and so which grant it holds, is
     // not known here. Whatever was applied to an earlier session is gone.
@@ -233,11 +252,20 @@ export function endMeeting(state: MeetingState, reason: EndReason, now: number):
   stopEgressWhenEnded(state);
   // The end is a boundary like a close: what the board showed is owed a pin.
   // A surface already closed was pinned when it closed; edits since are not
-  // the meeting's. Revoke meeting-bound sockets on the focused board on end.
+  // the meeting's. Revoke meeting-bound sockets on every still-presented board.
   if (state.surface.open) closeSurface(state, now);
+  for (const syncRoomId of state.surface.presentedSyncRoomIds) {
+    if (syncRoomId === state.surface.focus?.syncRoomId) {
+      state.surface.pendingRevocations[syncRoomId] = state.surface.revision;
+    } else {
+      state.surface.pendingRevocations[syncRoomId] ??= state.surface.revision;
+    }
+  }
   if (state.surface.focus) {
     state.surface.pendingRevocations[state.surface.focus.syncRoomId] = state.surface.revision;
   }
+  state.surface.presentedSyncRoomIds = [];
+  state.surface.authoritySuspendSyncRoomId = null;
 }
 
 export function place(state: MeetingState, nodeId: string, now: number): void {

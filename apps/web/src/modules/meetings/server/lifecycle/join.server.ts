@@ -19,7 +19,6 @@ import { joinMeetingSchema } from "@/modules/meetings/contract/schemas";
 import type { JoinMeetingResult, JoinResult } from "@/modules/meetings/contract/types";
 import { hashSessionToken, hmacSha256Hex } from "@/platform/crypto/tokens.server";
 import { getGuestCookieSecret, setGuestCookie } from "../access/guest-cookie.server";
-import { guestNetworkKey } from "../access/guest-network.server";
 import type { JoinReply, SubjectInput } from "../runtime/api";
 import { callCoordinator, userSubject } from "../runtime/client.server";
 import { egressFields } from "../runtime/live.server";
@@ -123,7 +122,7 @@ async function reclaimEmptyConcurrentMeeting(
 /** Join through a meeting link and return LiveKit access for its open meeting. */
 export async function joinMeetingImpl({
   data,
-  context: { env, db, executionCtx, user, clientIP },
+  context: { env, db, executionCtx, user },
   resolveJoinSurface,
 }: {
   data: v.InferOutput<typeof joinMeetingSchema>;
@@ -267,7 +266,7 @@ export async function joinMeetingImpl({
         }
         if (
           !(error instanceof AppError) ||
-          error.code !== "PLAN_LIMIT_REACHED" ||
+          error.code !== "CONCURRENT_MEETING_LIMIT" ||
           !user ||
           initialRow?.meeting ||
           entitlement.limits.maxConcurrentMeetings === null
@@ -305,10 +304,8 @@ export async function joinMeetingImpl({
         clientAttemptId: data.clientAttemptId,
         displayName: sanitizeDisplayName(user?.name ?? data.displayName ?? "Guest"),
         captionLanguage: data.captionLanguage ?? "",
-        nodeLatencies: {},
         replacesAttemptId: data.replacesConnectionId ?? null,
         newGuestSecretHash: guestSecret ? await hashSessionToken(guestSecret) : null,
-        guestNetworkKey: user ? null : await guestNetworkKey(env.AUTH_SECRET, meeting.id, clientIP),
       },
     }).catch((error: unknown) => {
       if (!(error instanceof AppError) || error.code !== "MEETING_ENDED") throw error;

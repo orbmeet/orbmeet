@@ -194,10 +194,10 @@ describe("joining", () => {
     const h = createHarness();
     h.session.submitPreJoin(submission);
     await vi.advanceTimersByTimeAsync(0);
-    await h.answer(blocked("PLAN_LIMIT_REACHED", false));
+    await h.answer(blocked("MEETING_FULL", false));
     expect(h.snapshot()).toMatchObject({
       phase: "failed",
-      failure: { code: "PLAN_LIMIT_REACHED", message: "Meeting is full." },
+      failure: { code: "MEETING_FULL", message: "Meeting is full." },
     });
   });
 
@@ -581,7 +581,7 @@ describe("the lobby", () => {
       videoEnabled: false,
       captionLanguage: "fr-FR",
     });
-    expect(h.session.intent.get()).toMatchObject({ videoEnabled: false });
+    expect(h.session.captionLanguage).toBe("fr-FR");
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(h.requests[0].request.captionLanguage).toBe("fr-FR");
@@ -1018,15 +1018,15 @@ describe("leaving and ending", () => {
 // ── The participant's choices ────────────────────────────────────────────────
 
 describe("the participant's choices across connections", () => {
-  it("carries choices made in the meeting into the rejoin", async () => {
+  it("carries caption language chosen in the meeting into the rejoin", async () => {
     const h = createHarness();
     const link = await joinAndConnect(h);
-    h.session.intent.update({ audioEnabled: false, videoEnabled: false, captionLanguage: "es-ES" });
+    h.session.setCaptionLanguage("es-ES");
 
     h.session.linkDisconnected(link.id, undefined);
     await vi.advanceTimersByTimeAsync(0);
     expect(h.requests[0].request.captionLanguage).toBe("es-ES");
-    expect(h.session.intent.get()).toMatchObject({ audioEnabled: false, videoEnabled: false });
+    expect(h.session.captionLanguage).toBe("es-ES");
   });
 
   it("merges token updates into the access without replacing the connection", async () => {
@@ -1110,6 +1110,16 @@ describe("pageShown and bfcache recovery (N2-5, N2-6/C5)", () => {
     await joinAndConnect(h);
     h.session.beginLeave();
     expect(h.snapshot().phase).toBe("leaving");
+
+    h.session.pageRestoredFromBfcache();
+    expect(h.snapshot()).toMatchObject({ phase: "prejoin", link: null, access: null });
+  });
+
+  it("resets cleanly to prejoin on bfcache pageshow if the page was frozen in ended phase (no stuck spinner)", async () => {
+    const h = createHarness();
+    await joinAndConnect(h);
+    h.session.meetingEnded();
+    expect(h.snapshot().phase).toBe("ended");
 
     h.session.pageRestoredFromBfcache();
     expect(h.snapshot()).toMatchObject({ phase: "prejoin", link: null, access: null });

@@ -27,8 +27,10 @@ import {
   type HandRaise,
 } from "@/modules/meetings/client";
 import type { BackgroundMode } from "@/modules/meetings/client/media/background";
-import type { MicrophoneInterruptionCause } from "@/modules/meetings/client/media/mic-channel";
-import type { MeetingMedia } from "@/modules/meetings/client/media/meeting-media";
+import type {
+  MeetingMedia,
+  MicrophoneInterruptionCause,
+} from "@/modules/meetings/client/media/meeting-media";
 import { useMeetingMediaSnapshot, useOwnedMeetingMedia } from "@/modules/meetings/client/media/use-meeting-media";
 import { logError } from "@/lib/logger";
 import { useResponsive } from "@/lib/hooks/use-responsive";
@@ -63,7 +65,6 @@ import type { MeetingClockSync } from "@/modules/meetings/client/meeting-clock";
 import type { JoinResult } from "@/modules/meetings/contract/types";
 import type { MeetingLifecycleHooks, HostPermissionRequest } from "@/modules/meetings/client/types";
 import type { MeetingEntrySession } from "@/modules/meetings/client/entry/meeting-entry-session";
-import type { LocalMediaIntent } from "@/modules/meetings/client/entry/local-media-intent";
 import type { Room } from "livekit-client";
 
 configureLiveKitLogging();
@@ -203,6 +204,7 @@ export interface LiveMeetingState {
     audioOutputDevices: MediaDeviceInfo[];
     currentAudioOutputDeviceId: string | undefined;
     handleSelectAudioOutputDevice: (deviceId: string | undefined) => Promise<void>;
+    micTrack?: MediaStreamTrack | null;
   };
   camera: {
     videoDevices: MediaDeviceInfo[];
@@ -238,19 +240,13 @@ export function useLiveMeeting(
 
   const media = useOwnedMeetingMedia({ code }, providedMedia);
 
-  // What this connection starts from (captions language).
-  const [initialIntent] = React.useState(() => requireIntent(entry));
-  const recordChoice = React.useCallback(
-    (choice: Partial<LocalMediaIntent>) => entry.intent.update(choice),
-    [entry],
-  );
   const onJoinResultUpdate = React.useCallback(
     (updates: Partial<JoinResult>) => entry.accessUpdated(updates),
     [entry],
   );
   const onCaptionLanguageConfirmed = React.useCallback(
-    (language: string) => recordChoice({ captionLanguage: language }),
-    [recordChoice],
+    (language: string) => entry.setCaptionLanguage(language),
+    [entry],
   );
   const onIntentionalDisconnect = React.useCallback(() => entry.beginLeave(), [entry]);
 
@@ -306,7 +302,7 @@ export function useLiveMeeting(
     roomInstance,
     meetingId: joinResult.meetingId,
     connectionId: joinResult.connectionId,
-    initialCaptionLanguage: initialIntent.captionLanguage,
+    initialCaptionLanguage: entry.captionLanguage,
     onCaptionLanguageConfirmed,
   });
 
@@ -560,7 +556,7 @@ export function useLiveMeeting(
       currentVideoDeviceId: mediaSnapshot.selectedVideoDevice,
       refreshVideoDevices: media.refreshDevices,
       handleSelectVideoDevice: media.selectVideoDevice,
-      handleToggleCamera: () => media.camera.toggle(),
+      handleToggleCamera: media.toggleCamera,
     }),
     [media, mediaSnapshot.selectedVideoDevice, mediaSnapshot.videoDevices],
   );
@@ -697,7 +693,9 @@ export function useLiveMeeting(
     screenSharerName,
     isMicOn,
     isMicPending: mediaSnapshot.isMicPending,
-    handleToggleMic: media.toggleMic,
+    handleToggleMic: () => {
+      void media.toggleMic();
+    },
     micInterruption: mediaSnapshot.micInterruption,
     resumeMic: media.resumeMic,
     isCameraOn,
@@ -746,12 +744,4 @@ function useLocalConnectionQuality(participant: Participant): LiveMeetingState["
     default:
       return "poor";
   }
-}
-
-function requireIntent(entry: MeetingEntrySession): LocalMediaIntent {
-  const intent = entry.intent.get();
-  // The session records the pre-join choices before it can issue access, so
-  // a mounted meeting always has them.
-  if (!intent) throw new Error("A meeting connection was mounted before the participant joined");
-  return intent;
 }

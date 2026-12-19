@@ -92,7 +92,7 @@ export async function handleWhiteboardConnect(request: Request, env: Env): Promi
     return upgradeAndClose(WHITEBOARD_CLOSE_REASONS.FORBIDDEN, hasSubprotocol);
   }
 
-  let verdict: "active" | "refresh" | "denied" | null = null;
+  let decision: Awaited<ReturnType<typeof validateRoomAuthorityClaims>>[number] | null = null;
   if (claims.service === "recorder" && env.MEETING_ROOM) {
     try {
       const status = await callCoordinator(env, { kind: "recorderStatus", meetingId: claims.meetingId });
@@ -103,30 +103,33 @@ export async function handleWhiteboardConnect(request: Request, env: Env): Promi
           && status.focus.syncRoomId === syncRoomId
           && status.focus.whiteboardId === claims.documentId
         ) {
-          verdict = "active";
+          decision = { verdict: "active" };
         }
       }
     } catch {
       // Fall through to D1 validation below.
     }
   }
-  if (verdict === null) {
+  if (decision === null) {
     const db = createDb(env.DB);
-    [verdict] = await validateRoomAuthorityClaims(db, syncRoomId, [authorityClaimForToken(claims)]);
+    [decision] = await validateRoomAuthorityClaims(db, syncRoomId, [authorityClaimForToken(claims)]);
   }
-  if (verdict === "refresh") {
+  if (decision.verdict === "refresh") {
     return upgradeAndClose(WHITEBOARD_CLOSE_REASONS.NOT_AUTHENTICATED, hasSubprotocol);
   }
-  if (verdict !== "active") {
+  if (decision.verdict === "denied") {
     return upgradeAndClose(WHITEBOARD_CLOSE_REASONS.FORBIDDEN, hasSubprotocol);
   }
+  const effectiveClaims = decision.verdict === "update_capabilities"
+    ? { ...claims, capabilities: decision.capabilities }
+    : claims;
 
-  const stub = env.WHITEBOARD_ROOM.get(env.WHITEBOARD_ROOM.idFromName(claims.sid));
+  const stub = env.WHITEBOARD_ROOM.get(env.WHITEBOARD_ROOM.idFromName(effectiveClaims.sid));
   const internalReq = new Request("https://whiteboard-room.internal/connect", {
     method: "GET",
     headers: {
       Upgrade: "websocket",
-      [INTERNAL_CLAIMS_HEADER]: JSON.stringify(claims),
+      [INTERNAL_CLAIMS_HEADER]: JSON.stringify(effectiveClaims),
       [INTERNAL_SUBPROTOCOL_HEADER]: hasSubprotocol ? "1" : "0",
     },
   });

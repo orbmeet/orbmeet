@@ -85,7 +85,7 @@ async function resolveMeetingCallerIdentity(
  * or office behind one 100/min IP bucket.
  */
 export async function resolveActiveWhiteboardCallerIdentity(
-  { db, env, user }: RequestFnContext,
+  { db, env, user, clientNetwork }: RequestFnContext,
   meetingId: string,
   connectionId: string | undefined,
   rateLimitPrefix: string,
@@ -94,15 +94,15 @@ export async function resolveActiveWhiteboardCallerIdentity(
     throw Errors.CONFIG_ERROR("Whiteboard not configured");
   }
 
+  await enforceRateLimit(env, `${rateLimitPrefix}:${user?.id ?? clientNetwork}`);
+
   if (user) {
-    await enforceRateLimit(env, `${rateLimitPrefix}:${user.id}`);
     const meeting = await assertMeetingExists(db, meetingId, { requireActive: true });
     await assertActiveMeetingParticipantWithSpaceAccess(db, meeting.id, user.id, { meeting });
     const callerIdentity = await resolveMeetingCallerIdentity(db, meeting, connectionId, user.id);
     return { meeting, callerIdentity };
   }
 
-  await enforceRateLimit(env, `${rateLimitPrefix}:guest:${connectionId ?? "unknown"}`);
   const meeting = await assertMeetingExists(db, meetingId, { requireActive: true });
   const callerIdentity = await resolveMeetingCallerIdentity(db, meeting, connectionId, null);
   return { meeting, callerIdentity };

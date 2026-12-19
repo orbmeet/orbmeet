@@ -175,7 +175,7 @@ describe("letting the host in", () => {
     m.joined(c.identity);
     m.joined(m.admitted(dana).identity);
     // Two of three seats are taken and no admin is here: the last is kept free.
-    expect(m.refuse(joinOf(m, eli)).code).toBe("PLAN_LIMIT_REACHED");
+    expect(m.refuse(joinOf(m, eli)).code).toBe("MEETING_FULL");
 
     // The stand-in steps out, an attendee takes their seat, and the stand-in
     // still gets back in.
@@ -272,7 +272,7 @@ function joinOf(m: Meeting, subject: Subject) {
     newAdmissionId: `admission_refused_${seq}`,
     newAttemptId: `connection_refused_${seq}`,
     newGuestSecretHash: null,
-    placement: null, guestNetworkKey: null,
+    placement: null,
   };
 }
 

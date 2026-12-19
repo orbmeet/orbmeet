@@ -3,6 +3,7 @@ import {
   WHITEBOARD_PIN_GIVE_UP_MS,
   isOpen,
   whiteboardAuthorityHash,
+  whiteboardAuthorityLevel,
   type MeetingState,
   type SurfaceFocus,
 } from "../model";
@@ -27,6 +28,9 @@ export function setSurface(state: MeetingState, open: boolean, fallback: Surface
   // from D1. Returning to a previously presented board must push any
   // permission changes that occurred while another board was shown.
   if (previousFocus?.syncRoomId !== focus.syncRoomId) {
+    if (previousFocus) {
+      surface.pendingRevocations[previousFocus.syncRoomId] = surface.revision;
+    }
     syncWhiteboardAuthorityForBoard(state, focus.syncRoomId);
   }
   answerAsks(state, "boardRequested", now);
@@ -45,6 +49,9 @@ export function present(state: MeetingState, focus: SurfaceFocus, now: number): 
   surface.open = true;
   surface.revision += 1;
   if (previousFocus?.syncRoomId !== focus.syncRoomId) {
+    if (previousFocus) {
+      surface.pendingRevocations[previousFocus.syncRoomId] = surface.revision;
+    }
     syncWhiteboardAuthorityForBoard(state, focus.syncRoomId);
   }
   // Switching boards while open is not a new opening: whoever hid the surface
@@ -55,20 +62,26 @@ export function present(state: MeetingState, focus: SurfaceFocus, now: number): 
 }
 
 function syncWhiteboardAuthorityForBoard(state: MeetingState, syncRoomId: string): void {
-  const seen = state.surface.presentedSyncRoomIds;
-  const alreadyPresented = seen.includes(syncRoomId);
-  if (!alreadyPresented) {
+  const { surface } = state;
+  const hadPendingRevocation = surface.pendingRevocations[syncRoomId] !== undefined;
+  if (hadPendingRevocation) {
+    delete surface.pendingRevocations[syncRoomId];
+    surface.authoritySuspendSyncRoomId = syncRoomId;
+  } else if (surface.authoritySuspendSyncRoomId !== syncRoomId) {
+    surface.authoritySuspendSyncRoomId = null;
+  }
+  const seen = surface.presentedSyncRoomIds;
+  if (!seen.includes(syncRoomId)) {
     seen.push(syncRoomId);
     for (const admission of Object.values(state.admissions)) {
+      if (whiteboardAuthorityLevel(state, admission) === 0) continue;
       admission.whiteboardAuthority = whiteboardAuthorityHash(state, admission, syncRoomId);
     }
-    return;
   }
-  // Returning to an earlier board: force the planner to push current authority
-  // so removals or permission changes made while on another board take effect.
-  for (const admission of Object.values(state.admissions)) {
-    admission.whiteboardAuthority = "";
-  }
+  // Returning to an earlier board leaves each live admission's previous room's
+  // `whiteboardAuthority` untouched; `plan()` coalesces all live admissions
+  // whose hash does not match `syncRoomId` into one room-level refresh while
+  // skipping dead admissions.
 }
 
 /**

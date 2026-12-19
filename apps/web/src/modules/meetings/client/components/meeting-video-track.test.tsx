@@ -4,9 +4,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/modules/meetings/client/media/constraints", () => ({
-  isWebKit: () => true,
-}));
+vi.mock("@/modules/meetings/client/media/constraints", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/modules/meetings/client/media/constraints")>();
+  return {
+    ...actual,
+    isWebKit: () => true,
+  };
+});
 
 const { useRotationRepaintRef } = await import("./meeting-video-track");
 

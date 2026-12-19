@@ -46,6 +46,7 @@ vi.mock("@/platform/realtime/livekit-clients.server", () => ({
 /** Holds the next placement until the test lets it go; passes every other one through. */
 const placement = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
+  calls: 0,
   overrideNode: null as { id: string; url: string; apiKey: string; apiSecret: string; weight: number; capacity: number; region: string | null } | null,
 }));
 vi.mock("../room/media-placement.server", async (original) => {
@@ -53,6 +54,7 @@ vi.mock("../room/media-placement.server", async (original) => {
   return {
     ...actual,
     choosePlacement: async (...args: Parameters<typeof actual.choosePlacement>) => {
+      placement.calls += 1;
       const held = placement.hold;
       placement.hold = null;
       if (held) await held;
@@ -157,7 +159,7 @@ async function join(
     kind: "join",
     join: {
       subject, admissionId: null, clientAttemptId, displayName: subject.userId,
-      captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null, newGuestSecretHash: null, guestNetworkKey: null,
+      captionLanguage: "en-US", replacesAttemptId: null, newGuestSecretHash: null,
     },
   });
   if (reply.kind !== "admitted") throw new Error(reply.kind);
@@ -422,8 +424,8 @@ describe("MeetingRoomHost", () => {
       deadline: Date.now() - 1,
       join: {
         subject: hostSubject, admissionId: null, clientAttemptId: "late", displayName: "host",
-        captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null,
-        newGuestSecretHash: null, guestNetworkKey: null,
+        captionLanguage: "en-US", replacesAttemptId: null,
+        newGuestSecretHash: null,
       },
     })).rejects.toMatchObject({ code: "MEETING_BUSY", statusCode: 503 });
     expect(storage.saves).toBe(0);
@@ -440,8 +442,8 @@ describe("MeetingRoomHost", () => {
       kind: "join",
       join: {
         subject: ada, admissionId: null, clientAttemptId: "moving", displayName: "ada",
-        captionLanguage: "en-US", nodeLatencies: {}, replacesAttemptId: null,
-        newGuestSecretHash: null, guestNetworkKey: null,
+        captionLanguage: "en-US", replacesAttemptId: null,
+        newGuestSecretHash: null,
       },
     });
     await vi.waitFor(() => expect(placement.hold).toBeNull());
@@ -854,5 +856,48 @@ describe("MeetingRoomHost", () => {
         attributes: expect.objectContaining({ "orbmeet.caption_language": "fr" }),
       }),
     );
+  });
+
+  it("coalesces concurrent in-flight placementFor probes with matching (from, reconnecting) key", async () => {
+    const { send } = room();
+    const first = await join(send, hostSubject);
+    placement.calls = 0;
+
+    let release!: () => void;
+    placement.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const j1 = send({
+      kind: "join",
+      join: {
+        subject: hostSubject,
+        admissionId: null,
+        clientAttemptId: "rejoin-1",
+        displayName: "host",
+        captionLanguage: "en-US",
+        replacesAttemptId: first.participant.attemptId,
+        newGuestSecretHash: null,
+      },
+    });
+    const j2 = send({
+      kind: "join",
+      join: {
+        subject: ada,
+        admissionId: null,
+        clientAttemptId: "rejoin-2",
+        displayName: "ada",
+        captionLanguage: "en-US",
+        replacesAttemptId: "other-attempt",
+        newGuestSecretHash: null,
+      },
+    });
+
+    await vi.waitFor(() => expect(placement.hold).toBeNull());
+    release();
+    const [r1, r2] = await Promise.all([j1, j2]);
+    expect(r1).toMatchObject({ kind: "admitted" });
+    expect(r2).toMatchObject({ kind: "admitted" });
+    expect(placement.calls).toBe(1);
   });
 });

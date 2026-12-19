@@ -375,6 +375,41 @@ export function elementPlainText(element: BoardElement): string {
   }
 }
 
+export const DEFAULT_TABLE_WIDTH = 320;
+export const DEFAULT_TABLE_HEIGHT = 120;
+
+/** Create a plain empty 3×3 table with a styled header row. */
+export function createDefaultTableElement(params: {
+  id: ElementId;
+  pageId: PageId;
+  zIndex: FractionalIndex;
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  color?: string;
+}): TableElement {
+  return {
+    id: params.id,
+    type: "table",
+    pageId: params.pageId,
+    zIndex: params.zIndex,
+    x: params.x,
+    y: params.y,
+    w: params.w ?? DEFAULT_TABLE_WIDTH,
+    h: params.h ?? DEFAULT_TABLE_HEIGHT,
+    rotation: 0,
+    locked: false,
+    cells: [
+      ["", "", ""],
+      ["", "", ""],
+      ["", "", ""],
+    ],
+    headerRow: true,
+    color: params.color ?? "#111827",
+  };
+}
+
 export interface Rect {
   x: number;
   y: number;
@@ -386,11 +421,25 @@ export function elementBounds(element: BoardElement): Rect {
   return { x: element.x, y: element.y, w: element.w, h: element.h };
 }
 
+const pageElementsCache = new WeakMap<Record<ElementId, BoardElement>, Map<PageId, BoardElement[]>>();
+const EMPTY_PAGE_ELEMENTS: BoardElement[] = [];
+
 export function pageElements(doc: BoardDocument, pageId: PageId): BoardElement[] {
-  const result: BoardElement[] = [];
-  for (const el of Object.values(doc.elements)) {
-    if (el.pageId === pageId) result.push(el);
+  let byPage = pageElementsCache.get(doc.elements);
+  if (!byPage) {
+    byPage = new Map<PageId, BoardElement[]>();
+    for (const el of Object.values(doc.elements)) {
+      let list = byPage.get(el.pageId);
+      if (!list) {
+        list = [];
+        byPage.set(el.pageId, list);
+      }
+      list.push(el);
+    }
+    for (const list of byPage.values()) {
+      list.sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    }
+    pageElementsCache.set(doc.elements, byPage);
   }
-  result.sort((a, b) => (a.zIndex < b.zIndex ? -1 : a.zIndex > b.zIndex ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return result;
+  return byPage.get(pageId) ?? EMPTY_PAGE_ELEMENTS;
 }

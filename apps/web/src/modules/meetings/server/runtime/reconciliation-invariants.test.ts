@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ABSENT_GRACE_MS, roomMetadataFor } from "./model";
+import { ABSENT_GRACE_MS, EMPTY_MEETING_GRACE_MS, roomMetadataFor } from "./model";
 import type { ObservedEgress } from "./protocol";
-import { ada, host, Meeting } from "./step-test-support";
+import { ada, bob, host, Meeting } from "./step-test-support";
 
 function egressObs(
   egressId: string,
@@ -173,7 +173,6 @@ describe("meeting runtime reconciliation invariants", () => {
       newAdmissionId: "adm_guest_1",
       newAttemptId: "conn_guest_1",
       newGuestSecretHash: "secret-1",
-      guestNetworkKey: null,
       placement: null,
     });
     expect(first.reply?.kind).toBe("waiting");
@@ -190,7 +189,6 @@ describe("meeting runtime reconciliation invariants", () => {
       newAdmissionId: "adm_guest_2",
       newAttemptId: "conn_guest_2",
       newGuestSecretHash: "secret-1",
-      guestNetworkKey: null,
       placement: null,
     });
     expect(updated.reply?.kind).toBe("waiting");
@@ -215,17 +213,18 @@ describe("meeting runtime reconciliation invariants", () => {
       subject: host,
       principal: { type: "user", id: "ada" },
     });
-    // Return to board A -> planner must emit a whiteboard.authority sync for Ada on room-a
+    // Return to board A -> planner must emit ONE coalesced whiteboard.authority sync for room-a covering Ada
     m.apply({ kind: "present", subject: host, focus: boardA });
 
-    const planned = m.plan();
-    expect(planned).toContainEqual(
-      expect.objectContaining({
-        kind: "whiteboard.authority",
-        syncRoomId: "room-a",
-        admissionId: a.admissionId,
-      }),
-    );
+    const authorityEffects = m.plan().filter((eff) => eff.kind === "whiteboard.authority");
+    expect(authorityEffects).toHaveLength(1);
+    expect(authorityEffects[0]).toMatchObject({
+      kind: "whiteboard.authority",
+      syncRoomId: "room-a",
+      suspendAll: true,
+    });
+    if (authorityEffects[0].kind !== "whiteboard.authority") throw new Error("expected authority");
+    expect(authorityEffects[0].applied.map((entry) => entry.admissionId)).toContain(a.admissionId);
   });
 
   it("holds stray removals behind the meeting-ended notice", () => {
@@ -397,7 +396,12 @@ describe("meeting runtime reconciliation invariants", () => {
     // Acknowledge initial authority sync
     for (const eff of m.plan()) {
       if (eff.kind === "whiteboard.authority") {
-        m.apply({ kind: "whiteboardAuthorityApplied", admissionId: eff.admissionId, syncRoomId: eff.syncRoomId, hash: eff.hash });
+        m.apply({
+          kind: "whiteboardAuthorityApplied",
+          syncRoomId: eff.syncRoomId,
+          applied: eff.applied,
+          ...(eff.suspendAll ? { suspendAll: true } : {}),
+        });
       }
     }
 
@@ -409,8 +413,148 @@ describe("meeting runtime reconciliation invariants", () => {
       expect.objectContaining({
         kind: "whiteboard.authority",
         syncRoomId: "room-a",
-        admissionId: a.admissionId,
+        narrowedPrincipalKeys: ["user:ada"],
       }),
     );
+  });
+
+  it("backfills joinedAt and preserves meeting history when a delayed participantJoined arrives after voluntary leave", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    // Host connects to LiveKit then immediately leaves before participant_joined webhook arrives.
+    m.now += 1_000;
+    m.apply({ kind: "leave", subject: host, attemptId: h.attemptId });
+    expect(m.state.meta.phase).toBe("provisional");
+    expect(m.state.attempts[h.attemptId].joinedAt).toBeNull();
+
+    // Delayed webhook arrives 500ms later.
+    m.now += 500;
+    m.apply({
+      kind: "participantJoined",
+      identity: h.identity,
+      sid: "PA_delayed",
+      joinedAt: m.now - 1_000,
+      at: m.now - 1_000,
+    });
+
+    expect(m.state.meta.phase).toBe("live");
+    expect(m.state.meta.firstJoinedAt).toBe(m.now - 1_000);
+    expect(m.state.attempts[h.attemptId].joinedAt).toBe(m.now - 1_000);
+    expect(m.state.attempts[h.attemptId].endedAt).toBeGreaterThanOrEqual(m.state.attempts[h.attemptId].joinedAt!);
+    expect(m.state.room.strays).toContain(h.identity);
+
+    // When the meeting ends naturally after empty grace, it finalizes (NOT discarded).
+    m.advance(EMPTY_MEETING_GRACE_MS);
+    expect(m.state.meta.phase).toBe("ended");
+    expect(m.state.meta.endReason).toBe("natural");
+  });
+
+  it("rejects stale same-second listings via requestedAt < sidKnownSince", () => {
+    const m = new Meeting();
+    const a = m.admitted(ada);
+    const sameSecond = Math.floor(m.now / 1_000) * 1_000;
+
+    // Session 1 joins at sameSecond.
+    m.apply({ kind: "participantJoined", identity: a.identity, sid: "PA_1", joinedAt: sameSecond, at: sameSecond });
+    const listingRequestedAt = m.now;
+
+    // Reconnect within the same second produces PA_2 with equal joinedAt timestamp.
+    m.now += 50;
+    m.apply({ kind: "participantJoined", identity: a.identity, sid: "PA_2", joinedAt: sameSecond, at: m.now });
+    expect(m.state.attempts[a.attemptId].sid).toBe("PA_2");
+
+    // Pre-reconnect listing (same joinedAt second, older requestedAt) must NOT overwrite PA_2.
+    m.now += 20;
+    m.listed([{ identity: a.identity, sid: "PA_1", joinedAt: sameSecond, standard: true }], listingRequestedAt);
+    expect(m.state.attempts[a.attemptId].sid).toBe("PA_2");
+  });
+
+  it("clears screenShare grant uniformly on leave, disconnect, and media_node_moved", () => {
+    // 1. media_node_moved
+    const m1 = new Meeting();
+    const h1 = m1.admitted(host);
+    m1.joined(h1.identity);
+    const a1 = m1.admitted(ada);
+    m1.joined(a1.identity);
+    m1.apply({ kind: "requestScreenShare", subject: ada, attemptId: a1.attemptId });
+    m1.apply({ kind: "decideScreenShare", subject: host, admissionId: a1.admissionId, allow: true });
+    expect(m1.state.admissions[a1.admissionId].screenShare).toBe("granted");
+
+    // Rejoin moves meeting to node-b -> abandons node-a attempts -> screenShare cleared.
+    m1.admitted(ada, { placement: { nodeId: "node-b", from: "node-a" } });
+    expect(m1.state.admissions[a1.admissionId].screenShare).toBe("none");
+
+    // 2. voluntary leave
+    const m2 = new Meeting();
+    const h2 = m2.admitted(host);
+    m2.joined(h2.identity);
+    const a2 = m2.admitted(ada);
+    m2.joined(a2.identity);
+    m2.apply({ kind: "requestScreenShare", subject: ada, attemptId: a2.attemptId });
+    m2.apply({ kind: "decideScreenShare", subject: host, admissionId: a2.admissionId, allow: true });
+    m2.apply({ kind: "leave", subject: ada, attemptId: a2.attemptId });
+    expect(m2.state.admissions[a2.admissionId].screenShare).toBe("none");
+
+    // 3. disconnect (absent past grace)
+    const m3 = new Meeting();
+    const h3 = m3.admitted(host);
+    m3.joined(h3.identity);
+    const a3 = m3.admitted(ada);
+    m3.joined(a3.identity);
+    m3.apply({ kind: "requestScreenShare", subject: ada, attemptId: a3.attemptId });
+    m3.apply({ kind: "decideScreenShare", subject: host, admissionId: a3.admissionId, allow: true });
+    m3.listed([{ identity: h3.identity, sid: "sid-h", joinedAt: m3.now, standard: true }]);
+    m3.advance(ABSENT_GRACE_MS);
+    m3.listed([{ identity: h3.identity, sid: "sid-h", joinedAt: m3.now, standard: true }]);
+    expect(m3.state.admissions[a3.admissionId].screenShare).toBe("none");
+  });
+
+  it("coalesces board return into O(1) effect, skips dead admissions, and never suspends writes on grantBoardEdit", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    m.joined(h.identity);
+    const a = m.admitted(ada);
+    m.joined(a.identity);
+    // Create dead admission (denied)
+    m.apply({ kind: "setJoinPolicy", subject: host, joinPolicy: "approval_required" });
+    const pending = m.join(bob);
+    if (pending.kind !== "waiting") throw new Error("expected waiting");
+    m.apply({ kind: "decideAdmission", subject: host, admissionId: pending.admissionId, approve: false });
+
+    const boardA = { usageId: "u-a", whiteboardId: "wb-a", syncRoomId: "room-a" };
+    const boardB = { usageId: "u-b", whiteboardId: "wb-b", syncRoomId: "room-b" };
+    m.apply({ kind: "present", subject: host, focus: boardA });
+    expect(m.plan().filter((e) => e.kind === "whiteboard.authority")).toEqual([]);
+
+    // Promoting Ada via grantBoardEdit must NOT suspend writes
+    m.apply({ kind: "grantBoardEdit", subject: host, principal: { type: "user", id: "ada" } });
+    const [grantEff] = m.plan().filter((e) => e.kind === "whiteboard.authority");
+    expect(grantEff).toMatchObject({
+      kind: "whiteboard.authority",
+      syncRoomId: "room-a",
+      narrowedPrincipalKeys: [],
+    });
+    if (grantEff.kind !== "whiteboard.authority") throw new Error("expected authority");
+    m.apply({ kind: "whiteboardAuthorityApplied", syncRoomId: grantEff.syncRoomId, applied: grantEff.applied });
+
+    // Revoking Ada's edit access MUST narrow ONLY Ada
+    m.apply({ kind: "revokeBoardEdit", subject: host, principal: { type: "user", id: "ada" } });
+    const [revokeEff] = m.plan().filter((e) => e.kind === "whiteboard.authority");
+    expect(revokeEff).toMatchObject({
+      kind: "whiteboard.authority",
+      syncRoomId: "room-a",
+      narrowedPrincipalKeys: ["user:ada"],
+    });
+    if (revokeEff.kind !== "whiteboard.authority") throw new Error("expected authority");
+    m.apply({ kind: "whiteboardAuthorityApplied", syncRoomId: revokeEff.syncRoomId, applied: revokeEff.applied });
+
+    // Switch A -> B -> A without settling revokeMeeting:A -> exactly 1 authority effect for room-a, skipping dead Bob
+    m.apply({ kind: "present", subject: host, focus: boardB });
+    expect(m.plan()).toContainEqual(expect.objectContaining({ kind: "whiteboard.revokeMeeting", syncRoomId: "room-a" }));
+    m.apply({ kind: "present", subject: host, focus: boardA });
+    const returnEffs = m.plan().filter((e) => e.kind === "whiteboard.authority");
+    expect(returnEffs).toHaveLength(1);
+    if (returnEffs[0].kind !== "whiteboard.authority") throw new Error("expected authority");
+    expect(returnEffs[0].applied.map((entry) => entry.admissionId)).not.toContain(pending.admissionId);
   });
 });

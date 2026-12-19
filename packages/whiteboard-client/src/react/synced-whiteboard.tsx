@@ -11,6 +11,10 @@ import {
 } from "react";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import {
+  createDefaultTableElement,
+  DEFAULT_TABLE_HEIGHT,
+  DEFAULT_TABLE_WIDTH,
+  pageElements,
   type BoardDocument,
   type BoardElement,
   type ElementId,
@@ -33,6 +37,7 @@ import {
 import {
   isImageFile,
   isPdfFile,
+  pastePosition,
   type PasteTarget,
 } from "../engine/clipboard.ts";
 import { useBoardCamera } from "./use-board-camera.ts";
@@ -49,6 +54,7 @@ import {
   type BoardPlugin,
 } from "../engine/controller.ts";
 import { selectionBounds } from "../engine/hit-test.ts";
+import { savePendingOps } from "../engine/pending-ops-idb.ts";
 import { BoardStore } from "../engine/store.ts";
 import { useBoardImageCache } from "./use-board-images.ts";
 import { useBoardViewport } from "./use-board-viewport.ts";
@@ -128,6 +134,9 @@ const styles = stylex.create({
   },
   pillError: {
     backgroundColor: "#b91c1c",
+  },
+  pillWarn: {
+    backgroundColor: "#92400e",
   },
   dropOverlay: {
     position: "absolute",
@@ -297,10 +306,7 @@ export function SyncedWhiteboard({
   useEffect(() => {
     isPresenterRef.current = isPresenter;
   }, [isPresenter]);
-  const presentsRef = useRef(presents);
-  useEffect(() => {
-    presentsRef.current = presents;
-  }, [presents]);
+  const isGestureActiveRef = useRef(false);
 
   const showPageRail = !readOnlySurface && chrome.showPageRailToggle && ui.pageRailOpen;
   const showPageIndex = !readOnlySurface && chrome.showPageRailToggle && !ui.pageRailOpen;
@@ -335,6 +341,7 @@ export function SyncedWhiteboard({
     cancelPresenterNavSync,
     schedulePresenterNavSync,
     checkFollowerSoftReattach,
+    flushDeferredFollow,
     rejoinFollow,
   } = usePresenterFollow({
     store,
@@ -343,29 +350,35 @@ export function SyncedWhiteboard({
     ui,
     syncClientRef,
     presents,
-    presentsRef,
     isPresenter,
-    isPresenterRef,
     hydrated,
     userId: identity.userId,
     camera,
     viewport,
-    viewportRef,
     insets,
-    insetsRef,
     stack,
-    stackRef,
     activePageIdx,
     isFitZoomRef,
+    isGestureActiveRef,
     animateCameraTo,
   });
 
+  const handleGestureActiveChange = useCallback(
+    (active: boolean) => {
+      isGestureActiveRef.current = active;
+      if (!active) flushDeferredFollow();
+    },
+    [flushDeferredFollow],
+  );
+
+  const boardStorageKey = whiteboardId || whiteboardUrl || undefined;
   const markHydrated = useCallback(() => setHydrated(true), []);
 
   useBoardSync({
     store,
     controller,
     syncClientRef,
+    boardStorageKey,
     whiteboardUrl,
     token,
     getWebSocketUri,
@@ -376,6 +389,23 @@ export function SyncedWhiteboard({
     onPeerLeft: clearPresenterSession,
     onRemotePresenterView: handleRemotePresenterView,
   });
+
+  // Persist unacknowledged pending ops per board in IndexedDB for reload durability.
+  useEffect(() => {
+    if (!boardStorageKey) return;
+    void savePendingOps(boardStorageKey, store.getPendingOps());
+  }, [boardStorageKey, store, ui.pendingOpsCount, doc]);
+
+  // Warn before closing/reloading the tab while local edits are still unsynced.
+  useEffect(() => {
+    if (ui.pendingOpsCount <= 0) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [ui.pendingOpsCount]);
 
   // Initial camera placement on hydration + smooth re-fit/re-center on viewport or inset changes.
   // Deliberately does NOT depend on `doc.pages` or `doc.nav.pageId` so unrelated page edits
@@ -652,6 +682,63 @@ export function SyncedWhiteboard({
     ? () => pdfInputRef.current?.click()
     : onTriggerPdfImport;
 
+  const insertTable = useCallback(() => {
+    if (readOnlySurface || !controller.canMutate) return;
+    const target = getPasteTarget();
+    const page = store.document.pages.find((p) => p.id === target.pageId) ?? store.document.pages[0];
+    if (!page) return;
+    const w = DEFAULT_TABLE_WIDTH;
+    const h = DEFAULT_TABLE_HEIGHT;
+    const pad = 16;
+    const minX = Math.min(pad, Math.max(0, page.width - w));
+    const maxX = Math.max(minX, page.width - w - pad);
+    const minY = Math.min(pad, Math.max(0, page.height - h));
+    const maxY = Math.max(minY, page.height - h - pad);
+    const clamp = (val: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, val));
+    const rawPos = pastePosition(page, target, w, h);
+    let pos = { x: clamp(rawPos.x, minX, maxX), y: clamp(rawPos.y, minY, maxY) };
+    let stepX = 28;
+    let stepY = 28;
+    const existing = pageElements(store.document, page.id).filter((el) => el.type === "table");
+    for (let tries = 0; tries < 24; tries += 1) {
+      const collides = existing.some(
+        (el) => Math.abs(el.x - pos.x) < 12 && Math.abs(el.y - pos.y) < 12,
+      );
+      if (!collides) break;
+      let nextX = pos.x + stepX;
+      let nextY = pos.y + stepY;
+      if (nextX > maxX || nextX < minX) {
+        stepX = -stepX;
+        nextX = clamp(pos.x + stepX, minX, maxX);
+      }
+      if (nextY > maxY || nextY < minY) {
+        stepY = -stepY;
+        nextY = clamp(pos.y + stepY, minY, maxY);
+      }
+      if (Math.abs(nextX - pos.x) < 1 && Math.abs(nextY - pos.y) < 1) {
+        nextX = minX + ((tries * 37) % Math.max(1, Math.round(maxX - minX) + 1));
+        nextY = minY + ((tries * 53) % Math.max(1, Math.round(maxY - minY) + 1));
+      }
+      pos = { x: nextX, y: nextY };
+    }
+    const id = `tbl_${crypto.randomUUID().slice(0, 12)}`;
+    const tableEl = createDefaultTableElement({
+      id,
+      pageId: page.id,
+      zIndex: controller.topZIndex(page.id),
+      x: pos.x,
+      y: pos.y,
+      w,
+      h,
+    });
+    if (controller.insertElements([tableEl])) {
+      controller.patchUi({ tool: "select", selectedIds: new Set([id]), editingElementId: id });
+      if (presents && isPresenterRef.current) {
+        handlePresenterFocus(page.id, { x: pos.x + w / 2, y: pos.y + h / 2 });
+      }
+    }
+  }, [readOnlySurface, controller, getPasteTarget, store, presents, handlePresenterFocus]);
+
   const handleStageDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     if ((!uploadImage && !onImportPdfFile) || readOnlySurface || !controller.canMutate) return;
     if (!e.dataTransfer.types.includes("Files")) return;
@@ -753,6 +840,7 @@ export function SyncedWhiteboard({
                   onSnipCapture={handleSnipCapture}
                   registerSurface={registerSurface}
                   isMultiTouchActive={isMultiTouchActive}
+                  onGestureActiveChange={handleGestureActiveChange}
                   spacePanActive={spacePanActive}
                   readOnly={readOnlySurface}
                 />
@@ -790,6 +878,7 @@ export function SyncedWhiteboard({
                 controller={controller}
                 chrome={chrome}
                 onPaste={() => void clipboard.paste()}
+                onInsertTable={insertTable}
                 onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
                 onTriggerPdfImport={triggerPdfImport}
               />
@@ -813,6 +902,7 @@ export function SyncedWhiteboard({
                     chrome={chrome}
                     embedded
                     onPaste={() => void clipboard.paste()}
+                    onInsertTable={insertTable}
                     onTriggerImageUpload={uploadImage ? () => fileInputRef.current?.click() : undefined}
                     onTriggerPdfImport={triggerPdfImport}
                   />
@@ -899,9 +989,25 @@ export function SyncedWhiteboard({
 
         {surfaceOverlay}
 
-        {/* Shared progress & toast tray */}
-        {(ui.progressTasks.length > 0 || ui.toasts.length > 0) && (
+        {/* Shared progress, offline/unsynced status & toast tray */}
+        {(ui.progressTasks.length > 0 || ui.toasts.length > 0 || (hydrated && (ui.syncStatus === "offline" || ui.pendingOpsCount > 0))) && (
           <div {...stylex.props(styles.tray)}>
+            {hydrated && ui.syncStatus === "offline" && (
+              <div role="status" data-wb-sync-indicator="offline" {...stylex.props(styles.pill, styles.pillWarn)}>
+                <span>
+                  {ui.pendingOpsCount > 0
+                    ? `Offline — ${ui.pendingOpsCount} unsynced ${ui.pendingOpsCount === 1 ? "change" : "changes"} saved locally`
+                    : "Offline — changes will save locally until reconnected"}
+                </span>
+              </div>
+            )}
+            {hydrated && ui.syncStatus === "online" && ui.pendingOpsCount > 0 && (
+              <div role="status" data-wb-sync-indicator="syncing" {...stylex.props(styles.pill)}>
+                <span>
+                  Syncing {ui.pendingOpsCount} {ui.pendingOpsCount === 1 ? "change" : "changes"}…
+                </span>
+              </div>
+            )}
             {ui.progressTasks.map((task) => (
               <div key={task.id} {...stylex.props(styles.pill)}>
                 <span>{task.label}</span>

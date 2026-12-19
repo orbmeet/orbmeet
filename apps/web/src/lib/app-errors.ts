@@ -11,6 +11,8 @@
  *   ended; the next attempt starts from the new state.
  * - `MEETING_BUSY`, `BUSY`: the work queued ahead of this request ran past its
  *   deadline; it was refused unapplied.
+ * - `MEETING_LOBBY_FULL`: the waiting room approval queue is full; retry after
+ *   moderators review pending requests.
  * - `MEDIA_UNAVAILABLE`: no healthy media node yet, typically just after one
  *   was lost and before health checks move the meeting.
  * - `RATE_LIMITED`: throttled; retry, but slowly.
@@ -20,6 +22,7 @@ const RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   "CONFLICT",
   "MEETING_CONNECTION_CLOSED",
   "MEETING_BUSY",
+  "MEETING_LOBBY_FULL",
   "BUSY",
   "MEDIA_UNAVAILABLE",
   "RATE_LIMITED",
@@ -69,6 +72,19 @@ export const Errors = {
   CONFLICT: (message: string) => new AppError("CONFLICT", message, 409),
   MEETING_NOT_STARTED: () => new AppError("MEETING_NOT_STARTED", "Meeting hasn't started yet", 404),
   MEETING_CLOSED: () => new AppError("MEETING_CLOSED", "This meeting is closed to new participants", 403),
+  MEETING_FULL: () => new AppError("MEETING_FULL", "Meeting is full", 403),
+  CONCURRENT_MEETING_LIMIT: (maxConcurrentMeetings: number) =>
+    new AppError(
+      "CONCURRENT_MEETING_LIMIT",
+      `Maximum ${maxConcurrentMeetings} concurrent meeting(s) on your plan`,
+      403,
+    ),
+  MEETING_LOBBY_FULL: () =>
+    new AppError(
+      "MEETING_LOBBY_FULL",
+      "Too many people are waiting to join. Please try again after moderators review requests.",
+      503,
+    ),
   MEETING_ADMISSION_DENIED: (message = "A moderator denied your request to join") =>
     new AppError("MEETING_ADMISSION_DENIED", message, 403),
   RATE_LIMITED: () =>

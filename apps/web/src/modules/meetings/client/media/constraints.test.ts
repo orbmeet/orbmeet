@@ -21,10 +21,19 @@ const IPAD_DESKTOP_MODE = {
 };
 
 const DESKTOP_CHROME = {
+  userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+  uaDataPlatform: "macOS",
+  maxTouchPoints: 0,
+  displayMedia: true,
+  supportsRestrictOwnAudio: true,
+};
+
+const DESKTOP_CHROME_LEGACY = {
   userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36",
   uaDataPlatform: "macOS",
   maxTouchPoints: 0,
   displayMedia: true,
+  supportsRestrictOwnAudio: false,
 };
 
 const SAFARI_17 = {
@@ -40,11 +49,12 @@ const SAFARI_18 = {
 };
 
 describe("media constraints & policies", () => {
-  it("sets stopLocalTrackOnUnpublish: false on interactive RoomOptions", () => {
+  it("sets stopLocalTrackOnUnpublish: true and stopMicTrackOnMute: false on interactive RoomOptions", () => {
     const opts = buildInteractiveRoomOptions("speaker-1", DESKTOP_CHROME);
-    expect(opts.stopLocalTrackOnUnpublish).toBe(false);
+    expect(opts.stopLocalTrackOnUnpublish).toBe(true);
     expect(opts.audioOutput).toEqual({ deviceId: "speaker-1" });
     expect(opts.publishDefaults?.stopMicTrackOnMute).toBe(false);
+    expect(opts.audioCaptureDefaults?.echoCancellation).toBe(true);
   });
 
   it("uses 4:3 540p on handsets and 16:9 720p on desktop", () => {
@@ -79,6 +89,11 @@ describe("media constraints & policies", () => {
       resolution: VideoPresets.h1080.resolution,
       audio: { restrictOwnAudio: true },
       systemAudio: "include",
+    });
+    expect(getScreenShareCaptureOptionsForEnvironment(DESKTOP_CHROME_LEGACY, true)).toMatchObject({
+      resolution: VideoPresets.h1080.resolution,
+      audio: true,
+      systemAudio: "exclude",
     });
   });
 });

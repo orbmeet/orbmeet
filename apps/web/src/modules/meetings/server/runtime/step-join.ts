@@ -82,14 +82,13 @@ export function applyJoin(
   if (admission && !repeatedGuest && !ownsAdmission(subject, admission)) throw Errors.FORBIDDEN();
   // Whatever admission a join names, or none: a bar is on the person, and
   // only the Space's owner and admins are above it.
-  if (!admin) refuseBarred(state, subject, admission, input.guestNetworkKey);
+  if (!admin) refuseBarred(state, subject);
   if (!admission) {
     if (subject.kind === "guest" && !input.newGuestSecretHash) throw Errors.UNAUTHORIZED();
     const created: Admission = {
       id: input.newAdmissionId,
       userId: subject.kind === "user" ? subject.userId : null,
       guestSecretHash: subject.kind === "guest" ? input.newGuestSecretHash : null,
-      networkKey: subject.kind === "guest" ? input.guestNetworkKey : null,
       displayName: input.displayName,
       status: "pending",
       decidedByUserId: null,
@@ -116,7 +115,7 @@ export function applyJoin(
     if (meta.joinPolicy === "closed" && !hosting) throw Errors.MEETING_CLOSED();
     const approved = hosting || meta.joinPolicy === "open";
     if (!approved && pendingCount(state) >= MAX_PENDING_ADMISSIONS) {
-      throw Errors.PLAN_LIMIT_REACHED("Too many people are waiting to join. Try again in a few minutes.");
+      throw Errors.MEETING_LOBBY_FULL();
     }
     if (approved) {
       created.status = "approved";
@@ -199,7 +198,7 @@ export function applyJoin(
   }
 
   if (!holdsSeat(state, admission.id) && !seatAvailable(state, admission)) {
-    throw Errors.PLAN_LIMIT_REACHED("Meeting is full");
+    throw Errors.MEETING_FULL();
   }
   if (!meta.nodeId) throw Errors.MEDIA_UNAVAILABLE();
 

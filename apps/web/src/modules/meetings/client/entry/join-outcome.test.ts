@@ -53,13 +53,11 @@ describe("classifyJoinResponse", () => {
       classifyJoinResponse({ state: "blocked", code: "CONFLICT", message: "Busy", retryable: true }),
     ).toMatchObject({ kind: "retry", code: "CONFLICT" });
     expect(
-      classifyJoinResponse({
-        state: "blocked",
-        code: "PLAN_LIMIT_REACHED",
-        message: "Plan limit reached: Meeting is full",
-        retryable: false,
-      }),
-    ).toEqual({ kind: "final", code: "PLAN_LIMIT_REACHED", message: "Meeting is full." });
+      classifyJoinResponse(appErrorToJoinMeetingResult(Errors.MEETING_FULL())),
+    ).toEqual({ kind: "final", code: "MEETING_FULL", message: "Meeting is full." });
+    expect(
+      classifyJoinResponse(appErrorToJoinMeetingResult(Errors.MEETING_LOBBY_FULL())),
+    ).toMatchObject({ kind: "retry", code: "MEETING_LOBBY_FULL" });
   });
 
   it("retries a meeting too busy to answer, as the server's refusal says", () => {
@@ -69,18 +67,13 @@ describe("classifyJoinResponse", () => {
       .toMatchObject({ kind: "final", code: "MEETING_CLOSED" });
   });
 
-  it("keeps the server's words when the plan's one running meeting is taken", () => {
+  it("keeps the server's words when the plan's concurrent meeting limit is reached", () => {
     expect(
-      classifyJoinResponse({
-        state: "blocked",
-        code: "PLAN_LIMIT_REACHED",
-        message: "Plan limit reached: Maximum 1 concurrent meeting(s) on your plan",
-        retryable: false,
-      }),
+      classifyJoinResponse(appErrorToJoinMeetingResult(Errors.CONCURRENT_MEETING_LIMIT(1))),
     ).toEqual({
       kind: "final",
-      code: "PLAN_LIMIT_REACHED",
-      message: "Plan limit reached: Maximum 1 concurrent meeting(s) on your plan",
+      code: "CONCURRENT_MEETING_LIMIT",
+      message: "Maximum 1 concurrent meeting(s) on your plan",
     });
   });
 

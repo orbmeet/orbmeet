@@ -73,6 +73,7 @@ interface PageViewProps {
   onSnipCapture?: (page: PageRecord, rect: Rect, nodes: PageSurfaceNodes) => void;
   registerSurface?: (pageId: string, nodes: PageSurfaceNodes | null) => void;
   isMultiTouchActive?: () => boolean;
+  onGestureActiveChange?: (active: boolean) => void;
   spacePanActive?: boolean;
   readOnly?: boolean;
 }
@@ -98,6 +99,7 @@ export function PageView({
   onSnipCapture,
   registerSurface,
   isMultiTouchActive,
+  onGestureActiveChange,
   spacePanActive = false,
   readOnly = false,
 }: PageViewProps) {
@@ -149,6 +151,7 @@ export function PageView({
   const elements = useMemo(() => pageElements(doc, page.id), [doc, page.id]);
 
   const {
+    hoverMoveCursor,
     marqueeRect,
     snipRect,
     handlePointerDown,
@@ -156,6 +159,7 @@ export function PageView({
     handlePointerUp,
     handlePointerCancel,
     handlePointerLeave,
+    handleMouseDown,
     handleDoubleClick,
   } = usePageGestures({
     doc,
@@ -170,6 +174,7 @@ export function PageView({
     readOnly,
     spacePanActive,
     isMultiTouchActive,
+    onGestureActiveChange,
     onEphemeral,
     onPresenterFocus,
     onSnipCapture,
@@ -222,7 +227,7 @@ export function PageView({
   const canvasCursor = spacePanActive || ui.tool === "hand"
     ? "grab"
     : ui.tool === "select"
-      ? "default"
+      ? (hoverMoveCursor ? "move" : "default")
       : ui.tool === "eraser"
         ? "none"
         : "crosshair";
@@ -249,6 +254,7 @@ export function PageView({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
         onPointerLeave={handlePointerLeave}
+        onMouseDown={handleMouseDown}
         onDoubleClick={handleDoubleClick}
       />
 
@@ -281,17 +287,21 @@ export function PageView({
           />
         ))}
 
-        {tableElements.map((el) => (
-          <TableBlock
-            key={el.id}
-            element={el}
-            isSelected={ui.tool === "select" && ui.selectedIds.has(el.id)}
-            isEditing={ui.tool === "select" && ui.editingElementId === el.id}
-            canEdit={canEdit}
-            onEdit={(op) => controller.dispatchOp(op)}
-            onExitEdit={() => controller.patchUi({ editingElementId: null })}
-          />
-        ))}
+        {tableElements.map((el) => {
+          const isEditingTable = ui.tool === "select" && ui.editingElementId === el.id;
+          const isSingleSelected = ui.tool === "select" && ui.selectedIds.size === 1 && ui.selectedIds.has(el.id);
+          return (
+            <TableBlock
+              key={el.id}
+              element={el}
+              showToolbar={canEdit && (isEditingTable || isSingleSelected)}
+              isEditing={isEditingTable}
+              canEdit={canEdit}
+              onEdit={(op) => controller.dispatchOp(op)}
+              onExitEdit={() => controller.patchUi({ editingElementId: null })}
+            />
+          );
+        })}
 
         {editingShape && canEdit && (
           <InlineShapeLabelEditor
