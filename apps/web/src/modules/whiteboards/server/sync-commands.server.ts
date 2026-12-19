@@ -19,9 +19,8 @@ const SYNC_COMMAND_BACKOFF_MS = 100;
 
 /**
  * Commands that are either inherently idempotent or carry a server-deduped
- * `commandId`. Non-idempotent mutations (`pageAdd`, `applyOps`) must NOT be
- * retried after an ambiguous transport drop because the DO may have already
- * committed them.
+ * `commandId`. Non-idempotent mutations (`applyOps`) must NOT be retried after
+ * an ambiguous transport drop because the DO may have already committed them.
  */
 const RETRYABLE_SYNC_COMMANDS: ReadonlySet<SyncCommandName> = new Set([
   "open",
@@ -30,9 +29,8 @@ const RETRYABLE_SYNC_COMMANDS: ReadonlySet<SyncCommandName> = new Set([
   "seed",
   "purge",
   "refreshAuthority",
+  "pageAdd",
   "insertPdfPages",
-  "navigationControllerSet",
-  "navigationControllerRelease",
 ]);
 
 /**

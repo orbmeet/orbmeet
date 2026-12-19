@@ -22,6 +22,8 @@ const UTF8_DECODER = new TextDecoder();
 
 /** Keep recent ops in DO SQLite for fast reconnect delta catch-up. */
 export const MAX_LOCAL_OP_HISTORY = 2_000;
+/** Cap per-room op dedupe receipts while retaining enough history for long offline sessions. */
+const MAX_OP_RECEIPTS = 50_000;
 /** Retain idempotent RPC command receipts for 7 days (exceeds max Workflow retry span). */
 const COMMAND_RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
 /** Keep recent deleted element authors in SQLite so undo preserves authorship across DO hibernation. */
@@ -40,7 +42,6 @@ const R2_DELETE_BATCH_SIZE = 1_000;
 export interface RoomMetaSnapshot {
   initialized: boolean;
   whiteboardId: string | null;
-  navControllerUserId: string | null;
   lastLocalCheckpointSeq: number;
   documentEpoch: number;
   lastAuthoritySuccessAt: number | null;
@@ -160,6 +161,8 @@ export class WhiteboardRoomStore {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (actor_id, client_op_id)
       );
+      CREATE INDEX IF NOT EXISTS room_op_receipts_actor_seq ON room_op_receipts(actor_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS room_op_receipts_seq ON room_op_receipts(seq DESC);
       CREATE TABLE IF NOT EXISTS room_deleted_authors (
         element_id TEXT PRIMARY KEY,
         author_id TEXT NOT NULL,
@@ -242,7 +245,6 @@ export class WhiteboardRoomStore {
     return {
       initialized: this.getMeta("initialized") === "1",
       whiteboardId: this.getMeta("whiteboard_id"),
-      navControllerUserId: this.getMeta("nav_controller"),
       lastLocalCheckpointSeq: Number(this.getMeta("last_local_checkpoint_seq") ?? "0"),
       documentEpoch: Number(this.getMeta("document_epoch") ?? "0"),
       lastAuthoritySuccessAt: Number.isFinite(parsedAuthority) ? parsedAuthority : null,
@@ -259,11 +261,6 @@ export class WhiteboardRoomStore {
 
   setWhiteboardId(whiteboardId: string): void {
     this.setMeta("whiteboard_id", whiteboardId);
-  }
-
-  setNavController(userId: string | null): void {
-    if (userId === null) this.deleteMeta("nav_controller");
-    else this.setMeta("nav_controller", userId);
   }
 
   readStateBytes(): number {
@@ -429,9 +426,15 @@ export class WhiteboardRoomStore {
     if (pruneOpsThrough > 0) {
       this.storage.exec("DELETE FROM room_ops WHERE seq <= ?", pruneOpsThrough);
     }
-    // Keep `room_op_receipts` for the entire document epoch (cleared on
-    // `replaceDocument`) so offline clients reconnecting after >4,000 ops
-    // cannot re-apply an already-committed destructive op like `page.clear`.
+    // Keep up to `MAX_OP_RECEIPTS` newest dedupe receipts so long-lived boards
+    // stay bounded in SQLite while protecting offline reconnects from replay.
+    const receiptCutoff = this.storage.exec<{ seq: number }>(
+      "SELECT seq FROM room_op_receipts ORDER BY seq DESC LIMIT 1 OFFSET ?",
+      MAX_OP_RECEIPTS - 1,
+    ).toArray()[0];
+    if (receiptCutoff) {
+      this.storage.exec("DELETE FROM room_op_receipts WHERE seq < ?", receiptCutoff.seq);
+    }
     this.storage.exec("DELETE FROM room_commands WHERE created_at < ?", Date.now() - COMMAND_RECEIPT_TTL_MS);
     return written;
   }
@@ -639,7 +642,6 @@ export async function hydrateLegacyRoomFromR2(
 ): Promise<{
   seq: number;
   whiteboardId: string | null;
-  navControllerUserId: string | null;
   document: BoardDocument;
   receipts: OperationReceipt[];
   replacement?: CommandReceipt;
@@ -670,7 +672,6 @@ export async function hydrateLegacyRoomFromR2(
 
   let seq = 0;
   let whiteboardId: string | null = null;
-  let navControllerUserId: string | null = null;
   let document = createEmptyBoardDocument();
   let receipts: OperationReceipt[] = [];
   let replacement: CommandReceipt | undefined;
@@ -686,7 +687,6 @@ export async function hydrateLegacyRoomFromR2(
     const parsed = JSON.parse(raw) as {
       seq: number;
       whiteboardId?: string | null;
-      navControllerUserId?: string | null;
       document: unknown;
       receipts?: OperationReceipt[];
       replacement?: CommandReceipt;
@@ -702,7 +702,6 @@ export async function hydrateLegacyRoomFromR2(
     replacement = parsed.replacement ?? undefined;
     restoreReceipts = parsed.restoreReceipts ?? [];
     whiteboardId = parsed.whiteboardId ?? null;
-    navControllerUserId = parsed.navControllerUserId ?? null;
     document = validated.document;
   } else if (segments.length > 0 && segments[0].fromSeq > 1) {
     throw new Error(`Legacy R2 op segments for room ${roomId} start at seq ${segments[0].fromSeq} without a checkpoint`);
@@ -730,7 +729,6 @@ export async function hydrateLegacyRoomFromR2(
   return {
     seq,
     whiteboardId,
-    navControllerUserId,
     document,
     receipts: receipts.slice(-MAX_LOCAL_OP_HISTORY),
     replacement,

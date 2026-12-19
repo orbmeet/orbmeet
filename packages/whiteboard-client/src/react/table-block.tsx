@@ -1,9 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { TableElement } from "@orbmeet/whiteboard-core/document";
 import type { AtomicBoardOp } from "@orbmeet/whiteboard-core/ops";
 import { parseDelimitedMathSpans } from "@orbmeet/whiteboard-core/math";
 import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import * as stylex from "@stylexjs/stylex";
+import type { BoardResetReason } from "../engine/controller.ts";
 import { MathSpan } from "./math-span.tsx";
 
 const styles = stylex.create({
@@ -116,6 +117,13 @@ interface TableBlockProps {
   canEdit: boolean;
   onEdit: (op: Extract<AtomicBoardOp, { op: "table.cell" | "table.resize" | "element.patch" }>) => void;
   onExitEdit: () => void;
+  subscribeReset?: (listener: (reason: BoardResetReason) => void) => () => void;
+}
+
+interface FocusedCellDraft {
+  row: number;
+  column: number;
+  value: string;
 }
 
 /** Structured grid / table block with inline KaTeX math in cells. */
@@ -126,29 +134,80 @@ export function TableBlock({
   canEdit,
   onEdit,
   onExitEdit,
+  subscribeReset,
 }: TableBlockProps) {
-  // BoardStore already applies edits optimistically. Keeping a second draft grid
-  // here would allow a delayed keystroke to overwrite a peer's newer cells.
+  // Buffer ONLY the actively edited single cell so typing a word commits as one
+  // undoable `table.cell` op while peer edits to all other cells render live.
   const { cells } = element;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const firstInputRef = useRef<HTMLInputElement | null>(null);
+  const [cellDraft, setCellDraft] = useState<FocusedCellDraft | null>(null);
+  const cellDraftRef = useRef<FocusedCellDraft | null>(null);
+  const onEditRef = useRef(onEdit);
+  const elementRef = useRef(element);
+  useEffect(() => {
+    onEditRef.current = onEdit;
+    elementRef.current = element;
+  }, [onEdit, element]);
+
+  const flushCellDraft = (): FocusedCellDraft | null => {
+    const current = cellDraftRef.current;
+    if (!current) return null;
+    cellDraftRef.current = null;
+    setCellDraft(null);
+    const latestEl = elementRef.current;
+    const latestCell = latestEl.cells[current.row]?.[current.column];
+    if (latestCell === undefined || current.value === latestCell) return null;
+    onEditRef.current({
+      op: "table.cell",
+      elementId: latestEl.id,
+      row: current.row,
+      column: current.column,
+      value: current.value,
+    });
+    return current;
+  };
 
   useEffect(() => {
     if (isEditing && canEdit) {
       firstInputRef.current?.focus();
+    } else {
+      flushCellDraft();
     }
   }, [isEditing, canEdit]);
 
+  useEffect(() => {
+    if (!subscribeReset) return;
+    return subscribeReset((reason) => {
+      if (reason === "document-reset") {
+        cellDraftRef.current = null;
+        setCellDraft(null);
+      }
+    });
+  }, [subscribeReset]);
+
+  useEffect(() => () => {
+    flushCellDraft();
+  }, []);
+
   const resize = (axis: "row" | "column", action: "append" | "remove") => {
+    const flushed = flushCellDraft();
+    const liveCells = flushed
+      ? cells.map((r, ri) =>
+          ri === flushed.row
+            ? r.map((v, ci) => (ci === flushed.column ? flushed.value : v))
+            : r,
+        )
+      : cells;
     const row = axis === "row";
-    const size = row ? cells.length : cells[0].length;
+    const size = row ? liveCells.length : liveCells[0].length;
     const limit = row ? WHITEBOARD_CONFIG.MAX_TABLE_ROWS : WHITEBOARD_CONFIG.MAX_TABLE_COLS;
     const append = action === "append";
     if (append ? size >= limit : size <= 1) return;
     const index = append ? size : size - 1;
     const values = append
-      ? Array<string>(row ? cells[0].length : cells.length).fill("")
-      : row ? cells[index] : cells.map(line => line[index]);
+      ? Array<string>(row ? liveCells[0].length : liveCells.length).fill("")
+      : row ? liveCells[index] : liveCells.map(line => line[index]);
     const extent = row
       ? Math.max(48, element.h + (append ? 36 : -36))
       : Math.max(120, element.w + (append ? 90 : -90));
@@ -180,6 +239,7 @@ export function TableBlock({
         if (!isEditing) return;
         const next = e.relatedTarget as Node | null;
         if (!next || !rootRef.current?.contains(next)) {
+          flushCellDraft();
           onExitEdit();
         }
       }}
@@ -188,32 +248,54 @@ export function TableBlock({
         <tbody>
           {cells.map((row, r) => (
             <tr key={r}>
-              {row.map((val, c) => (
-                <td
-                  key={c}
-                  {...stylex.props(styles.cell, element.headerRow && r === 0 && styles.headerCell)}
-                >
-                  {isEditing && canEdit ? (
-                    <input
-                      ref={r === 0 && c === 0 ? firstInputRef : undefined}
-                      {...stylex.props(styles.input)}
-                      value={val}
-                      maxLength={WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH}
-                      onChange={(e) => onEdit({
-                        op: "table.cell", elementId: element.id, row: r, column: c, value: e.target.value,
-                      })}
-                      onKeyDown={(e) => {
-                        e.stopPropagation();
-                        if (e.key === "Escape") {
-                          onExitEdit();
-                        }
-                      }}
-                    />
-                  ) : (
-                    <span>{renderCellContent(val)}</span>
-                  )}
-                </td>
-              ))}
+              {row.map((val, c) => {
+                const isBufferedCell = cellDraft !== null && cellDraft.row === r && cellDraft.column === c;
+                const displayVal = isBufferedCell ? cellDraft.value : val;
+                return (
+                  <td
+                    key={c}
+                    {...stylex.props(styles.cell, element.headerRow && r === 0 && styles.headerCell)}
+                  >
+                    {isEditing && canEdit ? (
+                      <input
+                        ref={r === 0 && c === 0 ? firstInputRef : undefined}
+                        {...stylex.props(styles.input)}
+                        value={displayVal}
+                        maxLength={WHITEBOARD_CONFIG.MAX_TABLE_CELL_LENGTH}
+                        onFocus={() => {
+                          if (cellDraftRef.current && (cellDraftRef.current.row !== r || cellDraftRef.current.column !== c)) {
+                            flushCellDraft();
+                          }
+                        }}
+                        onChange={(e) => {
+                          if (cellDraftRef.current && (cellDraftRef.current.row !== r || cellDraftRef.current.column !== c)) {
+                            flushCellDraft();
+                          }
+                          const nextDraft: FocusedCellDraft = { row: r, column: c, value: e.target.value };
+                          cellDraftRef.current = nextDraft;
+                          setCellDraft(nextDraft);
+                        }}
+                        onBlur={() => {
+                          flushCellDraft();
+                        }}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            flushCellDraft();
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            flushCellDraft();
+                            onExitEdit();
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span>{renderCellContent(val)}</span>
+                    )}
+                  </td>
+                );
+              })}
             </tr>
           ))}
         </tbody>
@@ -231,9 +313,12 @@ export function TableBlock({
           <button
             type="button"
             {...stylex.props(styles.btn)}
-            onClick={() => onEdit({
-              op: "element.patch", elementId: element.id, patch: { headerRow: !element.headerRow },
-            })}
+            onClick={() => {
+              flushCellDraft();
+              onEdit({
+                op: "element.patch", elementId: element.id, patch: { headerRow: !element.headerRow },
+              });
+            }}
           >
             {element.headerRow ? "Header ✓" : "Header"}
           </button>

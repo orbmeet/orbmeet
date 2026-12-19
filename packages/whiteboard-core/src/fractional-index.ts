@@ -221,7 +221,15 @@ export function generateKeyAfter(lower: string | null | undefined): FractionalIn
       const next = generateKeyBetween(lower, null);
       if (isSafeClientFractionalIndex(next)) return next;
     } catch {
-      // Fall through to bounded safe key when `lower` is at the 256-char or max-integer ceiling.
+      // Fall through to bounded midpoint attempt below.
+    }
+    if (lower < LARGEST_INTEGER) {
+      try {
+        const bounded = generateKeyBetween(lower, LARGEST_INTEGER);
+        if (isSafeClientFractionalIndex(bounded)) return bounded;
+      } catch {
+        // Fall through to bounded safe key when `lower` is at the length ceiling.
+      }
     }
   }
   return generateKeyBetween(`y${"0".repeat(25)}`, null);

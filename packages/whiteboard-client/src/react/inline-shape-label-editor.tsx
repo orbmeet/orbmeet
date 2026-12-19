@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { elementPlainText, type ShapeElement } from "@orbmeet/whiteboard-core/document";
 import * as stylex from "@stylexjs/stylex";
+import type { BoardResetReason } from "../engine/controller.ts";
 
 const styles = stylex.create({
   shapeLabelBox: (
@@ -51,7 +52,7 @@ export function InlineShapeLabelEditor({
   element: ShapeElement;
   onCommit: (text: string) => void;
   onExit: () => void;
-  subscribeReset?: (listener: () => void) => () => void;
+  subscribeReset?: (listener: (reason: BoardResetReason) => void) => () => void;
 }) {
   const initial = useMemo(() => elementPlainText(element), [element]);
   const [draft, setDraft] = useState(initial);
@@ -63,8 +64,10 @@ export function InlineShapeLabelEditor({
   }, [onCommit]);
   useEffect(() => {
     if (!subscribeReset) return;
-    return subscribeReset(() => {
-      dirtyRef.current = false;
+    return subscribeReset((reason) => {
+      if (reason === "document-reset") {
+        dirtyRef.current = false;
+      }
     });
   }, [subscribeReset]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);

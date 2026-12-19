@@ -142,7 +142,7 @@ export interface LiveMeetingState {
   isHandRaised: boolean;
   raiseHand: () => void;
   lowerHand: () => void;
-  resolveHandRaise: (identity: string) => void;
+  resolveHandRaise: (identity: string, raiseId?: string) => void;
 
   // ── Screen share (slice from useMeetingScreenShare) ──
   screenShare: ReturnType<typeof useMeetingScreenShare>;
@@ -492,41 +492,6 @@ export function useLiveMeeting(
     raiseHand,
     lowerHand,
   });
-
-  /*
-   * Announce a raised hand to the people who can act on it.
-   *
-   * The queue recorded raises correctly, but nothing outside the queue panel
-   * ever mentioned them — no toast, no tile marker, no count. A host had to
-   * open the panel on a hunch to discover someone had been waiting, which in a
-   * real meeting means the hand is never seen at all. The dock badge covers the
-   * steady state; this covers the moment of arrival.
-   */
-  // Raises already announced, never forgotten: every raise has its own id, so
-  // raising again is news, while a hand that only vanished and came back —
-  // LiveKit drops and re-adds everyone in a full reconnect — is not.
-  const announcedRaisesRef = React.useRef<Set<string>>(new Set());
-  React.useEffect(() => {
-    if (!canModerate) return;
-    const seen = announcedRaisesRef.current;
-
-    for (const raise of handRaiseQueue) {
-      if (seen.has(raise.nonce)) continue;
-      seen.add(raise.nonce);
-      // Sync replies reconstruct existing participant-owned state when a
-      // moderator joins or is promoted. The queue badge is sufficient for
-      // that snapshot; treating every replay as a new event causes a toast
-      // storm proportional to the number of waiting hands.
-      if (raise.replayed) continue;
-      // Suppress the toast while the queue is on screen — the entry lands there
-      // in the same tick, so a toast would only repeat it.
-      if (ui.panel === "timeline") continue;
-      addToast({
-        title: `${raise.userName} raised their hand`,
-        description: "It is waiting at the top of the conversation.",
-      });
-    }
-  }, [handRaiseQueue, canModerate, ui.panel, addToast]);
 
   // ── Local media slices (projected from the unified MeetingMedia store) ──
   const bgEffect = React.useMemo(

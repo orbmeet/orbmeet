@@ -320,7 +320,7 @@ export async function joinMeetingImpl({
     const cookieOptions = { appUrl: env.APP_URL, environment: env.ENVIRONMENT };
     if (reply.kind === "waiting") {
       if (guestSecret && reply.newGuestAdmission) setGuestCookie(reply.admissionId, guestSecret, cookieOptions);
-      return waitingForApproval(reply.admissionId, meeting.id);
+      return waitingForApproval(reply.admissionId, meeting.id, Math.max(0, reply.expiresAt - Date.now()));
     }
 
     const { participant } = reply;

@@ -81,7 +81,7 @@ export type Command =
   | { kind: "removeParticipant"; subject: Subject; admissionId: string }
   | { kind: "raiseHand"; subject: Subject; attemptId: string; raiseId: string }
   | { kind: "lowerHand"; subject: Subject; attemptId: string }
-  | { kind: "resolveHand"; subject: Subject; admissionId: string }
+  | { kind: "resolveHand"; subject: Subject; admissionId: string; raiseId?: string }
   | { kind: "requestScreenShare"; subject: Subject; attemptId: string }
   | { kind: "decideScreenShare"; subject: Subject; admissionId: string; allow: boolean; revision?: number }
   /** Update the spoken caption language carried on this attempt's LiveKit attributes and re-minted tokens. */
@@ -128,6 +128,12 @@ export type Command =
       kind: "end";
       subject: Subject;
       reason: EndReason;
+      /**
+       * When ended from an active in-room session, the caller's connection id
+       * proves they joined even if LiveKit's `participant_joined` webhook has
+       * not arrived yet.
+       */
+      connectionId?: string;
       /**
        * End only when nobody is in or on the way to the room, nobody is
        * waiting for approval, and no egress is active or starting. Used to
@@ -277,7 +283,7 @@ export interface EgressView {
 
 export type Reply =
   | { kind: "admitted"; participant: ParticipantView; newGuestAdmission: boolean }
-  | { kind: "waiting"; admissionId: string; newGuestAdmission: boolean }
+  | { kind: "waiting"; admissionId: string; newGuestAdmission: boolean; expiresAt: number }
   | {
       kind: "pending";
       joinPolicy: JoinPolicy;

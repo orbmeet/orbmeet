@@ -3,6 +3,8 @@ import type { ScreenShareAsk } from "@/modules/meetings/contract/live-state";
 import { MediaOperationQueue } from "./media-operation-queue";
 import { isSystemPermissionDenial } from "./media/devices";
 
+/** How long a re-share waits for an earlier cancel/withdraw RPC to settle before giving up. */
+export const SCREEN_SHARE_DISPATCH_TIMEOUT_MS = 15_000;
 /** How long captured tracks are held while no moderator answers (matches server `SCREEN_SHARE_ASK_TTL_MS`). */
 export const SCREEN_SHARE_DECISION_TIMEOUT_MS = 2 * 60_000;
 /** How long an approval may take to reach this browser as a publish permission. */
@@ -54,7 +56,7 @@ type Flow =
   | { kind: "held"; tracks: LocalTrack[]; requestDispatched: boolean }
   | { kind: "publishing"; tracks: LocalTrack[] };
 
-type Deadline = "decision" | "permission" | "denied-notice";
+type Deadline = "dispatch" | "decision" | "permission" | "denied-notice";
 
 const IDLE: Flow = { kind: "idle" };
 
@@ -435,15 +437,18 @@ export class ScreenShareCapture {
 
     const state = this.requestState;
     const waiting = this.flow.kind === "held" && !this.hasPermission;
+    const waitingDispatch = waiting && this.flow.kind === "held" && !this.flow.requestDispatched;
     const waitingDecision = waiting && this.flow.kind === "held" && this.flow.requestDispatched;
     this.setDeadline(
       state === "denied"
         ? "denied-notice"
-        : waitingDecision && state === "pending"
-          ? "decision"
-          : waiting && state === "approved"
-            ? "permission"
-            : null,
+        : waitingDispatch && state === "pending"
+          ? "dispatch"
+          : waitingDecision && state === "pending"
+            ? "decision"
+            : waiting && state === "approved"
+              ? "permission"
+              : null,
     );
   }
 
@@ -454,6 +459,7 @@ export class ScreenShareCapture {
     this.deadline = deadline;
     if (!deadline) return;
     const delays: Record<Deadline, number> = {
+      dispatch: SCREEN_SHARE_DISPATCH_TIMEOUT_MS,
       decision: SCREEN_SHARE_DECISION_TIMEOUT_MS,
       permission: SCREEN_SHARE_PERMISSION_TIMEOUT_MS,
       "denied-notice": SCREEN_SHARE_DENIED_NOTICE_MS,
@@ -468,6 +474,16 @@ export class ScreenShareCapture {
   private deadlinePassed(deadline: Deadline): void {
     if (deadline === "denied-notice") {
       this.dismissDenied();
+      return;
+    }
+    if (deadline === "dispatch") {
+      this.port.logError("[ScreenShare] Request dispatch timed out waiting for previous cancellation", undefined);
+      this.generation += 1;
+      this.releaseTracks();
+      this.flow = IDLE;
+      this.pendingWithdraw = null;
+      this.changed();
+      this.port.notify("request-failed");
       return;
     }
     if (deadline === "permission") {

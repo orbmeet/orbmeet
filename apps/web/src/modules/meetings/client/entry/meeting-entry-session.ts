@@ -80,7 +80,7 @@ interface MeetingEntryLink {
 export interface MeetingEntrySnapshot {
   phase: MeetingEntryPhase;
   /** Set while the participant waits in the lobby (phase `prejoin`). */
-  lobby: { reason: MeetingWaitingReason; requestId: string | null } | null;
+  lobby: { reason: MeetingWaitingReason; requestId: string | null; waitingExpiresAtMs?: number } | null;
   /** Set in phase `failed`. `code` is the server's error code, when there was one. */
   failure: { message: string; code: string | null } | null;
   /** The most recent access the server issued; kept through recovery for continuity. */
@@ -89,6 +89,8 @@ export interface MeetingEntrySnapshot {
   clock: MeetingClockSync | null;
   /** The connection to mount, or null when none should exist. */
   link: MeetingEntryLink | null;
+  /** True while recovery/removal recheck is paused because the browser is offline. */
+  heldOffline: boolean;
 }
 
 export interface MeetingJoinRequest {
@@ -133,6 +135,11 @@ export interface MeetingEntryDeps {
   admissionIds: {
     load: () => string | undefined;
     persist: (admissionId: string) => void;
+    clear: () => void;
+  };
+  /** Optional tab-scoped storage for this tab's last live connection id. */
+  connectionIds?: {
+    persist: (connectionId: string) => void;
     clear: () => void;
   };
   /** The name to join under before the server has named this participant. */
@@ -413,6 +420,7 @@ export class MeetingEntrySession {
   beginLeave(): void {
     if (this.phase === "ended" || this.phase === "failed" || this.phase === "leaving") return;
     this.endEpisode();
+    this.deps.connectionIds?.clear();
     this.phase = "leaving";
     this.changed();
   }
@@ -430,6 +438,7 @@ export class MeetingEntrySession {
       return;
     }
     this.endEpisode();
+    this.deps.connectionIds?.clear();
     this.link = null;
     this.phase = "ended";
     this.changed();
@@ -581,7 +590,10 @@ export class MeetingEntrySession {
 
   /** Sends the episode's next request, unless it is a recovery that would spend it on no network. */
   private sendOrHold(episode: Episode): void {
-    episode.heldOffline = waitsOutTheNetwork(episode) && this.deps.isOnline?.() === false;
+    const nextHeldOffline = waitsOutTheNetwork(episode) && this.deps.isOnline?.() === false;
+    const heldChanged = episode.heldOffline !== nextHeldOffline;
+    episode.heldOffline = nextHeldOffline;
+    if (heldChanged) this.changed();
     if (!episode.heldOffline) this.sendAttempt(episode);
   }
 
@@ -723,7 +735,7 @@ export class MeetingEntrySession {
         this.adopt(episode, outcome.access);
         return;
       case "wait":
-        this.enterLobby(episode, outcome.reason, outcome.admissionId, outcome.meetingId);
+        this.enterLobby(episode, outcome.reason, outcome.admissionId, outcome.meetingId, outcome.expiresInMs);
         return;
       case "retry":
         if (outcome.code === "RATE_LIMITED") {
@@ -744,9 +756,13 @@ export class MeetingEntrySession {
           this.meetingEnded();
           return;
         }
+        if (outcome.code === "MEETING_OPEN_ELSEWHERE" || outcome.code === "MEETING_ENDED") {
+          this.deps.connectionIds?.clear();
+        }
         if (outcome.code === "MEETING_ADMISSION_DENIED") {
           this.diagnostic("admission_denied");
           this.forgetAdmission();
+          this.deps.connectionIds?.clear();
         }
         this.deps.logError?.("[Meeting] Failed to join meeting:", outcome);
         this.fail({ message: outcome.message, code: outcome.code }, { releaseAccess: true });
@@ -759,6 +775,7 @@ export class MeetingEntrySession {
     reason: MeetingWaitingReason,
     admissionId: string | null,
     meetingId: string | null,
+    expiresInMs?: number,
   ): void {
     if (reason === "approval" && admissionId) this.rememberAdmission(admissionId);
     if (meetingId) this.waitingMeetingId = meetingId;
@@ -766,7 +783,12 @@ export class MeetingEntrySession {
     if (this.lobby?.reason !== reason) this.diagnostic("admission_pending", { reason });
     this.link = null;
     this.phase = "prejoin";
-    this.lobby = { reason, requestId: admissionId };
+    const waitingExpiresAtMs = expiresInMs !== undefined ? this.now() + Math.max(0, expiresInMs) : undefined;
+    this.lobby = {
+      reason,
+      requestId: admissionId,
+      ...(waitingExpiresAtMs !== undefined ? { waitingExpiresAtMs } : {}),
+    };
     this.failure = null;
     if (episode.kind === "lobby") {
       episode.lobbyDelayMs = LOBBY_POLL.baseMs;
@@ -785,6 +807,7 @@ export class MeetingEntrySession {
     }
     this.displayName = access.participantName;
     this.rememberAdmission(access.admissionId);
+    this.deps.connectionIds?.persist(access.connectionId);
     this.deps.metric?.("joinCredentialsReadyAt");
     this.diagnostic("access_issued");
     this.access = access;
@@ -899,6 +922,7 @@ export class MeetingEntrySession {
       link: link
         ? { id: link.id, token: link.token, serverUrl: link.serverUrl }
         : null,
+      heldOffline: Boolean(this.episode?.heldOffline),
     };
   }
 
@@ -914,6 +938,7 @@ export class MeetingEntrySession {
       previous.lobby === next.lobby &&
       previous.failure === next.failure &&
       previous.access === next.access &&
+      previous.heldOffline === next.heldOffline &&
       linkSame
     ) {
       return;

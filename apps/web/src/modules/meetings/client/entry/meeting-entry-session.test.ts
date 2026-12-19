@@ -53,6 +53,7 @@ function createHarness(options: { unsupported?: string } = {}) {
   const requests: PendingJoin[] = [];
   const releaseAccess = vi.fn(async () => undefined);
   let storedAdmissionId: string | undefined;
+  let storedConnectionId: string | undefined;
   const admissionIds = {
     load: vi.fn(() => storedAdmissionId),
     persist: vi.fn((id: string) => {
@@ -60,6 +61,14 @@ function createHarness(options: { unsupported?: string } = {}) {
     }),
     clear: vi.fn(() => {
       storedAdmissionId = undefined;
+    }),
+  };
+  const connectionIds = {
+    persist: vi.fn((id: string) => {
+      storedConnectionId = id;
+    }),
+    clear: vi.fn(() => {
+      storedConnectionId = undefined;
     }),
   };
   const diagnostic = vi.fn();
@@ -71,6 +80,7 @@ function createHarness(options: { unsupported?: string } = {}) {
       }),
     releaseAccess,
     admissionIds,
+    connectionIds,
     defaultDisplayName: () => "Guest",
     unsupportedBrowserReason: () => options.unsupported ?? null,
     isOnline: () => online,
@@ -99,6 +109,8 @@ function createHarness(options: { unsupported?: string } = {}) {
     requests,
     releaseAccess,
     admissionIds,
+    connectionIds,
+    getStoredConnectionId: () => storedConnectionId,
     diagnostic,
     setStoredAdmissionId: (id: string | undefined) => {
       storedAdmissionId = id;
@@ -1123,5 +1135,75 @@ describe("pageShown and bfcache recovery (N2-5, N2-6/C5)", () => {
 
     h.session.pageRestoredFromBfcache();
     expect(h.snapshot()).toMatchObject({ phase: "prejoin", link: null, access: null });
+  });
+});
+
+describe("connectionId persistence, offline recovery exit, and server-anchored lobby expiry", () => {
+  it("persists connectionId on adopt and clears it on leave, ended, and MEETING_OPEN_ELSEWHERE (r3 #11)", async () => {
+    const h = createHarness();
+    const link = await joinAndConnect(h);
+    expect(h.getStoredConnectionId()).toBe("connection-1");
+
+    // Takeover clears stored connectionId.
+    h.session.linkDisconnected(link.id, DisconnectReason.PARTICIPANT_REMOVED);
+    await vi.advanceTimersByTimeAsync(0);
+    await h.answer(blocked("MEETING_OPEN_ELSEWHERE", false));
+    expect(h.getStoredConnectionId()).toBeUndefined();
+
+    // Re-joining persists the new connectionId; beginLeave clears it.
+    h.session.retry();
+    await joinAndConnect(h);
+    expect(h.getStoredConnectionId()).toBe("connection-2");
+    h.session.beginLeave();
+    expect(h.getStoredConnectionId()).toBeUndefined();
+
+    // Ending also clears it.
+    const h2 = createHarness();
+    await joinAndConnect(h2);
+    expect(h2.getStoredConnectionId()).toBe("connection-3");
+    h2.session.meetingEnded();
+    expect(h2.getStoredConnectionId()).toBeUndefined();
+  });
+
+  it("surfaces heldOffline on the snapshot while offline recovery pauses and exits cleanly via beginLeave (r3 #7)", async () => {
+    const h = createHarness();
+    const link = await joinAndConnect(h);
+    expect(h.snapshot().heldOffline).toBe(false);
+
+    h.setOnline(false);
+    h.session.linkDisconnected(link.id, DisconnectReason.SIGNAL_CLOSE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.snapshot()).toMatchObject({ phase: "recovering", heldOffline: true });
+    expect(h.requests).toHaveLength(0);
+
+    // Coming back online clears heldOffline and immediately sends the held request.
+    h.setOnline(true);
+    h.session.networkRestored();
+    expect(h.snapshot()).toMatchObject({ phase: "recovering", heldOffline: false });
+    expect(h.requests).toHaveLength(1);
+
+    // Leaving while recovering cancels the episode and transitions cleanly to leaving.
+    h.session.beginLeave();
+    expect(h.snapshot()).toMatchObject({ phase: "leaving", heldOffline: false });
+  });
+
+  it("anchors lobby waitingExpiresAtMs to the server's expiresInMs across polls (r3 #14)", async () => {
+    const h = createHarness();
+    const baseNow = Date.now();
+    h.session.submitPreJoin(submission);
+    await vi.advanceTimersByTimeAsync(0);
+    await h.answer({
+      state: "waiting",
+      reason: "approval",
+      message: "Waiting",
+      admissionId: "adm-ttl",
+      meetingId: "meeting-1",
+      expiresInMs: 120_000,
+    });
+    expect(h.snapshot().lobby).toEqual({
+      reason: "approval",
+      requestId: "adm-ttl",
+      waitingExpiresAtMs: baseNow + 120_000,
+    });
   });
 });

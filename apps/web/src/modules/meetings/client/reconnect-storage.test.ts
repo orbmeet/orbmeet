@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   clearReconnectAdmissionId,
+  clearReconnectConnectionId,
   loadReconnectAdmissionId,
+  loadReconnectConnectionId,
   persistReconnectAdmissionId,
+  persistReconnectConnectionId,
 } from "./reconnect-storage";
 
 function createMemoryStorage(): Storage {
@@ -71,5 +74,18 @@ describe("reconnect storage", () => {
 
     expect(loadReconnectAdmissionId("abc-defg-hij")).toBeUndefined();
     expect(loadReconnectAdmissionId("klm-nopq-rst")).toBe("admission_two");
+  });
+
+  it("persists, loads, and clears tab-scoped connectionIds independently per code", () => {
+    persistReconnectConnectionId("abc-defg-hij", "conn_1");
+    persistReconnectConnectionId("klm-nopq-rst", "conn_2");
+
+    expect(loadReconnectConnectionId("abc-defg-hij")).toBe("conn_1");
+    expect(loadReconnectConnectionId("klm-nopq-rst")).toBe("conn_2");
+    expect(localStorage.getItem("orbmeet.connection.abc-defg-hij")).toBeNull();
+
+    clearReconnectConnectionId("abc-defg-hij");
+    expect(loadReconnectConnectionId("abc-defg-hij")).toBeUndefined();
+    expect(loadReconnectConnectionId("klm-nopq-rst")).toBe("conn_2");
   });
 });

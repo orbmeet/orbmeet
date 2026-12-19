@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { VideoPresets, VideoPresets43 } from "livekit-client";
 import {
-  buildCameraTrackConstraints,
   buildInteractiveRoomOptions,
+  buildVideoCaptureOptions,
   getCameraPublishOptions,
   getScreenShareCaptureOptionsForEnvironment,
   resolveAudioPolicy,
+  videoCaptureOptionsToConstraints,
 } from "./constraints";
 
 const IOS_SAFARI = {
@@ -58,11 +59,11 @@ describe("media constraints & policies", () => {
   });
 
   it("uses 4:3 540p on handsets and 16:9 720p on desktop", () => {
-    expect(buildCameraTrackConstraints(undefined, false, IOS_SAFARI)).toMatchObject({
+    expect(videoCaptureOptionsToConstraints(buildVideoCaptureOptions(undefined, false, IOS_SAFARI))).toMatchObject({
       width: { ideal: VideoPresets43.h540.resolution.width },
       height: { ideal: VideoPresets43.h540.resolution.height },
     });
-    expect(buildCameraTrackConstraints(undefined, false, DESKTOP_CHROME)).toMatchObject({
+    expect(videoCaptureOptionsToConstraints(buildVideoCaptureOptions(undefined, false, DESKTOP_CHROME))).toMatchObject({
       width: { ideal: VideoPresets.h720.resolution.width },
       height: { ideal: VideoPresets.h720.resolution.height },
     });
@@ -70,10 +71,14 @@ describe("media constraints & policies", () => {
     expect(getCameraPublishOptions(DESKTOP_CHROME).degradationPreference).toBe("maintain-framerate");
   });
 
-  it("resolves play-and-record + silent anchor on desktop-mode iPadOS", () => {
-    const policy = resolveAudioPolicy(IPAD_DESKTOP_MODE);
-    expect(policy.audioSessionType).toBe("play-and-record");
-    expect(policy.needsSilentPlaybackAnchor).toBe(true);
+  it("resolves play-and-record on Apple touch and silent anchor only on desktop-mode iPadOS", () => {
+    const ipadPolicy = resolveAudioPolicy(IPAD_DESKTOP_MODE);
+    expect(ipadPolicy.audioSessionType).toBe("play-and-record");
+    expect(ipadPolicy.needsSilentPlaybackAnchor).toBe(true);
+
+    const iphonePolicy = resolveAudioPolicy(IOS_SAFARI);
+    expect(iphonePolicy.audioSessionType).toBe("play-and-record");
+    expect(iphonePolicy.needsSilentPlaybackAnchor).toBe(false);
 
     const desktopPolicy = resolveAudioPolicy(DESKTOP_CHROME);
     expect(desktopPolicy.audioSessionType).toBeNull();

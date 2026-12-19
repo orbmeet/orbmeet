@@ -53,7 +53,7 @@ export type JoinReply =
       serverUrl: string;
       newGuestAdmission: boolean;
     }
-  | { kind: "waiting"; admissionId: string; newGuestAdmission: boolean };
+  | { kind: "waiting"; admissionId: string; newGuestAdmission: boolean; expiresAt: number };
 
 export interface RecorderStatusReply {
   kind: "recorderStatus";

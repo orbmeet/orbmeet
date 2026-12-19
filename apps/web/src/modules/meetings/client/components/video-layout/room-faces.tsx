@@ -325,10 +325,10 @@ interface RoomFacesProps {
   /** A recording: the faces, and none of the controls. */
   readOnly?: boolean;
   /** Hands up, longest-waiting first, as far as this viewer knows them. */
-  raisedHands: readonly { userId: string; userName: string }[];
+  raisedHands: readonly { userId: string; userName: string; nonce?: string }[];
   onShowEveryone: () => void;
   /** Gives the first hand the floor; only for someone who may, and only in the column. */
-  onCallOn?: (userId: string) => void;
+  onCallOn?: (userId: string, raiseId?: string) => void;
 }
 
 /**
@@ -493,7 +493,7 @@ export function RoomFaces({
           </span>
           <button
             type="button"
-            onClick={() => onCallOn(first.userId)}
+            onClick={() => (first.nonce !== undefined ? onCallOn(first.userId, first.nonce) : onCallOn(first.userId))}
             aria-label={`Let ${first.userName} speak`}
             {...stylex.props(pressable.base, motion.tint, focus.ring, styles.callOn)}
           >

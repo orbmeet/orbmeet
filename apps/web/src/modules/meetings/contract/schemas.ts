@@ -56,7 +56,10 @@ const ownConnection = { meetingId: idSchema, connectionId: idSchema };
  */
 const moderatorConnection = { meetingId: idSchema, connectionId: v.optional(idSchema) };
 
-export const endMeetingSchema = v.object({ meetingId: idSchema });
+export const endMeetingSchema = v.object({
+  meetingId: idSchema,
+  connectionId: v.optional(idSchema),
+});
 export const ownConnectionSchema = v.object(ownConnection);
 export const listPendingAdmissionsSchema = v.object(moderatorConnection);
 export const decideAdmissionSchema = v.object({
@@ -78,6 +81,11 @@ export const requestBoardSchema = v.object({ ...ownConnection, requested: v.bool
 export const participantDecisionSchema = v.object({
   ...moderatorConnection,
   admissionId: idSchema,
+});
+export const resolveHandRaiseSchema = v.object({
+  ...moderatorConnection,
+  admissionId: idSchema,
+  raiseId: v.optional(v.pipe(v.string(), v.nonEmpty(), v.maxLength(128))),
 });
 export const decideScreenShareSchema = v.object({
   ...moderatorConnection,

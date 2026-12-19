@@ -2,7 +2,8 @@
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { elementPlainText } from "@orbmeet/whiteboard-core/document";
+import { createEmptyBoardDocument, createPageRecord, elementPlainText } from "@orbmeet/whiteboard-core/document";
+import { plainTextToRichText } from "@orbmeet/whiteboard-core/math";
 import { WhiteboardSyncClient } from "../engine/sync-client.ts";
 import { SyncedWhiteboard, type SyncedWhiteboardHandle, type SyncedWhiteboardProps } from "./synced-whiteboard.tsx";
 
@@ -611,12 +612,13 @@ it("drags large/sparse multi-selections from empty space inside bounds, hides ta
   act(() => { addRowBtn.dispatchEvent(btnMouseDown); });
   expect(btnMouseDown.defaultPrevented).toBe(true);
 
-  // Typing in cell (0,0) updates the table element optimistically
+  // Typing in cell (0,0) buffers locally and commits as one op on Enter/blur
   const firstInput = container.querySelector<HTMLInputElement>("table input")!;
   act(() => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     setter.call(firstInput, "Heading");
     firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+    firstInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   });
   const tblAfterEdit = controller.document.elements[tbl.id];
   expect(tblAfterEdit?.type === "table" && tblAfterEdit.cells[0][0]).toBe("Heading");
@@ -715,4 +717,302 @@ it("avoids ghost selection after empty-text blur dismissal (r3 #1) and simplifie
   expect(elements()).toHaveLength(1);
   const stroke = elements()[0];
   expect(stroke.type === "stroke" && stroke.points.length).toBeLessThan(10);
+});
+
+it("commits dirty text & shape-label drafts on tool switch, discards on document-reset, and auto-grows/shrinks text height", () => {
+  const { canvas, container, controller, pointer, elements } = mountBoard();
+
+  // 1. Place a text box, type multi-line text, mock scrollHeight grow (180), then switch to Pen tool -> MUST commit text + height!
+  act(() => controller.setTool("text"));
+  pointer("pointerdown", "mouse", 60, 150);
+  const textarea = container.querySelector<HTMLTextAreaElement>("textarea.om-wb-text-editor")!;
+  expect(textarea).toBeTruthy();
+
+  let mockScrollHeight = 180;
+  Object.defineProperty(textarea, "scrollHeight", { get: () => mockScrollHeight, configurable: true });
+
+  const setTextareaVal = (el: HTMLTextAreaElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  act(() => { setTextareaVal(textarea, "Line 1\nLine 2\nLine 3\nLine 4"); });
+  // Switch tool to Pen (triggers reset("tool-change")) -> MUST commit dirty draft AND grown height!
+  act(() => { controller.setTool("pen"); });
+
+  expect(elements()).toHaveLength(1);
+  const txtId = elements()[0].id;
+  expect(elementPlainText(controller.document.elements[txtId])).toBe("Line 1\nLine 2\nLine 3\nLine 4");
+  expect(controller.document.elements[txtId].h).toBe(180);
+
+  // 2. Re-open text box, shorten text so scrollHeight shrinks to 44, switch tool -> MUST shrink back down!
+  act(() => { controller.patchUi({ tool: "select", selectedIds: new Set([txtId]), editingElementId: txtId }); });
+  const textarea2 = container.querySelector<HTMLTextAreaElement>("textarea.om-wb-text-editor")!;
+  mockScrollHeight = 44;
+  Object.defineProperty(textarea2, "scrollHeight", { get: () => mockScrollHeight, configurable: true });
+  act(() => { setTextareaVal(textarea2, "Short"); });
+  act(() => { controller.setTool("pen"); });
+  expect(elementPlainText(controller.document.elements[txtId])).toBe("Short");
+  expect(controller.document.elements[txtId].h).toBe(44);
+
+  // 3. Re-open text box, type unsaved text, then trigger document-reset -> MUST discard unsaved draft!
+  act(() => { controller.patchUi({ tool: "select", selectedIds: new Set([txtId]), editingElementId: txtId }); });
+  const textarea3 = container.querySelector<HTMLTextAreaElement>("textarea.om-wb-text-editor")!;
+  act(() => { setTextareaVal(textarea3, "Should be discarded on restore"); });
+  act(() => {
+    controller.notifyDocumentReset();
+    controller.patchUi({ editingElementId: null });
+  });
+  expect(elementPlainText(controller.document.elements[txtId])).toBe("Short");
+
+  // 4. InlineShapeLabelEditor: commits on tool switch, discards on document-reset
+  act(() => {
+    controller.insertElements([{
+      id: "sticky_1",
+      type: "shape",
+      kind: "sticky",
+      pageId: controller.ui.activePageId,
+      zIndex: "a2",
+      x: 300,
+      y: 120,
+      w: 200,
+      h: 180,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#ca8a04",
+      fillColor: "#fef08a",
+      strokeWidth: 1.5,
+      dash: "solid",
+      opacity: 1,
+      label: plainTextToRichText("Initial"),
+    }]);
+    controller.patchUi({ tool: "select", selectedIds: new Set(["sticky_1"]), editingElementId: "sticky_1" });
+  });
+  const shapeInput = container.querySelector<HTMLTextAreaElement>("[data-wb-editor-ui='true'] textarea")!;
+  act(() => { setTextareaVal(shapeInput, "Updated via tool switch"); });
+  act(() => { controller.setTool("pen"); });
+  expect(elementPlainText(controller.document.elements.sticky_1)).toBe("Updated via tool switch");
+
+  act(() => { controller.patchUi({ tool: "select", selectedIds: new Set(["sticky_1"]), editingElementId: "sticky_1" }); });
+  const shapeInput2 = container.querySelector<HTMLTextAreaElement>("[data-wb-editor-ui='true'] textarea")!;
+  act(() => { setTextareaVal(shapeInput2, "Discarded on restore"); });
+  act(() => {
+    controller.notifyDocumentReset();
+    controller.patchUi({ editingElementId: null });
+  });
+  expect(elementPlainText(controller.document.elements.sticky_1)).toBe("Updated via tool switch");
+  void canvas;
+});
+
+it("buffers single-cell table edits into one undo step, preserves concurrent peer edits to other cells, and captures fast pen pointerup", () => {
+  const { canvas, container, controller, elements } = mountBoard();
+
+  // 1. Insert table and confirm it on the server, then type "Hello" letter-by-letter into cell (0,0)
+  act(() => { container.querySelector<HTMLButtonElement>('[aria-label="Table"]')!.click(); });
+  const tbl = elements().find((e) => e.type === "table")!;
+  act(() => {
+    const createOp = controller.store.getPendingOps()[0];
+    expect(controller.store.applyRemoteOp(1, "anon", createOp.op, createOp.clientOpId)).toBe(true);
+  });
+  const inputs = () => container.querySelectorAll<HTMLInputElement>("table input");
+  const setInputVal = (el: HTMLInputElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  const tblCells = () => {
+    const el = controller.document.elements[tbl.id];
+    return el?.type === "table" ? el.cells : null;
+  };
+  for (const prefix of ["H", "He", "Hel", "Hell", "Hello"]) {
+    act(() => { setInputVal(inputs()[0], prefix); });
+  }
+  // Still buffered locally — document not mutated on every keystroke!
+  expect(tblCells()?.[0][0]).toBe("");
+
+  // Meanwhile, a remote peer edits cell (0,1) -> shows up live without clobbering (0,0) draft!
+  act(() => {
+    expect(controller.store.applyRemoteOp(2, "bob", {
+      op: "table.cell",
+      elementId: tbl.id,
+      row: 0,
+      column: 1,
+      value: "Peer cell",
+    })).toBe(true);
+  });
+  expect(inputs()[0].value).toBe("Hello");
+  expect(inputs()[1].value).toBe("Peer cell");
+
+  // Commit cell (0,0) on Enter -> emits ONE op so ONE Undo clears the entire word "Hello" while keeping Bob's cell!
+  act(() => {
+    inputs()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  expect(tblCells()?.[0]).toEqual(["Hello", "Peer cell", ""]);
+  act(() => {
+    const cellOp = controller.store.getPendingOps()[0];
+    expect(controller.store.applyRemoteOp(3, "anon", cellOp.op, cellOp.clientOpId)).toBe(true);
+  });
+  act(() => { controller.store.undo(); });
+  expect(tblCells()?.[0]).toEqual(["", "Peer cell", ""]);
+
+  // 2. Fast pen flick: pointerdown at x=100 -> pointerup at x=350 with NO pointermove -> full stroke (not 1px dot!)
+  act(() => controller.setTool("pen"));
+  act(() => {
+    canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerType: "pen", pointerId: 77, clientX: 100, clientY: 120,
+    }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerType: "pen", pointerId: 77, clientX: 350, clientY: 220,
+    }));
+  });
+  const stroke = elements().find((e) => e.type === "stroke")!;
+  expect(stroke).toBeDefined();
+  expect(stroke.w).toBeGreaterThan(200);
+  expect(stroke.h).toBeGreaterThan(50);
+});
+
+it("invalidates stale presenter spot on unfollowed page change for rejoinFollow and flushes typed deferredFollow after gestures", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    disconnect() {}
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+  const sockets: Array<{
+    readyState: number;
+    onopen?: () => void;
+    onmessage?: (ev: { data: string }) => void;
+    close: () => void;
+    send: (data: string) => void;
+  }> = [];
+  class FakeWS {
+    static readonly OPEN = 1;
+    static readonly CONNECTING = 0;
+    readyState = 1;
+    bufferedAmount = 0;
+    onopen?: () => void;
+    onmessage?: (ev: { data: string }) => void;
+    send() {}
+    close() { this.readyState = 3; }
+    constructor() { sockets.push(this); }
+  }
+  vi.stubGlobal("WebSocket", FakeWS);
+
+  const followerToken = `h.${btoa(JSON.stringify({
+    sub: "student_1",
+    name: "Student",
+    capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+  })).replace(/=/g, "")}.s`;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  mountedContainer = container;
+  const ref = createRef<SyncedWhiteboardHandle>();
+  root = createRoot(container);
+  act(() => {
+    root.render(
+      <SyncedWhiteboard
+        ref={ref}
+        whiteboardUrl="https://app.test"
+        token={followerToken}
+        presents={true}
+      />,
+    );
+  });
+
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  const initialDoc = createEmptyBoardDocument("page_1");
+  initialDoc.pages.push(createPageRecord({ id: "page_2", name: "Page 2" }));
+  initialDoc.nav = { pageId: "page_1", presenterId: "host_1", roam: false };
+
+  act(() => {
+    sockets[0].onopen?.();
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "welcome",
+        seq: 1,
+        documentEpoch: 1,
+        document: initialDoc,
+        capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+        roomState: { roomSizeBytes: 0, roomSizeLimitBytes: 20_000_000, roomSizeExceeded: false },
+      }),
+    });
+  });
+
+  const { controller } = ref.current!;
+  expect(controller.ui.activePageId).toBe("page_1");
+
+  // 1. Presenter sends spotlight on page 1
+  act(() => {
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "ephemeral",
+        sessionId: "host_sess",
+        userId: "host_1",
+        userName: "Host",
+        event: { kind: "presenter.view", pageId: "page_1", focus: { x: 400, y: 300 } },
+      }),
+    });
+  });
+
+  // 2. Follower unfollows while on page 1, then presenter navigates to page 2 (no new spotlight yet!)
+  act(() => { controller.patchUi({ following: false }); });
+  act(() => {
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "op",
+        seq: 2,
+        actorId: "host_1",
+        op: { op: "nav.set", pageId: "page_2", presenterId: "host_1" },
+      }),
+    });
+  });
+  expect(controller.ui.activePageId).toBe("page_1");
+
+  // 3. Follower clicks Rejoin Follow -> MUST jump to page 2 (NOT stay stuck on stale page 1 spot!)
+  const followBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+    (b) => b.textContent?.includes("Follow"),
+  );
+  expect(followBtn).toBeTruthy();
+  act(() => { followBtn!.click(); });
+  expect(controller.ui.following).toBe(true);
+  expect(controller.ui.activePageId).toBe("page_2");
+
+  // 4. Follower begins a pen gesture on page 2 while presenter switches back to page 1
+  const page2Canvas = container.querySelector<HTMLCanvasElement>('[data-whiteboard-page-id="page_2"] canvas[data-wb-ink]')!;
+  page2Canvas.setPointerCapture = vi.fn();
+  page2Canvas.hasPointerCapture = () => false;
+  page2Canvas.getBoundingClientRect = () => new DOMRect(0, 0, 1000, 800);
+  act(() => {
+    page2Canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerType: "pen", pointerId: 88, clientX: 120, clientY: 120,
+    }));
+  });
+  act(() => {
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "op",
+        seq: 3,
+        actorId: "host_1",
+        op: { op: "nav.set", pageId: "page_1", presenterId: "host_1" },
+      }),
+    });
+  });
+  // Still on page 2 during active gesture (deferred!)
+  expect(controller.ui.activePageId).toBe("page_2");
+
+  // Lifting pen flushes deferred follow with `{ pageId: "page_1", frameAlways: true }` -> jumps to page 1!
+  act(() => {
+    page2Canvas.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerType: "pen", pointerId: 88, clientX: 160, clientY: 160,
+    }));
+  });
+  expect(controller.ui.activePageId).toBe("page_1");
 });

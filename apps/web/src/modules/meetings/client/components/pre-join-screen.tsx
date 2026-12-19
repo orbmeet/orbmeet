@@ -1,6 +1,6 @@
 import * as React from "react";
 import { isKey } from "@orbmeet/ui/keyboard";
-import { Avatar, BottomSheet, BrandMark, Button } from "@orbmeet/ui/react";
+import { Avatar, BottomSheet, BrandMark, Button, useCommittedRef } from "@orbmeet/ui/react";
 import { spinner as spinnerRing } from "@orbmeet/ui/styles/animations";
 import { focus, layout, motion, pressable } from "@orbmeet/ui/styles/atoms";
 import * as stylex from "@stylexjs/stylex";
@@ -43,6 +43,8 @@ export interface PreJoinScreenProps {
   waitingForHost?: boolean;
   waitingReason?: MeetingWaitingReason | null;
   waitingRequestId?: string | null;
+  /** Local-clock epoch ms when the current approval request expires on the server. */
+  waitingExpiresAtMs?: number | null;
   /** True when no occurrence is currently open for this link. */
   noOpenMeeting?: boolean;
   /** Whether this principal is allowed to open the occurrence. */
@@ -101,6 +103,7 @@ export function PreJoinScreen({
   waitingForHost = false,
   waitingReason = null,
   waitingRequestId = null,
+  waitingExpiresAtMs = null,
   noOpenMeeting = false,
   canStartMeeting = false,
   alreadyInMeeting = false,
@@ -219,10 +222,7 @@ export function PreJoinScreen({
   const [earlyJoinWindowOpen, setEarlyJoinWindowOpen] = React.useState(
     () => !scheduledNotOpenYet || (earlyJoinOpensAtMs !== null && Date.now() >= earlyJoinOpensAtMs),
   );
-  const onScheduledWindowOpenRef = React.useRef(onScheduledWindowOpen);
-  React.useEffect(() => {
-    onScheduledWindowOpenRef.current = onScheduledWindowOpen;
-  }, [onScheduledWindowOpen]);
+  const onScheduledWindowOpenRef = useCommittedRef(onScheduledWindowOpen);
   React.useEffect(() => {
     if (!scheduledNotOpenYet || earlyJoinOpensAtMs === null) {
       setEarlyJoinWindowOpen(!scheduledNotOpenYet);
@@ -244,7 +244,7 @@ export function PreJoinScreen({
     return () => {
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [scheduledNotOpenYet, earlyJoinOpensAtMs]);
+  }, [scheduledNotOpenYet, earlyJoinOpensAtMs, onScheduledWindowOpenRef]);
 
   const isScheduledNotOpenYet = scheduledNotOpenYet && !earlyJoinWindowOpen;
 
@@ -287,23 +287,17 @@ export function PreJoinScreen({
         : "Camera is off";
 
   const [approvalCountdown, setApprovalCountdown] = React.useState(ADMISSION_PENDING_TTL_MS);
-  const approvalStartRef = React.useRef<number | null>(null);
   React.useEffect(() => {
     if (waitingReason !== "approval") {
-      approvalStartRef.current = null;
       setApprovalCountdown(ADMISSION_PENDING_TTL_MS);
       return;
     }
-    // This effect only restarts when the reason or server-issued admission id
-    // changes, so a renewed approval lease gets its own full countdown.
-    approvalStartRef.current = Date.now();
-    const start = approvalStartRef.current;
-    const tick = () =>
-      setApprovalCountdown(Math.max(0, ADMISSION_PENDING_TTL_MS - (Date.now() - start)));
+    const targetMs = waitingExpiresAtMs ?? Date.now() + ADMISSION_PENDING_TTL_MS;
+    const tick = () => setApprovalCountdown(Math.max(0, targetMs - Date.now()));
     tick();
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [waitingReason, waitingRequestId]);
+  }, [waitingReason, waitingRequestId, waitingExpiresAtMs]);
 
   const countdownText = `${Math.floor(approvalCountdown / 60_000)}:${String(
     Math.floor((approvalCountdown % 60_000) / 1000),
@@ -344,9 +338,12 @@ export function PreJoinScreen({
         ? `${hostName}\u2019s meeting`
         : "Ready to join?");
   const eyebrow = spaceName && spaceName !== heading ? spaceName : null;
+  // Waiting for moderator approval implies an occurrence is already open, even
+  // if the initial route loader snapshot saw no open meeting before the host started.
+  const effectiveNoOpenMeeting = noOpenMeeting && waitingReason !== "approval";
   const status = isScheduledNotOpenYet
     ? `Opens 15 minutes before ${scheduledTimeLabel ?? "it starts"}`
-    : noOpenMeeting
+    : effectiveNoOpenMeeting
       ? canStartMeeting
         ? "Not started yet. Joining starts it."
         : "Not started yet. You'll wait here for the host."
@@ -355,7 +352,7 @@ export function PreJoinScreen({
         : "In progress";
   const statusTone: "live" | "closed" | "idle" = isScheduledNotOpenYet
     ? "closed"
-    : noOpenMeeting
+    : effectiveNoOpenMeeting
       ? "idle"
       : "live";
   const languageOption = SPEECH_LANGUAGE_OPTIONS.find((option) => option.tag === captionLanguage);

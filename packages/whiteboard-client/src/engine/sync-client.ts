@@ -2,10 +2,7 @@ import { WHITEBOARD_CONFIG } from "@orbmeet/whiteboard-core/config";
 import type { BoardDocument } from "@orbmeet/whiteboard-core/document";
 import type { BoardOp, OpRejectReason } from "@orbmeet/whiteboard-core/ops";
 import { WHITEBOARD_WS_SUBPROTOCOL } from "@orbmeet/whiteboard-core/protocol";
-import {
-  decodeUnverifiedWhiteboardJwtPayload,
-  type WhiteboardCapabilities,
-} from "@orbmeet/whiteboard-core/whiteboard-jwt";
+import type { WhiteboardCapabilities } from "@orbmeet/whiteboard-core/whiteboard-jwt";
 import {
   TERMINAL_CLOSE_REASONS,
   WHITEBOARD_CLOSE_CODES,
@@ -16,6 +13,7 @@ import {
   type ServerWireMessage,
   type WhiteboardRoomState,
 } from "@orbmeet/whiteboard-core/wire";
+import type { PendingOp } from "./store.ts";
 
 export interface WhiteboardConnectAttempt {
   tokenRejected: boolean;
@@ -32,6 +30,8 @@ interface RemoteEphemeralMessage {
 
 export interface SyncClientHandlers {
   onStatusChange: (status: "connecting" | "online" | "offline" | "fatal", fatalReason?: string) => void;
+  /** Optional barrier resolved before processing `welcome` (e.g. awaiting initial IDB offline journal load). */
+  beforeWelcome?: () => Promise<void> | void;
   onWelcome: (welcome: {
     seq: number;
     documentEpoch?: number;
@@ -49,41 +49,37 @@ export interface SyncClientHandlers {
   onPermissions: (capabilities: WhiteboardCapabilities) => void;
   onRoomState: (state: WhiteboardRoomState) => void;
   getLastSeq: () => number;
+  /** Current FIFO pending ops for automatic rate-limit NACK backoff retries. */
+  getPendingOps?: () => readonly PendingOp[];
 }
 
 const INITIAL_BACKOFF_MS = 400;
 const MAX_BACKOFF_MS = 5_000;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const SEND_WINDOW_MS = 1_050;
+const RATE_LIMIT_BASE_DELAY_MS = 500;
+const MAX_RATE_LIMIT_RETRIES = 4;
 // Stay safely below server ingress caps (8 MiB/s, 120 ops/s) so multi-frame
 // bursts like Undo Clear Page never trigger rate-limit NACKs.
 const MAX_BURST_BYTES_PER_WINDOW = Math.floor(WHITEBOARD_CONFIG.CLIENT_INGRESS_BYTES_PER_SECOND * 0.75);
 const MAX_BURST_OPS_PER_WINDOW = Math.floor(WHITEBOARD_CONFIG.CLIENT_INGRESS_OPS_PER_SECOND * 0.75);
 const UTF8_ENCODER = new TextEncoder();
 
-function extractWsRequest(uri: string): { url: string; token: string | null; generation: number | null } {
+function extractWsRequest(uri: string): { url: string; token: string | null } {
   const parsed = new URL(uri);
   const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ""));
   const token = hashParams.get("token") ?? parsed.searchParams.get("token");
   parsed.hash = "";
   parsed.searchParams.delete("token");
-
-  let generation: number | null = null;
-  if (token) {
-    const claims = decodeUnverifiedWhiteboardJwtPayload(token);
-    if (claims && typeof claims.generation === "number") {
-      generation = claims.generation;
-    }
-  }
-  return { url: parsed.toString(), token, generation };
+  return { url: parsed.toString(), token };
 }
 
 /**
  * Clean, self-contained two-lane WebSocket sync client:
  * - Authenticates via `Sec-WebSocket-Protocol: [<jwt>, "orbmeet-wb-v2"]`
- * - Supports fast delta catch-up (`hello { lastSeq }`) on brief disconnects
- * - Forces full hydration when node generation changes
+ * - Supports fast delta catch-up (`hello { lastSeq, documentEpoch }`) on brief disconnects
  * - Applies in-place `permissions` updates without dropping the socket
+ * - Retries transient `rate_limited` NACKs with jittered exponential backoff in FIFO order
  * - Handles wake recovery (`online` / `visibilitychange`) and jittered backoff
  */
 export class WhiteboardSyncClient {
@@ -96,13 +92,17 @@ export class WhiteboardSyncClient {
   private connectGen = 0;
   private attempt = 0;
   private tokenRejected = false;
-  private lastGeneration: number | null = null;
   private lastDocumentEpoch: number | null = null;
   private hasHydratedOnce = false;
   private forceFullHydration = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private paceTimer: ReturnType<typeof setTimeout> | null = null;
+  private rateLimitTimer: ReturnType<typeof setTimeout> | null = null;
+  private rateLimitPaused = false;
+  private rateLimitRetries = 0;
+  private holdingMessages = false;
+  private readonly heldMessages: ServerWireMessage[] = [];
   private readonly sendQueue: Array<{ payload: string; bytes: number }> = [];
   private readonly sentHistory: Array<{ at: number; bytes: number }> = [];
   private welcomed = false;
@@ -165,6 +165,9 @@ export class WhiteboardSyncClient {
    */
   sendOp(clientOpId: string, op: BoardOp, collaborativeGuard?: { expectedOp: BoardOp }): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.welcomed) return;
+    // While paused for rate-limit backoff, let `BoardStore.pending` remain the
+    // single FIFO queue so new ops cannot jump ahead of backed-off ops.
+    if (this.rateLimitPaused) return;
     const msg: ClientWireMessage = {
       type: "op",
       clientOpId,
@@ -197,6 +200,7 @@ export class WhiteboardSyncClient {
       this.sendQueue.length = 0;
       return;
     }
+    if (this.rateLimitPaused) return;
     while (this.sendQueue.length > 0) {
       const next = this.sendQueue[0];
       if (next.bytes === 0) {
@@ -283,10 +287,26 @@ export class WhiteboardSyncClient {
       clearTimeout(this.paceTimer);
       this.paceTimer = null;
     }
+    if (this.rateLimitTimer !== null) {
+      clearTimeout(this.rateLimitTimer);
+      this.rateLimitTimer = null;
+    }
+  }
+
+  private resetRateLimitBackoff(): void {
+    if (this.rateLimitTimer !== null) {
+      clearTimeout(this.rateLimitTimer);
+      this.rateLimitTimer = null;
+    }
+    this.rateLimitPaused = false;
+    this.rateLimitRetries = 0;
   }
 
   private closeCurrentSocket(): void {
     this.sendQueue.length = 0;
+    this.holdingMessages = false;
+    this.heldMessages.length = 0;
+    this.resetRateLimitBackoff();
     if (!this.ws) return;
     const old = this.ws;
     this.ws = null;
@@ -324,10 +344,9 @@ export class WhiteboardSyncClient {
     if (gen !== this.connectGen || this.disposed) return;
     let url: string;
     let token: string | null;
-    let generation: number | null;
     let ws: WebSocket;
     try {
-      ({ url, token, generation } = extractWsRequest(rawUri));
+      ({ url, token } = extractWsRequest(rawUri));
       const protocols = token ? [token, WHITEBOARD_WS_SUBPROTOCOL] : [WHITEBOARD_WS_SUBPROTOCOL];
       ws = new WebSocket(url, protocols);
     } catch {
@@ -336,10 +355,10 @@ export class WhiteboardSyncClient {
       }
       return;
     }
-    const generationChanged =
-      generation !== null && this.lastGeneration !== null && generation !== this.lastGeneration;
     this.ws = ws;
     this.welcomed = false;
+    this.holdingMessages = false;
+    this.heldMessages.length = 0;
 
     this.handshakeTimer = setTimeout(() => {
       if (gen === this.connectGen && !this.welcomed) {
@@ -350,7 +369,7 @@ export class WhiteboardSyncClient {
 
     ws.onopen = () => {
       if (gen !== this.connectGen || this.disposed) return;
-      const shouldRequestDelta = !generationChanged && this.hasHydratedOnce && !this.forceFullHydration;
+      const shouldRequestDelta = this.hasHydratedOnce && !this.forceFullHydration;
       const lastSeq = shouldRequestDelta
         ? this.handlers.getLastSeq()
         : undefined;
@@ -371,85 +390,22 @@ export class WhiteboardSyncClient {
         return;
       }
 
-      if (msg.type === "welcome") {
-        const wasAlreadyWelcomed = this.welcomed;
-        const epochChanged =
-          msg.documentEpoch !== undefined
-          && this.lastDocumentEpoch !== null
-          && msg.documentEpoch !== this.lastDocumentEpoch;
-        const isReset = Boolean(msg.reset || wasAlreadyWelcomed || epochChanged);
-        // Always flush stale queued frames on any welcome (including in-place restore reset).
-        this.sendQueue.length = 0;
-        if (msg.document !== undefined) {
-          this.forceFullHydration = false;
-        }
-        this.welcomed = true;
-        this.hasHydratedOnce = true;
-        this.attempt = 0;
-        this.tokenRejected = false;
-        if (generation !== null) this.lastGeneration = generation;
-        if (msg.documentEpoch !== undefined) this.lastDocumentEpoch = msg.documentEpoch;
-        this.clearTimers();
-        this.handlers.onWelcome({
-          seq: msg.seq,
-          documentEpoch: msg.documentEpoch,
-          reset: isReset,
-          document: msg.document,
-          committedClientOpIds: msg.committedClientOpIds,
-          ops: msg.ops,
-          capabilities: msg.capabilities,
-          roomState: msg.roomState,
-        });
-        // `onWelcome` may reject an inconsistent delta and trigger
-        // `requestFullRehydration()`, closing this socket and emitting "offline".
-        // Only advertise "online" if this exact socket is still active.
-        if (gen === this.connectGen && this.ws === ws && !this.disposed && !this.forceFullHydration) {
-          this.handlers.onStatusChange("online");
-        }
+      if (this.holdingMessages) {
+        this.heldMessages.push(msg);
         return;
       }
 
-      switch (msg.type) {
-        case "op":
-          this.handlers.onOp(msg.seq, msg.actorId, msg.op, msg.clientOpId);
-          return;
-        case "nack":
-          this.handlers.onNack(msg.clientOpId, msg.reason, msg.message);
-          return;
-        case "ephemeral":
-          this.handlers.onEphemeral({
-            sessionId: msg.sessionId,
-            userId: msg.userId,
-            userName: msg.userName,
-            ...(msg.principalKey ? { principalKey: msg.principalKey } : {}),
-            event: msg.event,
-          });
-          return;
-        case "peer.left":
-          this.handlers.onPeerLeft?.(msg.sessionId);
-          return;
-        case "permissions":
-          this.handlers.onPermissions(msg.capabilities);
-          return;
-        case "room.state":
-          this.handlers.onRoomState(msg.state);
-          return;
-        case "reconnect":
-          this.tokenRejected = true;
-          this.closeCurrentSocket();
-          this.handlers.onStatusChange("offline");
-          this.scheduleReconnect(50 + Math.round(Math.random() * 450));
-          return;
-        case "pong":
-          return;
-      }
+      this.dispatchWireMessage(ws, gen, msg);
     };
 
     ws.onclose = (ev) => {
       if (gen !== this.connectGen || this.disposed) return;
       this.ws = null;
       this.welcomed = false;
+      this.holdingMessages = false;
+      this.heldMessages.length = 0;
       this.sendQueue.length = 0;
+      this.resetRateLimitBackoff();
       this.clearTimers();
 
       if (ev.code === WHITEBOARD_CLOSE_CODES.ERROR && TERMINAL_CLOSE_REASONS.has(ev.reason)) {
@@ -472,6 +428,165 @@ export class WhiteboardSyncClient {
     ws.onerror = () => {
       // `onclose` follows and schedules reconnect cleanly
     };
+  }
+
+  private dispatchWireMessage(ws: WebSocket, gen: number, msg: ServerWireMessage): void {
+    if (gen !== this.connectGen || this.disposed || this.ws !== ws) return;
+
+    if (msg.type === "welcome") {
+      if (this.handshakeTimer !== null) {
+        clearTimeout(this.handshakeTimer);
+        this.handshakeTimer = null;
+      }
+      const barrier = this.handlers.beforeWelcome?.();
+      if (barrier) {
+        this.holdingMessages = true;
+        void barrier.then(
+          () => {
+            if (gen !== this.connectGen || this.disposed || this.ws !== ws) return;
+            this.holdingMessages = false;
+            this.processWelcome(ws, gen, msg);
+            this.drainHeldMessages(ws, gen);
+          },
+          () => {
+            if (gen !== this.connectGen || this.disposed || this.ws !== ws) return;
+            this.holdingMessages = false;
+            this.processWelcome(ws, gen, msg);
+            this.drainHeldMessages(ws, gen);
+          },
+        );
+        return;
+      }
+      this.processWelcome(ws, gen, msg);
+      return;
+    }
+
+    switch (msg.type) {
+      case "op":
+        if (msg.clientOpId) {
+          this.rateLimitRetries = 0;
+        }
+        this.handlers.onOp(msg.seq, msg.actorId, msg.op, msg.clientOpId);
+        return;
+      case "nack":
+        if (msg.reason === "rate_limited" && this.handlers.getPendingOps) {
+          this.handleRateLimitedNack(ws, gen, msg.clientOpId, msg.message);
+          return;
+        }
+        this.handlers.onNack(msg.clientOpId, msg.reason, msg.message);
+        return;
+      case "ephemeral":
+        this.handlers.onEphemeral({
+          sessionId: msg.sessionId,
+          userId: msg.userId,
+          userName: msg.userName,
+          ...(msg.principalKey ? { principalKey: msg.principalKey } : {}),
+          event: msg.event,
+        });
+        return;
+      case "peer.left":
+        this.handlers.onPeerLeft?.(msg.sessionId);
+        return;
+      case "permissions":
+        this.handlers.onPermissions(msg.capabilities);
+        return;
+      case "room.state":
+        this.handlers.onRoomState(msg.state);
+        return;
+      case "reconnect":
+        this.tokenRejected = true;
+        this.closeCurrentSocket();
+        this.handlers.onStatusChange("offline");
+        this.scheduleReconnect(50 + Math.round(Math.random() * 450));
+        return;
+      case "pong":
+        return;
+    }
+  }
+
+  private drainHeldMessages(ws: WebSocket, gen: number): void {
+    while (this.heldMessages.length > 0 && !this.holdingMessages) {
+      if (gen !== this.connectGen || this.disposed || this.ws !== ws) {
+        this.heldMessages.length = 0;
+        return;
+      }
+      const next = this.heldMessages.shift()!;
+      this.dispatchWireMessage(ws, gen, next);
+    }
+  }
+
+  private processWelcome(
+    ws: WebSocket,
+    gen: number,
+    msg: Extract<ServerWireMessage, { type: "welcome" }>,
+  ): void {
+    const wasAlreadyWelcomed = this.welcomed;
+    const epochChanged =
+      msg.documentEpoch !== undefined
+      && this.lastDocumentEpoch !== null
+      && msg.documentEpoch !== this.lastDocumentEpoch;
+    const isReset = Boolean(msg.reset || wasAlreadyWelcomed || epochChanged);
+    // Always flush stale queued frames on any welcome (including in-place restore reset).
+    this.sendQueue.length = 0;
+    this.resetRateLimitBackoff();
+    if (msg.document !== undefined) {
+      this.forceFullHydration = false;
+    }
+    this.welcomed = true;
+    this.hasHydratedOnce = true;
+    this.attempt = 0;
+    this.tokenRejected = false;
+    if (msg.documentEpoch !== undefined) this.lastDocumentEpoch = msg.documentEpoch;
+    this.clearTimers();
+    this.handlers.onWelcome({
+      seq: msg.seq,
+      documentEpoch: msg.documentEpoch,
+      reset: isReset,
+      document: msg.document,
+      committedClientOpIds: msg.committedClientOpIds,
+      ops: msg.ops,
+      capabilities: msg.capabilities,
+      roomState: msg.roomState,
+    });
+    // `onWelcome` may reject an inconsistent delta and trigger
+    // `requestFullRehydration()`, closing this socket and emitting "offline".
+    // Only advertise "online" if this exact socket is still active.
+    if (gen === this.connectGen && this.ws === ws && !this.disposed && !this.forceFullHydration) {
+      this.handlers.onStatusChange("online");
+    }
+  }
+
+  private handleRateLimitedNack(ws: WebSocket, gen: number, clientOpId: string, message: string): void {
+    // Already paused in a backoff window for this burst: swallow subsequent rate-limit
+    // NACKs from the same burst without burning extra retry attempts.
+    if (this.rateLimitPaused) {
+      this.sendQueue.length = 0;
+      return;
+    }
+    if (this.rateLimitRetries >= MAX_RATE_LIMIT_RETRIES) {
+      this.resetRateLimitBackoff();
+      this.handlers.onNack(clientOpId, "rate_limited", message);
+      return;
+    }
+    this.rateLimitRetries += 1;
+    this.rateLimitPaused = true;
+    this.sendQueue.length = 0;
+    if (this.paceTimer !== null) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
+    const baseDelay = RATE_LIMIT_BASE_DELAY_MS * 2 ** (this.rateLimitRetries - 1);
+    const jitteredDelay = Math.round(baseDelay * (0.75 + Math.random() * 0.5));
+    this.rateLimitTimer = setTimeout(() => {
+      this.rateLimitTimer = null;
+      if (gen !== this.connectGen || this.disposed || this.ws !== ws || !this.welcomed) return;
+      this.rateLimitPaused = false;
+      this.sendQueue.length = 0;
+      const pending = this.handlers.getPendingOps?.() ?? [];
+      for (const item of pending) {
+        this.sendOp(item.clientOpId, item.op, item.collaborativeGuard);
+      }
+    }, jitteredDelay);
   }
 
   private scheduleReconnect(explicitDelayMs?: number): void {

@@ -80,7 +80,7 @@ export interface MeetingCommandInput {
   /** Omit for anyone who cannot change the join policy. */
   security?: { secured: boolean; pending: boolean; toggle: () => void };
   /** Raised hands, longest-waiting first, for whoever can give the floor. */
-  hands?: { queue: readonly { userId: string; userName: string }[]; callOn: (userId: string) => void };
+  hands?: { queue: readonly { userId: string; userName: string; nonce?: string }[]; callOn: (userId: string, raiseId?: string) => void };
   /** Everyone else here, to write to privately. */
   messagePrivately?: { people: readonly { id: string; name: string }[]; open: (person: { id: string; name: string }) => void };
   copyLink: () => void;
@@ -129,7 +129,10 @@ export function buildMeetingCommands(input: MeetingCommandInput): MeetingCommand
       hint: index === 0 ? "First in line" : `${ordinal(index + 1)} in line`,
       keywords: ["hand", "call", "speak", "floor", "question"],
       icon: Hand,
-      run: () => input.hands?.callOn(hand.userId),
+      run: () =>
+        hand.nonce !== undefined
+          ? input.hands?.callOn(hand.userId, hand.nonce)
+          : input.hands?.callOn(hand.userId),
     });
   });
   for (const person of input.messagePrivately?.people ?? []) {

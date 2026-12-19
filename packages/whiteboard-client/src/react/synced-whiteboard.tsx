@@ -54,7 +54,6 @@ import {
   type BoardPlugin,
 } from "../engine/controller.ts";
 import { selectionBounds } from "../engine/hit-test.ts";
-import { savePendingOps } from "../engine/pending-ops-idb.ts";
 import { BoardStore } from "../engine/store.ts";
 import { useBoardImageCache } from "./use-board-images.ts";
 import { useBoardViewport } from "./use-board-viewport.ts";
@@ -298,10 +297,7 @@ export function SyncedWhiteboard({
   }, [doc, onContentStateChange]);
 
   // Determine presenter state
-  const navControllerId = ui.roomState?.navigationControllerUserId ?? null;
-  const isPresenter = presents && !readOnlySurface && (
-    navControllerId !== null ? navControllerId === identity.userId : identity.isHost
-  );
+  const isPresenter = presents && !readOnlySurface && identity.isHost;
   const isPresenterRef = useRef(isPresenter);
   useEffect(() => {
     isPresenterRef.current = isPresenter;
@@ -374,11 +370,12 @@ export function SyncedWhiteboard({
   const boardStorageKey = whiteboardId || whiteboardUrl || undefined;
   const markHydrated = useCallback(() => setHydrated(true), []);
 
-  useBoardSync({
+  const { offlinePersistenceFailed } = useBoardSync({
     store,
     controller,
     syncClientRef,
     boardStorageKey,
+    userId: identity.userId,
     whiteboardUrl,
     token,
     getWebSocketUri,
@@ -389,12 +386,6 @@ export function SyncedWhiteboard({
     onPeerLeft: clearPresenterSession,
     onRemotePresenterView: handleRemotePresenterView,
   });
-
-  // Persist unacknowledged pending ops per board in IndexedDB for reload durability.
-  useEffect(() => {
-    if (!boardStorageKey) return;
-    void savePendingOps(boardStorageKey, store.getPendingOps());
-  }, [boardStorageKey, store, ui.pendingOpsCount, doc]);
 
   // Warn before closing/reloading the tab while local edits are still unsynced.
   useEffect(() => {
@@ -470,11 +461,7 @@ export function SyncedWhiteboard({
       const clamped = Math.max(0, Math.min(index, pages.length - 1));
       const target = pages[clamped];
       if (!target) return;
-      const pageChanged = target.id !== controller.ui.activePageId;
-      controller.patchUi({
-        activePageId: target.id,
-        ...(pageChanged ? { selectedIds: new Set(), editingElementId: null } : {}),
-      });
+      controller.patchUi({ activePageId: target.id });
       setCameraImmediate((curr) =>
         cameraForPage(clamped, viewportRef.current, insetsRef.current, pages, isFitZoomRef.current ? undefined : curr.zoom),
       );
@@ -995,9 +982,13 @@ export function SyncedWhiteboard({
             {hydrated && ui.syncStatus === "offline" && (
               <div role="status" data-wb-sync-indicator="offline" {...stylex.props(styles.pill, styles.pillWarn)}>
                 <span>
-                  {ui.pendingOpsCount > 0
-                    ? `Offline — ${ui.pendingOpsCount} unsynced ${ui.pendingOpsCount === 1 ? "change" : "changes"} saved locally`
-                    : "Offline — changes will save locally until reconnected"}
+                  {offlinePersistenceFailed
+                    ? (ui.pendingOpsCount > 0
+                      ? `Offline — ${ui.pendingOpsCount} unsynced ${ui.pendingOpsCount === 1 ? "change" : "changes"} (local save unavailable; keep tab open)`
+                      : "Offline — local save unavailable; keep tab open until reconnected")
+                    : (ui.pendingOpsCount > 0
+                      ? `Offline — ${ui.pendingOpsCount} unsynced ${ui.pendingOpsCount === 1 ? "change" : "changes"} saved locally`
+                      : "Offline — changes will save locally until reconnected")}
                 </span>
               </div>
             )}

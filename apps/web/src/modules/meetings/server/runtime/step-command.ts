@@ -198,7 +198,7 @@ export function applyCommand(
     case "resolveHand": {
       requireModerator(state, input.subject);
       const target = state.admissions[input.admissionId];
-      if (target?.hand) {
+      if (target?.hand && (input.raiseId === undefined || target.hand.raiseId === input.raiseId)) {
         target.hand = null;
         touch(target, now);
       }
@@ -400,6 +400,31 @@ export function applyCommand(
         const egressBusy = Boolean(state.egress.egressId || state.egress.op || state.egress.desired);
         if (occupied || egressBusy) {
           throw Errors.CONFLICT("Meeting is still active.");
+        }
+      }
+      if (input.connectionId) {
+        const callerAttempt = state.attempts[input.connectionId];
+        const callerAdmission = callerAttempt ? state.admissions[callerAttempt.admissionId] : undefined;
+        if (
+          callerAttempt &&
+          callerAdmission &&
+          ownsAdmission(input.subject, callerAdmission) &&
+          callerAttempt.endReason !== "unused" &&
+          callerAttempt.endReason !== "released"
+        ) {
+          if (callerAttempt.joinedAt === null) {
+            const joinedAt = Math.max(now, callerAttempt.issuedAt);
+            callerAttempt.joinedAt = joinedAt;
+            if (callerAttempt.endedAt !== null) {
+              callerAttempt.endedAt = Math.max(callerAttempt.endedAt, joinedAt);
+            }
+          }
+          if (state.meta.firstJoinedAt === null) {
+            state.meta.firstJoinedAt = callerAttempt.joinedAt;
+            if (state.meta.phase === "provisional") {
+              state.meta.phase = "live";
+            }
+          }
         }
       }
       endMeeting(state, input.reason, now);

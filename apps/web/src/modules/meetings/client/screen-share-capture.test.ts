@@ -6,6 +6,7 @@ import { ada, host, Meeting } from "@/modules/meetings/server/runtime/step-test-
 import {
   SCREEN_SHARE_DECISION_TIMEOUT_MS,
   SCREEN_SHARE_DENIED_NOTICE_MS,
+  SCREEN_SHARE_DISPATCH_TIMEOUT_MS,
   SCREEN_SHARE_PERMISSION_TIMEOUT_MS,
   ScreenShareCapture,
   type ScreenShareCapturePort,
@@ -529,14 +530,63 @@ describe("ScreenShareCapture, whatever arrives first", () => {
       // Second request must NOT be sent until the earlier withdraw settles on the server
       expect(port.request).toHaveBeenCalledTimes(1);
 
-      // Waiting on the slow withdraw must NOT burn the moderator decision timeout before dispatch
-      await vi.advanceTimersByTimeAsync(SCREEN_SHARE_DECISION_TIMEOUT_MS + 1_000);
+      // A slow (but bounded) withdraw must settle before dispatch and must NOT burn
+      // the moderator decision timeout before the second request is dispatched.
+      await vi.advanceTimersByTimeAsync(SCREEN_SHARE_DISPATCH_TIMEOUT_MS - 1_000);
       expect(state()).toBe("pending");
       expect(port.notify).not.toHaveBeenCalledWith("decision-timed-out");
+      expect(port.notify).not.toHaveBeenCalledWith("request-failed");
 
       finishWithdraw();
       await vi.advanceTimersByTimeAsync(0);
       expect(order).toEqual(["request", "withdraw:start", "withdraw:end", "request"]);
+      expect(port.request).toHaveBeenCalledTimes(2);
+      capture.deactivate();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out and stops captured tracks when a stalled cancel withdraw blocks re-share dispatch (r3 #10)", async () => {
+    vi.useFakeTimers();
+    try {
+      const tracks = [fakeTrack(), fakeTrack(), fakeTrack()];
+      let captureIndex = 0;
+      let withdrawCalls = 0;
+      const { capture, port, state } = started({
+        capture: vi.fn(async () => [tracks[captureIndex++] as unknown as LocalTrack]),
+        withdraw: vi.fn(() => {
+          withdrawCalls += 1;
+          // First withdraw hangs forever; subsequent withdraws resolve immediately.
+          if (withdrawCalls === 1) return new Promise<void>(() => {});
+          return Promise.resolve();
+        }),
+        request: vi.fn(async () => {}),
+      });
+
+      await capture.toggle();
+      expect(port.request).toHaveBeenCalledTimes(1);
+
+      // Cancel triggers the stalled withdraw; user immediately clicks Share again.
+      capture.cancel();
+      expect(tracks[0].stop).toHaveBeenCalledTimes(1);
+
+      await capture.toggle();
+      expect(state()).toBe("pending");
+      expect(capture.getSnapshot().hasPrepared).toBe(true);
+      expect(port.request).toHaveBeenCalledTimes(1);
+
+      // Once the bounded dispatch timeout elapses, capture cancels cleanly instead of hanging live tracks forever.
+      await vi.advanceTimersByTimeAsync(SCREEN_SHARE_DISPATCH_TIMEOUT_MS);
+      expect(state()).toBe("idle");
+      expect(capture.getSnapshot().hasPrepared).toBe(false);
+      expect(tracks[1].stop).toHaveBeenCalledTimes(1);
+      expect(port.notify).toHaveBeenCalledWith("request-failed");
+      expect(port.request).toHaveBeenCalledTimes(1);
+
+      // A subsequent share is no longer wedged behind the stalled withdraw.
+      await capture.toggle();
+      await vi.advanceTimersByTimeAsync(0);
       expect(port.request).toHaveBeenCalledTimes(2);
       capture.deactivate();
     } finally {

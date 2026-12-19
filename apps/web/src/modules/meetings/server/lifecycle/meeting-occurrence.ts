@@ -364,15 +364,8 @@ async function resolveUnstartedNonStarter(
   // Concurrent host + guest start: if the host opened an occurrence after this
   // caller read `existingMeeting = null`, reuse it immediately instead of
   // failing a one-time link as ended or making the guest wait a poll cycle.
-  const open = await findOpenMeetingForEntry(db, meetingLink);
+  const open = await findExistingOccurrenceForEntry(db, meetingLink);
   if (open) return { meeting: open, createdMeetingId: null };
-  if (meetingLink.reusePolicy === "one_time") {
-    const consumed = await db.query.meetings.findFirst({
-      where: { meetingLinkId: meetingLink.id },
-      columns: { id: true },
-    });
-    if (consumed) throw Errors.MEETING_ENDED();
-  }
   throw Errors.MEETING_NOT_STARTED();
 }
 
@@ -384,16 +377,9 @@ async function diagnoseOccurrenceInsertDecline(
   limits: OccurrenceEntitlement["limits"],
   meetingScheduleId: string | null,
 ): Promise<OpenMeetingOccurrence> {
-  const openMeeting = await findOpenMeetingForEntry(db, meetingLink);
+  const openMeeting = await findExistingOccurrenceForEntry(db, meetingLink);
   if (openMeeting) return openMeeting;
 
-  if (meetingLink.reusePolicy === "one_time") {
-    const consumed = await db.query.meetings.findFirst({
-      where: { meetingLinkId: meetingLink.id },
-      columns: { id: true },
-    });
-    if (consumed) throw Errors.MEETING_ENDED();
-  }
   const activeSpace = await db.query.spaces.findFirst({
     where: { RAW: (row) => and(eq(row.id, meetingLink.spaceId), isNull(row.archivedAt))! },
     columns: { id: true },
@@ -442,6 +428,34 @@ async function diagnoseOccurrenceInsertDecline(
     }
   }
   throw Errors.CONFLICT("The meeting could not be started. Please try again.");
+}
+
+/**
+ * Atomically resolves whether a link already has an open occurrence or (for a
+ * one-time link) has already been consumed by a non-open occurrence.
+ *
+ * One-time links use a single query ordered with open rows first so a
+ * concurrent host start can never interleave between an "is it open?" check
+ * and an "is it consumed?" check and falsely throw `MEETING_ENDED`.
+ */
+async function findExistingOccurrenceForEntry(
+  db: Database,
+  meetingLink: Pick<MeetingLinkForOccurrence, "id" | "reusePolicy">,
+): Promise<OpenMeetingOccurrence | null> {
+  if (meetingLink.reusePolicy !== "one_time") {
+    return findOpenMeetingForEntry(db, meetingLink);
+  }
+  const latest = await db.query.meetings.findFirst({
+    where: { meetingLinkId: meetingLink.id },
+    columns: { ...OPEN_MEETING_COLUMNS, status: true },
+    orderBy: (row) => [sql`case when ${row.status} = 'open' then 0 else 1 end`, desc(row.startedAt)],
+  });
+  if (!latest) return null;
+  if (latest.status === "open") {
+    const { status: _status, ...openMeeting } = latest;
+    return openMeeting;
+  }
+  throw Errors.MEETING_ENDED();
 }
 
 async function findOpenMeetingForEntry(

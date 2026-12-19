@@ -15,6 +15,7 @@ import type {
   participantDecisionSchema,
   requestBoardSchema,
   requestTranscriptionStopSchema,
+  resolveHandRaiseSchema,
   setTranscriptionSchema,
   setCountdownSchema,
   setMeetingJoinPolicySchema,
@@ -129,7 +130,12 @@ export async function releaseMeetingAccess(data: Input<typeof ownConnectionSchem
 
 export async function endMeeting(data: Input<typeof endMeetingSchema>, context: AuthFnContext) {
   let endedMeanwhile = false;
-  await send(context, "end", data, (subject) => ({ kind: "end", subject, reason: "host" })).catch((error: unknown) => {
+  await send(context, "end", data, (subject) => ({
+    kind: "end",
+    subject,
+    reason: "host",
+    ...(data.connectionId ? { connectionId: data.connectionId } : {}),
+  })).catch((error: unknown) => {
     // Ended meanwhile, by this request's retry or another host: verify the caller is authorized
     // before treating it as an idempotent success or clearing meeting-scoped cookies.
     if ((error as { code?: unknown } | null)?.code !== "MEETING_ENDED") throw error;
@@ -228,11 +234,12 @@ export async function lowerHand(data: Input<typeof ownConnectionSchema>, context
   return { success: true };
 }
 
-export async function resolveHandRaise(data: Input<typeof participantDecisionSchema>, context: RequestFnContext) {
+export async function resolveHandRaise(data: Input<typeof resolveHandRaiseSchema>, context: RequestFnContext) {
   await send(context, "hand-decision", data, (subject) => ({
     kind: "resolveHand",
     subject,
     admissionId: data.admissionId,
+    ...(data.raiseId !== undefined ? { raiseId: data.raiseId } : {}),
   }));
   return { success: true };
 }

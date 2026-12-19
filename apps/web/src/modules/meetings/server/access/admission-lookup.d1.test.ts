@@ -106,26 +106,36 @@ async function insertOpenMeeting(input: {
   });
 }
 
-async function insertConnection(input: { meetingId: string; userId: string; status: "pending" | "live" | "ended" }) {
+async function insertConnection(input: {
+  id?: string;
+  admissionId?: string;
+  meetingId: string;
+  userId: string;
+  status: "pending" | "live" | "ended";
+  createAdmission?: boolean;
+}) {
   const db = getAppDb();
   const now = new Date();
-  const admissionId = `adm_${input.userId}`;
-  await db.insert(meetingAdmissions).values({
-    id: admissionId,
-    meetingId: input.meetingId,
-    subjectType: "user",
-    subjectUserId: input.userId,
-    displayName: input.userId,
-    admissionStatus: "approved",
-    decidedAt: now,
-    createdAt: now,
-    updatedAt: now,
-  });
+  const admissionId = input.admissionId ?? `adm_${input.userId}`;
+  const connectionId = input.id ?? `conn_${input.userId}`;
+  if (input.createAdmission !== false) {
+    await db.insert(meetingAdmissions).values({
+      id: admissionId,
+      meetingId: input.meetingId,
+      subjectType: "user",
+      subjectUserId: input.userId,
+      displayName: input.userId,
+      admissionStatus: "approved",
+      decidedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
   await db.insert(meetingConnections).values({
-    id: `conn_${input.userId}`,
+    id: connectionId,
     meetingId: input.meetingId,
     admissionId,
-    livekitIdentity: `lk_${input.userId}`,
+    livekitIdentity: `lk_${connectionId}`,
     userId: input.userId,
     role: "host",
     connectionStatus: input.status,
@@ -146,14 +156,46 @@ describe("selectMeetingLookupByCode", () => {
     await insertConnection({ meetingId: "meeting_1", userId: "host", status: "live" });
 
     await expect(selectMeetingLookupByCode(getAppDb(), "abc-defg-hij", "host")).resolves.toMatchObject({
-      viewerAdmissionsInMeeting: ["adm_host"],
+      viewerConnectionsInMeeting: ["conn_host"],
     });
     await expect(selectMeetingLookupByCode(getAppDb(), "abc-defg-hij", "guest")).resolves.toMatchObject({
-      viewerAdmissionsInMeeting: [],
+      viewerConnectionsInMeeting: [],
     });
     await expect(selectMeetingLookupByCode(getAppDb(), "abc-defg-hij")).resolves.toMatchObject({
-      viewerAdmissionsInMeeting: [],
+      viewerConnectionsInMeeting: [],
     });
+  });
+
+  it("distinguishes two devices sharing one signed-in user admissionId by connectionId (r3 #11)", async () => {
+    await insertUser("host");
+    await insertMeetingLinkRow({ id: "room_1", code: "abc-defg-hij", ownerUserId: "host", joinPolicy: "open" });
+    await insertOpenMeeting({ id: "meeting_1", meetingLinkId: "room_1", ownerUserId: "host", joinPolicy: "open" });
+    // Device 1's connection was superseded (ended); Device 2 holds a live connection under the same admissionId.
+    await insertConnection({
+      id: "conn_device_1",
+      admissionId: "adm_host",
+      meetingId: "meeting_1",
+      userId: "host",
+      status: "ended",
+    });
+    await insertConnection({
+      id: "conn_device_2",
+      admissionId: "adm_host",
+      meetingId: "meeting_1",
+      userId: "host",
+      status: "live",
+      createAdmission: false,
+    });
+
+    const lookup = await selectMeetingLookupByCode(getAppDb(), "abc-defg-hij", "host");
+    expect(lookup).toMatchObject({
+      viewerConnectionsInMeeting: ["conn_device_2"],
+    });
+    if (!lookup.exists || lookup.ended) throw new Error("expected active lookup");
+    // Device 1 returning with its own previous connectionId sees a different live connection -> takeover warning shown.
+    expect(lookup.viewerConnectionsInMeeting.some((id) => Boolean(id) && id !== "conn_device_1")).toBe(true);
+    // Device 2 reloading in the same tab matches its own connectionId -> no false takeover warning.
+    expect(lookup.viewerConnectionsInMeeting.some((id) => Boolean(id) && id !== "conn_device_2")).toBe(false);
   });
 
   it("does not count a connection that has ended", async () => {
@@ -163,7 +205,7 @@ describe("selectMeetingLookupByCode", () => {
     await insertConnection({ meetingId: "meeting_1", userId: "host", status: "ended" });
 
     await expect(selectMeetingLookupByCode(getAppDb(), "abc-defg-hij", "host")).resolves.toMatchObject({
-      viewerAdmissionsInMeeting: [],
+      viewerConnectionsInMeeting: [],
     });
   });
 

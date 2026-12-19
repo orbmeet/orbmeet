@@ -21,8 +21,10 @@ import { releaseMeetingAccess } from "@/modules/meetings/server/runtime/live.fun
 import { loadStoredMeetingDisplayName } from "@/modules/meetings/client/display-name-storage";
 import {
   clearReconnectAdmissionId,
+  clearReconnectConnectionId,
   loadReconnectAdmissionId,
   persistReconnectAdmissionId,
+  persistReconnectConnectionId,
 } from "@/modules/meetings/client/reconnect-storage";
 
 /**
@@ -53,6 +55,10 @@ function createSession(
       load: () => loadReconnectAdmissionId(code),
       persist: (admissionId) => persistReconnectAdmissionId(code, admissionId),
       clear: () => clearReconnectAdmissionId(code),
+    },
+    connectionIds: {
+      persist: (connectionId) => persistReconnectConnectionId(code, connectionId),
+      clear: () => clearReconnectConnectionId(code),
     },
     defaultDisplayName: () =>
       loadStoredMeetingDisplayName() ?? authenticatedUserName.current ?? "Guest",

@@ -50,6 +50,7 @@ import { PhoneDock } from "./phone-dock";
 import { VideoGrid } from "./video-layout";
 import { CATCH_UP_QUESTION, ORB_NAME, recentConversation, type MeetingAssistant } from "@/modules/meetings/client/orb";
 import { useTimelineThreads } from "@/modules/meetings/client/use-timeline-threads";
+import { useRaisedHandAnnouncements } from "@/modules/meetings/client/use-hand-raises";
 import { useSpaceTranscriptionDefault } from "@/modules/spaces/client/use-space-transcription";
 import { useOpenOnRoomQuestion } from "@/modules/meetings/client/use-open-on-room-question";
 
@@ -306,8 +307,17 @@ export function LiveMeetingLayout({
     return () => setModeratorHandsHandler(null);
   }, [meeting.canModerate, setModeratorHandsHandler, toggleHandsQueue]);
 
+  // Announce newly raised hands to moderators whenever the room queue is not
+  // visible — including while the moderator is viewing a DM or Orb thread.
+  useRaisedHandAnnouncements({
+    canModerate: meeting.canModerate,
+    handRaiseQueue: meeting.handRaiseQueue,
+    suppressToasts: roomThreadOpen,
+    addToast,
+  });
+
   // A moderator's hand button opens the queue; anyone else's raises a hand.
-  const pendingHands = [...meeting.handRaiseQueue].sort((a, b) => a.raisedAt - b.raisedAt);
+  const pendingHands = meeting.handRaiseQueue;
   const pendingHandCount = pendingHands.length;
   const handRaise = {
     isHandRaised: meeting.isHandRaised,
@@ -922,7 +932,7 @@ export function LiveMeetingLayout({
       }
       raisedHands={pendingHands}
       onShowEveryone={showEveryone}
-      onCallOn={meeting.canModerate && openPanel !== "timeline" ? meeting.resolveHandRaise : undefined}
+      onCallOn={meeting.canModerate && !roomThreadOpen ? meeting.resolveHandRaise : undefined}
       videoDevices={meeting.camera.videoDevices}
       currentVideoDeviceId={meeting.camera.currentVideoDeviceId}
       onSelectVideoDevice={tileCameraSwitch}

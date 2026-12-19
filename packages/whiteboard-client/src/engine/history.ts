@@ -83,6 +83,12 @@ interface PendingHistoryAction {
  *   server-confirmed document immediately before commit.
  * - Rejecting a pending action rolls back just that transition.
  */
+export interface PendingHistoryLink {
+  entry: HistoryEntry;
+  kind: "edit" | "undo" | "redo";
+  waitingClientOpIds: string[];
+}
+
 export class BoardHistory {
   private readonly confirmed: HistoryStacks = { undo: [], redo: [] };
   private readonly pending: PendingHistoryAction[] = [];
@@ -91,10 +97,6 @@ export class BoardHistory {
 
   setTrimmedHandler(handler?: () => void): void {
     this.onTrimmed = handler;
-  }
-
-  next(kind: "undo" | "redo"): HistoryEntry | undefined {
-    return this.visible[kind].at(-1);
   }
 
   snapshotVisible(): HistoryStacks {
@@ -108,12 +110,21 @@ export class BoardHistory {
     return this.visible[kind].find((item) => item.id === entryId);
   }
 
-  hasEntry(kind: "undo" | "redo", entry: HistoryEntry): boolean {
-    return this.visible[kind].some((item) => item.id === entry.id);
-  }
-
   isEntryPending(entry: HistoryEntry): boolean {
     return this.pending.some((item) => item.change.entry.id === entry.id && item.waiting.size > 0);
+  }
+
+  exportPendingLinks(): PendingHistoryLink[] {
+    const links: PendingHistoryLink[] = [];
+    for (const action of this.pending) {
+      if (action.waiting.size === 0 || action.change.kind === "forget") continue;
+      links.push({
+        entry: structuredClone(action.change.entry),
+        kind: action.change.kind,
+        waitingClientOpIds: [...action.waiting],
+      });
+    }
+    return links;
   }
 
   record(

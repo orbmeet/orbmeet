@@ -187,9 +187,9 @@ export interface MeetingStageLayoutProps {
   boardCaption?: React.ReactNode;
   stageCaption?: React.ReactNode;
   phoneContentFootExtra?: React.ReactNode;
-  raisedHands?: readonly { userId: string; userName: string }[];
+  raisedHands?: readonly { userId: string; userName: string; nonce?: string }[];
   onShowEveryone?: () => void;
-  onCallOn?: (userId: string) => void;
+  onCallOn?: (userId: string, raiseId?: string) => void;
   /** Video tile controls. */
   videoDevices?: MediaDeviceInfo[];
   currentVideoDeviceId?: string;

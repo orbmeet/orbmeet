@@ -37,14 +37,6 @@ export interface PageTarget {
   pageNumber: number;
 }
 
-export function readPageTarget(value: unknown): PageTarget | null {
-  if (!value || typeof value !== "object") return null;
-  const { pageId, pageNumber } = value as Record<string, unknown>;
-  return typeof pageId === "string" && pageId.length > 0 && Number.isSafeInteger(pageNumber) && (pageNumber as number) >= 1
-    ? { pageId, pageNumber: pageNumber as number }
-    : null;
-}
-
 export interface ImportedPdfPageSpec {
   pageNumber: number;
   assetKey: string;
@@ -92,7 +84,7 @@ export interface SyncCommands {
     result: { status: "scheduled" | "not_resident" };
   };
   pageAdd: {
-    request: RoomTarget & { userId: string; afterPageNumber?: number; meetingId?: string };
+    request: RoomTarget & { commandId: string; userId: string; afterPageNumber?: number; meetingId?: string };
     result: { status: "page_added" | "initialized"; page: PageTarget };
   };
   /** Insert rasterized PDF pages rendered by `whiteboard-pdf` into the live room. */
@@ -114,14 +106,6 @@ export interface SyncCommands {
       ops: BoardOp[];
     };
     result: { seq: number; changedPageIds: string[] };
-  };
-  navigationControllerSet: {
-    request: RoomTarget & { targetUserId: string; approverId: string };
-    result: { status: "navigation_controller_set"; navigationControllerUserId: string };
-  };
-  navigationControllerRelease: {
-    request: RoomTarget & { requesterId: string };
-    result: { status: "navigation_controller_released" };
   };
 }
 
@@ -183,6 +167,7 @@ export const SYNC_COMMAND_REQUESTS = {
   }),
   pageAdd: v.object({
     ...roomTarget,
+    commandId,
     userId,
     afterPageNumber: v.optional(finiteNumber),
     meetingId: v.optional(meetingId),
@@ -201,8 +186,6 @@ export const SYNC_COMMAND_REQUESTS = {
     meetingId: v.optional(meetingId),
     ops: v.pipe(v.array(boardOpSchema), v.minLength(1), v.maxLength(100)),
   }),
-  navigationControllerSet: v.object({ ...roomTarget, targetUserId: userId, approverId: userId }),
-  navigationControllerRelease: v.object({ ...roomTarget, requesterId: userId }),
 } satisfies { [C in SyncCommandName]: v.GenericSchema<unknown, SyncCommandRequest<C>> };
 
 export const SYNC_COMMAND_FAILURES = {

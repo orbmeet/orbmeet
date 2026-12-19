@@ -144,3 +144,26 @@ export async function probeDevices(
     release();
   }
 }
+
+export function buildDeviceNote(
+  videoReady: boolean,
+  audioReady: boolean,
+  inv: DeviceInventorySnapshot | null,
+): string | null {
+  if (!inv) {
+    return videoReady || audioReady
+      ? "Device discovery is taking longer than expected. Your available camera and microphone will keep using the system defaults."
+      : null;
+  }
+  const unlisted = [
+    ...(videoReady && inv.videoInputs.length === 0 ? ["camera"] : []),
+    ...(audioReady && inv.audioInputs.length === 0 ? ["microphone"] : []),
+  ];
+  if (unlisted.length === 2) {
+    return "Your camera and microphone are available, but this browser could not list them. The system defaults will be used.";
+  }
+  if (unlisted.length === 1) {
+    return `Your ${unlisted[0]} is available, but this browser could not list it. The system default will be used.`;
+  }
+  return null;
+}

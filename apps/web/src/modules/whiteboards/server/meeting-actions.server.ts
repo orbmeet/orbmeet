@@ -323,6 +323,7 @@ export async function addWhiteboardPageImpl({
   }
   const { status, page } = await runSyncCommand(env, "pageAdd", {
     whiteboardRoomId,
+    commandId: newCommandId(),
     userId: callerIdentity.identity,
     afterPageNumber: data.afterPageNumber,
     meetingId: meeting.id,

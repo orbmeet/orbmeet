@@ -93,6 +93,26 @@ export function useTimelineThreads({
     },
     [self],
   );
+  const selectThread = React.useCallback(
+    (next: TimelineThread) => {
+      if (next.kind === "private") {
+        // Pin an opened private thread (including an incoming DM) into `started`
+        // so its tab and partner name survive eviction from the bounded chat window.
+        const existing = threads.find((candidate) => candidate.withId === next.withId);
+        const person = participants.find((candidate) => candidate.id === next.withId);
+        const withName = existing?.withName ?? person?.name;
+        if (withName) {
+          setStarted((current) =>
+            current.some((thread) => thread.withId === next.withId)
+              ? current
+              : [...current, { withId: next.withId, withName, startedAt: Date.now() }],
+          );
+        }
+      }
+      setActive(next);
+    },
+    [participants, threads],
+  );
   const showRoom = React.useCallback(() => setActive(ROOM_THREAD), []);
   const showOrb = React.useCallback(() => setActive(ORB_THREAD), []);
 
@@ -107,7 +127,7 @@ export function useTimelineThreads({
     roomUnread: unread.get(threadKey(ROOM_THREAD)) ?? 0,
     orb: orb === undefined ? undefined : { unread: unread.get(threadKey(ORB_THREAD)) ?? 0 },
     people: others,
-    onSelect: setActive,
+    onSelect: selectThread,
     onStart: openPrivate,
   };
 

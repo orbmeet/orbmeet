@@ -39,6 +39,8 @@ export type BoardTool =
   | "text"
   | "snip";
 
+export type BoardResetReason = "document-reset" | "tool-change";
+
 export interface BoardToast {
   id: string;
   message: string;
@@ -153,7 +155,7 @@ export class BoardController {
   private state: BoardUiState;
   private readonly listeners = new Set<() => void>();
   private readonly ephemeralListeners = new Set<() => void>();
-  private readonly resetListeners = new Set<() => void>();
+  private readonly resetListeners = new Set<(reason: BoardResetReason) => void>();
   private readonly canvasInteractionListeners = new Set<() => void>();
   private readonly plugins = new Map<string, BoardPlugin>();
   private readonly ephemeral: BoardEphemeralTracker;
@@ -304,7 +306,7 @@ export class BoardController {
     );
   }
 
-  subscribeReset(listener: () => void): () => void {
+  subscribeReset(listener: (reason: BoardResetReason) => void): () => void {
     this.resetListeners.add(listener);
     return () => this.resetListeners.delete(listener);
   }
@@ -326,7 +328,7 @@ export class BoardController {
     if (this.state.isTransforming) {
       this.patchUi({ isTransforming: false });
     }
-    for (const fn of this.resetListeners) fn();
+    for (const fn of this.resetListeners) fn("document-reset");
   }
 
   subscribe(listener: () => void): () => void {
@@ -377,6 +379,9 @@ export class BoardController {
     }
 
     if (patch.activePageId !== undefined && patch.activePageId !== this.state.activePageId) {
+      if (patch.selectedIds === undefined) next.selectedIds = new Set();
+      if (patch.editingElementId === undefined) next.editingElementId = null;
+      next.isTransforming = false;
       const targetPage = this.store.document.pages.find((p) => p.id === patch.activePageId);
       if (targetPage) {
         const nextDark = isDarkPageBackground(targetPage.background);
@@ -393,7 +398,7 @@ export class BoardController {
     const toolChanged = next.tool !== this.state.tool;
     this.state = next;
     if (toolChanged) {
-      for (const fn of this.resetListeners) fn();
+      for (const fn of this.resetListeners) fn("tool-change");
     }
     this.emit();
   }
@@ -978,11 +983,7 @@ export class BoardController {
   }
 
   navigateToPage(pageId: PageId): void {
-    const changed = pageId !== this.state.activePageId;
-    this.patchUi({
-      activePageId: pageId,
-      ...(changed ? { selectedIds: new Set(), editingElementId: null } : {}),
-    });
+    this.patchUi({ activePageId: pageId });
     this.navigateToPageHandler?.(pageId);
   }
 

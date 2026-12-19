@@ -295,6 +295,7 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     // Add a page via RPC
     const added = await host.executeCommand("pageAdd", {
       whiteboardRoomId: roomId,
+      commandId: "cmd_page_add_1",
       userId: "user_1",
     });
     expect(added.ok).toBe(true);
@@ -312,7 +313,7 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     expect(harness.r2.objects.has(captureKey)).toBe(true);
 
     // Add another page, then restore rev_1
-    await host.executeCommand("pageAdd", { whiteboardRoomId: roomId, userId: "user_1" });
+    await host.executeCommand("pageAdd", { whiteboardRoomId: roomId, commandId: "cmd_page_add_2", userId: "user_1" });
     expect((await host.getDocument(roomId)).pages).toHaveLength(3);
 
     const restored = await host.executeCommand("restore", {
@@ -858,7 +859,7 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
       commandId: "cmd_cap_rs",
       toKey: snapKey,
     });
-    await host.executeCommand("pageAdd", { whiteboardRoomId: roomId, userId: "u_1" });
+    await host.executeCommand("pageAdd", { whiteboardRoomId: roomId, commandId: "cmd_page_add_rs", userId: "u_1" });
     expect((await host.getDocument(roomId)).pages).toHaveLength(2);
 
     // Simulate R2 outage during restorePoint write
@@ -1130,5 +1131,176 @@ describe("WhiteboardRoomHost (SQLite DO)", () => {
     );
     expect(ws.messages().some((m) => m.type === "nack" && m.clientOpId === "op_after_promo")).toBe(false);
     expect((await host.getDocument(roomId)).pages[0]?.name).toBe("Still Editable");
+  });
+
+  it("makes cmdPageAdd retry-idempotent, emits rate_limited NACKs, scopes join/leave room.state to managers, indexes room_op_receipts, and avoids double table-resize undo compensation", async () => {
+    const roomId = toWhiteboardRoomId("wb_phase3_srv");
+    const harness = createHarness();
+    const host = harness.makeHost();
+
+    // 1. Retry-safe cmdPageAdd: repeating the same commandId creates only ONE page and returns the exact same result
+    const add1 = await host.executeCommand("pageAdd", {
+      whiteboardRoomId: roomId,
+      commandId: "cmd_page_idem_1",
+      userId: "host_1",
+    });
+    const add2 = await host.executeCommand("pageAdd", {
+      whiteboardRoomId: roomId,
+      commandId: "cmd_page_idem_1",
+      userId: "host_1",
+    });
+    expect(add1).toEqual(add2);
+    expect(add1.ok).toBe(true);
+    expect((await host.getDocument(roomId)).pages).toHaveLength(2);
+
+    // 2. Join/leave broadcasts room.state ONLY to managers (non-managers skip O(N^2) churn)
+    const connectClient = async (overrides: Parameters<typeof makeClaims>[0]) => {
+      const ws = await harness.attachFakeClient(host, makeClaims({
+        sid: roomId,
+        documentId: "wb_phase3_srv",
+        ...overrides,
+      }));
+      await host.webSocketMessage(ws as unknown as WebSocket, JSON.stringify({ type: "hello" }));
+      return ws;
+    };
+    const managerWs = await connectClient({
+      sub: "host_1",
+      name: "Host",
+      connectionId: "conn_host",
+      grantPrincipal: { type: "user", id: "host_1" },
+      capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+    });
+    const viewerWs = await connectClient({
+      sub: "viewer_1",
+      name: "Viewer",
+      connectionId: "conn_viewer",
+      grantPrincipal: { type: "user", id: "viewer_1" },
+      capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+    });
+    const viewerRoomStatesBefore = viewerWs.messages().filter((m) => m.type === "room.state").length;
+    const managerRoomStatesBefore = managerWs.messages().filter((m) => m.type === "room.state").length;
+
+    const peer2Ws = await connectClient({
+      sub: "viewer_2",
+      name: "Viewer 2",
+      connectionId: "conn_viewer_2",
+      grantPrincipal: { type: "user", id: "viewer_2" },
+      capabilities: { canEditWhiteboard: true, canControlSurface: false, canManageWhiteboard: false },
+    });
+    // Manager got updated connectedUsers; viewer did NOT get a room.state broadcast!
+    expect(managerWs.messages().filter((m) => m.type === "room.state").length).toBeGreaterThan(managerRoomStatesBefore);
+    expect(viewerWs.messages().filter((m) => m.type === "room.state").length).toBe(viewerRoomStatesBefore);
+
+    await host.webSocketClose(peer2Ws as unknown as WebSocket, 1000, "bye");
+    expect(viewerWs.messages().filter((m) => m.type === "room.state").length).toBe(viewerRoomStatesBefore);
+
+    // 3. Server-side table resize undo with exact `extentDelta` guard never double-compensates
+    const pageId = (await host.getDocument(roomId)).pages[0].id;
+    await host.webSocketMessage(
+      managerWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_tbl_create",
+        op: {
+          op: "element.upsert",
+          element: {
+            id: "tbl_p3",
+            type: "table",
+            pageId,
+            zIndex: "a0",
+            x: 10,
+            y: 10,
+            w: 200,
+            h: 120,
+            rotation: 0,
+            locked: false,
+            cells: [["a", "b"], ["c", "d"]],
+            headerRow: true,
+            color: "#111827",
+          },
+        },
+      }),
+    );
+    await host.webSocketMessage(
+      managerWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_tbl_append",
+        op: {
+          op: "table.resize",
+          elementId: "tbl_p3",
+          axis: "row",
+          action: "append",
+          index: 2,
+          values: ["", ""],
+          extent: 156,
+        },
+      }),
+    );
+    // Collaborator resizes table to h=200
+    await host.webSocketMessage(
+      viewerWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_bob_resize",
+        op: { op: "element.patch", elementId: "tbl_p3", patch: { h: 200 } },
+      }),
+    );
+    // Manager sends client-adjusted undo (extent=164) with exact extentDelta=36 in guard
+    await host.webSocketMessage(
+      managerWs as unknown as WebSocket,
+      JSON.stringify({
+        type: "op",
+        clientOpId: "op_tbl_undo",
+        op: {
+          op: "table.resize",
+          elementId: "tbl_p3",
+          axis: "row",
+          action: "remove",
+          index: 2,
+          values: ["", ""],
+          extent: 164,
+        },
+        collaborativeGuard: {
+          expectedOp: {
+            op: "table.resize",
+            elementId: "tbl_p3",
+            axis: "row",
+            action: "append",
+            index: 2,
+            values: ["", ""],
+            extent: 156,
+            extentDelta: 36,
+          },
+        },
+      }),
+    );
+    expect((await host.getDocument(roomId)).elements.tbl_p3?.h).toBe(164);
+
+    // 4. SQLite `room_op_receipts_actor_seq` index exists
+    const indexes = harness.sql
+      .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'room_op_receipts'")
+      .toArray()
+      .map((r) => r.name);
+    expect(indexes).toContain("room_op_receipts_actor_seq");
+
+    // 5. Rate-limit NACK emits retryable `reason: "rate_limited"`
+    let sawRateLimited = false;
+    for (let i = 0; i < 150; i += 1) {
+      await host.webSocketMessage(
+        viewerWs as unknown as WebSocket,
+        JSON.stringify({
+          type: "op",
+          clientOpId: `op_flood_${i}`,
+          op: { op: "element.patch", elementId: "tbl_p3", patch: { x: 10 + (i % 5) } },
+        }),
+      );
+      const last = viewerWs.messages().at(-1);
+      if (last?.type === "nack" && last.reason === "rate_limited") {
+        sawRateLimited = true;
+        break;
+      }
+    }
+    expect(sawRateLimited).toBe(true);
   });
 });

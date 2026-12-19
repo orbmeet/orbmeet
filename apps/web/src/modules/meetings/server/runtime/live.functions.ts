@@ -15,6 +15,7 @@ import {
   participantDecisionSchema,
   requestBoardSchema,
   requestTranscriptionStopSchema,
+  resolveHandRaiseSchema,
   setTranscriptionSchema,
   setCountdownSchema,
   setMeetingJoinPolicySchema,
@@ -77,7 +78,7 @@ export const lowerHand = createServerFn({ method: "POST" })
   .handler(({ data, context }) => live.lowerHand(data, context));
 
 export const resolveHandRaise = createServerFn({ method: "POST" })
-  .validator(serverInput(participantDecisionSchema))
+  .validator(serverInput(resolveHandRaiseSchema))
   .middleware([liveMeetingPreAuth])
   .handler(({ data, context }) => live.resolveHandRaise(data, context));
 

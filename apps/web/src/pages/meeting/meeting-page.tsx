@@ -21,7 +21,11 @@ import {
   reportMeetingMediaDeviceFailure,
   useMeetingEntry,
 } from "./use-meeting-entry";
-import { clearReconnectAdmissionId, loadReconnectAdmissionId } from "@/modules/meetings/client/reconnect-storage";
+import {
+  clearReconnectAdmissionId,
+  clearReconnectConnectionId,
+  loadReconnectConnectionId,
+} from "@/modules/meetings/client/reconnect-storage";
 import { meetingHistoryPath } from "@/modules/meetings/client/urls";
 import { sessionQueryOptions } from "@/modules/identity/client/session.queries";
 import { SITE_NAME } from "@/lib/seo";
@@ -145,6 +149,27 @@ const styles = stylex.create({
     borderRadius: radii.pill,
     backgroundColor: accent.a400,
   },
+  connectingActions: {
+    marginTop: space.s5,
+    display: "flex",
+    justifyContent: "center",
+  },
+  connectingLeave: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: border.subtle,
+    backgroundColor: { default: surface.raised, [env.hoverable]: { default: surface.raised, ":hover": surface.sunken } },
+    paddingInline: space.s4,
+    paddingBlock: space.s2,
+    fontSize: text.sm,
+    fontWeight: weight.medium,
+    color: ink.strong,
+    cursor: "pointer",
+  },
 
   /** The pre-join screen paints its own ground; the route just frames it. */
   preJoinGround: {
@@ -214,7 +239,7 @@ const styles = stylex.create({
   },
 });
 
-function ConnectingCard({ message }: { message: string }) {
+function ConnectingCard({ message, onLeave }: { message: string; onLeave?: () => void }) {
   return (
     <div {...stylex.props(styles.connecting, styles.desk)}>
       <div
@@ -237,6 +262,17 @@ function ConnectingCard({ message }: { message: string }) {
           <div {...stylex.props(styles.connectingDot, progress.bounceDot, stagger.by(150))} />
           <div {...stylex.props(styles.connectingDot, progress.bounceDot, stagger.by(300))} />
         </div>
+        {onLeave && (
+          <div {...stylex.props(styles.connectingActions)}>
+            <button
+              type="button"
+              onClick={onLeave}
+              {...stylex.props(pressable.base, focus.ring, motion.tint, styles.connectingLeave)}
+            >
+              Leave meeting
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -379,19 +415,37 @@ function LiveMeetingRoute() {
     if (returned) void router.invalidate();
   }, [phase, router]);
 
-  // In the meeting on another tab or device: present under an admission that
-  // is not this tab's. A reload resumes this tab's own admission while its old
-  // connection is still live, and must not read as a second device. The tab's
-  // admission lives in session storage, so it is read after hydration.
-  const viewerAdmissions = ("viewerAdmissionsInMeeting" in lookup ? lookup.viewerAdmissionsInMeeting : []).join(" ");
+  // If pre-join loaded before the host started and the participant later moved
+  // into the approval lobby, refresh the loader once so lookup metadata matches.
+  const invalidatedForApprovalRef = React.useRef(false);
+  const waitingForApproval = entry.lobby?.reason === "approval";
+  React.useEffect(() => {
+    if (!waitingForApproval) {
+      invalidatedForApprovalRef.current = false;
+      return;
+    }
+    if (!lookup.hasOpenMeeting && !invalidatedForApprovalRef.current) {
+      invalidatedForApprovalRef.current = true;
+      void router.invalidate();
+    }
+  }, [lookup.hasOpenMeeting, router, waitingForApproval]);
+
+  // In the meeting on another tab or device: present under a connection that
+  // is not this tab's. Keying on connectionId (not admissionId) ensures two
+  // devices sharing one signed-in user admission still show the takeover
+  // warning on return, while a same-tab reload does not.
+  const viewerConnections = ("viewerConnectionsInMeeting" in lookup ? lookup.viewerConnectionsInMeeting : []).join(" ");
   const [inMeetingElsewhere, setInMeetingElsewhere] = React.useState(false);
   React.useEffect(() => {
-    const own = loadReconnectAdmissionId(code);
-    setInMeetingElsewhere(viewerAdmissions.split(" ").some((admissionId) => admissionId && admissionId !== own));
-  }, [code, viewerAdmissions]);
+    const ownConnectionId = loadReconnectConnectionId(code);
+    setInMeetingElsewhere(
+      viewerConnections.split(" ").some((connectionId) => Boolean(connectionId) && connectionId !== ownConnectionId),
+    );
+  }, [code, viewerConnections]);
 
-  // From the first connect through every reconnect the page belongs to the call.
-  useLiveCallPage(phase === "connecting" || phase === "connected" || phase === "recovering", router.history);
+  // Only guard browser Back while actively connecting or connected; allow free
+  // navigation out while recovering (especially when offline).
+  useLiveCallPage(phase === "connecting" || phase === "connected", router.history);
 
   // Clean up audio session & hardware tracks when the join fails, recovers, or ends.
   React.useEffect(() => {
@@ -410,6 +464,7 @@ function LiveMeetingRoute() {
     if (!endedMeetingId) return;
     if (isSignedIn) {
       clearReconnectAdmissionId(code);
+      clearReconnectConnectionId(code);
       window.location.assign(meetingHistoryPath(endedMeetingId));
       return;
     }
@@ -440,6 +495,7 @@ function LiveMeetingRoute() {
           waitingForHost={entry.lobby !== null}
           waitingReason={entry.lobby?.reason ?? null}
           waitingRequestId={entry.lobby?.requestId ?? null}
+          waitingExpiresAtMs={entry.lobby?.waitingExpiresAtMs ?? null}
           noOpenMeeting={!lookup.hasOpenMeeting}
           alreadyInMeeting={inMeetingElsewhere}
           canStartMeeting={lookup.canStartMeeting ?? false}
@@ -511,10 +567,29 @@ function LiveMeetingRoute() {
     return <ConnectingCard message="Opening Meeting history..." />;
   }
 
+  const handleLeaveConnecting = () => {
+    const snapshot = session.getSnapshot();
+    if (snapshot.access) {
+      sendLeaveKeepalive(snapshot.access.meetingId, snapshot.access.connectionId);
+    }
+    session.beginLeave();
+    clearReconnectAdmissionId(code);
+    clearReconnectConnectionId(code);
+    navigateHome();
+  };
+
   const waitingMessage =
-    phase === "leaving" ? "Leaving meeting..." : phase === "recovering" ? "Reconnecting to meeting..." : "Joining meeting...";
+    phase === "leaving"
+      ? "Leaving meeting..."
+      : phase === "recovering"
+        ? entry.heldOffline
+          ? "You're offline. Reconnecting when back online..."
+          : "Reconnecting to meeting..."
+        : "Joining meeting...";
+  const leaveAction =
+    phase === "recovering" || phase === "connecting" ? handleLeaveConnecting : undefined;
   if (!link || !access || !clock) {
-    return <ConnectingCard message={waitingMessage} />;
+    return <ConnectingCard message={waitingMessage} onLeave={leaveAction} />;
   }
 
   return (
@@ -526,7 +601,7 @@ function LiveMeetingRoute() {
       connectOptions={MEETING_ROOM_CONNECT_OPTIONS}
       options={media.buildRoomOptions()}
       media={media}
-      fallback={<ConnectingCard message={waitingMessage} />}
+      fallback={<ConnectingCard message={waitingMessage} onLeave={leaveAction} />}
       onConnected={() => session.linkConnected(link.id)}
       onDisconnected={(reason) => session.linkDisconnected(link.id, reason)}
       onPageUnload={() => {

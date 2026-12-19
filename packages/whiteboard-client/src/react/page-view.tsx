@@ -299,6 +299,7 @@ export function PageView({
               canEdit={canEdit}
               onEdit={(op) => controller.dispatchOp(op)}
               onExitEdit={() => controller.patchUi({ editingElementId: null })}
+              subscribeReset={(listener) => controller.subscribeReset(listener)}
             />
           );
         })}

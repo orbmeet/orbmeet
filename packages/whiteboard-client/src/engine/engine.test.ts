@@ -28,6 +28,7 @@ import {
   hitTestRotateHandle,
   resolveLinePagePoints,
   rotateHandlePosition,
+  selectionBounds,
 } from "./hit-test.ts";
 import { renderMathToHtml } from "./katex.ts";
 import {
@@ -984,7 +985,7 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
           documentEpoch: 2,
           document: createEmptyBoardDocument("page_1"),
           capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
-          roomState: { navControllerUserId: null },
+          roomState: { roomSizeBytes: 0, roomSizeLimitBytes: 20_000_000, roomSizeExceeded: false },
         }),
       });
       expect(welcomes[0]).toEqual({ seq: 7, documentEpoch: 2, reset: false });
@@ -1010,7 +1011,7 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
           reset: true,
           document: createEmptyBoardDocument("page_1"),
           capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
-          roomState: { navControllerUserId: null },
+          roomState: { roomSizeBytes: 0, roomSizeLimitBytes: 20_000_000, roomSizeExceeded: false },
         }),
       });
       expect(welcomes[1]).toEqual({ seq: 1, documentEpoch: 3, reset: true });
@@ -1700,5 +1701,92 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     // 4. KaTeX maxSize / maxExpand guard
     const huge = renderMathToHtml("\\rule{999em}{999em}", { syntax: "latex" });
     expect(huge.html).not.toContain("999em");
+  });
+
+  it("clears selection, editing, and transforming centrally on activePageId change so Delete never deletes page 1 items", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    doc.pages.push(createPageRecord({ id: "page_2", name: "Page 2" }));
+    doc.elements.p1_box = {
+      id: "p1_box",
+      type: "shape",
+      kind: "rect",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 20,
+      y: 20,
+      w: 100,
+      h: 60,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#111827",
+      fillColor: "#ffffff",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+    };
+    const store = new BoardStore({ initialDocument: doc });
+    store.hydrate(0, doc);
+    const ctrl = new BoardController(store, {
+      initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: false },
+    });
+
+    ctrl.patchUi({ tool: "select", selectedIds: new Set(["p1_box"]), editingElementId: "p1_box", isTransforming: true });
+    expect(ctrl.ui.selectedIds.has("p1_box")).toBe(true);
+
+    // Presenter switches page via patchUi({ activePageId: "page_2" })
+    ctrl.patchUi({ activePageId: "page_2" });
+    expect(ctrl.ui.activePageId).toBe("page_2");
+    expect(ctrl.ui.selectedIds.size).toBe(0);
+    expect(ctrl.ui.editingElementId).toBeNull();
+    expect(ctrl.ui.isTransforming).toBe(false);
+
+    // Pressing Delete does NOT delete p1_box on page 1
+    expect(ctrl.deleteSelected()).toBe(false);
+    expect(store.document.elements.p1_box).toBeDefined();
+
+    // Explicitly passing selectedIds with activePageId (e.g. focusElements) still selects the targets
+    ctrl.patchUi({ activePageId: "page_1", selectedIds: new Set(["p1_box"]) });
+    expect(ctrl.ui.selectedIds.has("p1_box")).toBe(true);
+    expect(ctrl.ui.editingElementId).toBeNull();
+  });
+
+  it("computes exact closed-form quadratic Bezier bounding box for curved lines where extrema occur at t != 0.5", () => {
+    const doc = createEmptyBoardDocument("page_1");
+    // Diagonal line from (0, 0) -> (100, 100) with bend = 150*sqrt(2) (~212.132):
+    // normal is (-1/sqrt(2), 1/sqrt(2)), so bendControl is (50 - 150, 50 + 150) = (-100, 200).
+    // At t=0.5: x = 0.25*0 + 0.5*(-100) + 0.25*100 = -25, y = 0.25*0 + 0.5*200 + 0.25*100 = 125.
+    // Exact X extremum: denomX = 0 - 2(-100) + 100 = 300, tx = (0 - (-100))/300 = 1/3 -> x(1/3) = -100/3 = -33.333...
+    // Exact Y extremum: denomY = 0 - 2(200) + 100 = -300, ty = (0 - 200)/(-300) = 2/3 -> y(2/3) = 400/3 = 133.333...
+    const curvedLine: ShapeElement = {
+      id: "curve_1",
+      type: "shape",
+      kind: "line",
+      pageId: "page_1",
+      zIndex: "a0",
+      x: 0,
+      y: 0,
+      w: 100,
+      h: 100,
+      rotation: 0,
+      locked: false,
+      strokeColor: "#111827",
+      fillColor: "transparent",
+      strokeWidth: 2,
+      dash: "solid",
+      opacity: 1,
+      points: [[0, 0], [100, 100]],
+      bend: 150 * Math.SQRT2,
+    };
+    doc.elements.curve_1 = curvedLine;
+
+    const bounds = selectionBounds([curvedLine], doc)!;
+    expect(bounds.x).toBeCloseTo(-100 / 3, 2);
+    expect(bounds.y).toBeCloseTo(0, 2);
+    expect(bounds.x + bounds.w).toBeCloseTo(100, 2);
+    expect(bounds.y + bounds.h).toBeCloseTo(400 / 3, 2);
+
+    // Marquee touching only the overhang near x=-32 (beyond midpoint x=-25) MUST hit the curve!
+    const hits = hitTestPageMarquee(doc, "page_1", { x: -33, y: 10, w: 4, h: 60 });
+    expect(hits.map((e) => e.id)).toEqual(["curve_1"]);
   });
 });

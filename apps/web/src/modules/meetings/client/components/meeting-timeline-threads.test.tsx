@@ -241,6 +241,23 @@ describe("private threads in the Timeline", () => {
     expect(container.textContent).toContain("Fayaz has left the meeting");
   });
 
+  it("falls back to threads.people when a private thread's messages were evicted so the composer stays enabled with the real partner name (r3 #9)", async () => {
+    await mount({
+      threads: {
+        active: { kind: "private", withId: "fayaz" },
+        threads: [],
+        roomUnread: 0,
+        people: [{ id: "fayaz", name: "Fayaz" }],
+        onSelect: () => {},
+        onStart: () => {},
+      },
+    });
+    expect(input().disabled).toBe(false);
+    expect(container.textContent).toContain("Only you and Fayaz see this");
+    expect(container.textContent).toContain("Private with Fayaz");
+    expect(container.textContent).not.toContain("them has left the meeting");
+  });
+
   it("says a room message goes to everyone, once, in the box", async () => {
     await mount();
     expect(input().placeholder).toBe("Message everyone");

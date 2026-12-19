@@ -138,6 +138,43 @@ function pointInRect(x: number, y: number, rect: Rect, pad = 0): boolean {
   );
 }
 
+/**
+ * Append pointer / coalesced samples to an active ink stroke pinned to its
+ * starting canvas rect, used on both `pointermove` and `pointerup` so fast
+ * flicks with no intermediate move event capture their full endpoint.
+ */
+function appendStrokeSamples(
+  g: Extract<ActiveGesture, { kind: "stroke" }>,
+  nativeEvent: PointerEvent,
+): void {
+  const toPinnedPoint = (clientX: number, clientY: number) => ({
+    x: ((clientX - g.startRect.left) / Math.max(1, g.startRect.width)) * g.pageWidth,
+    y: ((clientY - g.startRect.top) / Math.max(1, g.startRect.height)) * g.pageHeight,
+  });
+
+  const coalesced = typeof nativeEvent.getCoalescedEvents === "function"
+    ? nativeEvent.getCoalescedEvents()
+    : [];
+  const samples = coalesced.length > 0 ? coalesced : [nativeEvent];
+
+  for (const sample of samples) {
+    const spt = toPinnedPoint(sample.clientX, sample.clientY);
+    const last = g.points[g.points.length - 1];
+    const dx = spt.x - last[0];
+    const dy = spt.y - last[1];
+    if (Math.hypot(dx, dy) < 1.1) continue;
+    const ts = sample.timeStamp || performance.now();
+    const dt = ts - g.lastTime;
+    const hasHwPressure = g.pointerType === "pen" && sample.pressure > 0 && sample.pressure !== 0.5;
+    const pressure = hasHwPressure
+      ? sample.pressure
+      : simulateVelocityPressure(dx, dy, dt, g.lastPressure);
+    g.lastTime = ts;
+    g.lastPressure = pressure;
+    g.points.push([spt.x, spt.y, pressure]);
+  }
+}
+
 export interface UsePageGesturesOptions {
   doc: BoardDocument;
   page: PageRecord;
@@ -725,35 +762,7 @@ export function usePageGestures({
     const liveDoc = controller.document;
 
     if (g.kind === "stroke") {
-      // Pin active stroke coordinates to its starting page & camera rect so
-      // mid-stroke layout shifts never introduce jagged jumps.
-      const toPinnedPoint = (clientX: number, clientY: number) => ({
-        x: ((clientX - g.startRect.left) / Math.max(1, g.startRect.width)) * g.pageWidth,
-        y: ((clientY - g.startRect.top) / Math.max(1, g.startRect.height)) * g.pageHeight,
-      });
-
-      // Read coalesced pointer events for silky 120Hz / Apple Pencil curves
-      const coalesced = typeof e.nativeEvent.getCoalescedEvents === "function"
-        ? e.nativeEvent.getCoalescedEvents()
-        : [];
-      const samples = coalesced.length > 0 ? coalesced : [e.nativeEvent];
-
-      for (const sample of samples) {
-        const spt = toPinnedPoint(sample.clientX, sample.clientY);
-        const last = g.points[g.points.length - 1];
-        const dx = spt.x - last[0];
-        const dy = spt.y - last[1];
-        if (Math.hypot(dx, dy) < 1.1) continue;
-        const ts = sample.timeStamp || performance.now();
-        const dt = ts - g.lastTime;
-        const hasHwPressure = g.pointerType === "pen" && sample.pressure > 0 && sample.pressure !== 0.5;
-        const pressure = hasHwPressure
-          ? sample.pressure
-          : simulateVelocityPressure(dx, dy, dt, g.lastPressure);
-        g.lastTime = ts;
-        g.lastPressure = pressure;
-        g.points.push([spt.x, spt.y, pressure]);
-      }
+      appendStrokeSamples(g, e.nativeEvent);
 
       controller.setLocalLiveStroke({
         strokeId: g.strokeId,
@@ -1049,6 +1058,7 @@ export function usePageGestures({
     const liveDoc = controller.document;
 
     if (g.kind === "stroke") {
+      appendStrokeSamples(g, e.nativeEvent);
       // Commit the simplified stroke before ending the live preview so remote peers
       // never see a 1-frame flicker between preview teardown and committed op.
       const simplified = simplifyStrokePoints(g.points);

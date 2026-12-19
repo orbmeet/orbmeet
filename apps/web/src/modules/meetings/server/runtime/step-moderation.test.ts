@@ -23,6 +23,26 @@ describe("moderation state is server-owned", () => {
     expect(m.state.admissions[a.admissionId].hand).toBeNull();
   });
 
+  it("ignores a stale resolveHand whose raiseId does not match the current raise", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    const a = m.admitted(ada);
+    m.joined(h.identity);
+    m.joined(a.identity);
+
+    m.apply({ kind: "raiseHand", subject: ada, attemptId: a.attemptId, raiseId: "r1" });
+    m.apply({ kind: "lowerHand", subject: ada, attemptId: a.attemptId });
+    m.apply({ kind: "raiseHand", subject: ada, attemptId: a.attemptId, raiseId: "r2" });
+
+    // Stale dismissal for r1 must leave r2 untouched.
+    m.apply({ kind: "resolveHand", subject: host, admissionId: a.admissionId, raiseId: "r1" });
+    expect(m.state.admissions[a.admissionId].hand?.raiseId).toBe("r2");
+
+    // Dismissal matching r2 clears the hand.
+    m.apply({ kind: "resolveHand", subject: host, admissionId: a.admissionId, raiseId: "r2" });
+    expect(m.state.admissions[a.admissionId].hand).toBeNull();
+  });
+
   it("re-applies the current grant after a full reconnect", () => {
     const m = new Meeting();
     m.joined(m.admitted(host).identity);

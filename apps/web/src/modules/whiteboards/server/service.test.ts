@@ -139,6 +139,7 @@ describe("sync command channel (WhiteboardRoom DO RPC)", () => {
     await expect(
       runSyncCommand(env, "pageAdd", {
         whiteboardRoomId: toWhiteboardRoomId("room_1"),
+        commandId: "cmd_page_add_1",
         userId: "usr_1",
       }),
     ).rejects.toMatchObject({ statusCode: 409, code: "CONFLICT" });

@@ -96,6 +96,14 @@ describe("fractional-index", () => {
     expect(isSafeClientFractionalIndex(afterSafe)).toBe(true);
     expect(compareFractionalIndex(nearClientCeiling, afterSafe)).toBe(-1);
 
+    // Generating a key after a safe near-max integer (just below LARGEST_INTEGER)
+    // uses generateKeyBetween(lower, LARGEST_INTEGER) so it never sorts backwards!
+    const nearMaxSafe = `z${"z".repeat(25)}y`;
+    expect(isSafeClientFractionalIndex(nearMaxSafe)).toBe(true);
+    const afterNearMax = generateKeyAfter(nearMaxSafe);
+    expect(isSafeClientFractionalIndex(afterNearMax)).toBe(true);
+    expect(compareFractionalIndex(nearMaxSafe, afterNearMax)).toBe(-1);
+
     // LARGEST_INTEGER and legacy 256-char ceiling keys are rejected as client input,
     // and generateKeyAfter never throws on them
     const legacyCeiling = `z${"z".repeat(26)}${"V".repeat(229)}`;

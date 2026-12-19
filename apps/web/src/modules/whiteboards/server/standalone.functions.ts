@@ -128,6 +128,7 @@ export const addStandaloneWhiteboardPage = createServerFn({ method: "POST" })
 
     const { status, page } = await runSyncCommand(env, "pageAdd", {
       whiteboardRoomId: toWhiteboardRoomId(board.syncRoomId),
+      commandId: newCommandId(),
       userId: user.id,
       afterPageNumber: data.afterPageNumber,
     });

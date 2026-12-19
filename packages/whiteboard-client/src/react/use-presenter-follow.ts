@@ -64,7 +64,7 @@ export function usePresenterFollow({
 
   const activePresenterSessionRef = useRef<{ sessionId: string; lastSeenAt: number } | null>(null);
   const lastPresenterSpotRef = useRef<{ pageId: PageId; focus: { x: number; y: number } } | null>(null);
-  const deferredFollowRef = useRef(false);
+  const deferredFollowRef = useRef<{ pageId?: PageId; frameAlways?: boolean; forceFitZoom?: boolean } | null>(null);
   const hasPeekedAwayRef = useRef(false);
   const lastPresenterEmitAtRef = useRef(0);
   const lastPresenterActivityAtRef = useRef(0);
@@ -112,8 +112,9 @@ export function usePresenterFollow({
 
   const flushDeferredFollow = useCallback(() => {
     if (!deferredFollowRef.current || isGestureActiveRef.current) return;
-    deferredFollowRef.current = false;
-    applyFollowToSpotOrNav();
+    const pending = deferredFollowRef.current;
+    deferredFollowRef.current = null;
+    applyFollowToSpotOrNav(pending);
   }, [applyFollowToSpotOrNav, isGestureActiveRef]);
 
   const handleRemotePresenterView = useCallback(
@@ -123,8 +124,7 @@ export function usePresenterFollow({
       if (!curPresents || curIsPresenter) return;
 
       const activePresenterId =
-        controller.ui.roomState?.navigationControllerUserId
-        ?? store.document.nav.presenterId
+        store.document.nav.presenterId
         ?? (controller.ui.roomState?.connectedUsers ?? []).find((u) => u.canManage)?.userId
         ?? null;
       if (activePresenterId !== null && msg.userId !== activePresenterId) return;
@@ -140,7 +140,7 @@ export function usePresenterFollow({
 
       if (!controller.ui.following || store.document.nav.roam) return;
       if (isGestureActiveRef.current) {
-        deferredFollowRef.current = true;
+        deferredFollowRef.current = deferredFollowRef.current ?? {};
         return;
       }
       applyFollowToSpotOrNav();
@@ -149,17 +149,28 @@ export function usePresenterFollow({
   );
 
   // Follow presenter page changes when `following && !roam` (including immediately on re-enabling follow).
+  const lastNavPageIdRef = useRef(doc.nav.pageId);
   const lastNavKeyRef = useRef(`${doc.nav.pageId}:${doc.nav.roam}:${ui.following}`);
   useEffect(() => {
+    if (doc.nav.pageId !== lastNavPageIdRef.current) {
+      lastNavPageIdRef.current = doc.nav.pageId;
+      if (lastPresenterSpotRef.current && lastPresenterSpotRef.current.pageId !== doc.nav.pageId) {
+        lastPresenterSpotRef.current = null;
+      }
+    }
     const navKey = `${doc.nav.pageId}:${doc.nav.roam}:${ui.following}`;
     if (navKey === lastNavKeyRef.current) return;
     lastNavKeyRef.current = navKey;
     if (!presents || isPresenter || !ui.following || doc.nav.roam) return;
+    const followOpts = { pageId: doc.nav.pageId, frameAlways: true };
     if (isGestureActiveRef.current) {
-      deferredFollowRef.current = true;
+      deferredFollowRef.current = {
+        ...deferredFollowRef.current,
+        ...followOpts,
+      };
       return;
     }
-    applyFollowToSpotOrNav({ pageId: doc.nav.pageId, frameAlways: true });
+    applyFollowToSpotOrNav(followOpts);
   }, [presents, isPresenter, ui.following, doc.nav.roam, doc.nav.pageId, isGestureActiveRef, applyFollowToSpotOrNav]);
 
   // Single unified presenter spotlight emitter (`presenter.view`, leading + trailing 100 ms throttle)
@@ -259,13 +270,17 @@ export function usePresenterFollow({
   const rejoinFollow = useCallback(() => {
     isFitZoomRef.current = true;
     hasPeekedAwayRef.current = false;
-    deferredFollowRef.current = false;
+    deferredFollowRef.current = null;
     // Sync `lastNavKeyRef` before setting `following: true` so the nav effect
     // doesn't fire a second competing camera animation on the next render.
     const curNav = store.document.nav;
+    lastNavPageIdRef.current = curNav.pageId;
+    if (lastPresenterSpotRef.current && lastPresenterSpotRef.current.pageId !== curNav.pageId) {
+      lastPresenterSpotRef.current = null;
+    }
     lastNavKeyRef.current = `${curNav.pageId}:${curNav.roam}:true`;
     controller.patchUi({ following: true });
-    applyFollowToSpotOrNav({ forceFitZoom: true });
+    applyFollowToSpotOrNav({ pageId: curNav.pageId, forceFitZoom: true });
   }, [controller, store, isFitZoomRef, applyFollowToSpotOrNav]);
 
   return {

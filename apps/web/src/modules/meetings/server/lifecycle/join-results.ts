@@ -27,6 +27,7 @@ export function getTerminalAdmissionError(
 export function waitingForApproval(
   admissionId: string,
   meetingId: string,
+  expiresInMs?: number,
 ): JoinMeetingResult {
   return {
     state: "waiting",
@@ -34,6 +35,7 @@ export function waitingForApproval(
     message: "Waiting for a moderator to admit you",
     admissionId,
     meetingId,
+    ...(expiresInMs !== undefined ? { expiresInMs: Math.max(0, expiresInMs) } : {}),
   };
 }
 

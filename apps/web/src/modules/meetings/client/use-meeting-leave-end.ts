@@ -2,7 +2,7 @@ import * as React from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { logError } from "@/lib/logger";
 import { endMeeting, leaveMeeting } from "@/modules/meetings/server/runtime/live.functions";
-import { clearReconnectAdmissionId } from "./reconnect-storage";
+import { clearReconnectAdmissionId, clearReconnectConnectionId } from "./reconnect-storage";
 import type { MeetingLifecycleHooks } from "./types";
 import type { useToast } from "@orbmeet/ui/react";
 import { meetingHistoryPath } from "@/modules/meetings/client/urls";
@@ -68,6 +68,7 @@ export function useMeetingLeaveEnd({
       new Promise((resolve) => setTimeout(resolve, LEAVE_NOTICE_WAIT_MS)),
     ]);
     clearReconnectAdmissionId(code);
+    clearReconnectConnectionId(code);
     // Out of the meeting's document: Home loads afresh, lists and all.
     if (isAuthenticated) {
       void navigate({ to: "/home", search: { left: meetingId } });
@@ -118,7 +119,7 @@ export function useMeetingLeaveEnd({
       });
     }
     try {
-      await endMeeting({ data: { meetingId: meetingId } });
+      await endMeeting({ data: { meetingId, connectionId } });
     } catch (err) {
       logError("[Meeting] Failed to end:", err);
       addToast({
@@ -139,10 +140,12 @@ export function useMeetingLeaveEnd({
     onIntentionalDisconnect();
     await disconnectMeetingNow();
     clearReconnectAdmissionId(code);
+    clearReconnectConnectionId(code);
     window.location.assign(meetingHistoryPath(meetingId));
   }, [
     addToast,
     meetingId,
+    connectionId,
     onIntentionalDisconnect,
     lifecycleHooks,
     disconnectMeetingNow,

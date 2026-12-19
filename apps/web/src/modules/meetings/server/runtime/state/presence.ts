@@ -20,21 +20,8 @@ export function observe(state: MeetingState, input: Observation, now: number): v
       if (isOpen(state)) state.room.unreachableSince = null;
       const attempt = attemptByIdentity(state, input.identity);
       if (!attempt || attempt.endedAt !== null) {
-        if (
-          attempt &&
-          attempt.endedAt !== null &&
-          attempt.joinedAt === null &&
-          attempt.endReason !== "unused" &&
-          attempt.endReason !== "released"
-        ) {
-          const joinedAt = Math.max(Math.min(input.at, now), attempt.issuedAt);
-          attempt.joinedAt = joinedAt;
-          attempt.endedAt = Math.max(attempt.endedAt, joinedAt);
-          attempt.sid ??= input.sid;
-          if (state.meta.phase === "provisional") {
-            state.meta.phase = "live";
-            state.meta.firstJoinedAt = joinedAt;
-          }
+        if (attempt) {
+          backfillEndedAttemptJoin(state, attempt, input.sid, input.at, now);
         }
         addStray(state, input.identity);
         return;
@@ -70,6 +57,46 @@ export function observe(state: MeetingState, input: Observation, now: number): v
       if (input.placement && !isCurrentPlacement(state, input.placement)) return;
       observeEgress(state, input.egresses, input.complete ? input.requestedAt : null, now);
       return;
+  }
+}
+
+/**
+ * Records late LiveKit join evidence (webhook or presence listing) for an
+ * attempt that already ended before its join was observed. Upgrades a
+ * provisional or unfinalized discarded meeting so it is finalized with its
+ * real end reason instead of losing meeting history.
+ */
+function backfillEndedAttemptJoin(
+  state: MeetingState,
+  attempt: Attempt,
+  sid: string | null,
+  at: number,
+  now: number,
+): void {
+  if (
+    attempt.endedAt === null ||
+    attempt.joinedAt !== null ||
+    attempt.endReason === "unused" ||
+    attempt.endReason === "released"
+  ) {
+    return;
+  }
+  if (state.meta.phase === "drained" || (state.finalized && state.meta.firstJoinedAt === null)) {
+    return;
+  }
+  const joinedAt = Math.max(Math.min(at, now), attempt.issuedAt);
+  attempt.joinedAt = joinedAt;
+  attempt.endedAt = Math.max(attempt.endedAt, joinedAt);
+  attempt.sid ??= sid;
+  if (state.meta.phase === "provisional") {
+    state.meta.phase = "live";
+    state.meta.firstJoinedAt = joinedAt;
+  } else if (state.meta.phase === "ended" && state.meta.firstJoinedAt === null && !state.finalized) {
+    state.meta.firstJoinedAt = joinedAt;
+    if (state.meta.endedAt !== null) state.meta.endedAt = Math.max(state.meta.endedAt, joinedAt);
+    if (state.meta.endReason === "discarded") {
+      state.meta.endReason = state.meta.requestedEndReason ?? "natural";
+    }
   }
 }
 
@@ -191,8 +218,13 @@ export function reconcilePresence(
   const roles = liveRoles(state);
 
   for (const attempt of Object.values(state.attempts)) {
-    if (attempt.endedAt !== null) continue;
     const seen = present.get(attempt.identity);
+    if (attempt.endedAt !== null) {
+      if (seen !== undefined) {
+        backfillEndedAttemptJoin(state, attempt, seen.sid, seen.joinedAt ?? requestedAt, now);
+      }
+      continue;
+    }
     if (seen !== undefined) {
       if (attempt.absentSince !== null && requestedAt < attempt.absentSince) {
         predatesDeparture = true;
@@ -236,6 +268,7 @@ export function endMeeting(state: MeetingState, reason: EndReason, now: number):
   const { meta } = state;
   meta.phase = "ended";
   meta.endedAt = now;
+  meta.requestedEndReason = reason;
   meta.endReason = meta.firstJoinedAt === null ? "discarded" : reason;
   // The room is told first (`ended` in its metadata), so the removals below
   // read as the end rather than as a kick to rejoin from.

@@ -220,7 +220,7 @@ export function RaisedHands({
 }: {
   hands: HandRaise[];
   serverClockOffsetMs: number;
-  onResolve: (userId: string) => void;
+  onResolve: (userId: string, raiseId?: string) => void;
 }) {
   const now = useNow(1000, hands.length > 0);
   const waited = (raisedAt: number) => {
@@ -242,7 +242,7 @@ export function RaisedHands({
             <button
               type="button"
               aria-label={`Call on ${hand.userName}`}
-              onClick={() => onResolve(hand.userId)}
+              onClick={() => onResolve(hand.userId, hand.nonce)}
               {...stylex.props(pressable.base, motion.tint, focus.ring, styles.handAction, styles.handApprove)}
             >
               Call on

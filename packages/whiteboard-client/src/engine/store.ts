@@ -25,7 +25,10 @@ import {
   type HistoryChange,
   type HistoryEntry,
   type HistoryStacks,
+  type PendingHistoryLink,
 } from "./history.ts";
+
+export type { PendingHistoryLink };
 
 /**
  * Convert blanket `page.clear` ops into explicit `element.delete` ops targeting
@@ -58,8 +61,9 @@ function expandPageClearOp(before: BoardDocument, op: BoardOp): BoardOp | null {
   return op;
 }
 
-const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 160;
-const GUARD_FIELD_OVERHEAD_BYTES = 32;
+const OP_WIRE_ENVELOPE_OVERHEAD_BYTES = 192;
+const GUARD_FIELD_OVERHEAD_BYTES = 48;
+const BATCH_WRAPPER_OVERHEAD_BYTES = 32;
 
 function combineChunkInverses(chunkInverses: readonly AtomicBoardOp[][]): BoardOp | null {
   const combined: AtomicBoardOp[] = [];
@@ -76,6 +80,27 @@ function opContainsUpsert(op: BoardOp): boolean {
   return false;
 }
 
+function serverUpsertAuthorshipMatchesEffective(
+  serverOp: BoardOp,
+  effectiveDoc: BoardDocument,
+): boolean {
+  const subs: readonly AtomicBoardOp[] = serverOp.op === "batch" ? serverOp.ops : [serverOp];
+  for (const sub of subs) {
+    if (sub.op !== "element.upsert") continue;
+    const effectiveEl = Object.hasOwn(effectiveDoc.elements, sub.element.id)
+      ? effectiveDoc.elements[sub.element.id]
+      : undefined;
+    if (!effectiveEl) continue;
+    if (
+      effectiveEl.createdBy?.id !== sub.element.createdBy?.id
+      || effectiveEl.createdBy?.name !== sub.element.createdBy?.name
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function historyDirectionOps(
   kind: "undo" | "redo",
   entry: HistoryEntry,
@@ -86,52 +111,245 @@ function historyDirectionOps(
 }
 
 /**
- * Extract collaborative preconditions from an undo/redo reference op so
- * `WhiteboardRoom` can verify them atomically before committing. Includes
- * `element.upsert`, `table.resize`, and `page.reorder` within a bounded frame budget.
+ * Attach exact pre-clamp `extentDelta` onto `table.resize` sub-ops in
+ * `expectedOp` so server-side collaborative undo resolution applies collaborator
+ * resize compensation once (never doubly after client optimistic adjustment).
  */
-function buildCollaborativeGuard(
-  expectedOp: BoardOp,
-  maxBytes = Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 2),
-): { expectedOp: BoardOp } | undefined {
-  if (maxBytes <= 96) return undefined;
-  const subs: readonly AtomicBoardOp[] = expectedOp.op === "batch" ? expectedOp.ops : [expectedOp];
-  const guarded: AtomicBoardOp[] = [];
-  let usedBytes = 64;
-  for (const sub of subs) {
-    if (
-      sub.op !== "table.cell"
-      && sub.op !== "table.resize"
-      && sub.op !== "element.patch"
-      && sub.op !== "page.update"
-      && sub.op !== "page.reorder"
-      && sub.op !== "element.upsert"
-    ) {
-      continue;
+function annotateTableResizeDeltas(expectedOp: BoardOp, targetOp: BoardOp): BoardOp {
+  const expSubs: readonly AtomicBoardOp[] = expectedOp.op === "batch" ? expectedOp.ops : [expectedOp];
+  if (!expSubs.some((sub) => sub.op === "table.resize")) return expectedOp;
+  const tgtSubs: readonly AtomicBoardOp[] = targetOp.op === "batch" ? targetOp.ops : [targetOp];
+  const targetByKey = new Map<string, Extract<AtomicBoardOp, { op: "table.resize" }>>();
+  for (const sub of tgtSubs) {
+    if (sub.op === "table.resize") {
+      targetByKey.set(`${sub.elementId}\0${sub.axis}`, sub);
     }
-    const subBytes = estimateJsonBytes(sub) + 2;
-    if (usedBytes + subBytes > maxBytes) continue;
-    guarded.push(sub);
-    usedBytes += subBytes;
   }
-  if (guarded.length === 0) return undefined;
-  const compact: BoardOp = guarded.length === 1 ? guarded[0] : { op: "batch", ops: guarded };
-  return { expectedOp: compact };
+  const mapped: AtomicBoardOp[] = expSubs.map((sub) => {
+    if (sub.op !== "table.resize") return sub;
+    const matched = targetByKey.get(`${sub.elementId}\0${sub.axis}`);
+    if (!matched) return sub;
+    return { ...sub, extentDelta: sub.extent - matched.extent };
+  });
+  return mapped.length === 1 ? mapped[0] : { op: "batch", ops: mapped };
+}
+
+interface PackedChunk {
+  op: BoardOp;
+  collaborativeGuard?: { expectedOp: BoardOp };
+}
+
+interface GuardedUnit {
+  op: AtomicBoardOp;
+  guardKey?: string;
+  guard?: AtomicBoardOp;
+}
+
+function pickExpectedPatch(
+  patch: Record<string, unknown>,
+  expected: Record<string, unknown> | undefined,
+): { relevant: Record<string, unknown>; keys: string[] } | null {
+  if (!expected) return null;
+  const relevant: Record<string, unknown> = {};
+  for (const key of Object.keys(patch)) {
+    if (Object.hasOwn(expected, key)) relevant[key] = expected[key];
+  }
+  const keys = Object.keys(relevant);
+  return keys.length > 0 ? { relevant, keys } : null;
+}
+
+function buildPackedChunk(units: readonly GuardedUnit[]): PackedChunk {
+  const coalescedOps: AtomicBoardOp[] = [];
+  const guardOps: AtomicBoardOp[] = [];
+  const seenGuards = new Set<string>();
+
+  for (const unit of units) {
+    const prev = coalescedOps[coalescedOps.length - 1];
+    if (
+      unit.op.op === "element.delete"
+      && prev?.op === "element.delete"
+      && prev.elementIds.length + unit.op.elementIds.length <= WHITEBOARD_CONFIG.MAX_BATCH_OPS
+    ) {
+      coalescedOps[coalescedOps.length - 1] = {
+        op: "element.delete",
+        elementIds: [...prev.elementIds, ...unit.op.elementIds],
+      };
+    } else {
+      coalescedOps.push(unit.op);
+    }
+    if (unit.guard && unit.guardKey && !seenGuards.has(unit.guardKey)) {
+      seenGuards.add(unit.guardKey);
+      guardOps.push(unit.guard);
+    }
+  }
+
+  const op: BoardOp = coalescedOps.length === 1 ? coalescedOps[0] : { op: "batch", ops: coalescedOps };
+  const collaborativeGuard = guardOps.length === 0
+    ? undefined
+    : { expectedOp: guardOps.length === 1 ? guardOps[0] : ({ op: "batch", ops: guardOps } as BoardOp) };
+  return collaborativeGuard ? { op, collaborativeGuard } : { op };
+}
+
+function measurePackedChunkBytes(chunk: PackedChunk): number {
+  const guardBytes = chunk.collaborativeGuard
+    ? estimateJsonBytes(chunk.collaborativeGuard) + GUARD_FIELD_OVERHEAD_BYTES
+    : 0;
+  return estimateJsonBytes(chunk.op) + guardBytes + OP_WIRE_ENVELOPE_OVERHEAD_BYTES;
+}
+
+/**
+ * Partition `op` and its collaborative undo/redo preconditions (`expectedOp`)
+ * into wire-valid chunks where every chunk carries the exact guard sub-ops for
+ * its target IDs and stays within `MAX_CLIENT_FRAME_BYTES`. Never drops guards.
+ */
+function packBoardOpWithGuard(
+  op: BoardOp,
+  expectedOp: BoardOp | undefined,
+  enforceFrameLimit: boolean,
+): { ok: true; chunks: PackedChunk[] } | { ok: false; reason: OpRejectReason; message: string } {
+  const maxBatchOps = WHITEBOARD_CONFIG.MAX_BATCH_OPS;
+  const maxFrameBytes = WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES;
+  const limitErr = { ok: false as const, reason: "limit_exceeded" as const, message: "Edit exceeds maximum frame size" };
+
+  if (!expectedOp) {
+    const chunks: PackedChunk[] = splitBoardOpForWire(op).map((chunk) => ({ op: chunk }));
+    if (enforceFrameLimit && chunks.some((chunk) => measurePackedChunkBytes(chunk) > maxFrameBytes)) return limitErr;
+    return { ok: true, chunks };
+  }
+
+  const expSubs: readonly AtomicBoardOp[] = expectedOp.op === "batch" ? expectedOp.ops : [expectedOp];
+  const expectedCells = new Map<string, Extract<AtomicBoardOp, { op: "table.cell" }>>();
+  const expectedTableResizes = new Map<string, Extract<AtomicBoardOp, { op: "table.resize" }>>();
+  const expectedElementPatches = new Map<ElementId, Record<string, unknown>>();
+  const expectedPagePatches = new Map<PageId, Record<string, unknown>>();
+  const expectedUpserts = new Map<ElementId, Extract<AtomicBoardOp, { op: "element.upsert" }>>();
+  let expectedPageReorder: Extract<AtomicBoardOp, { op: "page.reorder" }> | null = null;
+
+  for (const sub of expSubs) {
+    switch (sub.op) {
+      case "table.cell": expectedCells.set(`${sub.elementId}\0${sub.row}\0${sub.column}`, sub); break;
+      case "table.resize": expectedTableResizes.set(`${sub.elementId}\0${sub.axis}`, sub); break;
+      case "element.patch": expectedElementPatches.set(sub.elementId, { ...expectedElementPatches.get(sub.elementId), ...sub.patch }); break;
+      case "page.update": expectedPagePatches.set(sub.pageId, { ...expectedPagePatches.get(sub.pageId), ...sub.patch }); break;
+      case "element.upsert": expectedUpserts.set(sub.element.id, sub); break;
+      case "page.reorder": expectedPageReorder = sub; break;
+    }
+  }
+
+  const units: GuardedUnit[] = [];
+  for (const sub of op.op === "batch" ? op.ops : [op]) {
+    if (sub.op === "element.delete" && (sub.elementIds.some((id) => expectedUpserts.has(id)) || sub.elementIds.length > maxBatchOps)) {
+      for (const id of sub.elementIds) {
+        const upsert = expectedUpserts.get(id);
+        units.push({ op: { op: "element.delete", elementIds: [id] }, ...(upsert ? { guardKey: `upsert:${id}`, guard: upsert } : {}) });
+      }
+    } else if (sub.op === "table.cell") {
+      const key = `${sub.elementId}\0${sub.row}\0${sub.column}`;
+      const guard = expectedCells.get(key);
+      units.push(guard ? { op: sub, guardKey: `cell:${key}`, guard } : { op: sub });
+    } else if (sub.op === "table.resize") {
+      const key = `${sub.elementId}\0${sub.axis}`;
+      const guard = expectedTableResizes.get(key);
+      units.push(guard ? { op: sub, guardKey: `tresize:${key}`, guard } : { op: sub });
+    } else if (sub.op === "element.patch") {
+      const picked = pickExpectedPatch(sub.patch, expectedElementPatches.get(sub.elementId));
+      units.push(picked
+        ? { op: sub, guardKey: `epatch:${sub.elementId}:${picked.keys.sort().join(",")}`, guard: { op: "element.patch", elementId: sub.elementId, patch: picked.relevant } }
+        : { op: sub });
+    } else if (sub.op === "page.update") {
+      const picked = pickExpectedPatch(sub.patch, expectedPagePatches.get(sub.pageId));
+      units.push(picked
+        ? { op: sub, guardKey: `pupdate:${sub.pageId}:${picked.keys.sort().join(",")}`, guard: { op: "page.update", pageId: sub.pageId, patch: picked.relevant } }
+        : { op: sub });
+    } else if (sub.op === "page.reorder" && expectedPageReorder) {
+      units.push({ op: sub, guardKey: "preorder", guard: expectedPageReorder });
+    } else {
+      units.push({ op: sub });
+    }
+  }
+
+  const baseOverhead = OP_WIRE_ENVELOPE_OVERHEAD_BYTES + GUARD_FIELD_OVERHEAD_BYTES + BATCH_WRAPPER_OVERHEAD_BYTES * 2;
+  const chunks: PackedChunk[] = [];
+  let current: GuardedUnit[] = [];
+  let currentOpCount = 0;
+  let tailDeleteIds = 0;
+  let currentGuardKeys = new Set<string>();
+  let currentEstBytes = baseOverhead;
+
+  const canCoalesceDelete = (u: GuardedUnit) =>
+    u.op.op === "element.delete" && tailDeleteIds > 0 && tailDeleteIds + u.op.elementIds.length <= maxBatchOps;
+
+  const flushCurrent = (): boolean => {
+    if (current.length === 0) return true;
+    const packed = buildPackedChunk(current);
+    if (enforceFrameLimit && measurePackedChunkBytes(packed) > maxFrameBytes) {
+      if (current.length === 1) return false;
+      const mid = Math.floor(current.length / 2);
+      const left = buildPackedChunk(current.slice(0, mid));
+      const right = buildPackedChunk(current.slice(mid));
+      if (measurePackedChunkBytes(left) > maxFrameBytes || measurePackedChunkBytes(right) > maxFrameBytes) return false;
+      chunks.push(left, right);
+    } else {
+      chunks.push(packed);
+    }
+    current = [];
+    currentOpCount = 0;
+    tailDeleteIds = 0;
+    currentGuardKeys = new Set<string>();
+    currentEstBytes = baseOverhead;
+    return true;
+  };
+
+  for (const unit of units) {
+    if (enforceFrameLimit && measurePackedChunkBytes(buildPackedChunk([unit])) > maxFrameBytes) return limitErr;
+    const opBytes = estimateJsonBytes(unit.op) + 2;
+    const isNewGuard = Boolean(unit.guard && unit.guardKey && !currentGuardKeys.has(unit.guardKey));
+    const guardBytes = isNewGuard && unit.guard ? estimateJsonBytes(unit.guard) + 2 : 0;
+    const nextOpCount = canCoalesceDelete(unit) ? currentOpCount : currentOpCount + 1;
+    const nextGuardCount = currentGuardKeys.size + (isNewGuard ? 1 : 0);
+
+    if (
+      current.length > 0
+      && (nextOpCount > maxBatchOps || nextGuardCount > maxBatchOps || (enforceFrameLimit && currentEstBytes + opBytes + guardBytes > maxFrameBytes))
+      && !flushCurrent()
+    ) return limitErr;
+
+    if (unit.op.op === "element.delete") {
+      if (canCoalesceDelete(unit)) tailDeleteIds += unit.op.elementIds.length;
+      else { currentOpCount += 1; tailDeleteIds = unit.op.elementIds.length; }
+    } else {
+      currentOpCount += 1;
+      tailDeleteIds = 0;
+    }
+    if (unit.guard && unit.guardKey) currentGuardKeys.add(unit.guardKey);
+    current.push(unit);
+    currentEstBytes += opBytes + guardBytes;
+  }
+
+  return flushCurrent() ? { ok: true, chunks } : limitErr;
 }
 
 export interface PendingOp {
   clientOpId: string;
   op: BoardOp;
   collaborativeGuard?: { expectedOp: BoardOp };
+  /** Client-local hint so undo/redo restore upserts keep original `createdBy` during local replay. */
+  preserveAuthorship?: boolean;
 }
 
 type SubmitResult =
   | { ok: true }
   | { ok: false; reason: OpRejectReason; message: string };
 
-type DeferredAction =
+export type DeferredAction =
   | { kind: "edit"; op: BoardOp; recordHistory: boolean; previewEntry: HistoryEntry | null }
-  | { kind: "undo" | "redo"; entry: HistoryEntry };
+  | { kind: "undo" | "redo"; entry: HistoryEntry; allowDetachedEntry?: boolean };
+
+export interface OfflineQueueSnapshot {
+  pending: PendingOp[];
+  deferred: DeferredAction[];
+  pendingHistoryLinks: PendingHistoryLink[];
+}
 
 export type StoreListener = (doc: BoardDocument, changedPageIds: readonly PageId[], isLocal: boolean) => void;
 
@@ -149,6 +367,7 @@ export class BoardStore {
   private confirmedDoc: BoardDocument;
   private confirmedSeq = 0;
   private _hydrated = false;
+  private _queueRevision = 0;
   private effectiveDoc: BoardDocument;
   private pending: PendingOp[] = [];
   private deferred: DeferredAction[] = [];
@@ -219,11 +438,28 @@ export class BoardStore {
   }
 
   get pendingCount(): number {
-    return this.pending.length;
+    return this.pending.length + this.deferred.length;
+  }
+
+  get unsyncedCount(): number {
+    return this.pending.length + this.deferred.length;
+  }
+
+  /** Monotonic revision incremented ONLY when local `pending` or `deferred` changes. */
+  get queueRevision(): number {
+    return this._queueRevision;
   }
 
   getPendingOps(): readonly PendingOp[] {
     return this.pending;
+  }
+
+  exportOfflineQueue(): OfflineQueueSnapshot {
+    return {
+      pending: structuredClone(this.pending),
+      deferred: structuredClone(this.deferred),
+      pendingHistoryLinks: this.history.exportPendingLinks(),
+    };
   }
 
   subscribe(listener: StoreListener): () => void {
@@ -273,8 +509,11 @@ export class BoardStore {
   private recomputePendingDoc(): BoardDocument {
     let doc = this.confirmedDoc;
     const stillValid: PendingOp[] = [];
-    const actor = this.actorProvider();
+    const baseActor = this.actorProvider();
     for (const item of this.pending) {
+      const actor = item.preserveAuthorship && baseActor
+        ? { ...baseActor, preserveIncomingAuthorship: true }
+        : baseActor;
       const res = applyBoardOp(doc, item.op, actor);
       if (res.ok) {
         doc = res.doc;
@@ -283,23 +522,31 @@ export class BoardStore {
         this.history.settle(item.clientOpId, false);
       }
     }
+    if (stillValid.length !== this.pending.length) {
+      this._queueRevision += 1;
+    }
     this.pending = stillValid;
     return doc;
   }
 
   private recomputeEffective(): void {
     let doc = this.recomputePendingDoc();
-    const actor = this.actorProvider();
+    const baseActor = this.actorProvider();
     for (const action of this.deferred) {
       let op: BoardOp | null = null;
+      let preserveAuthorship = false;
       if (action.kind === "edit") {
         op = expandPageClearOp(doc, action.op);
       } else {
+        preserveAuthorship = true;
         const { expectedOp, targetOp } = historyDirectionOps(action.kind, action.entry);
         const resolved = resolveCollaborativeUndoOp(doc, expectedOp, targetOp);
         op = resolved.kind === "apply" ? resolved.op : null;
       }
       if (!op) continue;
+      const actor = preserveAuthorship && baseActor
+        ? { ...baseActor, preserveIncomingAuthorship: true }
+        : baseActor;
       const res = applyBoardOp(doc, op, actor);
       if (res.ok) doc = res.doc;
     }
@@ -327,15 +574,11 @@ export class BoardStore {
       return "conflict";
     }
 
-    const opBytes = estimateJsonBytes(resolved.op);
-    const guardBudget = Math.min(
-      Math.floor(WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES / 2),
-      WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES - opBytes - OP_WIRE_ENVELOPE_OVERHEAD_BYTES - GUARD_FIELD_OVERHEAD_BYTES,
-    );
+    const guardExpectedOp = annotateTableResizeDeltas(expectedOp, targetOp);
     const res = this.submit(resolved.op, { kind, entry }, {
       collectChanged: options.collectChanged,
       suppressSink: options.suppressSink,
-      collaborativeGuard: buildCollaborativeGuard(expectedOp, guardBudget),
+      collaborativeExpectedOp: guardExpectedOp,
     });
     if (res.ok) return "applied";
     if (res.reason === "not_found") {
@@ -361,6 +604,7 @@ export class BoardStore {
         break;
       }
       this.deferred.shift();
+      this._queueRevision += 1;
 
       if (head.kind === "edit") {
         this.submit(
@@ -371,7 +615,8 @@ export class BoardStore {
         continue;
       }
 
-      const liveEntry = this.history.findEntry(head.kind, head.entry.id);
+      const liveEntry = this.history.findEntry(head.kind, head.entry.id)
+        ?? (head.allowDetachedEntry ? head.entry : undefined);
       if (!liveEntry) continue;
       this.resolveAndSubmitHistoryStep(head.kind, liveEntry, {
         collectChanged: changed,
@@ -408,10 +653,64 @@ export class BoardStore {
       }
       this.flushDeferred({ suppressSink: true });
     } else {
+      if (this.pending.length > 0 || this.deferred.length > 0) {
+        this._queueRevision += 1;
+      }
       this.pending = [];
       this.deferred = [];
       this.history = new BoardHistory();
       this.effectiveDoc = doc;
+    }
+    this.emit(this.effectiveDoc.pages.map((p) => p.id), false);
+    return this.pending;
+  }
+
+  /**
+   * Restore persisted offline queue state (pending ops, deferred edits/undo/redo,
+   * and pending history links), deduplicating against already-committed IDs and
+   * rebasing cleanly onto `confirmedDoc`.
+   */
+  restoreOfflineQueue(
+    snapshot: OfflineQueueSnapshot,
+    committedClientOpIds?: readonly string[],
+  ): readonly PendingOp[] {
+    const skip = new Set<string>(committedClientOpIds ?? []);
+    for (const item of this.pending) skip.add(item.clientOpId);
+    const toAppendPending = snapshot.pending.filter((item) => !skip.has(item.clientOpId));
+    const toAppendDeferred = snapshot.deferred;
+    if (toAppendPending.length === 0 && toAppendDeferred.length === 0) {
+      return this.pending;
+    }
+
+    if (toAppendPending.length > 0) {
+      this.pending.push(...structuredClone(toAppendPending));
+    }
+    const activePendingIds = new Set(this.pending.map((item) => item.clientOpId));
+    const waitingEntryIds = new Set<string>();
+    for (const link of snapshot.pendingHistoryLinks ?? []) {
+      const stillWaiting = link.waitingClientOpIds.filter((id) => activePendingIds.has(id));
+      if (stillWaiting.length > 0) {
+        this.history.record({ kind: link.kind, entry: structuredClone(link.entry) }, stillWaiting);
+        waitingEntryIds.add(link.entry.id);
+      }
+    }
+    for (const action of toAppendDeferred) {
+      if (action.kind === "edit") {
+        this.deferred.push(structuredClone(action));
+      } else {
+        const cloned = structuredClone(action);
+        if (!waitingEntryIds.has(cloned.entry.id)) {
+          cloned.allowDetachedEntry = true;
+        }
+        this.deferred.push(cloned);
+      }
+    }
+
+    this._queueRevision += 1;
+    if (this._hydrated) {
+      this.flushDeferred({ suppressSink: true });
+    } else {
+      this.recomputeEffective();
     }
     this.emit(this.effectiveDoc.pages.map((p) => p.id), false);
     return this.pending;
@@ -425,15 +724,10 @@ export class BoardStore {
     ops: readonly PendingOp[],
     committedClientOpIds?: readonly string[],
   ): readonly PendingOp[] {
-    if (ops.length === 0) return this.pending;
-    const skip = new Set<string>(committedClientOpIds ?? []);
-    for (const item of this.pending) skip.add(item.clientOpId);
-    const toAppend = ops.filter((item) => !skip.has(item.clientOpId));
-    if (toAppend.length === 0) return this.pending;
-    this.pending.push(...toAppend);
-    this.recomputeEffective();
-    this.emit(this.effectiveDoc.pages.map((p) => p.id), false);
-    return this.pending;
+    return this.restoreOfflineQueue(
+      { pending: [...ops], deferred: [], pendingHistoryLinks: [] },
+      committedClientOpIds,
+    );
   }
 
   /**
@@ -550,7 +844,7 @@ export class BoardStore {
       } else if (
         isHeadAck
         && !headPending.collaborativeGuard
-        && (this.actorProvider()?.userId === actorId || !opContainsUpsert(op))
+        && serverUpsertAuthorshipMatchesEffective(op, this.effectiveDoc)
       ) {
         // O(1) head-drop fast path: `effectiveDoc` already equals `apply(confirmedDoc, pending[1..N])`.
       } else {
@@ -571,6 +865,7 @@ export class BoardStore {
     const index = this.pending.findIndex((item) => item.clientOpId === id);
     if (index === -1) return false;
     this.pending.splice(index, 1);
+    this._queueRevision += 1;
     this.history.settle(id, accepted, options);
     return true;
   }
@@ -599,6 +894,7 @@ export class BoardStore {
       const previewInverse = recordHistory ? combineChunkInverses(checked.chunkInverses) : null;
       const previewEntry = previewInverse ? createHistoryEntry(checked.op, previewInverse) : null;
       this.deferred.push({ kind: "edit", op: checked.op, recordHistory, previewEntry });
+      this._queueRevision += 1;
       this.effectiveDoc = checked.doc;
       this.emit([...checked.changed], true);
       return true;
@@ -613,12 +909,12 @@ export class BoardStore {
   private validateForLocalApply(
     before: BoardDocument,
     rawOp: BoardOp,
-    collaborativeGuard?: { expectedOp: BoardOp },
+    options: { collaborativeExpectedOp?: BoardOp; preserveAuthorship?: boolean } = {},
   ):
     | {
         ok: true;
         op: BoardOp;
-        chunks: BoardOp[];
+        chunks: PackedChunk[];
         chunkInverses: AtomicBoardOp[][];
         doc: BoardDocument;
         changed: Set<PageId>;
@@ -626,41 +922,29 @@ export class BoardStore {
     | { ok: false; reason: OpRejectReason; message: string } {
     const op = expandPageClearOp(before, rawOp);
     if (!op) return { ok: false, reason: "not_found", message: "Nothing to update" };
-    const actor = this.actorProvider();
-    const chunks = splitBoardOpForWire(op);
+    const baseActor = this.actorProvider();
+    const actor = options.preserveAuthorship && baseActor
+      ? { ...baseActor, preserveIncomingAuthorship: true }
+      : baseActor;
 
-    // Reject single-element ops whose wire frame (including any collaborativeGuard)
-    // exceeds the server's 1 MiB frame cap before enqueueing them, preventing an
-    // unsendable pending op / reconnect loop.
-    if (this.onLocalOp) {
-      const guardBytes = chunks.length === 1 && collaborativeGuard
-        ? estimateJsonBytes(collaborativeGuard) + GUARD_FIELD_OVERHEAD_BYTES
-        : 0;
-      for (const chunk of chunks) {
-        if (
-          estimateJsonBytes(chunk) + guardBytes + OP_WIRE_ENVELOPE_OVERHEAD_BYTES
-          > WHITEBOARD_CONFIG.MAX_CLIENT_FRAME_BYTES
-        ) {
-          return { ok: false, reason: "limit_exceeded", message: "Edit exceeds maximum frame size" };
-        }
-      }
-    }
+    const packed = packBoardOpWithGuard(op, options.collaborativeExpectedOp, Boolean(this.onLocalOp));
+    if (!packed.ok) return packed;
 
     // Validate all chunks transactionally against local state first and record
     // each chunk's optimistic inverse so duplicate reconnect acks never drop chunks.
     let cursor = before;
     const changed = new Set<PageId>();
     const chunkInverses: AtomicBoardOp[][] = [];
-    for (const chunk of chunks) {
-      const res = applyBoardOp(cursor, chunk, actor);
+    for (const chunk of packed.chunks) {
+      const res = applyBoardOp(cursor, chunk.op, actor);
       if (!res.ok) return res;
-      const inv = invertBoardOpFull(cursor, chunk);
+      const inv = invertBoardOpFull(cursor, chunk.op);
       chunkInverses.push(inv ? (inv.op === "batch" ? inv.ops : [inv]) : []);
       cursor = res.doc;
       for (const pid of res.changedPageIds) changed.add(pid);
     }
 
-    return { ok: true, op, chunks, chunkInverses, doc: cursor, changed };
+    return { ok: true, op, chunks: packed.chunks, chunkInverses, doc: cursor, changed };
   }
 
   private submit(
@@ -669,19 +953,23 @@ export class BoardStore {
     options: {
       collectChanged?: Set<PageId>;
       suppressSink?: boolean;
-      collaborativeGuard?: { expectedOp: BoardOp };
+      collaborativeExpectedOp?: BoardOp;
     } = {},
   ): SubmitResult {
     const before = this.effectiveDoc;
-    const checked = this.validateForLocalApply(before, rawOp, options.collaborativeGuard);
+    const isHistoryReplay = Boolean(history && "entry" in history && (history.kind === "undo" || history.kind === "redo"));
+    const checked = this.validateForLocalApply(before, rawOp, {
+      collaborativeExpectedOp: options.collaborativeExpectedOp,
+      preserveAuthorship: isHistoryReplay,
+    });
     if (!checked.ok) return checked;
 
-    const attachGuard = checked.chunks.length === 1 ? options.collaborativeGuard : undefined;
     const outgoing: PendingOp[] = this.onLocalOp
       ? checked.chunks.map((chunk) => ({
           clientOpId: "op_" + crypto.randomUUID(),
-          op: chunk,
-          ...(attachGuard ? { collaborativeGuard: attachGuard } : {}),
+          op: chunk.op,
+          ...(chunk.collaborativeGuard ? { collaborativeGuard: chunk.collaborativeGuard } : {}),
+          ...(isHistoryReplay && opContainsUpsert(chunk.op) ? { preserveAuthorship: true } : {}),
         }))
       : [];
     const initialChunkInverses = new Map<string, AtomicBoardOp[]>();
@@ -731,7 +1019,10 @@ export class BoardStore {
       );
     }
     if (!this.onLocalOp) this.confirmedDoc = checked.doc;
-    this.pending.push(...outgoing);
+    if (outgoing.length > 0) {
+      this.pending.push(...outgoing);
+      this._queueRevision += 1;
+    }
     this.effectiveDoc = checked.doc;
     if (options.collectChanged) {
       for (const p of checked.changed) options.collectChanged.add(p);
@@ -757,12 +1048,16 @@ export class BoardStore {
           this.onHistoryFailure?.(resolved.message);
           return false;
         }
-        const checked = this.validateForLocalApply(this.effectiveDoc, resolved.op);
+        const checked = this.validateForLocalApply(this.effectiveDoc, resolved.op, {
+          collaborativeExpectedOp: annotateTableResizeDeltas(expectedOp, targetOp),
+          preserveAuthorship: true,
+        });
         if (!checked.ok) {
           this.onHistoryFailure?.(checked.message);
           return false;
         }
         this.deferred.push({ kind, entry });
+        this._queueRevision += 1;
         this.effectiveDoc = checked.doc;
         this.emit([...checked.changed], true);
         return true;

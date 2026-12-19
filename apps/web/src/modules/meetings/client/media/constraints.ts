@@ -14,6 +14,7 @@ import {
   detectOS,
   getPlatformEnvironment,
   isAppleTouchDevice,
+  needsForegroundCameraReacquire,
   prefersMobileCaptureProfile,
   supportsHighResDisplayCapture,
   type PlatformEnvironment,
@@ -43,14 +44,17 @@ export function isWebKit(env: PlatformEnvironment = getPlatformEnvironment()): b
 export function resolveAudioPolicy(env: PlatformEnvironment = getPlatformEnvironment()): AudioPolicy {
   const reasons: string[] = [];
   const appleTouch = isAppleTouchDevice(env);
+  const ipadDesktop = needsForegroundCameraReacquire(env);
   if (appleTouch) {
     reasons.push("ios/ipados: declare play-and-record audio session");
-    reasons.push("ios/ipados: maintain silent playback anchor for desktop-mode iPadOS");
+  }
+  if (ipadDesktop) {
+    reasons.push("ipados desktop-mode: maintain silent playback anchor (missed by LiveKit iOS check)");
   }
   return {
     echoCancellation: true,
     audioSessionType: appleTouch ? "play-and-record" : null,
-    needsSilentPlaybackAnchor: appleTouch,
+    needsSilentPlaybackAnchor: ipadDesktop,
     reasons,
   };
 }
@@ -89,34 +93,10 @@ export function describeAudioPolicy(
 }
 
 /**
- * Microphone `MediaTrackConstraints` for `getUserMedia`.
+ * LiveKit `AudioCaptureOptions` (also valid `MediaTrackConstraints` for `getUserMedia`).
  * Always sets `deviceId` (defaulting to `{ ideal: "default" }`) so LiveKit's
  * `LocalTrack.restart()` preserves `echoCancellation`, `noiseSuppression`,
  * `autoGainControl`, and `channelCount` instead of falling back to `audio: true`.
- * Note: WebKit honors `echoCancellation` and silently ignores the other fields.
- */
-export function buildAudioTrackConstraints(
-  deviceId?: string,
-  exact = false,
-  env: PlatformEnvironment = getPlatformEnvironment(),
-): MediaTrackConstraints {
-  const policy = resolveAudioPolicy(env);
-  return {
-    autoGainControl: true,
-    channelCount: 1,
-    echoCancellation: policy.echoCancellation,
-    noiseSuppression: true,
-    deviceId: deviceId
-      ? exact
-        ? { exact: deviceId }
-        : { ideal: deviceId }
-      : { ideal: "default" },
-  };
-}
-
-/**
- * LiveKit `AudioCaptureOptions` for `LocalAudioTrack.restartTrack()` and
- * `RoomOptions.audioCaptureDefaults`.
  */
 export function buildAudioCaptureOptions(
   deviceId?: string,
@@ -138,26 +118,9 @@ export function buildAudioCaptureOptions(
 }
 
 /**
- * Camera `MediaTrackConstraints` for `getUserMedia`.
- * Handsets capture 4:3 540p so portrait framing isn't double-cropped.
- */
-export function buildCameraTrackConstraints(
-  deviceId?: string,
-  exact = false,
-  env: PlatformEnvironment = getPlatformEnvironment(),
-): MediaTrackConstraints {
-  const preset = prefersMobileCaptureProfile(env) ? VideoPresets43.h540 : VideoPresets.h720;
-  return {
-    width: { ideal: preset.resolution.width },
-    height: { ideal: preset.resolution.height },
-    frameRate: { ideal: preset.resolution.frameRate },
-    ...(deviceId ? { deviceId: exact ? { exact: deviceId } : { ideal: deviceId } } : {}),
-  };
-}
-
-/**
  * LiveKit `VideoCaptureOptions` for `LocalVideoTrack.restartTrack()` and
- * `RoomOptions.videoCaptureDefaults`.
+ * `RoomOptions.videoCaptureDefaults`. Handsets capture 4:3 540p so portrait
+ * framing isn't double-cropped.
  */
 export function buildVideoCaptureOptions(
   deviceId?: string,
@@ -168,6 +131,20 @@ export function buildVideoCaptureOptions(
   return {
     resolution: preset.resolution,
     ...(deviceId ? { deviceId: exact ? { exact: deviceId } : { ideal: deviceId } } : {}),
+  };
+}
+
+/** Converts `VideoCaptureOptions` into `MediaTrackConstraints` for `getUserMedia`. */
+export function videoCaptureOptionsToConstraints(opts: VideoCaptureOptions): MediaTrackConstraints {
+  return {
+    ...(opts.resolution
+      ? {
+          width: { ideal: opts.resolution.width },
+          height: { ideal: opts.resolution.height },
+          ...(opts.resolution.frameRate ? { frameRate: { ideal: opts.resolution.frameRate } } : {}),
+        }
+      : {}),
+    ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
   };
 }
 

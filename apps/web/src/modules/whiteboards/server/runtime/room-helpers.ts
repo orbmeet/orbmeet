@@ -234,11 +234,9 @@ export function trackDeletedAuthors(
 export function buildWhiteboardRoomState(
   forSession: WhiteboardSessionAttachment,
   sessions: Iterable<WhiteboardSessionAttachment>,
-  navigationControllerUserId: string | null,
   roomSizeBytes: number,
 ): WhiteboardRoomState {
   const base: WhiteboardRoomState = {
-    navigationControllerUserId,
     roomSizeBytes,
     roomSizeLimitBytes: WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES,
     roomSizeExceeded: roomSizeBytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES,

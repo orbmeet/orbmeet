@@ -105,7 +105,6 @@ export class WhiteboardRoomHost {
   private _documentEpoch = 0;
   private _bytes = 0;
   private _whiteboardId: string | null = null;
-  private _navControllerUserId: string | null = null;
   private lastRoomSizeExceeded = false;
   private lastAuthoritySuccessAt = Date.now();
   private purging = false;
@@ -164,7 +163,6 @@ export class WhiteboardRoomHost {
     const store = this.store ?? new WhiteboardRoomStore(roomId, this.runtime.sql);
     const meta = store.readMeta();
     this._whiteboardId = meta.whiteboardId;
-    this._navControllerUserId = meta.navControllerUserId;
     this._documentEpoch = meta.documentEpoch;
     if (!this.documentLoaded) {
       this._bytes = store.readStateBytes();
@@ -237,7 +235,6 @@ export class WhiteboardRoomHost {
         assertNotPurged();
         if (hydrated) {
           if (hydrated.whiteboardId) store.setWhiteboardId(hydrated.whiteboardId);
-          store.setNavController(hydrated.navControllerUserId);
           store.replaceDocument(hydrated.seq, hydrated.document, {
             receipts: hydrated.receipts,
             command: hydrated.replacement,
@@ -259,7 +256,6 @@ export class WhiteboardRoomHost {
     this._documentEpoch = meta.documentEpoch;
     this._bytes = state.bytes;
     this._whiteboardId = meta.whiteboardId;
-    this._navControllerUserId = meta.navControllerUserId;
     if (meta.lastAuthoritySuccessAt !== null) {
       this.lastAuthoritySuccessAt = meta.lastAuthoritySuccessAt;
     } else {
@@ -367,7 +363,6 @@ export class WhiteboardRoomHost {
             closeCode: WHITEBOARD_CLOSE_CODES.ERROR,
             closeReason: WHITEBOARD_CLOSE_REASONS.SUPERSEDED,
             broadcast: true,
-            preserveNavController: true,
           });
         } else {
           userConnections += 1;
@@ -507,7 +502,7 @@ export class WhiteboardRoomHost {
               roomState: this.buildRoomState(session),
             };
         this.sendMessage(ws, welcome);
-        this.broadcastRoomState();
+        this.broadcastRoomState({ managersOnly: true });
         return;
       }
 
@@ -525,7 +520,7 @@ export class WhiteboardRoomHost {
           this.sendMessage(ws, {
             type: "nack",
             clientOpId: msg.clientOpId,
-            reason: "limit_exceeded",
+            reason: "rate_limited",
             message: "Too many edits per second",
           });
           return;
@@ -572,11 +567,8 @@ export class WhiteboardRoomHost {
   // ── Internal message & commit pipeline ────────────────────────────────────
 
   private handleEphemeral(ws: WebSocket, session: WhiteboardSessionAttachment, event: EphemeralEvent): void {
-    if (event.kind === "presenter.view") {
-      const isNavController = this._navControllerUserId !== null
-        ? session.userId === this._navControllerUserId
-        : session.capabilities.canManageWhiteboard;
-      if (!isNavController) return;
+    if (event.kind === "presenter.view" && !session.capabilities.canManageWhiteboard) {
+      return;
     }
 
     const requiresEdit =
@@ -646,9 +638,7 @@ export class WhiteboardRoomHost {
 
     const hasNav = opContainsNavSet(op);
     const navOnly = opIsNavOnly(op);
-    const canNav =
-      session.capabilities.canManageWhiteboard
-      || (this._navControllerUserId !== null && this._navControllerUserId === session.userId);
+    const canNav = session.capabilities.canManageWhiteboard;
     if (session.writesSuspended) {
       this.sendMessage(ws, {
         type: "nack",
@@ -784,14 +774,18 @@ export class WhiteboardRoomHost {
     this.rebuildElementByteIndex(nextDoc);
     this.lastRoomSizeExceeded = this._bytes >= WHITEBOARD_CONFIG.MAX_ROOM_WRITE_BYTES;
 
-    // Serialize the full document once across all connected sockets so a
-    // 500-socket restore never re-stringifies a multi-megabyte board 500 times.
+    // Serialize the full document and manager/non-manager roomState once across all
+    // connected sockets so a 500-socket restore never re-stringifies per socket.
     let documentJson: string | null = null;
+    let managerRoomStateJson: string | null = null;
+    let nonManagerRoomStateJson: string | null = null;
     for (const [ws, session] of this.sessions) {
       if (!session.welcomed) continue;
       documentJson ??= JSON.stringify(this._document);
       const capabilitiesJson = JSON.stringify(session.capabilities);
-      const roomStateJson = JSON.stringify(this.buildRoomState(session));
+      const roomStateJson = session.capabilities.canManageWhiteboard
+        ? (managerRoomStateJson ??= JSON.stringify(this.buildRoomState(session)))
+        : (nonManagerRoomStateJson ??= JSON.stringify(this.buildRoomState(session)));
       const frame = `{"type":"welcome","seq":${this._seq},"documentEpoch":${this._documentEpoch},"reset":true,"document":${documentJson},"capabilities":${capabilitiesJson},"roomState":${roomStateJson}}`;
       this.sendRaw(ws, frame);
     }
@@ -800,7 +794,7 @@ export class WhiteboardRoomHost {
 
   private evictSession(
     ws: WebSocket,
-    options: { closeCode?: number; closeReason?: string; broadcast?: boolean; preserveNavController?: boolean } = {},
+    options: { closeCode?: number; closeReason?: string; broadcast?: boolean } = {},
   ): void {
     const session = this.sessions.get(ws);
     if (!session) return;
@@ -814,14 +808,6 @@ export class WhiteboardRoomHost {
       }
     }
 
-    if (!options.preserveNavController && this._navControllerUserId === session.userId) {
-      const stillPresent = [...this.sessions.values()].some((s) => s.userId === session.userId);
-      if (!stillPresent) {
-        this._navControllerUserId = null;
-        this.store?.setNavController(null);
-      }
-    }
-
     if (options.broadcast !== false) {
       const leftMsg = JSON.stringify({
         type: "peer.left",
@@ -830,7 +816,7 @@ export class WhiteboardRoomHost {
       for (const [peerWs, peer] of Array.from(this.sessions.entries())) {
         if (peer.welcomed) this.sendRaw(peerWs, leftMsg);
       }
-      this.broadcastRoomState();
+      this.broadcastRoomState({ managersOnly: true });
     }
   }
 
@@ -838,15 +824,28 @@ export class WhiteboardRoomHost {
     return buildWhiteboardRoomState(
       forSession,
       this.sessions.values(),
-      this._navControllerUserId,
       this._bytes,
     );
   }
 
-  private broadcastRoomState(): void {
+  private broadcastRoomState(options: { managersOnly?: boolean } = {}): void {
+    let managerPayload: string | null = null;
+    let nonManagerPayload: string | null = null;
     for (const [ws, session] of this.sessions) {
       if (!session.welcomed) continue;
-      this.sendMessage(ws, { type: "room.state", state: this.buildRoomState(session) });
+      if (session.capabilities.canManageWhiteboard) {
+        managerPayload ??= JSON.stringify({
+          type: "room.state",
+          state: this.buildRoomState(session),
+        } satisfies ServerWireMessage);
+        this.sendRaw(ws, managerPayload);
+      } else if (!options.managersOnly) {
+        nonManagerPayload ??= JSON.stringify({
+          type: "room.state",
+          state: this.buildRoomState(session),
+        } satisfies ServerWireMessage);
+        this.sendRaw(ws, nonManagerPayload);
+      }
     }
   }
 
@@ -963,9 +962,9 @@ export class WhiteboardRoomHost {
           if (peer.welcomed) this.sendRaw(peerWs, leftMsg);
         }
       }
-      this.broadcastRoomState();
+      this.broadcastRoomState({ managersOnly: true });
     } else if (capabilitiesChanged && this.sessions.size > 0) {
-      this.broadcastRoomState();
+      this.broadcastRoomState({ managersOnly: true });
     }
   }
 
@@ -989,11 +988,7 @@ export class WhiteboardRoomHost {
       sessions: this.sessions,
       getDocument: () => this._document,
       getSeq: () => this._seq,
-      getNavControllerUserId: () => this._navControllerUserId,
       canControlNav: (userId: string) => {
-        if (this._navControllerUserId !== null) {
-          return this._navControllerUserId === userId;
-        }
         for (const session of this.sessions.values()) {
           if (session.userId === userId && session.capabilities.canManageWhiteboard) {
             return true;
@@ -1008,12 +1003,7 @@ export class WhiteboardRoomHost {
       requireStore: () => this.store!,
       fetchRoomDocument: (roomId) => this.runtime.fetchRoomDocument(roomId),
       setRestoring: (value) => { this.restoring = value; },
-      setNavController: (userId) => {
-        this._navControllerUserId = userId;
-        this.store!.setNavController(userId);
-      },
       persistSession: (ws, session) => this.persistSession(ws, session),
-      broadcastRoomState: () => this.broadcastRoomState(),
       revalidateAuthority: () => this.revalidateAuthority(),
       scheduleAuthorityAlarmIfNeeded: () => this.scheduleAuthorityAlarmIfNeeded(),
       commit: (op, actor, origin) => this.commit(op, actor, origin),
@@ -1071,7 +1061,6 @@ export class WhiteboardRoomHost {
       this._documentEpoch = 0;
       this._bytes = 0;
       this._whiteboardId = null;
-      this._navControllerUserId = null;
       await this.runtime.deleteAlarm();
       await this.runtime.deleteAll();
       if (this.env.R2_BUCKET) {

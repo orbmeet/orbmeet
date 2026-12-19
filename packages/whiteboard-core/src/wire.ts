@@ -125,7 +125,6 @@ export interface ConnectedParticipant {
 }
 
 export interface WhiteboardRoomState {
-  navigationControllerUserId: string | null;
   roomSizeBytes: number;
   roomSizeLimitBytes: number;
   roomSizeExceeded: boolean;
@@ -196,7 +195,7 @@ export type ServerWireMessage =
   }
   | {
     type: "reconnect";
-    reason: "generation" | "drain" | "authority";
+    reason: "authority";
   };
 
 /** WebSocket close codes shared by client and server. */

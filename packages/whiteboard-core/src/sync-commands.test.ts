@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   authorityClaimKey,
   parseSyncCommandRequest,
-  readPageTarget,
 } from "./sync-commands.ts";
 
 describe("sync-commands", () => {
@@ -23,11 +22,22 @@ describe("sync-commands", () => {
 
     const bad = parseSyncCommandRequest("open", { whiteboardRoomId: "bad" });
     expect("ok" in bad && !bad.ok && bad.reason === "invalid").toBe(true);
+
+    const pageAddMissingCmd = parseSyncCommandRequest("pageAdd", {
+      whiteboardRoomId: "meet-wb_123",
+      userId: "u_1",
+    });
+    expect("ok" in pageAddMissingCmd && !pageAddMissingCmd.ok && pageAddMissingCmd.reason === "invalid").toBe(true);
+
+    const pageAddOk = parseSyncCommandRequest("pageAdd", {
+      whiteboardRoomId: "meet-wb_123",
+      commandId: "cmd_12345678",
+      userId: "u_1",
+    });
+    expect("ok" in pageAddOk).toBe(false);
   });
 
-  it("reads page targets and hashes authority claim keys unambiguously", () => {
-    expect(readPageTarget({ pageId: "page_2", pageNumber: 2 })).toEqual({ pageId: "page_2", pageNumber: 2 });
-    expect(readPageTarget({ pageId: "", pageNumber: 1 })).toBeNull();
+  it("hashes authority claim keys unambiguously", () => {
 
     const k1 = authorityClaimKey({
       sub: "u1",

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useCommittedRef } from "@orbmeet/ui/react";
+import { useCommittedRef, type useToast } from "@orbmeet/ui/react";
 import type { Participant, Room } from "livekit-client";
 import { logError } from "@/lib/logger";
 import { PARTICIPANT_ATTRIBUTE, parseRaisedHand } from "@/modules/meetings/contract/live-state";
@@ -64,18 +64,20 @@ export function useHandRaises({
 
   const handRaiseQueue = React.useMemo<HandRaise[]>(() => {
     if (!canModerate) return [];
-    return participants.flatMap((participant) => {
-      if (participant === room?.localParticipant) return [];
-      const hand = parseRaisedHand(participant.attributes[PARTICIPANT_ATTRIBUTE.hand]);
-      if (!hand) return [];
-      return [{
-        userId: participant.identity,
-        userName: participant.name?.trim() || "Participant",
-        raisedAt: hand.raisedAt,
-        nonce: hand.raiseId,
-        replayed: watchingSince === null || hand.raisedAt < watchingSince,
-      }];
-    });
+    return participants
+      .flatMap((participant) => {
+        if (participant === room?.localParticipant) return [];
+        const hand = parseRaisedHand(participant.attributes[PARTICIPANT_ATTRIBUTE.hand]);
+        if (!hand) return [];
+        return [{
+          userId: participant.identity,
+          userName: participant.name?.trim() || "Participant",
+          raisedAt: hand.raisedAt,
+          nonce: hand.raiseId,
+          replayed: watchingSince === null || hand.raisedAt < watchingSince,
+        }];
+      })
+      .sort((a, b) => a.raisedAt - b.raisedAt || a.userId.localeCompare(b.userId));
   }, [canModerate, participants, room, watchingSince]);
 
   const setHand = React.useCallback((raised: boolean) => {
@@ -98,11 +100,18 @@ export function useHandRaises({
     return handQueueRef.current;
   }, [connectionId, localHandRaisedRef, meetingId]);
 
-  const resolve = React.useCallback(async (identity: string) => {
+  const resolve = React.useCallback(async (identity: string, raiseId?: string) => {
     const admissionId = room?.remoteParticipants.get(identity)?.attributes[PARTICIPANT_ATTRIBUTE.participant];
     if (!admissionId) return;
     try {
-      await resolveHandRaiseRpc({ data: { meetingId, connectionId, admissionId } });
+      await resolveHandRaiseRpc({
+        data: {
+          meetingId,
+          connectionId,
+          admissionId,
+          ...(raiseId !== undefined ? { raiseId } : {}),
+        },
+      });
     } catch (error) {
       logError("[Meeting] Resolving a raised hand failed:", error);
     }
@@ -113,6 +122,52 @@ export function useHandRaises({
     isHandRaised,
     raiseHand: React.useCallback(() => void setHand(true), [setHand]),
     lowerHand: React.useCallback(() => void setHand(false), [setHand]),
-    resolveHandRaise: React.useCallback((identity: string) => void resolve(identity), [resolve]),
+    resolveHandRaise: React.useCallback(
+      (identity: string, raiseId?: string) => void resolve(identity, raiseId),
+      [resolve],
+    ),
   };
+}
+
+/**
+ * Announces newly raised hands to moderators with a toast, suppressed only when
+ * the room conversation (where the raised-hands queue renders) is already open.
+ */
+export function useRaisedHandAnnouncements({
+  canModerate,
+  handRaiseQueue,
+  suppressToasts,
+  addToast,
+}: {
+  canModerate: boolean;
+  handRaiseQueue: readonly HandRaise[];
+  suppressToasts: boolean;
+  addToast: ReturnType<typeof useToast>["add"];
+}) {
+  // Raises already announced, never forgotten: every raise has its own id, so
+  // raising again is news, while a hand that only vanished and came back —
+  // LiveKit drops and re-adds everyone in a full reconnect — is not.
+  const announcedRaisesRef = React.useRef<Set<string>>(new Set());
+  React.useEffect(() => {
+    if (!canModerate) return;
+    const seen = announcedRaisesRef.current;
+
+    for (const raise of handRaiseQueue) {
+      if (seen.has(raise.nonce)) continue;
+      seen.add(raise.nonce);
+      // Sync replies reconstruct existing participant-owned state when a
+      // moderator joins or is promoted. The queue badge is sufficient for
+      // that snapshot; treating every replay as a new event causes a toast
+      // storm proportional to the number of waiting hands.
+      if (raise.replayed) continue;
+      // Suppress the toast only while the room queue itself is on screen —
+      // viewing a DM or Orb thread hides RaisedHands, so the moderator still
+      // needs the notification.
+      if (suppressToasts) continue;
+      addToast({
+        title: `${raise.userName} raised their hand`,
+        description: "It is waiting at the top of the conversation.",
+      });
+    }
+  }, [handRaiseQueue, canModerate, suppressToasts, addToast]);
 }

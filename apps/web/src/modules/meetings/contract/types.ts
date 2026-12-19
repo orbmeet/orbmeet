@@ -30,6 +30,8 @@ export type JoinMeetingResult =
       message: string;
       admissionId?: string;
       meetingId?: string;
+      /** Milliseconds until this pending approval expires on the server. */
+      expiresInMs?: number;
     }
   | {
       state: "blocked";

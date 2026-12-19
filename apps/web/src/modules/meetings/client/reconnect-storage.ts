@@ -18,9 +18,14 @@
  * two tabs on the same meeting hold independent admissions.
  */
 const RECONNECT_STORAGE_PREFIX = "orbmeet.admission.";
+const CONNECTION_STORAGE_PREFIX = "orbmeet.connection.";
 
 function getReconnectStorageKey(code: string): string {
   return `${RECONNECT_STORAGE_PREFIX}${code}`;
+}
+
+function getConnectionStorageKey(code: string): string {
+  return `${CONNECTION_STORAGE_PREFIX}${code}`;
 }
 
 export function loadReconnectAdmissionId(code: string): string | undefined {
@@ -42,6 +47,30 @@ export function persistReconnectAdmissionId(code: string, admissionId: string): 
 export function clearReconnectAdmissionId(code: string): void {
   try {
     sessionStorage.removeItem(getReconnectStorageKey(code));
+  } catch {
+    // storage may be unavailable
+  }
+}
+
+export function loadReconnectConnectionId(code: string): string | undefined {
+  try {
+    return sessionStorage.getItem(getConnectionStorageKey(code)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function persistReconnectConnectionId(code: string, connectionId: string): void {
+  try {
+    sessionStorage.setItem(getConnectionStorageKey(code), connectionId);
+  } catch {
+    // storage may be unavailable
+  }
+}
+
+export function clearReconnectConnectionId(code: string): void {
+  try {
+    sessionStorage.removeItem(getConnectionStorageKey(code));
   } catch {
     // storage may be unavailable
   }

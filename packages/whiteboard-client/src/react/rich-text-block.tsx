@@ -8,6 +8,7 @@ import {
   type RichTextNode,
 } from "@orbmeet/whiteboard-core/math";
 import * as stylex from "@stylexjs/stylex";
+import type { BoardResetReason } from "../engine/controller.ts";
 import { MathSpan } from "./math-span.tsx";
 
 const styles = stylex.create({
@@ -217,7 +218,7 @@ interface RichTextBlockProps {
   canEdit: boolean;
   onCommit: (nextContent: TextElement["content"], nextHeight?: number) => void;
   onExitEdit: () => void;
-  subscribeReset?: (listener: () => void) => () => void;
+  subscribeReset?: (listener: (reason: BoardResetReason) => void) => () => void;
 }
 
 /**
@@ -241,27 +242,56 @@ export function RichTextBlock({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef(draft);
   const dirtyRef = useRef(false);
+  const measuredHeightRef = useRef<number | null>(null);
   const onCommitRef = useRef(onCommit);
   const elementHRef = useRef(element.h);
+  const elementFontSizeRef = useRef(element.fontSize);
+  const elementAutoHeightRef = useRef(element.autoHeight);
   useEffect(() => {
     onCommitRef.current = onCommit;
     elementHRef.current = element.h;
-  }, [onCommit, element.h]);
+    elementFontSizeRef.current = element.fontSize;
+    elementAutoHeightRef.current = element.autoHeight;
+  }, [onCommit, element.h, element.fontSize, element.autoHeight]);
+
+  const measureTextareaHeight = () => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const prevHeight = ta.style.height;
+    ta.style.height = "0px";
+    const scrollH = ta.scrollHeight;
+    ta.style.height = prevHeight;
+    if (scrollH > 0) {
+      const minH = Math.max(36, Math.ceil(elementFontSizeRef.current * 1.4) + 12);
+      measuredHeightRef.current = Math.max(minH, Math.ceil(scrollH));
+    }
+  };
+
+  useEffect(() => {
+    if (!isEditing) return;
+    measureTextareaHeight();
+  }, [isEditing, draft, element.w, element.fontSize]);
 
   const commitIfDirty = () => {
     if (!dirtyRef.current) return;
     dirtyRef.current = false;
     const text = draftRef.current;
     const nextDoc = markdownToRichText(text);
-    const measuredH = textareaRef.current?.scrollHeight;
-    onCommitRef.current(nextDoc, measuredH && measuredH > elementHRef.current ? measuredH : undefined);
+    measureTextareaHeight();
+    const measuredH = measuredHeightRef.current;
+    const canShrink = elementAutoHeightRef.current !== false;
+    const shouldResize = measuredH !== null
+      && Math.abs(measuredH - elementHRef.current) >= 2
+      && (canShrink || measuredH > elementHRef.current);
+    onCommitRef.current(nextDoc, shouldResize ? measuredH : undefined);
   };
 
   useEffect(() => {
     if (!isEditing) {
-      // Clicking blank canvas on `pointerdown` flips `isEditing` false before
+      // Clicking blank canvas or switching tools flips `isEditing` false before
       // `<textarea>` fires `blur`; flush any dirty draft before resetting state.
       commitIfDirty();
+      measuredHeightRef.current = null;
       draftRef.current = initialSource;
       setDraft(initialSource);
     } else {
@@ -271,10 +301,13 @@ export function RichTextBlock({
 
   useEffect(() => {
     if (!subscribeReset) return;
-    return subscribeReset(() => {
-      // Discard unsaved pre-restore drafts so `welcome { reset: true }`
-      // cannot be overwritten when `isEditing` flips false or unmounts.
-      dirtyRef.current = false;
+    return subscribeReset((reason) => {
+      if (reason === "document-reset") {
+        // Discard unsaved pre-restore drafts so `welcome { reset: true }`
+        // cannot be overwritten when `isEditing` flips false or unmounts.
+        dirtyRef.current = false;
+        measuredHeightRef.current = null;
+      }
     });
   }, [subscribeReset]);
 

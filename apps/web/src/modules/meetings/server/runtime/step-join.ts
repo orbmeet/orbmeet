@@ -1,6 +1,7 @@
 import { Errors } from "@/lib/app-errors";
 import { getTerminalAdmissionError } from "@/modules/meetings/server/lifecycle/join-results";
 import {
+  ADMISSION_PENDING_TTL_MS,
   MAX_PENDING_ADMISSIONS,
   holdsSeat,
   isOpen,
@@ -149,7 +150,12 @@ export function applyJoin(
     } else {
       // Closing the door keeps new entrants out, not those already waiting:
       // a host may still admit them (`decideAdmission`), so they keep waiting.
-      return { kind: "waiting", admissionId: admission.id, newGuestAdmission };
+      return {
+        kind: "waiting",
+        admissionId: admission.id,
+        newGuestAdmission,
+        expiresAt: admission.createdAt + ADMISSION_PENDING_TTL_MS,
+      };
     }
   }
   const terminal = getTerminalAdmissionError(admission.status);

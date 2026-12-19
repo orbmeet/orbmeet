@@ -398,4 +398,113 @@ describe("reclaiming an empty open meeting on concurrent limit", () => {
     expect(secondHostAcquired.meeting.id).toBe(hostAcquired.meeting.id);
     expect(secondHostAcquired.createdMeetingId).toBeNull();
   });
+
+  it("uses a single atomic lookup for one-time links so a concurrent start never falsely throws MEETING_ENDED", async () => {
+    const { acquireMeetingOccurrence } = await import("./meeting-occurrence");
+    const now = new Date();
+    await db.insert(users).values({
+      id: "usr_ot_atomic",
+      name: "Host",
+      email: "ot-atomic@example.com",
+      normalizedEmail: "ot-atomic@example.com",
+      role: "user",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const spaceId = await seedPersonalSpace(db, "usr_ot_atomic", { now });
+    await db.insert(meetingLinks).values({
+      id: "link_ot_atomic",
+      code: "ota-tomc-lnk",
+      reusePolicy: "one_time",
+      spaceId,
+      spaceKind: "personal",
+      allowGuests: true,
+      joinPolicy: "open",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const link = {
+      id: "link_ot_atomic",
+      reusePolicy: "one_time" as const,
+      isSpaceDefault: false,
+      spaceId,
+      title: null,
+      allowGuests: true,
+      joinPolicy: "open" as const,
+      expiresAt: null,
+    };
+    const entitlement = {
+      billingPrincipal: { type: "user" as const, id: "usr_ot_atomic" },
+      plan: "free" as const,
+      limits: { recordingEnabled: false, maxConcurrentMeetings: 1 },
+    };
+
+    // Spy on meetings.findFirst to verify only ONE query runs for a non-starter
+    // lookup on an unstarted one-time link — even if the host starts the meeting
+    // immediately after the first query resolves, no second query exists to
+    // misclassify the newly opened occurrence as MEETING_ENDED.
+    const originalFindFirst = db.query.meetings.findFirst.bind(db.query.meetings);
+    let queryCount = 0;
+    const spy = vi.spyOn(db.query.meetings, "findFirst").mockImplementation(async (config) => {
+      queryCount += 1;
+      const result = await originalFindFirst(config);
+      if (queryCount === 1) {
+        // Simulate a host concurrently starting the meeting right after query 1.
+        await db.insert(meetings).values({
+          id: "meet_concurrent_ot",
+          meetingLinkId: "link_ot_atomic",
+          spaceId,
+          spaceKind: "personal",
+          startedByUserId: "usr_ot_atomic",
+          status: "open",
+          billingPrincipalType: "user",
+          billingPrincipalId: "usr_ot_atomic",
+          billingPlan: "free",
+          allowGuests: true,
+          recordingEnabled: false,
+          joinPolicy: "open",
+          startedAt: now,
+          updatedAt: now,
+        });
+      }
+      return result;
+    });
+
+    try {
+      await expect(
+        acquireMeetingOccurrence(db, {
+          meetingLink: link,
+          existingMeeting: null,
+          starter: null,
+          entitlement,
+        }),
+      ).rejects.toMatchObject({ code: "MEETING_NOT_STARTED" });
+      expect(queryCount).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Next poll sees the open meeting in one query and reuses it.
+    const joined = await acquireMeetingOccurrence(db, {
+      meetingLink: link,
+      existingMeeting: null,
+      starter: null,
+      entitlement,
+    });
+    expect(joined.meeting.id).toBe("meet_concurrent_ot");
+
+    // Once ended, the single query reports MEETING_ENDED.
+    await db
+      .update(meetings)
+      .set({ status: "ended", endedAt: now, updatedAt: now })
+      .where(eq(meetings.id, "meet_concurrent_ot"));
+    await expect(
+      acquireMeetingOccurrence(db, {
+        meetingLink: link,
+        existingMeeting: null,
+        starter: null,
+        entitlement,
+      }),
+    ).rejects.toMatchObject({ code: "MEETING_ENDED" });
+  });
 });

@@ -22,6 +22,7 @@ import {
   buildTimeline,
   ROOM_THREAD,
   threadAudience,
+  threadKey as timelineThreadKey,
   type TimelineChatInput,
   type TimelineItem,
   type TimelineThread,
@@ -73,7 +74,7 @@ export interface MeetingTimelineProps {
   hands?: {
     queue: HandRaise[];
     serverClockOffsetMs: number;
-    onResolve: (userId: string) => void;
+    onResolve: (userId: string, raiseId?: string) => void;
   };
   /**
    * Opens the board, for a question asked of Orb while it is closed. Omit
@@ -91,12 +92,6 @@ export interface MeetingTimelineProps {
   /** The sheet lifts itself above the keyboard; the panel must not add its own offset. */
   embeddedInSheet?: boolean;
   sx?: StyleXStyles;
-}
-
-function timelineThreadKey(thread: TimelineThread): string {
-  if (thread.kind === "room") return "room";
-  if (thread.kind === "orb") return "orb";
-  return `private:${thread.withId}`;
 }
 
 export function MeetingTimeline({
@@ -139,8 +134,10 @@ export function MeetingTimeline({
   const withOrb = thread.kind === "orb";
   const partner =
     thread.kind === "private" ? threads?.threads.find((candidate) => candidate.withId === thread.withId) : undefined;
-  const partnerName = partner?.withName ?? "them";
-  const partnerAway = thread.kind === "private" && !partner?.present;
+  const presentPerson =
+    thread.kind === "private" ? threads?.people.find((person) => person.id === thread.withId) : undefined;
+  const partnerName = partner?.withName ?? presentPerson?.name ?? "them";
+  const partnerAway = thread.kind === "private" && !(partner?.present ?? Boolean(presentPerson));
   const orbHere = orb !== undefined;
   const orbEntries = orb?.entries ?? orbHistory;
   const speechEntries = useCaptionEntries(speech.entries, speech.shown);
@@ -160,10 +157,7 @@ export function MeetingTimeline({
   const orbRun = orb?.runs.find((run) => audienceKey(run.audience) === audienceKey(audience)) ?? null;
   // The newest of Orb's entries is the one it is working on while a run lasts.
   const workingOrbItemId = orbRun ? lastOrbWorkId(items) : undefined;
-  const pendingHands = React.useMemo(
-    () => [...(hands?.queue ?? [])].sort((a, b) => a.raisedAt - b.raisedAt),
-    [hands?.queue],
-  );
+  const pendingHands = hands?.queue ?? [];
 
   const handleScroll = React.useCallback(() => {
     const container = streamRef.current;

@@ -363,6 +363,60 @@ describe("ending", () => {
     expect(m.apply({ kind: "end", subject: host, reason: "natural", onlyIfEmpty: true }).reply).toEqual({ kind: "ok" });
     expect(m.state.meta).toMatchObject({ phase: "ended", endReason: "natural" });
   });
+
+  it("never discards when an in-room host ends before the participant_joined webhook arrives (r3 #3)", () => {
+    const m = new Meeting();
+    const h = m.admitted(host);
+    expect(m.state.meta.phase).toBe("provisional");
+    expect(m.state.meta.firstJoinedAt).toBeNull();
+
+    // Host ends from inside the meeting (passing their connectionId) before LiveKit webhook lands.
+    m.now += 5_000;
+    m.apply({ kind: "end", subject: host, reason: "host", connectionId: h.attemptId });
+    expect(m.state.meta).toMatchObject({
+      phase: "ended",
+      endReason: "host",
+    });
+    expect(m.state.meta.firstJoinedAt).not.toBeNull();
+    expect(m.state.attempts[h.attemptId].joinedAt).not.toBeNull();
+    expect(kinds(m.plan())).toContain("meeting.finalize");
+    expect(kinds(m.plan())).not.toContain("meeting.discard");
+  });
+
+  it("upgrades an unfinalized discarded meeting when late participantJoined or participantsListed arrives after leave/end (r3 #4)", () => {
+    // Path 1: host joins, leaves before webhook, then delayed participantsListed proves they were in the room.
+    const m1 = new Meeting();
+    const h1 = m1.admitted(host);
+    const listedAt = m1.now + 2_000;
+    m1.now += 5_000;
+    m1.apply({ kind: "leave", subject: host, attemptId: h1.attemptId });
+    expect(m1.state.meta.phase).toBe("provisional");
+    expect(m1.state.attempts[h1.attemptId].joinedAt).toBeNull();
+
+    m1.listed([{ identity: h1.identity, sid: "PA_host", joinedAt: listedAt, standard: true }], listedAt);
+    expect(m1.state.meta.phase).toBe("live");
+    expect(m1.state.meta.firstJoinedAt).toBe(listedAt);
+    expect(m1.state.attempts[h1.attemptId].joinedAt).toBe(listedAt);
+
+    m1.advance(EMPTY_MEETING_GRACE_MS);
+    expect(m1.state.meta).toMatchObject({ phase: "ended", endReason: "natural" });
+    expect(kinds(m1.plan())).toContain("meeting.finalize");
+    expect(kinds(m1.plan())).not.toContain("meeting.discard");
+
+    // Path 2: meeting ended as discarded before finalization; late participantsListed upgrades it to its real endReason.
+    const m2 = new Meeting();
+    const h2 = m2.admitted(host);
+    const joinTime = m2.now + 1_000;
+    m2.now += 3_000;
+    m2.apply({ kind: "end", subject: host, reason: "host" });
+    expect(m2.state.meta).toMatchObject({ phase: "ended", endReason: "discarded", firstJoinedAt: null });
+
+    m2.listed([{ identity: h2.identity, sid: "PA_host_2", joinedAt: joinTime, standard: true }], joinTime);
+    expect(m2.state.meta).toMatchObject({ phase: "ended", endReason: "host", firstJoinedAt: joinTime });
+    expect(m2.state.attempts[h2.attemptId].joinedAt).toBe(joinTime);
+    expect(kinds(m2.plan())).toContain("meeting.finalize");
+    expect(kinds(m2.plan())).not.toContain("meeting.discard");
+  });
 });
 
 describe("effect retries", () => {

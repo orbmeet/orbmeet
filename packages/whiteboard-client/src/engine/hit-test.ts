@@ -390,11 +390,29 @@ function elementVisualBounds(el: BoardElement, doc?: BoardDocument): Rect {
       maxY = Math.max(maxY, py);
     }
     if (bendControl && points.length === 2) {
-      const mid = lineVisualMidpoint(points, bendControl);
-      minX = Math.min(minX, mid[0]);
-      minY = Math.min(minY, mid[1]);
-      maxX = Math.max(maxX, mid[0]);
-      maxY = Math.max(maxY, mid[1]);
+      const [p0x, p0y] = points[0];
+      const [p1x, p1y] = bendControl;
+      const [p2x, p2y] = points[1];
+      const denomX = p0x - 2 * p1x + p2x;
+      if (Math.abs(denomX) > 1e-9) {
+        const tx = (p0x - p1x) / denomX;
+        if (tx > 0 && tx < 1) {
+          const mt = 1 - tx;
+          const xExt = mt * mt * p0x + 2 * mt * tx * p1x + tx * tx * p2x;
+          minX = Math.min(minX, xExt);
+          maxX = Math.max(maxX, xExt);
+        }
+      }
+      const denomY = p0y - 2 * p1y + p2y;
+      if (Math.abs(denomY) > 1e-9) {
+        const ty = (p0y - p1y) / denomY;
+        if (ty > 0 && ty < 1) {
+          const mt = 1 - ty;
+          const yExt = mt * mt * p0y + 2 * mt * ty * p1y + ty * ty * p2y;
+          minY = Math.min(minY, yExt);
+          maxY = Math.max(maxY, yExt);
+        }
+      }
     }
     if (Number.isFinite(minX)) {
       return { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };

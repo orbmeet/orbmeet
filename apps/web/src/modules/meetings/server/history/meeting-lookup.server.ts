@@ -98,7 +98,7 @@ export async function selectMeetingLookupByCode(
 
   // Run every independent post-link D1 lookup in parallel so pre-join never
   // pays a 3–4 query waterfall.
-  const [schedule, priorMeeting, claimedSchedule, spaceAccess, viewerAdmissionsInMeeting] =
+  const [schedule, priorMeeting, claimedSchedule, spaceAccess, viewerConnectionsInMeeting] =
     await Promise.all([
       // A schedule gates its dedicated one-time link. Reusable personal and
       // Space links remain available for ad-hoc Meetings outside a scheduled window.
@@ -133,18 +133,19 @@ export async function selectMeetingLookupByCode(
       !row.openMeeting && viewerUserId
         ? getSpaceAccess(db, meetingLink.spaceId, viewerUserId)
         : Promise.resolve(null),
-      // The admissions the viewer is in this meeting with right now, on any
-      // tab or device.
+      // The live connections the viewer holds in this meeting right now, on any
+      // tab or device. Keyed by connection id (not admission id) so two devices
+      // sharing one user admission still recognize each other as separate tabs.
       row.openMeeting && viewerUserId
         ? db
-            .selectDistinct({ admissionId: meetingConnections.admissionId })
+            .select({ id: meetingConnections.id })
             .from(meetingConnections)
             .where(and(
               eq(meetingConnections.meetingId, row.openMeeting.id),
               eq(meetingConnections.userId, viewerUserId),
               connectionIsPresent(),
             ))
-            .then((rows) => rows.map((connection) => connection.admissionId))
+            .then((rows) => rows.map((connection) => connection.id))
         : Promise.resolve([] as string[]),
     ]);
 
@@ -175,7 +176,7 @@ export async function selectMeetingLookupByCode(
       scheduledEndsAt: schedule?.endsAt.toISOString() ?? null,
       scheduledTimeZone: schedule?.timeZone ?? null,
       scheduledNotOpenYet: false,
-      viewerAdmissionsInMeeting: [],
+      viewerConnectionsInMeeting: [] as string[],
     } as const;
   }
 
@@ -214,6 +215,6 @@ export async function selectMeetingLookupByCode(
     scheduledEndsAt: schedule?.endsAt.toISOString() ?? null,
     scheduledTimeZone: schedule?.timeZone ?? null,
     scheduledNotOpenYet,
-    viewerAdmissionsInMeeting,
+    viewerConnectionsInMeeting,
   } as const;
 }

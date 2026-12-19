@@ -36,7 +36,6 @@ export interface WhiteboardRoomCommandHost {
   readonly sessions: Map<WebSocket, WhiteboardSessionAttachment>;
   getDocument(): BoardDocument;
   getSeq(): number;
-  getNavControllerUserId(): string | null;
   canControlNav(userId: string): boolean;
   hasActiveSockets(): boolean;
   ensureLoaded(expectedRoomId?: WhiteboardRoomId): Promise<WhiteboardRoomStore>;
@@ -45,9 +44,7 @@ export interface WhiteboardRoomCommandHost {
   requireStore(): WhiteboardRoomStore;
   fetchRoomDocument(roomId: WhiteboardRoomId): Promise<BoardDocument>;
   setRestoring(value: boolean): void;
-  setNavController(userId: string | null): void;
   persistSession(ws: WebSocket, session: WhiteboardSessionAttachment): void;
-  broadcastRoomState(): void;
   revalidateAuthority(): Promise<void>;
   scheduleAuthorityAlarmIfNeeded(): Promise<void>;
   commit(
@@ -103,10 +100,6 @@ export async function executeWhiteboardRoomCommand<C extends SyncCommandName>(
       return cmdInsertPdfPages(host, req as SyncCommandRequest<"insertPdfPages">);
     case "applyOps":
       return cmdApplyOps(host, req as SyncCommandRequest<"applyOps">);
-    case "navigationControllerSet":
-      return cmdNavControllerSet(host, req as SyncCommandRequest<"navigationControllerSet">);
-    case "navigationControllerRelease":
-      return cmdNavControllerRelease(host, req as SyncCommandRequest<"navigationControllerRelease">);
     default:
       return syncCommandFailure("invalid", `Unsupported sync command: ${name}`);
   }
@@ -315,6 +308,9 @@ async function cmdPageAdd(
 ): Promise<SyncCommandResult<"pageAdd">> {
   const err = await host.prepareCommand(req.whiteboardRoomId);
   if (err) return err;
+  const store = host.requireStore();
+  const cached = store.getCommandResult<SyncCommandResult<"pageAdd">>(req.commandId);
+  if (cached) return cached;
   const currentPages = host.getDocument().pages;
   if (currentPages.length >= WHITEBOARD_CONFIG.MAX_PAGES) {
     return syncCommandFailure("too_large", `Maximum of ${WHITEBOARD_CONFIG.MAX_PAGES} pages reached`);
@@ -336,15 +332,16 @@ async function cmdPageAdd(
     ops.push({ op: "nav.set", pageId });
   }
 
+  const result: SyncCommandResult<"pageAdd"> = { ok: true, status: "page_added", page: { pageId, pageNumber } };
   const applied = host.commit(
     ops.length === 1 ? ops[0] : { op: "batch", ops },
     { userId: req.userId, userName: "", trustAuthorship: true },
-    { meetingId: req.meetingId },
+    { command: { commandId: req.commandId, result }, meetingId: req.meetingId },
   );
   if (!applied.ok) {
     return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "conflict", applied.message);
   }
-  return { ok: true, status: "page_added", page: { pageId, pageNumber } };
+  return result;
 }
 
 async function cmdInsertPdfPages(
@@ -479,32 +476,4 @@ async function cmdApplyOps(
     return syncCommandFailure(applied.reason === "room_too_large" ? "too_large" : "invalid", applied.message);
   }
   return { ok: true, seq: applied.seq, changedPageIds: applied.changedPageIds };
-}
-
-async function cmdNavControllerSet(
-  host: WhiteboardRoomCommandHost,
-  req: SyncCommandRequest<"navigationControllerSet">,
-): Promise<SyncCommandResult<"navigationControllerSet">> {
-  await host.ensureLoaded(req.whiteboardRoomId);
-  if (host.getNavControllerUserId() !== req.targetUserId) {
-    host.setNavController(req.targetUserId);
-    host.broadcastRoomState();
-  }
-  return {
-    ok: true,
-    status: "navigation_controller_set",
-    navigationControllerUserId: req.targetUserId,
-  };
-}
-
-async function cmdNavControllerRelease(
-  host: WhiteboardRoomCommandHost,
-  req: SyncCommandRequest<"navigationControllerRelease">,
-): Promise<SyncCommandResult<"navigationControllerRelease">> {
-  await host.ensureLoaded(req.whiteboardRoomId);
-  if (host.getNavControllerUserId() !== null) {
-    host.setNavController(null);
-    host.broadcastRoomState();
-  }
-  return { ok: true, status: "navigation_controller_released" };
 }

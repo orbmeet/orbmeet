@@ -116,6 +116,18 @@ const tableResizeOpSchema = v.strictObject({
     v.maxLength(Math.max(WHITEBOARD_CONFIG.MAX_TABLE_ROWS, WHITEBOARD_CONFIG.MAX_TABLE_COLS)),
   ),
   extent: v.pipe(v.number(), v.finite(), v.minValue(0), v.maxValue(WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION * 2)),
+  /**
+   * Optional exact pre-clamp extent delta carried in `collaborativeGuard.expectedOp`
+   * so client & server never apply table-resize compensation twice.
+   */
+  extentDelta: v.optional(
+    v.pipe(
+      v.number(),
+      v.finite(),
+      v.minValue(-WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION * 2),
+      v.maxValue(WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION * 2),
+    ),
+  ),
 });
 
 export const elementPatchOpSchema = v.strictObject({
@@ -180,6 +192,7 @@ export type OpRejectReason =
   | "not_found"
   | "conflict"
   | "limit_exceeded"
+  | "rate_limited"
   | "storage_error"
   | "room_too_large";
 
@@ -188,6 +201,8 @@ export interface OpActor {
   userName: string;
   /** When true, server preserves existing/explicit `createdBy` (e.g., Orb AI or replay). */
   trustAuthorship?: boolean;
+  /** Client-only hint for undo/redo restores: keep `incoming.createdBy` when present. */
+  preserveIncomingAuthorship?: boolean;
   /** When true, replaying already-persisted operations skips stricter client ingress ceilings. */
   isReplay?: boolean;
   /**
@@ -360,6 +375,8 @@ function applyAtomicOp(
         const deletedAuthor = !existing ? actor.deletedAuthors?.get(incoming.id) : undefined;
         if (deletedAuthor && incoming.createdBy?.id === deletedAuthor.id) {
           createdBy = deletedAuthor;
+        } else if (!existing && actor.preserveIncomingAuthorship && incoming.createdBy) {
+          createdBy = incoming.createdBy;
         } else {
           createdBy = existing?.createdBy ?? shapeAuthorOf(actor.userId, actor.userName);
         }
@@ -407,7 +424,12 @@ function applyAtomicOp(
       }
       const elements = { ...doc.elements, [table.id]: next.output };
       changedPages.add(table.pageId);
-      return { ok: true, doc: { ...doc, elements }, normalizedOp: op };
+      let normalizedOp: AtomicBoardOp = op;
+      if (op.extentDelta !== undefined) {
+        const { extentDelta: _stripped, ...cleanOp } = op;
+        normalizedOp = cleanOp;
+      }
+      return { ok: true, doc: { ...doc, elements }, normalizedOp };
     }
 
     case "table.cell": {
@@ -841,14 +863,20 @@ export function resolveCollaborativeUndoOp(
       }
       const expectedResize = expectedTableResizes.get(`${sub.elementId}\0${sub.axis}`);
       const currentExtent = isRow ? table.h : table.w;
-      if (expectedResize && currentExtent !== expectedResize.extent) {
-        const delta = expectedResize.extent - sub.extent;
-        const minExtent = isRow ? 48 : 120;
-        const adjustedExtent = Math.max(
-          minExtent,
-          Math.min(WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION * 2, currentExtent - delta),
-        );
-        kept.push({ ...sub, extent: adjustedExtent });
+      if (expectedResize) {
+        const hasExplicitDelta = expectedResize.extentDelta !== undefined;
+        if (hasExplicitDelta || currentExtent !== expectedResize.extent) {
+          const delta = expectedResize.extentDelta ?? (expectedResize.extent - sub.extent);
+          const minExtent = isRow ? 48 : 120;
+          const maxExtent = WHITEBOARD_CONFIG.MAX_PAGE_DIMENSION * 2;
+          const rawTarget = currentExtent - delta;
+          const adjustedExtent = currentExtent === expectedResize.extent
+            ? Math.max(0, Math.min(maxExtent, rawTarget))
+            : Math.max(minExtent, Math.min(maxExtent, rawTarget));
+          kept.push({ ...sub, extent: adjustedExtent });
+        } else {
+          kept.push(sub);
+        }
       } else {
         kept.push(sub);
       }

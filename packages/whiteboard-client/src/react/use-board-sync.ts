@@ -1,8 +1,12 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { buildWhiteboardConnectUrl } from "@orbmeet/whiteboard-core/protocol";
 import type { EphemeralEvent } from "@orbmeet/whiteboard-core/wire";
 import type { BoardController } from "../engine/controller.ts";
-import { clearPendingOps, loadPendingOps } from "../engine/pending-ops-idb.ts";
+import {
+  mergeOfflineQueueRecords,
+  OfflineQueueJournal,
+  type LoadedOfflineQueueRecord,
+} from "../engine/offline-queue-journal.ts";
 import type { BoardStore, PendingOp } from "../engine/store.ts";
 import { WhiteboardSyncClient, type WhiteboardConnectAttempt } from "../engine/sync-client.ts";
 
@@ -11,6 +15,7 @@ export interface UseBoardSyncOptions {
   controller: BoardController;
   syncClientRef: RefObject<WhiteboardSyncClient | null>;
   boardStorageKey?: string;
+  userId: string;
   whiteboardUrl: string;
   token: string;
   getWebSocketUri?: (attempt: WhiteboardConnectAttempt) => Promise<string>;
@@ -22,15 +27,21 @@ export interface UseBoardSyncOptions {
   onRemotePresenterView: (msg: { sessionId: string; userId: string; event: EphemeralEvent }) => void;
 }
 
+export interface UseBoardSyncResult {
+  offlinePersistenceFailed: boolean;
+}
+
 /**
  * Manages the WebSocket `WhiteboardSyncClient` lifecycle, capability mirroring
- * across `readOnlySurface` toggles, welcome hydration/delta catch-up, and op/ephemeral routing.
+ * across `readOnlySurface` toggles, welcome hydration/delta catch-up,
+ * engine-owned IndexedDB offline queue recovery & persistence, and op/ephemeral routing.
  */
 export function useBoardSync({
   store,
   controller,
   syncClientRef,
   boardStorageKey,
+  userId,
   whiteboardUrl,
   token,
   getWebSocketUri,
@@ -40,7 +51,7 @@ export function useBoardSync({
   onHydrated,
   onPeerLeft,
   onRemotePresenterView,
-}: UseBoardSyncOptions): void {
+}: UseBoardSyncOptions): UseBoardSyncResult {
   const tokenRef = useRef(token);
   const whiteboardUrlRef = useRef(whiteboardUrl);
   const getUriPropRef = useRef(getWebSocketUri);
@@ -51,31 +62,86 @@ export function useBoardSync({
   const onHydratedRef = useRef(onHydrated);
   const onPeerLeftRef = useRef(onPeerLeft);
   const onRemotePresenterViewRef = useRef(onRemotePresenterView);
-  const boardStorageKeyRef = useRef(boardStorageKey);
-  const restoredOfflineOpsRef = useRef<PendingOp[] | null>(null);
-  const didReplayOfflineOpsRef = useRef(false);
+
+  const [offlinePersistenceFailed, setOfflinePersistenceFailed] = useState(false);
+
+  const tabSessionIdRef = useRef<string | null>(null);
+  tabSessionIdRef.current ??= crypto.randomUUID();
+
+  const journalRef = useRef<OfflineQueueJournal | null>(null);
+  const initialLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const initialLoadSettledRef = useRef(false);
+  const loadedRecordsRef = useRef<LoadedOfflineQueueRecord[]>([]);
+  const offlineRecoveryReadyRef = useRef(false);
+  const currentDocumentEpochRef = useRef(0);
+  const lastPersistedQueueRevisionRef = useRef(store.queueRevision);
+  const writeTailRef = useRef<Promise<void>>(Promise.resolve());
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    boardStorageKeyRef.current = boardStorageKey;
-    if (!boardStorageKey) return;
-    let cancelled = false;
-    void loadPendingOps(boardStorageKey).then((ops) => {
-      if (cancelled || ops.length === 0) return;
-      if (didReplayOfflineOpsRef.current) return;
-      if (store.hydrated) {
-        didReplayOfflineOpsRef.current = true;
-        const restored = store.restorePendingOps(ops);
-        for (const pending of restored) {
-          syncClientRef.current?.sendOp(pending.clientOpId, pending.op, pending.collaborativeGuard);
-        }
-      } else {
-        restoredOfflineOpsRef.current = ops;
-      }
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Start loading the user-scoped IndexedDB journal immediately on mount so
+  // `beforeWelcome` can hold initial welcome reconciliation until IDB settles.
+  useEffect(() => {
+    loadedRecordsRef.current = [];
+    offlineRecoveryReadyRef.current = false;
+    if (!boardStorageKey || !userId) {
+      journalRef.current = null;
+      initialLoadSettledRef.current = true;
+      initialLoadPromiseRef.current = null;
+      return;
+    }
+
+    const journal = new OfflineQueueJournal({
+      boardKey: boardStorageKey,
+      userId,
+      tabSessionId: tabSessionIdRef.current!,
     });
+    journalRef.current = journal;
+    initialLoadSettledRef.current = false;
+
+    let cancelled = false;
+    const loadPromise = journal.loadForBoardUser().then((records) => {
+      if (cancelled) return;
+      loadedRecordsRef.current = records;
+      initialLoadSettledRef.current = true;
+    }).catch(() => {
+      if (cancelled) return;
+      loadedRecordsRef.current = [];
+      initialLoadSettledRef.current = true;
+    });
+    initialLoadPromiseRef.current = loadPromise;
+
     return () => {
       cancelled = true;
     };
-  }, [boardStorageKey, store, syncClientRef]);
+  }, [boardStorageKey, userId]);
+
+  // Persist local queue snapshots strictly when `store.queueRevision` changes
+  // AFTER initial IDB load + first welcome reconciliation have settled.
+  useEffect(() => {
+    return store.subscribe(() => {
+      if (!offlineRecoveryReadyRef.current) return;
+      const rev = store.queueRevision;
+      if (rev === lastPersistedQueueRevisionRef.current) return;
+      lastPersistedQueueRevisionRef.current = rev;
+      const journal = journalRef.current;
+      if (!journal) return;
+      const epoch = currentDocumentEpochRef.current;
+      const snapshot = store.exportOfflineQueue();
+      writeTailRef.current = writeTailRef.current.then(async () => {
+        const ok = await journal.save(epoch, snapshot);
+        if (mountedRef.current) {
+          setOfflinePersistenceFailed(!ok);
+        }
+      });
+    });
+  }, [store]);
 
   useEffect(() => {
     tokenRef.current = token;
@@ -128,9 +194,16 @@ export function useBoardSync({
             onStatusChangeRef.current?.("loading");
           }
         },
+        beforeWelcome: () => {
+          if (initialLoadSettledRef.current) return undefined;
+          return initialLoadPromiseRef.current ?? undefined;
+        },
         onWelcome: (welcome) => {
           const wasHydrated = store.hydrated;
           const isReset = Boolean(welcome.reset);
+          const epoch = welcome.documentEpoch ?? 0;
+          currentDocumentEpochRef.current = epoch;
+
           let toResend: ReadonlyArray<PendingOp> = [];
           if (welcome.document) {
             toResend = store.hydrate(welcome.seq, welcome.document, {
@@ -148,16 +221,64 @@ export function useBoardSync({
             }
             toResend = delta.pending;
           }
+
+          const journal = journalRef.current;
           if (isReset) {
-            didReplayOfflineOpsRef.current = true;
-            restoredOfflineOpsRef.current = null;
-            if (boardStorageKeyRef.current) void clearPendingOps(boardStorageKeyRef.current);
-          } else if (!didReplayOfflineOpsRef.current && restoredOfflineOpsRef.current && restoredOfflineOpsRef.current.length > 0) {
-            didReplayOfflineOpsRef.current = true;
-            const restoredOps = restoredOfflineOpsRef.current;
-            restoredOfflineOpsRef.current = null;
-            toResend = store.restorePendingOps(restoredOps, welcome.committedClientOpIds);
+            const stale = loadedRecordsRef.current;
+            loadedRecordsRef.current = [];
+            offlineRecoveryReadyRef.current = true;
+            lastPersistedQueueRevisionRef.current = store.queueRevision;
+            if (journal) {
+              const keysToDelete = [...new Set([...stale.map((r) => r.key), journal.ownKey])];
+              writeTailRef.current = writeTailRef.current.then(async () => {
+                await journal.deleteKeys(keysToDelete);
+              });
+            }
+          } else if (!offlineRecoveryReadyRef.current) {
+            const loaded = loadedRecordsRef.current;
+            loadedRecordsRef.current = [];
+            const staleEpochKeys: string[] = [];
+            const matching: LoadedOfflineQueueRecord[] = [];
+            for (const rec of loaded) {
+              if (rec.documentEpoch !== epoch) {
+                staleEpochKeys.push(rec.key);
+              } else {
+                matching.push(rec);
+              }
+            }
+            if (matching.length > 0) {
+              const merged = mergeOfflineQueueRecords(matching);
+              toResend = store.restoreOfflineQueue(merged, welcome.committedClientOpIds);
+            }
+            offlineRecoveryReadyRef.current = true;
+            lastPersistedQueueRevisionRef.current = store.queueRevision;
+
+            if (journal && (staleEpochKeys.length > 0 || matching.length > 0)) {
+              const snapshotAfterRestore = store.exportOfflineQueue();
+              const hasUnsynced = snapshotAfterRestore.pending.length > 0 || snapshotAfterRestore.deferred.length > 0;
+              const absorbedSiblingKeys = matching
+                .map((rec) => rec.key)
+                .filter((key) => key !== journal.ownKey);
+
+              writeTailRef.current = writeTailRef.current.then(async () => {
+                if (staleEpochKeys.length > 0) {
+                  await journal.deleteKeys(staleEpochKeys);
+                }
+                if (hasUnsynced) {
+                  const saved = await journal.save(epoch, snapshotAfterRestore);
+                  if (mountedRef.current) {
+                    setOfflinePersistenceFailed(!saved);
+                  }
+                  if (saved && absorbedSiblingKeys.length > 0) {
+                    await journal.deleteKeys(absorbedSiblingKeys);
+                  }
+                } else if (absorbedSiblingKeys.length > 0) {
+                  await journal.deleteKeys(absorbedSiblingKeys);
+                }
+              });
+            }
           }
+
           controller.clearAllRemoteEphemeral();
           if (isReset) controller.notifyDocumentReset();
           serverCapabilitiesRef.current = welcome.capabilities;
@@ -216,6 +337,7 @@ export function useBoardSync({
           controller.setRoomState(state);
         },
         getLastSeq: () => store.seq,
+        getPendingOps: () => store.getPendingOps(),
       },
     );
     syncClientRef.current = client;
@@ -225,4 +347,6 @@ export function useBoardSync({
       syncClientRef.current = null;
     };
   }, [store, controller, syncClientRef]);
+
+  return { offlinePersistenceFailed };
 }

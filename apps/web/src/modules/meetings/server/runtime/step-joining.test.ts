@@ -89,10 +89,26 @@ describe("joining", () => {
 
   it("waits for approval, then admits", () => {
     const m = new Meeting({ joinPolicy: "approval_required" });
+    const createdAt = m.now;
     const waiting = m.join(ada);
     expect(waiting.kind).toBe("waiting");
     const admissionId = waiting.kind === "waiting" ? waiting.admissionId : "";
-    expect(m.join(ada, { admissionId }).kind).toBe("waiting");
+    expect(waiting).toEqual(
+      expect.objectContaining({
+        kind: "waiting",
+        admissionId,
+        expiresAt: createdAt + ADMISSION_PENDING_TTL_MS,
+      }),
+    );
+    m.now += 60_000;
+    // Repeated polls keep the original server-anchored expiresAt rather than resetting it.
+    expect(m.join(ada, { admissionId })).toEqual(
+      expect.objectContaining({
+        kind: "waiting",
+        admissionId,
+        expiresAt: createdAt + ADMISSION_PENDING_TTL_MS,
+      }),
+    );
 
     const hostView = m.admitted(host);
     m.joined(hostView.identity);

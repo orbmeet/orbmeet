@@ -163,6 +163,8 @@ interface MeetingMeta {
   firstJoinedAt: number | null;
   endedAt: number | null;
   endReason: EndCause | null;
+  /** Real end reason passed to `endMeeting`, kept so late join evidence before finalization can upgrade `"discarded"`. */
+  requestedEndReason?: EndReason | null;
   nodeId: string | null;
   /**
    * Bumped every time the meeting is placed on a node, so a result from a
@@ -482,6 +484,7 @@ export function initialState(snapshot: MeetingSnapshot, now: number): MeetingSta
       placement: 0,
       endedAt: null,
       endReason: null,
+      requestedEndReason: null,
     },
     admissions: {},
     attempts: {},

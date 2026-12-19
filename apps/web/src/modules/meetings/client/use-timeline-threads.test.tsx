@@ -121,4 +121,31 @@ describe("useTimelineThreads", () => {
     expect(threads.current.totalUnread).toBe(1);
     threads.unmount();
   });
+
+  it("pins an opened incoming DM so its thread tab and partner survive eviction from the 100-message window (r3 #9)", () => {
+    const threads = harness({ messages: [fromFayaz], timelineOpen: true });
+    // User selects the incoming DM tab via `onSelect` (rather than starting a new DM via `openPrivate`).
+    act(() => threads.current.props.onSelect({ kind: "private", withId: "fayaz" }));
+    expect(threads.current.props.active).toEqual({ kind: "private", withId: "fayaz" });
+
+    // >100 room messages arrive, evicting Fayaz's DM from the bounded window.
+    const floodedRoom: TimelineChatInput[] = Array.from({ length: 100 }, (_, i) => ({
+      id: `room_${i}`,
+      participant: "sam",
+      userName: "Sam",
+      text: `msg ${i}`,
+      sentAt: 10_000 + i,
+      fromSelf: false,
+    }));
+    threads.render({ messages: floodedRoom, timelineOpen: true });
+
+    expect(threads.current.props.active).toEqual({ kind: "private", withId: "fayaz" });
+    expect(threads.current.props.threads).toContainEqual({
+      withId: "fayaz",
+      withName: "Fayaz",
+      unread: 0,
+      present: true,
+    });
+    threads.unmount();
+  });
 });
