@@ -326,7 +326,7 @@ export class WhiteboardSyncClient {
     if (this.disposed) return;
     const gen = ++this.connectGen;
     this.attempt += 1;
-    this.handlers.onStatusChange(this.attempt === 1 ? "connecting" : "offline");
+    this.handlers.onStatusChange(!this.hasHydratedOnce && this.attempt === 1 ? "connecting" : "offline");
 
     let rawUri: string;
     try {

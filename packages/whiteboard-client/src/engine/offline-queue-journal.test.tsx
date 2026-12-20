@@ -564,4 +564,204 @@ describe("OfflineQueueJournal & sync lifecycle", () => {
 
     client.dispose();
   });
+
+  it("suppresses the online Syncing pill during normal fast edits, shows it on a 2s stall, and shows it immediately when draining an offline backlog", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const fakeIdb = createFakeIndexedDB();
+    vi.stubGlobal("indexedDB", fakeIdb.factory);
+    vi.stubGlobal("IDBKeyRange", { only: (v: unknown) => ({ lower: v }) });
+
+    const sockets: Array<{
+      sent: string[];
+      readyState: number;
+      onopen?: () => void;
+      onmessage?: (ev: { data: string }) => void;
+      onclose?: (ev: { code: number; reason: string }) => void;
+      close: () => void;
+      send: (data: string) => void;
+    }> = [];
+    class FakeWS {
+      static readonly OPEN = 1;
+      static readonly CONNECTING = 0;
+      readyState = 1;
+      bufferedAmount = 0;
+      sent: string[] = [];
+      onopen?: () => void;
+      onmessage?: (ev: { data: string }) => void;
+      onclose?: (ev: { code: number; reason: string }) => void;
+      send(data: string) { this.sent.push(data); }
+      close() { this.readyState = 3; }
+      constructor() { sockets.push(this); }
+    }
+    vi.stubGlobal("WebSocket", FakeWS);
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    const ref = createRef<SyncedWhiteboardHandle>();
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <SyncedWhiteboard
+          ref={ref}
+          whiteboardId="wb_sync_pill"
+          whiteboardUrl="https://app.test"
+          token={makeFakeJwt("alice", "Alice", true)}
+        />,
+      );
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(sockets).toHaveLength(1);
+
+    await act(async () => {
+      sockets[0].onopen?.();
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: "welcome",
+          seq: 0,
+          documentEpoch: 1,
+          document: createEmptyBoardDocument("page_1"),
+          committedClientOpIds: [],
+          capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+          roomState: { roomSizeBytes: 0, roomSizeLimitBytes: 20_000_000, roomSizeExceeded: false },
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    // 1. Normal online edit: Syncing pill MUST NOT flash immediately.
+    await act(async () => {
+      ref.current!.controller.insertElements([makeRect("page_1", "r_fast", 10)]);
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(container.querySelector('[data-wb-sync-indicator="syncing"]')).toBeNull();
+
+    // Server ACKs within 500ms -> pill never appeared.
+    const fastPending = ref.current!.controller.store.getPendingOps()[0];
+    await act(async () => {
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: "op",
+          seq: 1,
+          actorId: "alice",
+          clientOpId: fastPending.clientOpId,
+          op: fastPending.op,
+        }),
+      });
+    });
+    expect(container.querySelector('[data-wb-sync-indicator="syncing"]')).toBeNull();
+
+    // 1b. Sustained rapid writing (> 2.5s total with overlapping pending ops that keep ACKing):
+    // headPendingOpId advances on every ACK, so the 2s stall timer resets and pill stays quiet.
+    let nextSeq = 2;
+    await act(async () => {
+      ref.current!.controller.insertElements([makeRect("page_1", "r_burst_0", 12)]);
+    });
+    for (let i = 1; i <= 6; i += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(450);
+        ref.current!.controller.insertElements([makeRect("page_1", `r_burst_${i}`, 12 + i * 4)]);
+        const head = ref.current!.controller.store.getPendingOps()[0];
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "op",
+            seq: nextSeq++,
+            actorId: "alice",
+            clientOpId: head.clientOpId,
+            op: head.op,
+          }),
+        });
+      });
+      expect(container.querySelector('[data-wb-sync-indicator="syncing"]')).toBeNull();
+    }
+    const lastBurst = ref.current!.controller.store.getPendingOps()[0];
+    await act(async () => {
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: "op",
+          seq: nextSeq++,
+          actorId: "alice",
+          clientOpId: lastBurst.clientOpId,
+          op: lastBurst.op,
+        }),
+      });
+    });
+
+    // 2. Stalled online edit (> 2000ms without ACK): Syncing pill appears, then clears on ACK.
+    await act(async () => {
+      ref.current!.controller.insertElements([makeRect("page_1", "r_slow", 40)]);
+      await vi.advanceTimersByTimeAsync(2_100);
+    });
+    const stalledIndicator = container.querySelector('[data-wb-sync-indicator="syncing"]');
+    expect(stalledIndicator?.textContent).toContain("Syncing 1 change");
+
+    const slowPending = ref.current!.controller.store.getPendingOps()[0];
+    await act(async () => {
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: "op",
+          seq: nextSeq++,
+          actorId: "alice",
+          clientOpId: slowPending.clientOpId,
+          op: slowPending.op,
+        }),
+      });
+    });
+    expect(container.querySelector('[data-wb-sync-indicator="syncing"]')).toBeNull();
+
+    // 3. Offline edit -> reconnect: Syncing pill appears immediately while draining backlog.
+    await act(async () => {
+      sockets[0].readyState = 3;
+      sockets[0].onclose?.({ code: 1006, reason: "" });
+      ref.current!.controller.insertElements([makeRect("page_1", "r_offline", 80)]);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(container.querySelector('[data-wb-sync-indicator="offline"]')).not.toBeNull();
+
+    // Trigger reconnect and welcome while r_offline is still unacknowledged
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    const reconnectedSocket = sockets[sockets.length - 1];
+    const confirmedDoc = createEmptyBoardDocument("page_1");
+    confirmedDoc.elements.r_fast = makeRect("page_1", "r_fast", 10);
+    confirmedDoc.elements.r_slow = makeRect("page_1", "r_slow", 40);
+    await act(async () => {
+      reconnectedSocket.onopen?.();
+      reconnectedSocket.onmessage?.({
+        data: JSON.stringify({
+          type: "welcome",
+          seq: nextSeq - 1,
+          documentEpoch: 1,
+          document: confirmedDoc,
+          committedClientOpIds: [],
+          capabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+          roomState: { roomSizeBytes: 0, roomSizeLimitBytes: 20_000_000, roomSizeExceeded: false },
+        }),
+      });
+    });
+    expect(container.querySelector('[data-wb-sync-indicator="syncing"]')?.textContent).toContain("Syncing 1 change");
+
+    const offlinePending = ref.current!.controller.store.getPendingOps()[0];
+    await act(async () => {
+      reconnectedSocket.onmessage?.({
+        data: JSON.stringify({
+          type: "op",
+          seq: nextSeq++,
+          actorId: "alice",
+          clientOpId: offlinePending.clientOpId,
+          op: offlinePending.op,
+        }),
+      });
+    });
+    expect(container.querySelector('[data-wb-sync-indicator="syncing"]')).toBeNull();
+  });
 });

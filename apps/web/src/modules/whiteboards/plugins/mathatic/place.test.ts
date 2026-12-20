@@ -53,6 +53,7 @@ function stubClient(overrides: Partial<MathaticClient> = {}): MathaticClient {
       blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }),
       filename: "fig4.png",
     })),
+    fetchInteractiveHtml: vi.fn(async () => "<!DOCTYPE html><html><body></body></html>"),
     buildFigureProxyUrl: () => null,
     ...overrides,
   };

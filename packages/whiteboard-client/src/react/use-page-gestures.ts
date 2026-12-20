@@ -41,7 +41,6 @@ import {
 import {
   hitTestStrokeSegment,
   normalizeStrokePoints,
-  simplifyStrokePoints,
   simulateVelocityPressure,
 } from "../engine/ink.ts";
 import type { PageSurfaceNodes } from "./page-view.tsx";
@@ -1059,10 +1058,10 @@ export function usePageGestures({
 
     if (g.kind === "stroke") {
       appendStrokeSamples(g, e.nativeEvent);
-      // Commit the simplified stroke before ending the live preview so remote peers
-      // never see a 1-frame flicker between preview teardown and committed op.
-      const simplified = simplifyStrokePoints(g.points);
-      const norm = normalizeStrokePoints(simplified);
+      // Commit the exact points rendered live (before ending the live preview so
+      // remote peers never see a 1-frame flicker) so lifting the pen never triggers
+      // visible post-processing or shape shifting.
+      const norm = normalizeStrokePoints(g.points);
       controller.insertElements([
         {
           id: g.strokeId,

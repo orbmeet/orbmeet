@@ -72,6 +72,20 @@ import { SelectionBar } from "./selection-bar.tsx";
 import { WhiteboardToolbar } from "./toolbar.tsx";
 import { ViewportControls } from "./viewport-controls.tsx";
 
+function formatOfflineBanner(pendingCount: number, persistenceFailed: boolean): string {
+  const countLabel = pendingCount > 0
+    ? `${pendingCount} unsynced ${pendingCount === 1 ? "change" : "changes"}`
+    : null;
+  if (persistenceFailed) {
+    return countLabel
+      ? `Offline — ${countLabel} (local save unavailable; keep tab open)`
+      : "Offline — local save unavailable; keep tab open until reconnected";
+  }
+  return countLabel
+    ? `Offline — ${countLabel} saved locally`
+    : "Offline — changes will save locally until reconnected";
+}
+
 const styles = stylex.create({
   stage: {
     position: "relative",
@@ -387,16 +401,22 @@ export function SyncedWhiteboard({
     onRemotePresenterView: handleRemotePresenterView,
   });
 
-  // Warn before closing/reloading the tab while local edits are still unsynced.
+  // Warn before closing/reloading the tab while local edits are still unsynced,
+  // and clear controller timers on unmount.
   useEffect(() => {
-    if (ui.pendingOpsCount <= 0) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (store.pendingCount <= 0) return;
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [ui.pendingOpsCount]);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      controller.dispose();
+    };
+  }, [store, controller]);
+
+  const syncIndicator = hydrated ? ui.syncIndicator : null;
 
   // Initial camera placement on hydration + smooth re-fit/re-center on viewport or inset changes.
   // Deliberately does NOT depend on `doc.pages` or `doc.nav.pageId` so unrelated page edits
@@ -977,25 +997,17 @@ export function SyncedWhiteboard({
         {surfaceOverlay}
 
         {/* Shared progress, offline/unsynced status & toast tray */}
-        {(ui.progressTasks.length > 0 || ui.toasts.length > 0 || (hydrated && (ui.syncStatus === "offline" || ui.pendingOpsCount > 0))) && (
+        {(ui.progressTasks.length > 0 || ui.toasts.length > 0 || syncIndicator !== null) && (
           <div {...stylex.props(styles.tray)}>
-            {hydrated && ui.syncStatus === "offline" && (
+            {syncIndicator?.kind === "offline" && (
               <div role="status" data-wb-sync-indicator="offline" {...stylex.props(styles.pill, styles.pillWarn)}>
-                <span>
-                  {offlinePersistenceFailed
-                    ? (ui.pendingOpsCount > 0
-                      ? `Offline — ${ui.pendingOpsCount} unsynced ${ui.pendingOpsCount === 1 ? "change" : "changes"} (local save unavailable; keep tab open)`
-                      : "Offline — local save unavailable; keep tab open until reconnected")
-                    : (ui.pendingOpsCount > 0
-                      ? `Offline — ${ui.pendingOpsCount} unsynced ${ui.pendingOpsCount === 1 ? "change" : "changes"} saved locally`
-                      : "Offline — changes will save locally until reconnected")}
-                </span>
+                <span>{formatOfflineBanner(syncIndicator.pendingCount, offlinePersistenceFailed)}</span>
               </div>
             )}
-            {hydrated && ui.syncStatus === "online" && ui.pendingOpsCount > 0 && (
+            {syncIndicator?.kind === "syncing" && (
               <div role="status" data-wb-sync-indicator="syncing" {...stylex.props(styles.pill)}>
                 <span>
-                  Syncing {ui.pendingOpsCount} {ui.pendingOpsCount === 1 ? "change" : "changes"}…
+                  Syncing {syncIndicator.pendingCount} {syncIndicator.pendingCount === 1 ? "change" : "changes"}…
                 </span>
               </div>
             )}

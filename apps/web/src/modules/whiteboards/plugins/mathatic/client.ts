@@ -50,6 +50,7 @@ export interface MathaticClient {
   getRandom: (query: MathaticSearchQuery, signal?: AbortSignal) => Promise<MathaticProblemDetail>;
   getProblem: (query: MathaticProblemQuery, signal?: AbortSignal) => Promise<MathaticProblemDetail>;
   fetchFigureBlob: (src: string, signal?: AbortSignal) => Promise<MathaticFigureDownload>;
+  fetchInteractiveHtml: (src: string, signal?: AbortSignal) => Promise<string>;
   buildFigureProxyUrl: (src: string) => string | null;
 }
 
@@ -204,6 +205,20 @@ export function createMathaticClient(
         blob: blob.type ? blob : new Blob([blob], { type: contentType }),
         filename: figureFilename(src, contentType),
       };
+    },
+
+    fetchInteractiveHtml: async (src, signal) => {
+      const proxyUrl = buildMathaticFigureProxyUrl(src);
+      if (!proxyUrl) throw new Error("Unsupported interactive diagram URL");
+      const response = await fetch(proxyUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${getToken()}` },
+        signal,
+      });
+      if (!response.ok) {
+        throw new Error(`Could not load interactive diagram (${response.status})`);
+      }
+      return response.text();
     },
 
     buildFigureProxyUrl: buildMathaticFigureProxyUrl,

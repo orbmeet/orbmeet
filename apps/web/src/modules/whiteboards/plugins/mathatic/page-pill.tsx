@@ -15,6 +15,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Play,
   Plus,
 } from "lucide-react";
 import { isAbortError, type MathaticClient } from "./client";
@@ -157,6 +158,18 @@ const styles = stylex.create({
     fontWeight: weight.medium,
     cursor: "pointer",
   },
+  popoverWide: {
+    width: "min(38rem, calc(100vw - 1.5rem))",
+    maxHeight: "min(44rem, calc(100dvh - 5rem))",
+  },
+  diagramFrame: (height: number) => ({
+    width: "100%",
+    height,
+    borderWidth: 0,
+    borderRadius: radii.control,
+    backgroundColor: "transparent",
+    display: "block",
+  }),
   muted: {
     fontSize: text.xs,
     lineHeight: leading.sm,
@@ -192,6 +205,11 @@ export function MathaticPagePill({
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [showAnswer, setShowAnswer] = useState(false);
   const [showSolution, setShowSolution] = useState(false);
+  const [showInteractive, setShowInteractive] = useState(false);
+  const [interactiveHtml, setInteractiveHtml] = useState<string | null>(null);
+  const [interactiveHeight, setInteractiveHeight] = useState(440);
+  const [loadingInteractive, setLoadingInteractive] = useState(false);
+  const interactiveFrameRef = useRef<HTMLIFrameElement | null>(null);
   const [detail, setDetail] = useState<MathaticProblemDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -207,6 +225,10 @@ export function MathaticPagePill({
     detailAbortRef.current = null;
     setShowAnswer(false);
     setShowSolution(false);
+    setShowInteractive(false);
+    setInteractiveHtml(null);
+    setInteractiveHeight(440);
+    setLoadingInteractive(false);
     setDetail(null);
     setDetailError(null);
     setLoadingDetail(false);
@@ -255,6 +277,45 @@ export function MathaticPagePill({
       }
     }
   }, [client, detail, meta, problemKey]);
+
+  const interactiveSrc =
+    meta?.interactiveSrc ?? detail?.figures.find((f) => f.interactiveSrc)?.interactiveSrc ?? null;
+
+  useEffect(() => {
+    if (!showInteractive || !interactiveSrc) return;
+    const onMessage = (e: MessageEvent) => {
+      if (e.source !== interactiveFrameRef.current?.contentWindow) return;
+      const d = e.data;
+      if (d?.type === "mathatic-diagram-height" && typeof d.height === "number" && Number.isFinite(d.height)) {
+        setInteractiveHeight(Math.max(240, Math.min(720, Math.ceil(d.height))));
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [showInteractive, interactiveSrc]);
+
+  const handleToggleInteractive = async () => {
+    if (showInteractive) {
+      setShowInteractive(false);
+      return;
+    }
+    if (!interactiveSrc) return;
+    setShowInteractive(true);
+    if (interactiveHtml) return;
+    setLoadingInteractive(true);
+    setDetailError(null);
+    try {
+      const html = await client.fetchInteractiveHtml(interactiveSrc);
+      setInteractiveHtml(html);
+    } catch (error) {
+      if (!isAbortError(error)) {
+        setDetailError(error instanceof Error ? error.message : "Could not load interactive diagram");
+        setShowInteractive(false);
+      }
+    } finally {
+      setLoadingInteractive(false);
+    }
+  };
 
   const handleToggleAnswer = async () => {
     if (showAnswer) {
@@ -343,7 +404,7 @@ export function MathaticPagePill({
           align="start"
           sideOffset={8}
         >
-          <Popover.Popup {...stylex.props(styles.popover)}>
+          <Popover.Popup {...stylex.props(styles.popover, showInteractive && styles.popoverWide)}>
             <div {...stylex.props(styles.header)}>
               <h4 {...stylex.props(styles.title)}>{meta.label}</h4>
               {meta.url && (
@@ -360,6 +421,17 @@ export function MathaticPagePill({
             </div>
 
             <div {...stylex.props(styles.actions)}>
+              {interactiveSrc && (
+                <button
+                  type="button"
+                  {...stylex.props(styles.btn, showInteractive && styles.primaryBtn)}
+                  disabled={loadingInteractive}
+                  onClick={() => void handleToggleInteractive()}
+                >
+                  <Play size={13} />
+                  <span>{showInteractive ? "Hide interactive" : "Interactive"}</span>
+                </button>
+              )}
               {meta.hasAnswer && (
                 <button
                   type="button"
@@ -390,6 +462,22 @@ export function MathaticPagePill({
             )}
 
             {detailError && <div {...stylex.props(styles.error)}>{detailError}</div>}
+
+            {showInteractive && (
+              <div {...stylex.props(styles.section)}>
+                {loadingInteractive || !interactiveHtml ? (
+                  <div {...stylex.props(styles.muted)}>Loading interactive diagram…</div>
+                ) : (
+                  <iframe
+                    ref={interactiveFrameRef}
+                    sandbox="allow-scripts"
+                    title={meta.label}
+                    srcDoc={interactiveHtml}
+                    {...stylex.props(styles.diagramFrame(interactiveHeight))}
+                  />
+                )}
+              </div>
+            )}
 
             {showAnswer && detail && (
               <div {...stylex.props(styles.section)}>

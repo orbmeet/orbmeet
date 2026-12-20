@@ -6,8 +6,7 @@ import type { StrokeElement, StrokePoint } from "@orbmeet/whiteboard-core/docume
  *
  * Produces smooth tapered polygon outlines with rounded end-caps from
  * `[x, y, pressure]` points, simulates natural velocity-based pressure for
- * mice / non-pressure touchscreens, applies Ramer-Douglas-Peucker + radial
- * simplification, and supports swept-segment hit testing.
+ * mice / non-pressure touchscreens, and supports swept-segment hit testing.
  */
 
 export interface Point2D {
@@ -77,61 +76,124 @@ export function normalizeStrokePoints(
   };
 }
 
+const OUTLINE_MAX_SEG_LEN = 4;
+const OUTLINE_MAX_SUBDIVS_PER_SEG = 32;
+const OUTLINE_CAP_STEPS = 5;
+
+interface StrokeSpine {
+  xs: number[];
+  ys: number[];
+  ps: number[];
+  cum: number[];
+  ux: number[];
+  uy: number[];
+}
+
+function buildDotOutline(cx: number, cy: number, radius: number, pressure: number): Point2D[] {
+  const r = Math.max(0.45, radius * (0.65 + 0.55 * pressure));
+  const dot: Point2D[] = [];
+  for (let i = 0; i < 10; i += 1) {
+    const a = (i / 10) * Math.PI * 2;
+    dot.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
+  }
+  return dot;
+}
+
 /**
- * Simplify dense pointer streams using radial minimum-distance pre-filter plus
- * Ramer-Douglas-Peucker perpendicular tolerance while preserving endpoints.
+ * Evaluate the zero-phase distance-aware smoothed sample at `index`.
+ * Endpoints stay pinned; dense interior samples (~1-6px spacing) receive light
+ * micro-jitter smoothing that tapers to 0 above 8px so sparse corners and fast
+ * flicks never lag, shrink, or blunt.
  */
-export function simplifyStrokePoints(
+function smoothedSample(
   points: readonly StrokePoint[],
-  minDist = 1.25,
-  rdpEpsilon = 0.45,
-): StrokePoint[] {
-  if (points.length <= 2) return [...points];
-  const minDistSq = minDist * minDist;
-  const radial: StrokePoint[] = [points[0]];
-  let last = points[0];
-  for (let i = 1; i < points.length - 1; i += 1) {
-    const pt = points[i];
-    const dx = pt[0] - last[0];
-    const dy = pt[1] - last[1];
-    if (dx * dx + dy * dy >= minDistSq) {
-      radial.push(pt);
-      last = pt;
-    }
+  index: number,
+  streamline: number,
+): readonly [number, number, number] {
+  const curr = points[index];
+  if (index === 0 || index === points.length - 1 || streamline <= 0) {
+    return curr;
   }
-  radial.push(points[points.length - 1]);
-  if (radial.length <= 3 || rdpEpsilon <= 0) return radial;
+  const prev = points[index - 1];
+  const next = points[index + 1];
+  const dPrev = Math.sqrt((curr[0] - prev[0]) ** 2 + (curr[1] - prev[1]) ** 2);
+  const dNext = Math.sqrt((next[0] - curr[0]) ** 2 + (next[1] - curr[1]) ** 2);
+  const avgSeg = (dPrev + dNext) * 0.5;
+  const densityWeight = Math.max(0, Math.min(1, 1 - (avgSeg - 2) / 6));
+  const blend = streamline * densityWeight;
+  return [
+    curr[0] + ((prev[0] + next[0]) * 0.5 - curr[0]) * blend,
+    curr[1] + ((prev[1] + next[1]) * 0.5 - curr[1]) * blend,
+    curr[2] * 0.5 + (prev[2] + next[2]) * 0.25,
+  ];
+}
 
-  const epsSq = rdpEpsilon * rdpEpsilon;
-  const keep = new Uint8Array(radial.length);
-  keep[0] = 1;
-  keep[radial.length - 1] = 1;
-  const stack: Array<[number, number]> = [[0, radial.length - 1]];
+/**
+ * Build the resampled stroke spine in a single pass, fusing smoothing,
+ * sparse-segment subdivision, cumulative arc length, and unit segment tangents.
+ */
+function buildStrokeSpine(points: readonly StrokePoint[], streamline: number): StrokeSpine {
+  const [x0, y0, p0] = smoothedSample(points, 0, streamline);
+  const xs: number[] = [x0];
+  const ys: number[] = [y0];
+  const ps: number[] = [p0];
+  const cum: number[] = [0];
+  const ux: number[] = [];
+  const uy: number[] = [];
 
-  while (stack.length > 0) {
-    const [start, end] = stack.pop()!;
-    let maxDistSq = 0;
-    let index = -1;
-    const a = radial[start];
-    const b = radial[end];
-    for (let i = start + 1; i < end; i += 1) {
-      const dSq = pointToSegmentDistSq(radial[i][0], radial[i][1], a[0], a[1], b[0], b[1]);
-      if (dSq > maxDistSq) {
-        maxDistSq = dSq;
-        index = i;
-      }
+  let ax = x0;
+  let ay = y0;
+  let ap = p0;
+  let totalLen = 0;
+
+  for (let i = 1; i < points.length; i += 1) {
+    const [bx, by, bp] = smoothedSample(points, i, streamline);
+    const dx = bx - ax;
+    const dy = by - ay;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < 1e-4) continue;
+
+    const dirX = dx / dist;
+    const dirY = dy / dist;
+    const steps = dist > OUTLINE_MAX_SEG_LEN
+      ? Math.min(OUTLINE_MAX_SUBDIVS_PER_SEG, Math.ceil(dist / OUTLINE_MAX_SEG_LEN))
+      : 1;
+    const stepLen = dist / steps;
+
+    for (let s = 1; s <= steps; s += 1) {
+      const t = s / steps;
+      totalLen += stepLen;
+      xs.push(ax + dx * t);
+      ys.push(ay + dy * t);
+      ps.push(ap + (bp - ap) * t);
+      cum.push(totalLen);
+      ux.push(dirX);
+      uy.push(dirY);
     }
-    if (maxDistSq > epsSq && index !== -1) {
-      keep[index] = 1;
-      stack.push([start, index], [index, end]);
-    }
+
+    ax = bx;
+    ay = by;
+    ap = bp;
   }
 
-  const out: StrokePoint[] = [];
-  for (let i = 0; i < radial.length; i += 1) {
-    if (keep[i]) out.push(radial[i]);
+  return { xs, ys, ps, cum, ux, uy };
+}
+
+function writeArcCap(
+  out: Point2D[],
+  offset: number,
+  cx: number,
+  cy: number,
+  radius: number,
+  startAngle: number,
+): void {
+  for (let s = 1; s < OUTLINE_CAP_STEPS; s += 1) {
+    const a = startAngle - (s / OUTLINE_CAP_STEPS) * Math.PI;
+    out[offset + s - 1] = {
+      x: cx + Math.cos(a) * radius,
+      y: cy + Math.sin(a) * radius,
+    };
   }
-  return out;
 }
 
 /**
@@ -146,96 +208,84 @@ export function buildStrokeOutline(
   if (points.length === 0) return [];
   const radius = Math.max(0.5, baseSize * 0.5);
 
-  // Single dot -> octagon
   if (points.length === 1) {
     const [cx, cy, p] = points[0];
-    const r = radius * (0.65 + 0.55 * p);
-    const dot: Point2D[] = [];
-    for (let i = 0; i < 10; i += 1) {
-      const a = (i / 10) * Math.PI * 2;
-      dot.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
-    }
-    return dot;
+    return buildDotOutline(cx, cy, radius, p);
   }
 
-  const streamline = options.streamline ?? 0.45;
+  const streamline = Math.max(0, Math.min(1, options.streamline ?? 0.45));
   const thinning = options.thinning ?? 0.45;
 
-  // Exponential smoothing pass for silky handwriting
-  const smooth: Array<{ x: number; y: number; p: number }> = [
-    { x: points[0][0], y: points[0][1], p: points[0][2] },
-  ];
-  for (let i = 1; i < points.length; i += 1) {
-    const prev = smooth[i - 1];
-    const [rawX, rawY, rawP] = points[i];
-    const t = 1 - streamline;
-    smooth.push({
-      x: prev.x + (rawX - prev.x) * t,
-      y: prev.y + (rawY - prev.y) * t,
-      p: prev.p + (rawP - prev.p) * 0.5,
-    });
+  const { xs, ys, ps, cum, ux, uy } = buildStrokeSpine(points, streamline);
+  const count = xs.length;
+  const lastIdx = count - 1;
+  const totalLen = cum[lastIdx];
+  if (lastIdx === 0 || totalLen < 0.01) {
+    return buildDotOutline(xs[0], ys[0], radius, ps[0]);
   }
 
-  const left: Point2D[] = [];
-  const right: Point2D[] = [];
-  const lastIdx = smooth.length - 1;
+  const taperDist = Math.min(totalLen * 0.25, Math.max(4, radius * 2.5));
+  const capPts = OUTLINE_CAP_STEPS - 1;
+  const endCapOffset = count;
+  const rightBaseOffset = count + capPts;
+  const startCapOffset = 2 * count + capPts;
+  const outline: Point2D[] = [];
+  outline.length = 2 * count + 2 * capPts;
+
   let startRadius = radius;
   let startAngle = 0;
   let endRadius = radius;
   let endAngle = 0;
 
   for (let i = 0; i <= lastIdx; i += 1) {
-    const curr = smooth[i];
-    const prev = smooth[Math.max(0, i - 1)];
-    const next = smooth[Math.min(lastIdx, i + 1)];
-    let tx = next.x - prev.x;
-    let ty = next.y - prev.y;
-    const len = Math.hypot(tx, ty) || 1;
-    tx /= len;
-    ty /= len;
+    // Average adjacent unit segment tangents; fall back to incoming tangent on 180° hairpins.
+    let tx: number;
+    let ty: number;
+    if (i === 0) {
+      tx = ux[0];
+      ty = uy[0];
+    } else if (i === lastIdx) {
+      tx = ux[lastIdx - 1];
+      ty = uy[lastIdx - 1];
+    } else {
+      tx = ux[i - 1] + ux[i];
+      ty = uy[i - 1] + uy[i];
+      const len = Math.sqrt(tx * tx + ty * ty);
+      if (len < 1e-3) {
+        tx = ux[i - 1];
+        ty = uy[i - 1];
+      } else {
+        tx /= len;
+        ty /= len;
+      }
+    }
 
-    // Perpendicular unit normal
     const nx = -ty;
     const ny = tx;
 
-    // Subtle start/end taper + pressure modulation
-    const taperStart = i < 3 ? 0.62 + (i / 3) * 0.38 : 1;
-    const taperEnd = i > lastIdx - 3 ? 0.62 + ((lastIdx - i) / 3) * 0.38 : 1;
-    const pressureFactor = 1 - thinning + thinning * (0.4 + curr.p * 1.1);
+    const taperStart = taperDist > 0 ? 0.72 + 0.28 * Math.min(1, cum[i] / taperDist) : 1;
+    const taperEnd = taperDist > 0 ? 0.72 + 0.28 * Math.min(1, (totalLen - cum[i]) / taperDist) : 1;
+    const pressureFactor = 1 - thinning + thinning * (0.4 + ps[i] * 1.1);
     const r = Math.max(0.45, radius * pressureFactor * Math.min(taperStart, taperEnd));
 
     if (i === 0) {
       startRadius = r;
       startAngle = Math.atan2(ny, nx);
-    }
-    if (i === lastIdx) {
+    } else if (i === lastIdx) {
       endRadius = r;
       endAngle = Math.atan2(ny, nx);
     }
 
-    left.push({ x: curr.x + nx * r, y: curr.y + ny * r });
-    right.push({ x: curr.x - nx * r, y: curr.y - ny * r });
+    const cx = xs[i];
+    const cy = ys[i];
+    outline[i] = { x: cx + nx * r, y: cy + ny * r };
+    outline[rightBaseOffset + (lastIdx - i)] = { x: cx - nx * r, y: cy - ny * r };
   }
 
-  // Semicircular end cap around the last point
-  const endPt = smooth[lastIdx];
-  const endCap: Point2D[] = [];
-  const capSteps = 5;
-  for (let s = 1; s < capSteps; s += 1) {
-    const a = endAngle - (s / capSteps) * Math.PI;
-    endCap.push({ x: endPt.x + Math.cos(a) * endRadius, y: endPt.y + Math.sin(a) * endRadius });
-  }
+  writeArcCap(outline, endCapOffset, xs[lastIdx], ys[lastIdx], endRadius, endAngle);
+  writeArcCap(outline, startCapOffset, xs[0], ys[0], startRadius, startAngle + Math.PI);
 
-  // Semicircular start cap around the first point
-  const startPt = smooth[0];
-  const startCap: Point2D[] = [];
-  for (let s = 1; s < capSteps; s += 1) {
-    const a = startAngle + Math.PI - (s / capSteps) * Math.PI;
-    startCap.push({ x: startPt.x + Math.cos(a) * startRadius, y: startPt.y + Math.sin(a) * startRadius });
-  }
-
-  right.reverse();
-  return [...left, ...endCap, ...right, ...startCap];
+  return outline;
 }
 
 /** Squared distance from point `P` to segment `AB`. */

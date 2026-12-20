@@ -699,7 +699,7 @@ it("avoids ghost selection after empty-text blur dismissal (r3 #1) and simplifie
   expect(controller.ui.selectedIds.has(emptyId)).toBe(false);
   expect(elements()).toHaveLength(0);
 
-  // Dense collinear stroke gets simplified via simplifyStrokePoints on commit
+  // Pen stroke commits the exact captured points (no destructive RDP post-processing rewrite on lift)
   act(() => controller.setTool("pen"));
   act(() => {
     canvas.dispatchEvent(new PointerEvent("pointerdown", {
@@ -716,7 +716,7 @@ it("avoids ghost selection after empty-text blur dismissal (r3 #1) and simplifie
   });
   expect(elements()).toHaveLength(1);
   const stroke = elements()[0];
-  expect(stroke.type === "stroke" && stroke.points.length).toBeLessThan(10);
+  expect(stroke.type === "stroke" && stroke.points.length).toBe(61);
 });
 
 it("commits dirty text & shape-label drafts on tool switch, discards on document-reset, and auto-grows/shrinks text height", () => {

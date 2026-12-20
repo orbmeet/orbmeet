@@ -233,6 +233,7 @@ export async function placeMathaticProblem({
       hasAnswer: detail.hasAnswer,
       hasSolution: detail.hasSolution,
       url: detail.url,
+      interactiveSrc: detail.figures.find((f) => f.interactiveSrc)?.interactiveSrc ?? null,
     };
 
     const serializedMeta = serializeMathaticMeta(meta);

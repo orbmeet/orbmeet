@@ -91,6 +91,19 @@ export interface BoardPlugin {
   overlaySlot?: (controller: BoardController) => ReactNode;
 }
 
+export type BoardSyncIndicator =
+  | null
+  | { kind: "offline"; pendingCount: number }
+  | { kind: "syncing"; pendingCount: number };
+
+const SYNC_STALL_INDICATOR_DELAY_MS = 2_000;
+
+function syncIndicatorEquals(a: BoardSyncIndicator, b: BoardSyncIndicator): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.kind === b.kind && a.pendingCount === b.pendingCount;
+}
+
 export interface BoardUiState {
   tool: BoardTool;
   shapeKind: ShapeKind;
@@ -106,7 +119,7 @@ export interface BoardUiState {
   activePageId: PageId;
   capabilities: WhiteboardCapabilities;
   syncStatus: "connecting" | "online" | "offline" | "fatal";
-  pendingOpsCount: number;
+  syncIndicator: BoardSyncIndicator;
   fatalReason: string | null;
   roomState: WhiteboardRoomState | null;
   following: boolean;
@@ -163,6 +176,10 @@ export class BoardController {
   private pendingNavigatePageId: PageId | null = null;
   private lastActivePageDark = false;
   private lastHistoryTrimToastAt = -Infinity;
+  private syncStallTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncStallHeadOpId: string | null = null;
+  private syncStalled = false;
+  private drainingOfflineQueue = false;
 
   private pageCaptureHandler: ((pageId: PageId) => Promise<string | null>) | null = null;
   private navigateToPageHandler: ((pageId: PageId) => void) | null = null;
@@ -214,7 +231,7 @@ export class BoardController {
       activePageId: firstPage?.id ?? "page_1",
       capabilities: caps,
       syncStatus: "online",
-      pendingOpsCount: store.pendingCount,
+      syncIndicator: null,
       fatalReason: null,
       roomState: null,
       following: true,
@@ -230,15 +247,18 @@ export class BoardController {
       const { pages, elements } = doc;
       const patch: Partial<BoardUiState> = {};
 
-      if (store.pendingCount !== this.state.pendingOpsCount) {
-        patch.pendingOpsCount = store.pendingCount;
+      const nextSyncIndicator = this.reconcileSyncIndicator(this.state.syncStatus);
+      if (!syncIndicatorEquals(nextSyncIndicator, this.state.syncIndicator)) {
+        patch.syncIndicator = nextSyncIndicator;
       }
 
       if (this.pendingNavigatePageId && pages.some((page) => page.id === this.pendingNavigatePageId)) {
         const targetId = this.pendingNavigatePageId;
         this.pendingNavigatePageId = null;
         previousPages = pages;
-        if (patch.pendingOpsCount !== undefined) this.patchUi({ pendingOpsCount: patch.pendingOpsCount });
+        if (patch.syncIndicator !== undefined) {
+          this.patchUi({ syncIndicator: patch.syncIndicator });
+        }
         this.navigateToPage(targetId);
         return;
       }
@@ -459,7 +479,81 @@ export class BoardController {
   }
 
   setSyncStatus(syncStatus: BoardUiState["syncStatus"], fatalReason?: string): void {
-    this.patchUi({ syncStatus, fatalReason: fatalReason ?? null });
+    const syncIndicator = this.reconcileSyncIndicator(syncStatus);
+    const nextFatal = fatalReason ?? null;
+    if (
+      syncStatus === this.state.syncStatus
+      && nextFatal === this.state.fatalReason
+      && syncIndicatorEquals(syncIndicator, this.state.syncIndicator)
+    ) {
+      return;
+    }
+    this.patchUi({ syncStatus, fatalReason: nextFatal, syncIndicator });
+  }
+
+  /** Clear transient controller timers on shell unmount. */
+  dispose(): void {
+    this.clearSyncStallTimer();
+  }
+
+  private clearSyncStallTimer(): void {
+    if (this.syncStallTimer !== null) {
+      clearTimeout(this.syncStallTimer);
+      this.syncStallTimer = null;
+    }
+    this.syncStallHeadOpId = null;
+  }
+
+  /**
+   * Compute the user-visible sync indicator while keeping normal healthy online
+   * edits completely silent (zero UI state churn on fast WebSocket ACKs).
+   *
+   * - Offline: always visible with the unsynced count; remembers if offline work
+   *   accumulated so reconnecting transitions straight into `"syncing"`.
+   * - Online with pending ops: shows `"syncing"` immediately while draining an
+   *   offline backlog, or after the head pending op waits > 2s without an ACK.
+   */
+  private reconcileSyncIndicator(syncStatus: BoardUiState["syncStatus"]): BoardSyncIndicator {
+    const pendingCount = this.store.pendingCount;
+
+    if (syncStatus === "offline") {
+      this.clearSyncStallTimer();
+      this.syncStalled = false;
+      if (pendingCount > 0) this.drainingOfflineQueue = true;
+      return { kind: "offline", pendingCount };
+    }
+
+    if (syncStatus !== "online" || pendingCount === 0) {
+      this.clearSyncStallTimer();
+      this.syncStalled = false;
+      if (pendingCount === 0 || syncStatus === "fatal") {
+        this.drainingOfflineQueue = false;
+      }
+      return null;
+    }
+
+    if (this.drainingOfflineQueue || this.syncStalled) {
+      this.clearSyncStallTimer();
+      return { kind: "syncing", pendingCount };
+    }
+
+    const headOpId = this.store.getPendingOps()[0]?.clientOpId ?? "deferred";
+    if (this.syncStallHeadOpId !== headOpId) {
+      this.clearSyncStallTimer();
+      this.syncStallHeadOpId = headOpId;
+      this.syncStallTimer = setTimeout(() => {
+        this.syncStallTimer = null;
+        this.syncStallHeadOpId = null;
+        if (this.state.syncStatus !== "online" || this.store.pendingCount <= 0) return;
+        this.syncStalled = true;
+        const next: BoardSyncIndicator = { kind: "syncing", pendingCount: this.store.pendingCount };
+        if (!syncIndicatorEquals(this.state.syncIndicator, next)) {
+          this.patchUi({ syncIndicator: next });
+        }
+      }, SYNC_STALL_INDICATOR_DELAY_MS);
+    }
+
+    return null;
   }
 
   setRoomState(roomState: WhiteboardRoomState): void {

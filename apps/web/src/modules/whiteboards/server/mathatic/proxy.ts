@@ -19,6 +19,7 @@ import {
 
 const ORIGIN_TIMEOUT_MS = 15_000;
 const MAX_JSON_RESPONSE_BYTES = 1024 * 1024;
+const MAX_HTML_RESPONSE_BYTES = 512 * 1024;
 const MAX_IMAGE_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 function resolveOriginConfig(env: Env): { base: URL; secret: string } | null {
@@ -68,7 +69,7 @@ function buildTarget(
   originBase: URL,
   subPath: string,
   search: string,
-): { url: string; kind: "json" | "image" } | null {
+): { url: string; kind: "json" | "image" | "html" } | null {
   const normalized = subPath.replace(/^\/+/, "");
   const basePath = originBase.pathname.replace(/\/$/, "");
 
@@ -78,7 +79,8 @@ function buildTarget(
     const target = new URL(originBase.toString());
     target.pathname = `${basePath}/files/${safeKey}`;
     target.search = "";
-    return { url: target.toString(), kind: "image" };
+    const kind = safeKey.toLowerCase().endsWith(".html") ? "html" : "image";
+    return { url: target.toString(), kind };
   }
 
   const slash = normalized.indexOf("/");
@@ -150,21 +152,35 @@ export async function handleMathaticProxyRequest(
     if (target.kind === "image" && response.ok && !contentType.toLowerCase().startsWith("image/")) {
       return noStoreJsonResponse({ error: "Upstream figure is not an image" }, 502);
     }
+    if (target.kind === "html" && response.ok && !contentType.toLowerCase().includes("text/html")) {
+      return noStoreJsonResponse({ error: "Upstream diagram is not HTML" }, 502);
+    }
 
-    const body = await readResponseBodyBytes(
-      response,
-      target.kind === "json" ? MAX_JSON_RESPONSE_BYTES : MAX_IMAGE_RESPONSE_BYTES,
-      ORIGIN_TIMEOUT_MS,
-    );
+    const maxBytes =
+      target.kind === "json"
+        ? MAX_JSON_RESPONSE_BYTES
+        : target.kind === "html"
+          ? MAX_HTML_RESPONSE_BYTES
+          : MAX_IMAGE_RESPONSE_BYTES;
+
+    const body = await readResponseBodyBytes(response, maxBytes, ORIGIN_TIMEOUT_MS);
 
     const responseHeaders: Record<string, string> = {
-      "Cache-Control": target.kind === "image" ? "private, max-age=300" : "no-store",
+      "Cache-Control": target.kind === "json" ? "no-store" : "private, max-age=300",
       "Content-Type":
-        contentType || (target.kind === "json" ? "application/json" : "application/octet-stream"),
+        contentType ||
+        (target.kind === "json"
+          ? "application/json"
+          : target.kind === "html"
+            ? "text/html; charset=utf-8"
+            : "application/octet-stream"),
       "X-Content-Type-Options": "nosniff",
     };
     if (target.kind === "image" && contentType.toLowerCase().includes("svg")) {
       responseHeaders["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; sandbox";
+    }
+    if (target.kind === "html") {
+      responseHeaders["Content-Security-Policy"] = "sandbox allow-scripts; frame-ancestors 'self'";
     }
 
     return new Response(body, {

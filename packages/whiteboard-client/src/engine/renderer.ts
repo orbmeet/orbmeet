@@ -151,16 +151,24 @@ function drawPageBackground(
 
 const strokePathCache = new WeakMap<readonly StrokePoint[], { size: number; path: Path2D }>();
 
+function traceClosedSpline(
+  target: Pick<CanvasPath, "moveTo" | "quadraticCurveTo" | "closePath">,
+  outline: readonly { x: number; y: number }[],
+): void {
+  const last = outline[outline.length - 1];
+  target.moveTo((last.x + outline[0].x) / 2, (last.y + outline[0].y) / 2);
+  for (let i = 0; i < outline.length; i += 1) {
+    const curr = outline[i];
+    const next = outline[(i + 1) % outline.length];
+    target.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) / 2, (curr.y + next.y) / 2);
+  }
+  target.closePath();
+}
+
 function buildPath2DFromOutline(outline: readonly { x: number; y: number }[]): Path2D | null {
   if (typeof Path2D === "undefined" || outline.length < 3) return null;
   const path = new Path2D();
-  path.moveTo(outline[0].x, outline[0].y);
-  for (let i = 1; i < outline.length; i += 1) {
-    const curr = outline[i];
-    const next = outline[(i + 1) % outline.length];
-    path.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) / 2, (curr.y + next.y) / 2);
-  }
-  path.closePath();
+  traceClosedSpline(path, outline);
   return path;
 }
 
@@ -243,13 +251,7 @@ function drawStrokePoints(
   const outline = buildStrokeOutline(points, size);
   if (outline.length >= 3) {
     ctx.beginPath();
-    ctx.moveTo(outline[0].x, outline[0].y);
-    for (let i = 1; i < outline.length; i += 1) {
-      const curr = outline[i];
-      const next = outline[(i + 1) % outline.length];
-      ctx.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) / 2, (curr.y + next.y) / 2);
-    }
-    ctx.closePath();
+    traceClosedSpline(ctx, outline);
     ctx.fill();
   }
   ctx.restore();

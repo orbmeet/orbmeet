@@ -61,6 +61,7 @@ export interface MathaticPaper {
 export interface MathaticFigure {
   src: string;
   alt: string;
+  interactiveSrc?: string;
 }
 
 export interface MathaticSitting {

@@ -35,7 +35,6 @@ import {
   buildStrokeOutline,
   hitTestStrokeSegment,
   normalizeStrokePoints,
-  simplifyStrokePoints,
   simulateVelocityPressure,
 } from "./ink.ts";
 import { BoardStore } from "./store.ts";
@@ -220,23 +219,33 @@ describe("asymmetric camera & presenter follow", () => {
 });
 
 describe("advanced ink, rotated hit-testing, arrow bindings, and controller commands", () => {
-  it("simulates velocity pressure, simplifies collinear points with RDP, and builds rounded caps", () => {
+  it("simulates velocity pressure, preserves full stroke endpoints and corners without lag/shrinkage, and builds rounded caps", () => {
     const slow = simulateVelocityPressure(2, 0, 20, 0.5);
     const fast = simulateVelocityPressure(40, 0, 10, 0.5);
     expect(slow).toBeGreaterThan(fast);
 
-    const collinear: Array<[number, number, number]> = [
-      [0, 0, 0.5],
-      [10, 0, 0.5],
-      [20, 0, 0.5],
-      [30, 0, 0.5],
-      [40, 0, 0.5],
-    ];
-    const simplified = simplifyStrokePoints(collinear);
-    expect(simplified.length).toBe(2);
+    // 2-point straight stroke (fast flick or previously simplified stroke) must reach full length [0..40],
+    // never shrinking by 45% due to causal streamline lag.
+    const twoPt = buildStrokeOutline([[0, 0, 0.5], [40, 0, 0.5]], 6);
+    expect(twoPt.length).toBeGreaterThanOrEqual(12);
+    const maxX = Math.max(...twoPt.map((p) => p.x));
+    const minX = Math.min(...twoPt.map((p) => p.x));
+    expect(minX).toBeLessThanOrEqual(0);
+    expect(maxX).toBeGreaterThanOrEqual(40);
 
-    const outline = buildStrokeOutline([[0, 0, 0.5], [20, 0, 0.5], [40, 0, 0.5]], 6);
-    expect(outline.length).toBeGreaterThanOrEqual(12); // left + right + start/end caps
+    // 3-point L-shape must reach both the corner (0, 20) and the full endpoint (20, 20).
+    const lShape = buildStrokeOutline([[0, 0, 0.5], [0, 20, 0.5], [20, 20, 0.5]], 4);
+    expect(Math.max(...lShape.map((p) => p.x))).toBeGreaterThanOrEqual(20);
+    expect(Math.max(...lShape.map((p) => p.y))).toBeGreaterThanOrEqual(20);
+
+    // 180° hairpin reversal must not collapse stroke width to zero at the apex.
+    const hairpin = buildStrokeOutline(
+      [[0, 20, 0.5], [0, 10, 0.5], [0, 0, 0.5], [0, 10, 0.5], [0, 20, 0.5]],
+      6,
+    );
+    const apexPoints = hairpin.filter((p) => p.y <= 1);
+    const apexSpreadX = Math.max(...apexPoints.map((p) => p.x)) - Math.min(...apexPoints.map((p) => p.x));
+    expect(apexSpreadX).toBeGreaterThan(2);
   });
 
   it("hit-tests rotated shapes, rotation knob, arrow handles, and snaps arrow bindings", () => {
@@ -536,6 +545,65 @@ describe("advanced ink, rotated hit-testing, arrow bindings, and controller comm
     ctrl.patchUi({ strokeColor: "#2563eb" });
     ctrl.setPageBackground("page_1", "dark");
     expect(ctrl.ui.strokeColor).toBe("#2563eb");
+  });
+
+  it("emits zero UI notifications on normal online stroke commits and ACKs until stalled or offline", () => {
+    vi.useFakeTimers();
+    try {
+      const sent: Array<{ id: string; op: BoardOp }> = [];
+      const store = new BoardStore({
+        initialDocument: createEmptyBoardDocument("page_1"),
+        actorProvider: () => ({ userId: "alice", userName: "Alice" }),
+        onLocalOp: (id, op) => sent.push({ id, op }),
+      });
+      const ctrl = new BoardController(store, {
+        initialCapabilities: { canEditWhiteboard: true, canControlSurface: true, canManageWhiteboard: true },
+      });
+      let uiNotifications = 0;
+      const unsub = ctrl.subscribe(() => {
+        uiNotifications += 1;
+      });
+
+      const makeStroke = (id: string) => ({
+        id,
+        type: "stroke" as const,
+        pageId: "page_1",
+        zIndex: "a0",
+        x: 10,
+        y: 10,
+        w: 20,
+        h: 10,
+        rotation: 0,
+        locked: false,
+        tool: "pen" as const,
+        color: "#111827",
+        size: 3.5,
+        opacity: 1,
+        points: [[0, 0, 0.5], [20, 10, 0.5]] as Array<[number, number, number]>,
+      });
+
+      // Normal online stroke + fast ACK -> ZERO BoardController UI notifications!
+      expect(ctrl.insertElements([makeStroke("str_1")])).toBe(true);
+      vi.advanceTimersByTime(250);
+      expect(store.applyRemoteOp(1, "alice", sent[0].op, sent[0].id)).toBe(true);
+      expect(uiNotifications).toBe(0);
+      expect(ctrl.ui.syncIndicator).toBeNull();
+
+      // Stalled online stroke (> 2000ms) -> 1 notification to show syncing, 1 to clear on ACK.
+      expect(ctrl.insertElements([makeStroke("str_2")])).toBe(true);
+      expect(uiNotifications).toBe(0);
+      vi.advanceTimersByTime(2_000);
+      expect(uiNotifications).toBe(1);
+      expect(ctrl.ui.syncIndicator).toEqual({ kind: "syncing", pendingCount: 1 });
+      expect(store.applyRemoteOp(2, "alice", sent[1].op, sent[1].id)).toBe(true);
+      expect(uiNotifications).toBe(2);
+      expect(ctrl.ui.syncIndicator).toBeNull();
+
+      unsub();
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reserves non-overlapping top HUD and bottom tool dock insets on phone portrait and landscape", () => {

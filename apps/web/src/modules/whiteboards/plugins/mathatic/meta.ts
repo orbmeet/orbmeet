@@ -29,6 +29,7 @@ export interface MathaticElementMeta {
   hasAnswer: boolean;
   hasSolution: boolean;
   url: string | null;
+  interactiveSrc?: string | null;
 }
 
 export interface ActiveMathaticPaper {
@@ -82,6 +83,7 @@ export function serializeMathaticMeta(meta: MathaticElementMeta): { [key: string
     hasAnswer: meta.hasAnswer,
     hasSolution: meta.hasSolution,
     url: meta.url,
+    ...(meta.interactiveSrc ? { interactiveSrc: meta.interactiveSrc } : {}),
   };
 }
 
@@ -105,6 +107,10 @@ function readMathaticMeta(element: BoardElement): MathaticElementMeta | null {
     hasAnswer: typeof m.hasAnswer === "boolean" ? m.hasAnswer : true,
     hasSolution: typeof m.hasSolution === "boolean" ? m.hasSolution : true,
     url: typeof m.url === "string" && /^https?:\/\//i.test(m.url) ? m.url : null,
+    interactiveSrc:
+      typeof m.interactiveSrc === "string" && m.interactiveSrc.startsWith("/files/")
+        ? m.interactiveSrc
+        : null,
   };
 }
 

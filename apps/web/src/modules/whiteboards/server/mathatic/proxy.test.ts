@@ -102,6 +102,25 @@ describe("Mathatic proxy", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(pngBytes);
   });
 
+  it("proxies interactive HTML diagrams with sandboxed CSP", async () => {
+    const html = "<!DOCTYPE html><html><body><svg></svg></body></html>";
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      expect(String(input)).toBe("https://mathatic.com/files/bdmo/2026/fig-08.html");
+      return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await handleMathaticProxyRequest(
+      mathaticRequest("files/bdmo/2026/fig-08.html"),
+      testEnv(),
+      "files/bdmo/2026/fig-08.html",
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toContain("text/html");
+    expect(response.headers.get("Content-Security-Policy")).toContain("sandbox allow-scripts");
+    expect(await response.text()).toBe(html);
+  });
+
   it("rejects path traversal, unknown olympiads, and unknown endpoints without calling origin", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
